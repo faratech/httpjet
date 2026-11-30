@@ -1,3 +1,49 @@
+httpjet (0.2.9-1) stable; urgency=high
+
+  * Fix a cancelled PHP request re-pooling its LSAPI socket mid-script, so
+    the next request on that socket received its response (#1341).
+  * Refuse network-path and backslash request targets on HTTP/1, 2 and 3;
+    harden the on-core LSAPI handover (#1342, #1343).
+  * .htaccess: Require and Order/Allow/Deny must both pass; mod_alias
+    Redirect/RedirectMatch and Options -FollowSymLinks are applied; a
+    static context outside the docroot reads its own access files
+    (#1344, #1345, #1347, #1351).
+  * Private cache tier: never store across a session change, drop a
+    session's pages on login change, and bound them per session
+    (#1352, #1353, #1356).
+  * Add opt-in --page-cache-isolate-vhost-purges (#1349); cap WebSocket
+    relays at half of an upstream's maxConns (#1354); count IPv6 clients
+    by /64 in the per-IP throttle (#1355).
+  * Refuse a FIFO as the live log, a world-writable inherited unix
+    listener and an older OCSP staple; packaged units write no core files
+    (#1346, #1348, #1350, #1357).
+  * Private cache tier: a session with no cached pages has nothing to
+    purge (0.2.9 let an invented session cookie trigger a purge); a page
+    that straddles a logout is not stored (#1359).
+  * WebSocket relays have their own slot budget; mod_alias redirects never
+    take their host from the request; the loopback purge endpoint does not
+    exist under --page-cache-isolate-vhost-purges; proxied bodies that end
+    at the upstream's close are not cached (#1360-#1364).
+  * HTTP/2: a connection with a request in flight is not idle (#1366).
+  * Compression: declared-length streams keep the 201-byte minimum;
+    Accept-Encoding "*" stands for gzip only (#1367).
+  * Rewrite: [R] without [L] keeps processing; [CO=] sets its cookie
+    (#1368).
+  * Performance: harmless-cookie requests bridge before the on-core
+    prefix; the path filter is rebuilt only after enough removals; a page
+    enters the response memo on its second hit; a purge that removes
+    nothing leaves the memos alone; idle HTTP/2 connections return their
+    input buffer (#1372, #1373).
+  * On-core LSAPI: the PHP slow log no longer switches it off, and small
+    POSTs whose body PHP reads before the script starts are sent from the
+    serving core, also behind a page-cache policy (#1374).
+  * A large streamed body keeps the Content-Length its backend declared;
+    an abandoned download of 1 MiB or more is logged with the bytes
+    written (#1370, #1371).
+    3,391 workspace tests passing.
+
+ -- Mike Fara <35661811+faratech@users.noreply.github.com>  Sat, 28 Nov 2026 04:02:00 +0000
+
 httpjet (0.2.8-1) stable; urgency=medium
 
   * Add synchronous borrowed HTTP/3 memo fast path, cached QPACK

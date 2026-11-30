@@ -230,6 +230,10 @@ pub enum ChunkStep {
 /// persist), so a body delivered across many reads stays O(n).
 pub struct ChunkedDecoder {
     pub body: Vec<u8>,
+    pub trailers: Option<Box<http::HeaderMap>>,
+    pub max_trailers: usize,
+    pub trailers_too_large: bool,
+    trailer_charge: usize,
     pos: usize,
     /// Where the CRLF search for the line starting at `pos` resumes: no CRLF
     /// begins in `pos..scan`. Only meaningful while `scan > pos`.
@@ -254,6 +258,10 @@ impl ChunkedDecoder {
     pub fn new(start: usize) -> Self {
         ChunkedDecoder {
             body: Vec::new(),
+            trailers: None,
+            max_trailers: 64 * 1024,
+            trailers_too_large: false,
+            trailer_charge: 0,
             pos: start,
             scan: start,
             pending: None,
@@ -263,6 +271,10 @@ impl ChunkedDecoder {
             max_raw: MAX_CHUNKED_RAW,
             too_large: false,
         }
+    }
+
+    pub fn trailer_charge(&self) -> usize {
+        self.trailer_charge
     }
 
     /// Find the CRLF ending the line at `pos`, resuming where the previous call's
@@ -320,9 +332,35 @@ impl ChunkedDecoder {
                     return ChunkStep::Bad;
                 }
                 if line_end == self.pos {
+                    if self.trailers.as_ref().is_some_and(|fields| {
+                        hj_core::trailers::validate_trailers(fields, self.max_trailers).is_err()
+                    }) {
+                        return ChunkStep::Bad;
+                    }
                     return ChunkStep::Done(next);
                 }
-                if !trailer_line_valid(&buf[self.pos..line_end]) {
+                let line = &buf[self.pos..line_end];
+                if !trailer_line_valid(line) {
+                    return ChunkStep::Bad;
+                }
+                let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+                    return ChunkStep::Bad;
+                };
+                let (Ok(name), Ok(value)) = (
+                    http::HeaderName::from_bytes(&line[..colon]),
+                    http::HeaderValue::from_bytes(line[colon + 1..].trim_ascii()),
+                ) else {
+                    return ChunkStep::Bad;
+                };
+                self.trailer_charge = self
+                    .trailer_charge
+                    .saturating_add(name.as_str().len())
+                    .saturating_add(value.as_bytes().len())
+                    .saturating_add(64);
+                let fields = self.trailers.get_or_insert_with(Default::default);
+                fields.append(name, value);
+                if self.trailer_charge > self.max_trailers || fields.len() > MAX_REQUEST_HEADERS {
+                    self.trailers_too_large = true;
                     return ChunkStep::Bad;
                 }
                 self.pos = next;

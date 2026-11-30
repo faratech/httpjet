@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hj_core::{ReqCtx, Request, Response};
-use hj_rewrite::{AccessDecision, EnvAssignment, HeaderLookup, HeaderOpKind, Htaccess, ReqAttrs};
+#[cfg(test)]
+use hj_rewrite::HeaderOpKind;
+use hj_rewrite::{AccessDecision, EnvAssignment, HeaderLookup, Htaccess, ReqAttrs};
 
 use super::rewrite_glue::{ip_to_string, resolved_rel_path};
 
@@ -289,9 +291,22 @@ pub(super) fn access_denied_iter<'a>(
     method: &str,
     ctx: &ReqCtx,
 ) -> bool {
-    let rel_path = match path.strip_suffix('/') {
+    access_denied_at(chain, path, path, method, ctx)
+}
+
+/// [`access_denied`] for a file whose path beneath its chain's root (`file_path`)
+/// differs from the URL the client asked for (`path`): a static context outside the
+/// docroot. `<Files*>`/`<Directory*>` judge the file, URL-based rules the request.
+pub(super) fn access_denied_at<'a>(
+    chain: impl IntoIterator<Item = &'a Htaccess>,
+    file_path: &str,
+    path: &str,
+    method: &str,
+    ctx: &ReqCtx,
+) -> bool {
+    let rel_path = match file_path.strip_suffix('/') {
         Some(p) if !p.is_empty() => p,
-        _ => path,
+        _ => file_path,
     };
     let env_set = |name: &str| access_env_set(&ctx.env, name);
     let subject = hj_rewrite::AccessSubject {
@@ -385,7 +400,16 @@ pub(super) fn apply_response_headers_for_target(
             status,
             &ctx.env,
             |op| {
-                apply_header(resp, op.kind, op.name, &op.value, op.field_value);
+                if let Err(error) = hj_rewrite::header_edit::apply_header_mutation(
+                    resp.headers_mut(),
+                    op.kind,
+                    op.name,
+                    &op.value,
+                    op.field_value,
+                    op.edit,
+                ) {
+                    tracing::warn!(%error, header = %op.name, "response header mutation skipped");
+                }
             },
         );
     }
@@ -461,6 +485,7 @@ fn apply_default_charset(resp: &mut Response, charset: &str) {
 /// Fold one `Header` op into a response's header map. `field_value` is `value`
 /// already built as a field value (a static directive value); otherwise `value`
 /// is validated here, and an invalid one leaves the response untouched.
+#[cfg(test)]
 fn apply_header(
     resp: &mut Response,
     kind: HeaderOpKind,
@@ -468,62 +493,15 @@ fn apply_header(
     value: &str,
     field_value: Option<&http::HeaderValue>,
 ) {
-    use http::header::HeaderValue;
-    let built = || match field_value {
-        Some(v) => Ok(v.clone()),
-        None => HeaderValue::from_str(value),
-    };
-    let headers = resp.headers_mut();
-    match kind {
-        HeaderOpKind::Unset => {
-            headers.remove(name);
-        }
-        HeaderOpKind::Set => {
-            if let Ok(v) = built() {
-                headers.remove(name);
-                headers.insert(name, v);
-            }
-        }
-        HeaderOpKind::Add => {
-            if let Ok(v) = built() {
-                headers.append(name, v);
-            }
-        }
-        // Fold list fields across every line; Set-Cookie remains non-combinable.
-        HeaderOpKind::Append | HeaderOpKind::Merge => {
-            if kind == HeaderOpKind::Merge
-                && headers.get_all(name).iter().any(|v| {
-                    v.as_bytes()
-                        .split(|&b| b == b',')
-                        .any(|tok| tok.trim_ascii() == value.trim().as_bytes())
-                })
-            {
-                return;
-            }
-            if *name == http::header::SET_COOKIE {
-                if let Ok(value) = built() {
-                    headers.append(name, value);
-                }
-                return;
-            }
-            let existing = {
-                let values: Vec<&[u8]> =
-                    headers.get_all(name).iter().map(|v| v.as_bytes()).collect();
-                (!values.is_empty()).then(|| values.join(&b", "[..]))
-            };
-            let merged = match existing {
-                Some(mut prev) if !prev.is_empty() => {
-                    prev.extend_from_slice(b", ");
-                    prev.extend_from_slice(value.as_bytes());
-                    prev
-                }
-                _ => value.as_bytes().to_vec(),
-            };
-            if let Ok(v) = HeaderValue::from_bytes(&merged) {
-                headers.remove(name);
-                headers.insert(name, v);
-            }
-        }
+    if let Err(error) = hj_rewrite::header_edit::apply_header_mutation(
+        resp.headers_mut(),
+        kind,
+        name,
+        value,
+        field_value,
+        None,
+    ) {
+        tracing::warn!(%error, header = %name, "response header mutation skipped");
     }
 }
 
@@ -580,16 +558,54 @@ mod tests {
         let Ok(name) = http::HeaderName::from_bytes(op.name().as_bytes()) else {
             return;
         };
+        if let HeaderOp::RegexEdit {
+            name: _,
+            value,
+            edit,
+            all,
+        } = op
+        {
+            edit.apply(resp.headers_mut(), &name, value, *all).unwrap();
+            return;
+        }
         let (kind, value) = match op {
             HeaderOp::Set { value, .. } => (HeaderOpKind::Set, value.as_str()),
+            HeaderOp::SetIfEmpty { value, .. } => (HeaderOpKind::SetIfEmpty, value.as_str()),
             HeaderOp::Add { value, .. } => (HeaderOpKind::Add, value.as_str()),
             HeaderOp::Append { value, .. } | HeaderOp::Edit { value, .. } => {
                 (HeaderOpKind::Append, value.as_str())
             }
             HeaderOp::Merge { value, .. } => (HeaderOpKind::Merge, value.as_str()),
             HeaderOp::Unset { .. } => (HeaderOpKind::Unset, ""),
+            HeaderOp::RegexEdit { .. } => return,
         };
         apply_header(resp, kind, &name, value, None);
+    }
+
+    #[test]
+    fn setifempty_preserves_even_an_empty_existing_header() {
+        let mut response = http::Response::new(hj_core::Body::Empty);
+        let name = http::HeaderName::from_static("x-optional");
+        response
+            .headers_mut()
+            .insert(&name, http::HeaderValue::from_static(""));
+        apply_header(
+            &mut response,
+            HeaderOpKind::SetIfEmpty,
+            &name,
+            "fallback",
+            None,
+        );
+        assert_eq!(response.headers()[&name], "");
+        response.headers_mut().remove(&name);
+        apply_header(
+            &mut response,
+            HeaderOpKind::SetIfEmpty,
+            &name,
+            "fallback",
+            None,
+        );
+        assert_eq!(response.headers()[&name], "fallback");
     }
 
     #[test]
@@ -1015,8 +1031,8 @@ mod tests {
             "Merge de-duplicates an existing list value"
         );
         assert!(
-            !resp.headers().contains_key("x-colon"),
-            "Apache's optional trailing colon is currently rejected as an invalid field name"
+            resp.headers().contains_key("x-colon"),
+            "Apache's optional trailing colon is normalized"
         );
         assert!(!resp.headers().contains_key("x-expr-value"));
         assert_eq!(resp.headers().get("x-early").unwrap(), "late-only");
@@ -1031,8 +1047,20 @@ mod tests {
         };
         let headers = resp.headers_mut();
         match op {
+            HeaderOp::RegexEdit {
+                value, edit, all, ..
+            } => {
+                edit.apply(headers, &name, value, *all).unwrap();
+            }
             HeaderOp::Unset { .. } => {
                 headers.remove(&name);
+            }
+            HeaderOp::SetIfEmpty { value, .. } => {
+                if !headers.contains_key(&name)
+                    && let Ok(v) = HeaderValue::from_str(value)
+                {
+                    headers.insert(&name, v);
+                }
             }
             HeaderOp::Set { value, .. } => {
                 if let Ok(v) = HeaderValue::from_str(value) {

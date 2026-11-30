@@ -388,7 +388,20 @@ impl Compress {
                 }
                 false
             }
-            Body::Stream(_) => true,
+            Body::Stream(_) => {
+                // A stream that declares its length is held to the same minimum as a
+                // buffered body: encoding a 40-byte reply only makes it larger.
+                if resp
+                    .headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_some_and(|len| len < self.min_size)
+                {
+                    return None;
+                }
+                true
+            }
             Body::File(f) => {
                 // Ranged files would break with whole-stream compression; and
                 // we only act on cached (in-memory) bytes — a non-cached file
@@ -1144,6 +1157,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_with_a_declared_length_keeps_the_minimum() {
+        use hj_core::{BoxError, StreamBody};
+        use http_body_util::{BodyExt, Full as FullBody};
+        let c = Compress::new();
+        let stream = |declared: Option<&'static str>| {
+            let inner: StreamBody = FullBody::new(Bytes::from(vec![b'x'; 40]))
+                .map_err(|e| -> BoxError { match e {} })
+                .boxed();
+            let mut r = http::Response::new(Body::Stream(inner));
+            r.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if let Some(len) = declared {
+                r.headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static(len));
+            }
+            r
+        };
+        assert_eq!(c.should_compress(&stream(Some("40")), "gzip"), None);
+        assert_eq!(c.should_compress(&stream(Some("200")), "gzip"), None);
+        assert_eq!(
+            c.should_compress(&stream(Some("201")), "gzip"),
+            Some(Encoding::Gzip)
+        );
+        // No declared length: the size is unknown, so the stream is still encoded.
+        assert_eq!(
+            c.should_compress(&stream(None), "gzip"),
+            Some(Encoding::Gzip)
+        );
+    }
+
+    #[test]
     fn skips_when_no_codec_accepted() {
         let c = Compress::new();
         let r = resp_with("text/html", b"x".repeat(1000));
@@ -1675,7 +1719,7 @@ mod tests {
         use hj_core::{BoxError, StreamBody};
         use http_body_util::{BodyExt, Full as FullBody};
         let inner: StreamBody = FullBody::new(Bytes::from(vec![b'x'; 1000]))
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let mut sr = http::Response::new(Body::Stream(inner));
         sr.headers_mut()
@@ -1733,7 +1777,7 @@ mod tests {
         });
 
         let inner: StreamBody = FullBody::new(Bytes::from(vec![b'x'; 500]))
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let mut sr = http::Response::new(Body::Stream(inner));
         sr.headers_mut()
@@ -1977,7 +2021,7 @@ mod tests {
 
         let payload = b"streamed content ".repeat(100);
         let inner: StreamBody = FullBody::new(Bytes::from(payload.clone()))
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let mut r = http::Response::new(Body::Stream(inner));
         r.headers_mut()
@@ -2127,7 +2171,7 @@ mod tests {
         let ctx = make_ctx("gzip");
         let c = Compress::new();
         let inner: StreamBody = FullBody::new(Bytes::new())
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let mut r = http::Response::new(Body::Stream(inner));
         r.headers_mut()

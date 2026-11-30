@@ -13,7 +13,130 @@ use super::cache::{cache_scope_path, parse_cache_key_modify};
 use super::mod_access::parse_host_entries;
 use super::*;
 
+/// A recognized header directive whose behavior is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderCompatibilityDiagnostic {
+    pub line: usize,
+    pub directive: String,
+    pub action: String,
+    pub reason: &'static str,
+}
+
+fn unsupported_header_formatter(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(percent) = rest.find('%') {
+        rest = &rest[percent + 1..];
+        if let Some(braced) = rest.strip_prefix('{') {
+            if let Some(close) = braced.find('}') {
+                rest = &braced[close + 1..];
+                if rest.starts_with(['s', 'i']) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if rest.starts_with(['D', 't', 'l', 'i', 'b', '%']) {
+            return true;
+        }
+    }
+    value.starts_with("expr=")
+}
+
 impl Htaccess {
+    /// Inspect recognized header directives without adding work to request serving.
+    pub fn header_compatibility_diagnostics(text: &str) -> Vec<HeaderCompatibilityDiagnostic> {
+        let mut diagnostics = Vec::new();
+        for (line, raw) in logical_lines(text.strip_prefix('\u{FEFF}').unwrap_or(text)) {
+            let raw = raw.trim();
+            let Some((directive, rest)) = raw.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if !directive.eq_ignore_ascii_case("Header")
+                && !directive.eq_ignore_ascii_case("RequestHeader")
+            {
+                continue;
+            }
+            let Some(mut tokens) = header_tokens(rest) else {
+                diagnostics.push(HeaderCompatibilityDiagnostic {
+                    line,
+                    directive: directive.into(),
+                    action: String::new(),
+                    reason: "unbalanced quotes",
+                });
+                continue;
+            };
+            if tokens.first().is_some_and(|v| {
+                v.eq_ignore_ascii_case("always") || v.eq_ignore_ascii_case("onsuccess")
+            }) {
+                tokens.remove(0);
+            }
+            let action = tokens.first().cloned().unwrap_or_default();
+            let supported = [
+                "set",
+                "setifempty",
+                "add",
+                "append",
+                "merge",
+                "unset",
+                "edit",
+                "edit*",
+            ]
+            .iter()
+            .any(|v| action.eq_ignore_ascii_case(v));
+            let parsed = parse_header(rest, line);
+            let request_header = directive.eq_ignore_ascii_case("RequestHeader");
+            let reason = if !supported {
+                Some("header action is not implemented")
+            } else if tokens.last().is_some_and(|token| token == "early")
+                && tokens.len()
+                    >= if action.eq_ignore_ascii_case("unset") {
+                        3
+                    } else if action.eq_ignore_ascii_case("edit")
+                        || action.eq_ignore_ascii_case("edit*")
+                    {
+                        5
+                    } else {
+                        4
+                    }
+            {
+                Some("early header processing is not implemented")
+            } else {
+                match parsed {
+                    Ok(Some(op))
+                        if request_header
+                            && op.field_name.as_ref().is_some_and(protected_request_header) =>
+                    {
+                        Some(
+                            "request header is owned by routing, framing, connection, or proxy trust validation",
+                        )
+                    }
+                    Ok(Some(op)) if op.field_name.is_none() => Some("invalid header field name"),
+                    Ok(Some(op)) if unsupported_header_formatter(&op.value) => {
+                        Some("Apache header value formatter is not implemented")
+                    }
+                    Ok(Some(op))
+                        if !op.interpolated
+                            && op.action != HeaderAction::Unset
+                            && op.static_value.is_none() =>
+                    {
+                        Some("invalid header field value")
+                    }
+                    Ok(Some(_)) => None,
+                    _ => Some("malformed or unsupported header arguments"),
+                }
+            };
+            if let Some(reason) = reason {
+                diagnostics.push(HeaderCompatibilityDiagnostic {
+                    line,
+                    directive: directive.into(),
+                    action,
+                    reason,
+                });
+            }
+        }
+        diagnostics
+    }
+
     /// Parse a full `.htaccess` text into directives + an embedded [`RuleSet`].
     ///
     /// Lenient: unknown / unsupported directives are ignored, LSCache vendor
@@ -247,6 +370,30 @@ impl Htaccess {
                 continue;
             }
 
+            if matches!(dlow.as_str(), "redirect" | "redirectmatch") {
+                record_alias_deny(
+                    &mut h,
+                    &section_stack,
+                    dlow == "redirectmatch",
+                    rest,
+                    lineno,
+                )?;
+                continue;
+            }
+            if matches!(dlow.as_str(), "redirectpermanent" | "redirecttemp") {
+                let mut args = tokenize(rest);
+                args.insert(
+                    0,
+                    if dlow == "redirectpermanent" {
+                        "permanent".into()
+                    } else {
+                        "temp".into()
+                    },
+                );
+                record_alias_redirect(&mut h, &section_stack, false, &args);
+                continue;
+            }
+
             // The conjunction of ALL open-section scopes (outermost first), used
             // to scope Header/php_value ops to their enclosing
             // <Files*>/<DirectoryMatch>/<If>. Mirrors `record_access_rule`: an
@@ -260,7 +407,7 @@ impl Htaccess {
 
             // Top-level (or in-block) directives we recognize.
             match dlow.as_str() {
-                "header" => {
+                "header" | "requestheader" => {
                     if let Some(mut op) = parse_header(rest, lineno)? {
                         if cur_scopes
                             .iter()
@@ -272,7 +419,36 @@ impl Htaccess {
                             });
                         }
                         op.scopes = cur_scopes.clone();
-                        h.headers.push(op);
+                        if dlow == "requestheader" {
+                            if op.field_name.is_none() {
+                                return Err(RewriteError::Malformed {
+                                    line: lineno,
+                                    msg: "invalid RequestHeader field name".into(),
+                                });
+                            }
+                            if header_tokens(rest)
+                                .is_some_and(|tokens| tokens.iter().any(|token| token == "early"))
+                            {
+                                return Err(RewriteError::Malformed {
+                                    line: lineno,
+                                    msg: "early RequestHeader processing is unsupported".into(),
+                                });
+                            }
+                            if let Some(name) = op.field_name.as_ref()
+                                && protected_request_header(name)
+                            {
+                                return Err(RewriteError::Malformed {
+                                    line: lineno,
+                                    msg: "RequestHeader cannot change routing, framing, connection, or proxy trust fields".into(),
+                                });
+                            }
+                            op.always = true;
+                            h.request_headers.push(op);
+                            h.memo.block(lineno, "request_header_mutation");
+                            h.memo.unkeyed(lineno, "request_header_mutation");
+                        } else {
+                            h.headers.push(op);
+                        }
                     }
                 }
                 "errordocument" => {
@@ -430,6 +606,32 @@ impl Htaccess {
                     }
                 }
                 // Remaining vendor / no-op directives — recognized & dropped.
+                // Only at the top level of the file: inside a section the option would
+                // apply to (or be lifted for) the whole directory.
+                "options"
+                    if access_matchers(&section_stack, true).is_some_and(|m| m.is_empty()) =>
+                {
+                    let options: Vec<String> = tokenize(rest)
+                        .into_iter()
+                        .map(|option| option.to_ascii_lowercase())
+                        .collect();
+                    // A list without `+`/`-` replaces the whole set, as in Apache.
+                    if options.iter().any(|o| !o.starts_with(['+', '-'])) {
+                        h.follow_symlinks = Some(
+                            options
+                                .iter()
+                                .any(|o| matches!(o.as_str(), "followsymlinks" | "all")),
+                        );
+                    } else if options
+                        .iter()
+                        .any(|o| matches!(o.as_str(), "-followsymlinks" | "+symlinksifownermatch"))
+                    {
+                        h.follow_symlinks = Some(false);
+                    } else if options.iter().any(|o| o == "+followsymlinks") {
+                        h.follow_symlinks = Some(true);
+                    }
+                }
+                "options" => {}
                 "esi" | "h2earlyhints" | "fileetag" | "addoutputfilterbytype" | "allowoverride" => {
                 }
                 _ => {
@@ -462,6 +664,10 @@ impl Htaccess {
         h.access_index = build_access_index(&h.access_rules);
         h.access_memo_useful = h.access_rules.iter().any(AccessRule::has_path_matcher);
         h.header_index = build_header_index(&h.headers);
+        h.header_memo_useful = h.headers.len() <= usize::from(u16::MAX)
+            && h.headers
+                .iter()
+                .any(|d| !d.scopes.is_empty() || !d.expr.is_empty());
         finish_set_env_if(&mut h);
 
         h.rules = if defer_prefilter {
@@ -722,6 +928,7 @@ fn record_legacy_access(
                 matchers,
                 denied: true,
                 host_access: Some(HostAccess::default()),
+                alias: false,
             });
             let i = h.access_rules.len() - 1;
             slots.blocks.insert(key, i);
@@ -810,8 +1017,132 @@ fn record_access_rule(h: &mut Htaccess, stack: &[PendingSection], denied: bool) 
             matchers,
             denied,
             host_access: None,
+            alias: false,
         });
     }
+}
+
+/// mod_alias `Redirect` / `RedirectMatch` with a status outside 3xx takes no target and
+/// answers that status for every matching URL-path: `RedirectMatch 403 ^/backup/` is an
+/// access rule. It is recorded as a deny (answered 403 whatever the status named). The
+/// forms that redirect to a URL are not access control and stay unimplemented.
+fn record_alias_deny(
+    h: &mut Htaccess,
+    stack: &[PendingSection],
+    is_match: bool,
+    rest: &str,
+    lineno: usize,
+) -> Result<(), RewriteError> {
+    let malformed = |msg: &str| RewriteError::Malformed {
+        line: lineno,
+        msg: msg.into(),
+    };
+    let args = tokenize(rest);
+    let denies = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("gone") => true,
+        Some(status) => status
+            .parse::<u16>()
+            .is_ok_and(|code| !(300..400).contains(&code)),
+        None => false,
+    };
+    if !denies {
+        record_alias_redirect(h, stack, is_match, &args);
+        return Ok(());
+    }
+    let pattern = match args.get(1) {
+        Some(regex) if is_match => crate::rules::pcre_literal_escapes(regex).into_owned(),
+        Some(path) if path.starts_with('/') => format!(
+            "^{}(?:/|$)",
+            fancy_regex::escape(path.trim_end_matches('/'))
+        ),
+        // Inside a section the URL-path may be omitted: the section is the scope.
+        None if !is_match && !stack.is_empty() => String::new(),
+        _ => return Err(malformed("Redirect with an error status needs a URL-path")),
+    };
+    let regex = Regex::new(&pattern).map_err(|_| malformed("uncompilable RedirectMatch"))?;
+    let mut matchers =
+        access_matchers(stack, true).ok_or_else(|| malformed("Redirect in an unusable section"))?;
+    matchers.push(AccessMatcher::IfUri {
+        regex: Some(regex),
+        negate: false,
+    });
+    h.access_rules.push(AccessRule {
+        matchers,
+        denied: true,
+        host_access: None,
+        alias: true,
+    });
+    Ok(())
+}
+
+/// A `Redirect` / `RedirectMatch` that sends the client to a URL, scoped to the
+/// sections that enclose it.
+fn record_alias_redirect(
+    h: &mut Htaccess,
+    stack: &[PendingSection],
+    is_match: bool,
+    args: &[String],
+) {
+    let (status, rest) = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("permanent") => (301, args.get(1..)),
+        Some("temp") => (302, args.get(1..)),
+        Some("seeother") => (303, args.get(1..)),
+        Some(word) => match word.parse::<u16>() {
+            Ok(code) => (code, args.get(1..)),
+            Err(_) => (302, Some(args)),
+        },
+        None => return,
+    };
+    // A redirect is not an access rule: one that cannot be used (no target, extra
+    // arguments, a pattern that does not compile) is left out, never fatal to the file.
+    let [from, target] = rest.unwrap_or_default() else {
+        return;
+    };
+    // Only two target forms are honoured: `scheme://authority…` and a local path.
+    // Anything else names a host in a way the substitution rules do not see (a target
+    // opening with a capture, `//host`, `/\\host`, `https:\\\\host`, `https:host`), and the
+    // request could then choose or extend it.
+    let absolute = target.split_once("://").is_some_and(|(scheme, rest)| {
+        !scheme.is_empty()
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric())
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[' || c == '$')
+    });
+    let local = target.starts_with('/') && !target.starts_with("//") && !target.starts_with("/\\");
+    if !absolute && !local {
+        return;
+    }
+    // A section that cannot be modelled would widen to the whole directory: the
+    // redirect is then left out rather than applied everywhere. `denied: false`
+    // makes an unevaluable matcher count as "not matched".
+    let Some(matchers) = access_matchers(stack, false) else {
+        return;
+    };
+    let scope = AccessRule {
+        matchers,
+        denied: false,
+        host_access: None,
+        alias: true,
+    };
+    let (prefix, regex) = if is_match {
+        let Ok(regex) = Regex::new(&crate::rules::pcre_literal_escapes(from)) else {
+            return;
+        };
+        (None, Some(regex))
+    } else if from.starts_with('/') {
+        (Some(from.clone()), None)
+    } else {
+        return;
+    };
+    h.alias_redirects.push(AliasRedirect {
+        prefix,
+        regex,
+        status,
+        target: target.clone(),
+        scope,
+    });
 }
 
 /// The ANDed scope matchers of the currently-open blocks, or `None` when the
@@ -1500,8 +1831,9 @@ fn fnmatch_to_regex(glob: &str) -> String {
     let mut chars = glob.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '*' => re.push_str(".*"),
-            '?' => re.push('.'),
+            // fnmatch wildcards cover every character; a regex `.` stops at a newline.
+            '*' => re.push_str("[\\s\\S]*"),
+            '?' => re.push_str("[\\s\\S]"),
             '[' if glob_class_closes(chars.clone()) => {
                 // Copy a character class (translate a leading `!` to regex `^`
                 // negation). A `]` right after the opening is a member, as in
@@ -1540,6 +1872,36 @@ fn fnmatch_to_regex(glob: &str) -> String {
 // Directive parsers
 // ===========================================================================
 
+fn protected_request_header(name: &http::HeaderName) -> bool {
+    let name = name.as_str();
+    matches!(
+        name,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "proxy-connection"
+            | "forwarded"
+            | "accept-encoding"
+            | "content-encoding"
+            | "content-type"
+            | "range"
+            | "if-range"
+            | "expect"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "cf-connecting-ipv6"
+            | "cf-visitor"
+            | "cf-ray"
+    ) || name.starts_with("x-forwarded-")
+        || name.starts_with("sec-websocket-")
+        || name.starts_with("proxy-")
+}
+
 fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, RewriteError> {
     // [always|onsuccess] action name [value] [env=...]
     let mut toks = header_tokens(rest).ok_or_else(|| RewriteError::Malformed {
@@ -1561,6 +1923,9 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
     }
     let action = match toks.remove(0).to_ascii_lowercase().as_str() {
         "set" => HeaderAction::Set,
+        "setifempty" => HeaderAction::SetIfEmpty,
+        "edit" => HeaderAction::Edit,
+        "edit*" => HeaderAction::EditAll,
         "add" => HeaderAction::Add,
         "append" => HeaderAction::Append,
         "merge" => HeaderAction::Merge,
@@ -1572,9 +1937,35 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
         return Ok(None);
     }
     let name = toks.remove(0);
+    let name = name.strip_suffix(':').unwrap_or(&name).to_string();
+
+    let edit = if matches!(action, HeaderAction::Edit | HeaderAction::EditAll) {
+        if toks.len() < 2 {
+            return Err(RewriteError::Malformed {
+                line,
+                msg: "Header edit needs a pattern and replacement".into(),
+            });
+        }
+        Some(crate::HeaderEdit::compile(&toks.remove(0), line)?)
+    } else {
+        None
+    };
+
+    if edit.is_some()
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "upgrade" | "trailer"
+        )
+    {
+        return Err(RewriteError::Malformed {
+            line,
+            msg: "Header edit cannot change transport framing fields".into(),
+        });
+    }
 
     // The remaining tokens: an optional value, then an optional env=/expr= guard.
     let mut value = String::new();
+    let mut has_value = false;
     let mut env = None;
     let mut expr = Vec::new();
     let mut has_expr = false;
@@ -1623,8 +2014,9 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
                     line,
                     msg: "unsupported or malformed Header expression".into(),
                 })?;
-        } else if value.is_empty() {
+        } else if !has_value {
             value = tok.clone();
+            has_value = true;
             i += 1;
         } else {
             if tok != "early" {
@@ -1636,6 +2028,12 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
             i += 1;
         }
     }
+    if !has_value && !matches!(action, HeaderAction::Unset | HeaderAction::Echo) {
+        return Err(RewriteError::Malformed {
+            line,
+            msg: "Header action requires a value".into(),
+        });
+    }
     let field_name = http::HeaderName::from_bytes(name.as_bytes()).ok();
     let interpolated = value.contains("%{");
     let static_value = match action {
@@ -1645,6 +2043,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
     };
     Ok(Some(HeaderDirective {
         action,
+        edit,
         name,
         value,
         field_name,

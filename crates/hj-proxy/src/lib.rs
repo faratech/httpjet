@@ -37,6 +37,7 @@
 //! the returned upstream socket.
 
 mod error;
+mod grpc;
 mod headers;
 mod pool;
 mod target;
@@ -59,7 +60,6 @@ pub use pool::{PeerSnapshot, RequestReservation, Upstream, UpstreamPool};
 pub use target::{ProxyTarget, TargetParseError};
 
 use crate::error::ProxyError;
-use crate::target::TargetTransport;
 use hj_core::{Body, BoxError, HandlerError, IncomingBody, ReqCtx, Request, Response, StreamBody};
 
 /// Default connect timeout used when the ext-processor `init_timeout` is zero.
@@ -216,6 +216,9 @@ impl Proxy {
         target: &ProxyTarget,
         timeout_override: Option<u64>,
     ) -> Result<Response, HandlerError> {
+        if hj_core::grpc::is_grpc(req.headers()) {
+            return self.forward_grpc(ctx, req, target, timeout_override).await;
+        }
         let (upstream, mut reservation) = self.pool.select(
             target,
             target.max_conns.unwrap_or(self.default_max_conns),
@@ -453,63 +456,29 @@ impl Proxy {
         let mut selected_target = target.clone();
         selected_target.authority = selected.authority.clone();
         selected_target.transport = selected.transport().clone();
-        if let Some(r) = &mut reservation {
-            r.permit = Some(
-                selected
-                    .acquire()
-                    .await
-                    .ok_or(HandlerError::ServiceUnavailable)?,
-            );
-        }
+        let (conn_permit, relay_slot) = selected
+            .acquire_relay()
+            .await
+            .ok_or(HandlerError::ServiceUnavailable)?;
         // (#583) Default (non-load-balanced) targets return no reservation,
-        // but maxConns must still bound the long-lived relay: acquire a plain
-        // permit and carry it in the upgrade for the relay's lifetime.
+        // but maxConns must still bound the long-lived relay: the permit rides in
+        // the reservation when there is one, in the upgrade otherwise.
         let mut ws_permit = None;
-        if reservation.is_none() {
-            ws_permit = Some(
-                selected
-                    .acquire()
-                    .await
-                    .ok_or(HandlerError::ServiceUnavailable)?,
-            );
+        match &mut reservation {
+            Some(r) => r.permit = Some(conn_permit),
+            None => ws_permit = Some(conn_permit),
         }
         let target = &selected_target;
-        let hostport = match &target.transport {
-            TargetTransport::Tcp(hp) => hp.clone(),
-            TargetTransport::Uds(_) => {
-                return Err(HandlerError::Other(
-                    "websocket over unix socket is not supported".into(),
-                ));
-            }
-        };
-        if target.is_tls() || target.http2 {
+        if target.http2 {
             return Err(HandlerError::BadGateway(
-                "secure websocket and HTTP/2 upstreams are not supported by the raw websocket relay".into(),
+                "WebSocket upstreams require an HTTP/1.1 upgrade transport".into(),
             ));
         }
-
         if selected.breaker_open() {
             return Err(HandlerError::ServiceUnavailable);
         }
-        let dial_timeout = selected.dial_timeout();
         let dial_admission = pool::dial_permit().map_err(|_| HandlerError::ServiceUnavailable)?;
-        let stream = match tokio::time::timeout(dial_timeout, TcpStream::connect(&hostport)).await {
-            Ok(Ok(stream)) => {
-                selected.note_dial_success();
-                stream
-            }
-            Ok(Err(e)) => {
-                selected.note_dial_failure();
-                return Err(HandlerError::BadGateway(format!("ws connect: {e}")));
-            }
-            Err(_) => {
-                selected.note_dial_failure();
-                return Err(HandlerError::GatewayTimeout);
-            }
-        };
-        drop(dial_admission);
-        let _ = stream.set_nodelay(true);
-        set_tcp_keepalive(&stream);
+        let mut sender = selected.dial_admitted(dial_admission).await?;
 
         // The WebSocket handshake leg must carry NO request body (RFC 6455) — use the
         // upgrade-request builder (forces an Empty body + strips Content-Length/Transfer-Encoding),
@@ -521,17 +490,6 @@ impl Proxy {
             .get(SEC_WEBSOCKET_KEY)
             .map(|key| websocket_accept(key.as_bytes()));
 
-        let io = hyper_util::rt::TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| HandlerError::BadGateway(format!("ws handshake: {e}")))?;
-
-        // Drive the connection with upgrade support so we can reclaim the IO. The
-        // task resolves to the parts (including the io) once an upgrade completes,
-        // or an error / clean close otherwise.
-        let conn = conn.with_upgrades();
-        let driver = tokio::spawn(conn);
-
         // (#5) Bound the wait for the upstream's 101/handshake response head, mirroring
         // the SEC3 timeout in `forward`. Without it a WS upstream that accepts the
         // connection + handshake but never replies pins this request task and the
@@ -542,11 +500,9 @@ impl Proxy {
             {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    driver.abort();
                     return Err(HandlerError::BadGateway(format!("ws request: {e}")));
                 }
                 Err(_) => {
-                    driver.abort();
                     return Err(HandlerError::GatewayTimeout);
                 }
             };
@@ -561,7 +517,6 @@ impl Proxy {
             // protocol, or never saw the key, must not be relayed as a WebSocket.
             if !is_websocket_handshake_response(upstream_resp.headers(), expected_accept.as_deref())
             {
-                driver.abort();
                 return Err(HandlerError::BadGateway(
                     "ws upstream answered 101 without a valid websocket handshake".into(),
                 ));
@@ -581,17 +536,12 @@ impl Proxy {
             {
                 Ok(Ok(io)) => io,
                 Ok(Err(e)) => {
-                    driver.abort();
                     return Err(HandlerError::BadGateway(format!("ws upgrade: {e}")));
                 }
                 Err(_) => {
-                    driver.abort();
                     return Err(HandlerError::GatewayTimeout);
                 }
             };
-            // We no longer need the driver task to do more work; it will resolve
-            // once the connection is torn down.
-            drop(driver);
 
             let mut resp = http::Response::new(Body::Empty);
             *resp.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
@@ -606,13 +556,13 @@ impl Proxy {
             return Ok(WebSocketUpgrade {
                 reservation,
                 permit: ws_permit,
+                relay_slot: Some(relay_slot),
                 response: resp,
                 upstream: UpstreamUpgraded::Hyper(upstream_io),
             });
         }
 
         // Non-101: surface the upstream's response (buffered) to the client.
-        drop(driver);
         let mut resp = into_streaming_response(upstream_resp, None);
         // The rejection body is still in flight when the caller returns the response and
         // drops the rest of the upgrade, so the maxConns hold (reservation or plain
@@ -634,6 +584,7 @@ impl Proxy {
         Ok(WebSocketUpgrade {
             reservation: None,
             permit: None,
+            relay_slot: None,
             response: resp,
             upstream: UpstreamUpgraded::Rejected(status),
         })
@@ -707,6 +658,9 @@ pub struct WebSocketUpgrade {
     /// (#583) maxConns permit for default (non-load-balanced) targets, which
     /// have no reservation to carry one. Held for the relay's lifetime.
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// One of the upstream's relay slots, held while the upgraded connection relays;
+    /// `None` when the upstream answered something other than `101`.
+    pub relay_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// The response to return to the downstream client (status `101` on
     /// success, or the upstream's rejection response).
     pub response: Response,
@@ -910,6 +864,27 @@ fn build_forward_request(
     // remains ignored by strip_hop_by_hop (#351), so a client cannot nominate Host
     // away and force the upstream fallback.
     headers::rewrite_request_headers(&mut parts.headers, ctx, keep_upgrade);
+    if !target.http2
+        && let Some(trailers) = parts.extensions.get::<hj_core::body::RequestTrailers>()
+    {
+        parts.headers.remove(http::header::CONTENT_LENGTH);
+        parts.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let names = trailers
+            .0
+            .iter()
+            .map(http::HeaderName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !names.is_empty() {
+            parts.headers.insert(
+                http::header::TRAILER,
+                HeaderValue::from_str(&names).map_err(|_| HandlerError::BadRequest)?,
+            );
+        }
+    }
     ensure_host(&mut parts.headers, target, fallback_authority);
     apply_host_override(&mut parts.headers, target);
     if target.http2 {
@@ -957,7 +932,7 @@ fn forward_body(body: IncomingBody) -> StreamBody {
 /// An empty streaming body for handshake (upgrade) requests.
 fn empty_stream_body() -> StreamBody {
     http_body_util::Empty::<Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 
@@ -973,6 +948,23 @@ fn into_streaming_response(
     hold: Option<H2PermitHold>,
 ) -> Response {
     let (mut parts, incoming) = resp.into_parts();
+    // Judged before sanitize strips Transfer-Encoding: with neither framing an HTTP/1
+    // body ends at the upstream's close, which a cut connection also produces.
+    // A Transfer-Encoding whose last coding is not `chunked` is read to the close too.
+    let chunked = parts
+        .headers
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
+    let framed = chunked
+        || (!parts.headers.contains_key(http::header::TRANSFER_ENCODING)
+            && parts.headers.contains_key(http::header::CONTENT_LENGTH));
+    if parts.version < http::Version::HTTP_2 && !framed {
+        parts.extensions.insert(hj_core::CloseDelimitedBody);
+    }
     // Run BEFORE sanitize (which strips TE), while we can still see that the upstream framed by
     // Transfer-Encoding and thus that any Content-Length it also sent is stale.
     drop_stale_content_length_on_te(&mut parts.headers);
@@ -987,7 +979,14 @@ fn into_streaming_response(
     if unbuffered {
         parts.extensions.insert(hj_core::ProxiedBody);
     }
+    if parts.version >= http::Version::HTTP_2 || chunked {
+        parts.extensions.insert(hj_core::trailers::ForwardTrailers);
+    }
     headers::sanitize_response_headers(&mut parts.headers, false);
+    if incoming.is_end_stream() {
+        drop(hold);
+        return http::Response::from_parts(parts, Body::Empty);
+    }
     let stream: StreamBody = box_incoming(incoming, hold);
     http::Response::from_parts(parts, Body::Stream(stream))
 }
@@ -1086,6 +1085,13 @@ impl HttpBody for ResponseCompletionBody {
 fn body_is_present(req: &Request) -> bool {
     let hint = req.body().size_hint();
     if hint.lower() > 0 || hint.upper() != Some(0) {
+        return true;
+    }
+    if req
+        .extensions()
+        .get::<hj_core::body::RequestTrailers>()
+        .is_some()
+    {
         return true;
     }
     if req
@@ -1285,7 +1291,7 @@ mod tests {
     use hj_core::config::{ServerConfig, VHostConfig};
     use http_body_util::Empty;
 
-    fn ctx(client_ip: &str, is_tls: bool) -> ReqCtx {
+    pub(crate) fn ctx(client_ip: &str, is_tls: bool) -> ReqCtx {
         let server = ServerConfig {
             server_root: Default::default(),
             server_name: String::new(),
@@ -1329,7 +1335,7 @@ mod tests {
 
     fn empty_req(host: &str, path: &str) -> Request {
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         http::Request::builder()
             .uri(path)
@@ -1340,7 +1346,7 @@ mod tests {
 
     fn full_req(host: &str, path: &str, payload: &'static [u8]) -> Request {
         let body: hj_core::IncomingBody = http_body_util::Full::new(Bytes::from_static(payload))
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         http::Request::builder()
             .uri(path)
@@ -1374,7 +1380,7 @@ mod tests {
         // (#14) `Transfer-Encoding: identity` (no body) must NOT be treated as body-bearing,
         // which is what would route it onto the no-head-timeout path.
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/x")
@@ -1393,7 +1399,7 @@ mod tests {
         // A chunked upload (no Content-Length, body not yet known) is body-bearing even when
         // the stub body reports empty — `chunked` is the signal.
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/x")
@@ -1410,7 +1416,7 @@ mod tests {
     #[test]
     fn body_present_true_for_positive_content_length() {
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/x")
@@ -1507,7 +1513,7 @@ mod tests {
     fn forward_request_fills_host_fallback_when_absent() {
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder().uri("/x").body(body).unwrap();
         let target = ProxyTarget::parse_url("http://127.0.0.1:8000/y").unwrap();
@@ -1522,7 +1528,7 @@ mod tests {
         // panics on it ("unexpected request version"), dropping the connection.
         let c = ctx("9.9.9.9", true);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/x")
@@ -1539,7 +1545,7 @@ mod tests {
     fn h2_authority_matches_final_preserved_host() {
         let c = ctx("9.9.9.9", true);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/v1/items?q=2")
@@ -1570,7 +1576,7 @@ mod tests {
         // are stripped (hop-by-hop), so the backend just sees a plain request.
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/ws")
@@ -1680,7 +1686,7 @@ mod tests {
         // strip the Host and make the backend answer 400.
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/")
@@ -1701,7 +1707,7 @@ mod tests {
     fn upgrade_request_normalizes_version_to_h11() {
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/socket")
@@ -1725,7 +1731,7 @@ mod tests {
     fn upgrade_request_preserves_ws_headers() {
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/socket")
@@ -1755,7 +1761,7 @@ mod tests {
     async fn secure_websocket_upstream_fails_closed() {
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/socket")
@@ -1768,9 +1774,9 @@ mod tests {
             .unwrap();
         let target = ProxyTarget::parse_url("wss://127.0.0.1:1/socket").unwrap();
         match Proxy::new().proxy_websocket(&c, req, &target).await {
-            Err(HandlerError::BadGateway(e)) => assert!(e.contains("secure websocket")),
+            Err(HandlerError::BadGateway(e)) => assert!(e.contains("connect")),
             Err(e) => panic!("expected BadGateway, got {e}"),
-            Ok(_) => panic!("wss upstream should fail closed before dialing"),
+            Ok(_) => panic!("unreachable wss upstream must fail closed"),
         }
     }
 
@@ -1785,7 +1791,7 @@ mod tests {
         let c = ctx("192.0.2.1", false);
         let make_request = || {
             let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-                .map_err(|e| Box::new(e) as BoxError).boxed();
+                .map_err(|e| -> BoxError { match e {} }).boxed();
             http::Request::builder().uri("/socket").header(HOST, "client.example")
                 .header(http::header::CONNECTION, "Upgrade")
                 .header(http::header::UPGRADE, "websocket").body(body).unwrap()
@@ -1841,7 +1847,7 @@ mod tests {
         let c = ctx("192.0.2.1", false);
         let make_request = || {
             let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-                .map_err(|e| Box::new(e) as BoxError)
+                .map_err(|e| -> BoxError { match e {} })
                 .boxed();
             http::Request::builder()
                 .uri("/socket")
@@ -1871,13 +1877,13 @@ mod tests {
     }
 
     /// RFC 6455 §1.3: the accept value for the key `dGhlIHNhbXBsZSBub25jZQ==`.
-    const WS_101_FOR_SAMPLE_KEY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\
+    pub(crate) const WS_101_FOR_SAMPLE_KEY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\
         Upgrade: websocket\r\nConnection: Upgrade\r\n\
         Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
 
-    fn sample_ws_request() -> Request {
+    pub(crate) fn sample_ws_request() -> Request {
         let body: hj_core::IncomingBody = Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         http::Request::builder()
             .uri("/socket")
@@ -2052,7 +2058,7 @@ mod tests {
         use http_body_util::BodyExt as _;
         let c = ctx("9.9.9.9", false);
         let body: hj_core::IncomingBody = http_body_util::Full::new(Bytes::from_static(b"hello"))
-            .map_err(|e| Box::new(e) as BoxError)
+            .map_err(|e| -> BoxError { match e {} })
             .boxed();
         let req = http::Request::builder()
             .uri("/socket")
@@ -2201,3 +2207,6 @@ mod tests {
         assert_eq!(hm.get("content-type").unwrap(), "text/event-stream");
     }
 }
+
+#[cfg(test)]
+mod grpc_tests;

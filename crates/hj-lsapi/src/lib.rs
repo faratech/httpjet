@@ -63,13 +63,16 @@ pub mod registry;
 pub mod supervisor;
 
 pub use cgi::{CgiEnvBuilder, build_cgi_env};
-pub use handler::{Lsapi, LsapiRetryInfo, LsapiScript, LsapiTiming};
+pub use handler::ONCORE_POST_MAX;
+pub use handler::{
+    LiveResume, Lsapi, LsapiOutcome, LsapiResume, LsapiRetryInfo, LsapiScript, LsapiTiming,
+};
 pub use jail::{Credentials, JailConfig, NamespaceFlags};
 pub use limits::ResourceLimits;
 pub use monitor::{InFlight, InFlightGuard, Monitor, MonitorConfig};
 pub use pool::{
     DEFAULT_EXTERNAL_GENERATION_PATH, ExternalGeneration, ExternalGenerationWriter, LsapiPool,
-    PoolError, PoolStats, PooledConn, ReturnGuard,
+    PoolError, PoolPermit, PoolStats, PooledConn, ReturnGuard,
 };
 pub use proto::{
     HEADER_INDEX_LEN, HEADER_OFFSET_LEN, KNOWN_HEADER_COUNT, KNOWN_HEADER_NAMES, LsapiCodec,

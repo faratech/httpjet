@@ -5,9 +5,13 @@
 //! `tokio::spawn`, no `UnixStream::into_split`, and no Tokio timer-wheel
 //! insert/remove (`write_watch::Deadline` provides lazy per-core timeouts).
 //! Keeps a small thread-local LIFO pool of idle UDS connections keyed by
-//! `(socket_path, pool_generation)` and falls back (`None`) to the full Tokio
-//! bridge on any unsupported case (unbuffered streaming, oversized body,
-//! non-inline error, or socket failure).
+//! `(socket_path, pool_generation)`.
+//!
+//! A request is sent at most once. Until BEGIN_REQUEST is on the wire in full an
+//! attempt can still decline and the full Tokio pipeline dispatches the request.
+//! After that the script is running, so every outcome this path does not finish
+//! itself (a non-200, a purge header, an unbuffered or oversized body, a failure)
+//! is handed to the pipeline as an already-executed result instead.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -223,7 +227,7 @@ fn try_parse_packet(
     } else {
         i32::from_ne_bytes(len_bytes).swap_bytes()
     };
-    if raw_len < PACKET_HEADER_LEN as i32 {
+    if raw_len < PACKET_HEADER_LEN as i32 || raw_len as usize > hj_lsapi::proto::MAX_PACKET_LEN {
         return Err(());
     }
     let total_len = raw_len as usize;
@@ -239,27 +243,169 @@ enum AttemptResult {
     Response(Response),
     /// Clean pre-header EOF/reset on a reused idle socket: safe to retry once on a fresh dial.
     RetryFresh,
-    /// Fall back to the full Tokio pipeline (no error response synthesized here).
+    /// The request was not sent: the full Tokio pipeline serves it.
     Fallback,
+    /// BEGIN_REQUEST reached lsphp in full, so the script ran for this request. The
+    /// pipeline finishes this result; the request is never sent again.
+    Executed(Executed),
 }
 
-/// Execute a bodyless GET/HEAD PHP request directly on the current monoio core.
-/// Returns `Some(Response)` on clean inline completion, or `None` to fall back
-/// to the full Tokio LSAPI pipeline.
+/// What a sent request left behind for the pipeline.
+enum Executed {
+    /// The head was read; body bytes are still arriving on the socket.
+    Live(LiveParts),
+    /// The backend failed before a head arrived, or the read timed out.
+    Failed {
+        err: hj_core::HandlerError,
+        elapsed: Duration,
+    },
+}
+
+/// Everything a [`hj_lsapi::LiveResume`] holds except the pool permit, which the caller
+/// supplies because its borrowed form cannot leave the dispatch.
+struct LiveParts {
+    socket: std::os::unix::net::UnixStream,
+    generation: u64,
+    is_head: bool,
+    sent_at: Instant,
+    acquire: Duration,
+    ttfb: Duration,
+    /// Bytes from the start of the RESP_HEADER packet: that packet, then every later
+    /// byte read from the socket and not parsed.
+    from_head: Bytes,
+    /// RESP_STREAM payload already parsed off the socket.
+    consumed_body: Bytes,
+    /// A request body was written on the socket.
+    carried_body: bool,
+}
+
+impl LiveParts {
+    fn into_outcome(self, permit: hj_lsapi::PoolPermit) -> hj_lsapi::LsapiOutcome {
+        hj_lsapi::LsapiOutcome::Live(hj_lsapi::LiveResume {
+            socket: self.socket,
+            permit,
+            generation: self.generation,
+            is_head: self.is_head,
+            sent_at: self.sent_at,
+            acquire: self.acquire,
+            ttfb: self.ttfb,
+            from_head: self.from_head,
+            consumed_body: self.consumed_body,
+            carried_body: self.carried_body,
+        })
+    }
+}
+
+/// What one request's on-core attempt left for the caller.
+pub(crate) enum InlineDispatch {
+    /// The whole response was read; `finish_fast_lsapi` decides whether to finalize it here.
+    /// The instant is when the request reached the backend and the duration how long the
+    /// pool slot took to get.
+    Response(Response, Instant, Duration),
+    /// Nothing was sent: the full pipeline dispatches the request.
+    NotSent,
+    /// The request ran: the pipeline must finish this result instead of dispatching again.
+    Executed(hj_lsapi::LsapiResume),
+}
+
+fn bad_gateway(reason: &str) -> hj_core::HandlerError {
+    hj_core::HandlerError::BadGateway(reason.to_owned())
+}
+
+/// Execute a bodyless GET/HEAD PHP request directly on the current monoio core. The
+/// request is sent at most once: an attempt that cannot finish here hands back what it
+/// already did ([`InlineDispatch::Executed`]) for the Tokio pipeline to finish.
 pub(crate) async fn dispatch_bodyless(
     target: &MonoioPoolTarget,
     req: &Request,
     ctx: &ReqCtx,
     script: &LsapiScript,
-) -> Option<Response> {
+) -> InlineDispatch {
+    dispatch_inline(target, req, ctx, script, None, None).await
+}
+
+/// The same for a small POST whose whole body PHP reads before the script starts
+/// (`Lsapi::encode_preread_post_begin_request` decides which those are). `BEGIN_REQUEST`
+/// goes out alone and the body after it, as on the pooled path: once the body write has
+/// begun the request is never sent a second time, except on a socket the worker had
+/// already closed (a reset or broken pipe on a reused socket, before any response byte),
+/// where the script cannot have started.
+pub(crate) async fn dispatch_preread_post(
+    target: &MonoioPoolTarget,
+    req: &Request,
+    ctx: &ReqCtx,
+    script: &LsapiScript,
+    body: &bytes::Bytes,
+) -> InlineDispatch {
+    dispatch_inline(target, req, ctx, script, Some(body), None).await
+}
+
+/// [`dispatch_preread_post`] for a request whose client was already answered: a request
+/// PHP never received ([`InlineDispatch::NotSent`]: no socket, no worker, or one a
+/// retiring worker reset unread) is sent again every `pause` until PHP takes it or
+/// `window` has passed. Returns the last result and how many times it was sent again.
+pub(crate) async fn dispatch_preread_post_until_sent(
+    target: &MonoioPoolTarget,
+    req: &Request,
+    ctx: &ReqCtx,
+    script: &LsapiScript,
+    body: &bytes::Bytes,
+    window: Duration,
+    pause: Duration,
+) -> (InlineDispatch, u32) {
+    let give_up = Instant::now() + window;
+    let mut resent = 0u32;
+    loop {
+        let dispatched = dispatch_preread_post(target, req, ctx, script, body).await;
+        if !matches!(dispatched, InlineDispatch::NotSent) || Instant::now() >= give_up {
+            return (dispatched, resent);
+        }
+        resent += 1;
+        monoio::time::sleep(pause).await;
+    }
+}
+
+/// [`dispatch_preread_post`] that also reports, on `sent`, the moment the whole request
+/// is on the wire to PHP (from then on the script runs whatever happens to the client).
+pub(crate) async fn dispatch_preread_post_reporting_sent(
+    target: &MonoioPoolTarget,
+    req: &Request,
+    ctx: &ReqCtx,
+    script: &LsapiScript,
+    body: &bytes::Bytes,
+    sent: tokio::sync::oneshot::Sender<()>,
+) -> InlineDispatch {
+    dispatch_inline(target, req, ctx, script, Some(body), Some(sent)).await
+}
+
+async fn dispatch_inline(
+    target: &MonoioPoolTarget,
+    req: &Request,
+    ctx: &ReqCtx,
+    script: &LsapiScript,
+    body: Option<&bytes::Bytes>,
+    mut sent: Option<tokio::sync::oneshot::Sender<()>>,
+) -> InlineDispatch {
     let mut begin = take_begin_buf();
-    if target
-        .handler
-        .encode_bodyless_begin_request(req, ctx, script, &mut begin)
-        .is_err()
-    {
+    let encoded = match body {
+        None => target
+            .handler
+            .encode_bodyless_begin_request(req, ctx, script, &mut begin)
+            .is_ok(),
+        Some(body) => matches!(
+            target.handler.encode_preread_post_begin_request(
+                req,
+                ctx,
+                script,
+                body.len(),
+                &mut begin
+            ),
+            Ok(true)
+        ),
+    };
+    if !encoded {
         return_begin_buf(begin);
-        return None;
+        return InlineDispatch::NotSent;
     }
 
     let is_head = req.method() == http::Method::HEAD;
@@ -271,9 +417,10 @@ pub(crate) async fn dispatch_bodyless(
     // concurrent + idle sockets never exceed `--php-children` (#896).
     let mut pooled_slot = PooledSlot::new();
     let acq_start = super::write_watch::coarse_now();
+    let permit_window = read_timeout.min(Duration::from_secs(5));
     let _permit = match with_slot(
         pooled_slot.as_mut(),
-        acq_start + read_timeout.min(Duration::from_secs(5)),
+        acq_start + permit_window,
         target.pool.acquire_monoio_permit(),
     )
     .await
@@ -281,11 +428,12 @@ pub(crate) async fn dispatch_bodyless(
         Ok(Ok(p)) => p,
         _ => {
             return_begin_buf(begin);
-            return None;
+            return InlineDispatch::NotSent;
         }
     };
 
     let now = super::write_watch::coarse_now();
+    let acquire = now.saturating_duration_since(acq_start);
     for attempt in 0..2u8 {
         let (stream, reused) = if attempt == 0 {
             if let Some(std_s) = target.pool.pop_monoio_idle(generation, now)
@@ -297,7 +445,7 @@ pub(crate) async fn dispatch_bodyless(
                     Ok(s) => (s, false),
                     Err(_) => {
                         return_begin_buf(begin);
-                        return None;
+                        return InlineDispatch::NotSent;
                     }
                 }
             }
@@ -306,7 +454,7 @@ pub(crate) async fn dispatch_bodyless(
                 Ok(s) => (s, false),
                 Err(_) => {
                     return_begin_buf(begin);
-                    return None;
+                    return InlineDispatch::NotSent;
                 }
             }
         };
@@ -314,30 +462,52 @@ pub(crate) async fn dispatch_bodyless(
             stream,
             reused,
             begin,
+            body,
             is_head,
             now,
             read_timeout,
             max_process_time,
             target,
             generation,
+            acquire,
             pooled_slot.as_mut(),
+            &mut sent,
         )
         .await;
         begin = returned_buf;
         match result {
             AttemptResult::Response(resp) => {
                 return_begin_buf(begin);
-                return Some(resp);
+                return InlineDispatch::Response(resp, now, acquire);
             }
             AttemptResult::RetryFresh if reused && attempt == 0 && !begin.is_empty() => continue,
             AttemptResult::RetryFresh | AttemptResult::Fallback => {
                 return_begin_buf(begin);
-                return None;
+                return InlineDispatch::NotSent;
+            }
+            AttemptResult::Executed(executed) => {
+                return_begin_buf(begin);
+                let outcome = finish_executed(executed, target, _permit);
+                return InlineDispatch::Executed(hj_lsapi::LsapiResume::new(outcome));
             }
         }
     }
     return_begin_buf(begin);
-    None
+    InlineDispatch::NotSent
+}
+
+/// Complete a sent request's result. A live body needs the pool slot to stay taken while
+/// the Tokio handler reads it, so the borrowed permit becomes an owned one without ever
+/// being released.
+fn finish_executed(
+    executed: Executed,
+    target: &MonoioPoolTarget,
+    borrowed: tokio::sync::SemaphorePermit<'_>,
+) -> hj_lsapi::LsapiOutcome {
+    match executed {
+        Executed::Failed { err, elapsed } => hj_lsapi::LsapiOutcome::Failed { err, elapsed },
+        Executed::Live(live) => live.into_outcome(target.pool.keep_monoio_permit(borrowed)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,13 +515,16 @@ async fn run_once(
     mut stream: UnixStream,
     reused: bool,
     begin_buf: BytesMut,
+    request_body: Option<&bytes::Bytes>,
     is_head: bool,
     sent_at: Instant,
     read_timeout: Duration,
     max_process_time: Option<Duration>,
     target: &MonoioPoolTarget,
     generation: u64,
+    acquire: Duration,
     slot: &mut Slot,
+    sent: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> (AttemptResult, BytesMut) {
     let abs_deadline = max_process_time.map(|d| sent_at + d);
     let next_deadline = || {
@@ -359,6 +532,28 @@ async fn run_once(
         match abs_deadline {
             Some(abs) => idle.min(abs),
             None => idle,
+        }
+    };
+    let failed = |reason: &str| {
+        AttemptResult::Executed(Executed::Failed {
+            err: bad_gateway(reason),
+            elapsed: sent_at.elapsed(),
+        })
+    };
+    let timed_out = || {
+        AttemptResult::Executed(Executed::Failed {
+            err: hj_core::HandlerError::GatewayTimeout,
+            elapsed: sent_at.elapsed(),
+        })
+    };
+    let read_failed = |e: &io::Error| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            timed_out()
+        } else {
+            AttemptResult::Executed(Executed::Failed {
+                err: bad_gateway(&format!("lsapi read: {e}")),
+                elapsed: sent_at.elapsed(),
+            })
         }
     };
 
@@ -405,7 +600,9 @@ async fn run_once(
                     }
                     return (AttemptResult::Fallback, ret);
                 }
-                Err(()) => return (AttemptResult::Fallback, BytesMut::new()),
+                // The deadline dropped a write the kernel may still complete, so lsphp may
+                // hold the whole request: not sent again.
+                Err(()) => return (timed_out(), BytesMut::new()),
             }
         } else {
             let err = io::Error::last_os_error();
@@ -427,7 +624,9 @@ async fn run_once(
                         }
                         return (AttemptResult::Fallback, ret);
                     }
-                    Err(()) => return (AttemptResult::Fallback, BytesMut::new()),
+                    // The deadline dropped a write the kernel may still complete, so lsphp may
+                    // hold the whole request: not sent again.
+                    Err(()) => return (timed_out(), BytesMut::new()),
                 }
             } else if reused
                 && matches!(
@@ -444,10 +643,42 @@ async fn run_once(
         }
     };
 
+    // The body follows BEGIN_REQUEST in a write of its own. PHP reads this kind of body
+    // whole before the script starts, so a worker that had already closed the reused
+    // socket (it drops a request unread when retiring) never ran it: only that case is
+    // sent again, on a fresh connection. Any other failure is final.
+    if let Some(body) = request_body {
+        match with_slot(slot, next_deadline(), stream.write_all(body.clone())).await {
+            Ok((Ok(_), _)) => {}
+            Ok((Err(e), _)) => {
+                if reused
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                {
+                    return (AttemptResult::RetryFresh, begin_buf);
+                }
+                return (failed(&format!("lsapi write body: {e}")), begin_buf);
+            }
+            Err(()) => return (timed_out(), begin_buf),
+        }
+    }
+
+    // From here BEGIN_REQUEST is on the wire in full and the script may be running:
+    // nothing below falls back to a second dispatch of this request.
+    if let Some(sent) = sent.take() {
+        let _ = sent.send(());
+    }
     let mut acc = take_read_buf();
     acc.clear();
     let mut pos: usize = 0;
     let mut saw_packet = false;
+    // Bounds of the raw RESP_HEADER packet inside `acc` once read. It is never dropped
+    // by compaction, so a response that outgrows this path can hand the socket to the
+    // Tokio handler with its head first. A response that completes pays one comparison.
+    let mut head_from: usize;
+    let mut head_end: usize = 0;
 
     // Helper: read more bytes directly into `acc`'s spare capacity without
     // allocating a fresh 64 KiB `Vec` on partial packet reads.
@@ -455,16 +686,26 @@ async fn run_once(
         stream: &mut UnixStream,
         acc: &mut Vec<u8>,
         pos: &mut usize,
+        head_from: &mut usize,
+        head_end: &mut usize,
         deadline: Instant,
         slot: &mut Slot,
     ) -> Result<io::Result<usize>, ()> {
-        if *pos >= acc.len() {
-            acc.clear();
-            *pos = 0;
-        } else if *pos > 0 {
-            acc.copy_within(*pos.., 0);
-            acc.truncate(acc.len() - *pos);
-            *pos = 0;
+        if *head_from >= *pos {
+            if *pos >= acc.len() {
+                acc.clear();
+                *pos = 0;
+            } else if *pos > 0 {
+                acc.copy_within(*pos.., 0);
+                acc.truncate(acc.len() - *pos);
+                *pos = 0;
+            }
+        } else {
+            acc.copy_within(*head_from.., 0);
+            acc.truncate(acc.len() - *head_from);
+            *pos -= *head_from;
+            *head_end -= *head_from;
+            *head_from = 0;
         }
         if acc.capacity().saturating_sub(acc.len()) < 4096 {
             acc.reserve(READ_BUF_SIZE);
@@ -481,7 +722,8 @@ async fn run_once(
     }
 
     // 1. Read until RESP_HEADER and parse straight into `http::Response` head.
-    let (mut response, enforced_len, unbuffered) = loop {
+    let ((mut response, enforced_len, unbuffered), head_at) = loop {
+        head_from = pos;
         match try_parse_packet(&acc, pos) {
             Ok(Some((ptype, little_endian, body_start, next_pos))) => {
                 saw_packet = true;
@@ -494,12 +736,14 @@ async fn run_once(
                             is_head,
                             None,
                         );
-                        pos = next_pos;
                         match parsed {
-                            Ok(h) => break h,
+                            Ok(h) => {
+                                head_end = next_pos;
+                                break (h, super::write_watch::coarse_now());
+                            }
                             Err(_) => {
                                 return_read_buf(acc);
-                                return (AttemptResult::Fallback, begin_buf);
+                                return (failed("lsapi resp header"), begin_buf);
                             }
                         }
                     }
@@ -510,52 +754,107 @@ async fn run_once(
                     PacketType::ReqReceived => {
                         pos = next_pos;
                     }
-                    PacketType::InternalError | PacketType::ConnClose | PacketType::RespEnd => {
+                    PacketType::InternalError => {
                         return_read_buf(acc);
-                        return (AttemptResult::Fallback, begin_buf);
+                        return (failed("lsapi internal error"), begin_buf);
+                    }
+                    PacketType::ConnClose | PacketType::RespEnd => {
+                        return_read_buf(acc);
+                        return (failed("lsapi response ended before headers"), begin_buf);
                     }
                     _ => {
                         pos = next_pos;
                     }
                 }
             }
-            Ok(None) => match read_more(&mut stream, &mut acc, &mut pos, next_deadline(), slot)
+            Ok(None) => {
+                match read_more(
+                    &mut stream,
+                    &mut acc,
+                    &mut pos,
+                    &mut head_from,
+                    &mut head_end,
+                    next_deadline(),
+                    slot,
+                )
                 .await
-            {
-                Ok(Ok(0)) => {
-                    let empty = acc.is_empty();
-                    return_read_buf(acc);
-                    if !saw_packet && empty && reused {
-                        return (AttemptResult::RetryFresh, begin_buf);
+                {
+                    Ok(Ok(0)) => {
+                        let empty = acc.is_empty();
+                        return_read_buf(acc);
+                        // An orderly close with nothing sent back: replayed only for a
+                        // bodyless request. With a body only a reset (bytes left unread)
+                        // shows the script never started.
+                        if !saw_packet && empty && reused && request_body.is_none() {
+                            return (AttemptResult::RetryFresh, begin_buf);
+                        }
+                        return (failed("lsapi closed before headers"), begin_buf);
                     }
-                    return (AttemptResult::Fallback, begin_buf);
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    let empty = acc.is_empty();
-                    return_read_buf(acc);
-                    if !saw_packet && empty && reused && e.kind() == io::ErrorKind::ConnectionReset
-                    {
-                        return (AttemptResult::RetryFresh, begin_buf);
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        let empty = acc.is_empty();
+                        return_read_buf(acc);
+                        if !saw_packet
+                            && empty
+                            && reused
+                            && e.kind() == io::ErrorKind::ConnectionReset
+                        {
+                            return (AttemptResult::RetryFresh, begin_buf);
+                        }
+                        return (read_failed(&e), begin_buf);
                     }
-                    return (AttemptResult::Fallback, begin_buf);
+                    Err(()) => {
+                        return_read_buf(acc);
+                        return (timed_out(), begin_buf);
+                    }
                 }
-                Err(()) => {
-                    return_read_buf(acc);
-                    return (AttemptResult::Fallback, begin_buf);
-                }
-            },
+            }
             Err(()) => {
                 return_read_buf(acc);
-                return (AttemptResult::Fallback, begin_buf);
+                return (failed("lsapi resp parse"), begin_buf);
             }
         }
     };
+    // Hand the socket, the raw head and the body parsed so far to the Tokio handler,
+    // which streams the rest exactly like its own large responses.
+    let live = |acc: &[u8],
+                head_from: usize,
+                head_end: usize,
+                pos: usize,
+                body_acc: BodyAcc,
+                stream: UnixStream| {
+        let mut from_head = Vec::with_capacity(head_end - head_from + acc.len() - pos);
+        from_head.extend_from_slice(acc.get(head_from..head_end).unwrap_or_default());
+        from_head.extend_from_slice(acc.get(pos..).unwrap_or_default());
+        let consumed_body = match body_acc {
+            BodyAcc::Empty => Bytes::new(),
+            BodyAcc::One(bytes) => bytes,
+            BodyAcc::Multi(buf) => buf.freeze(),
+        };
+        let raw_fd = stream.into_raw_fd();
+        // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
+        let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
+        AttemptResult::Executed(Executed::Live(LiveParts {
+            socket,
+            generation,
+            is_head,
+            sent_at,
+            acquire,
+            ttfb: head_at.saturating_duration_since(sent_at),
+            from_head: Bytes::from(from_head),
+            consumed_body,
+            carried_body: request_body.is_some(),
+        }))
+    };
+
     if unbuffered || enforced_len.is_some_and(|l| l > MAX_BODY_CAP as u64) {
-        // Rare unbuffered/large response: close socket and fall back.
+        // Too large for the inline cap, or unbuffered: stream it from the socket.
+        // `pos` still marks the head's own start, so the unparsed tail begins at its end.
+        let result = live(&acc, head_from, head_end, head_end, BodyAcc::Empty, stream);
         return_read_buf(acc);
-        return (AttemptResult::Fallback, begin_buf);
+        return (result, begin_buf);
     }
+    pos = head_end;
 
     // 2. Read RESP_STREAM chunks until RESP_END. Single-pass assembly: 1-chunk
     // responses stay zero-Vec (`One(Bytes)`), and multi-chunk responses (>8 KiB)
@@ -574,11 +873,13 @@ async fn run_once(
                 match ptype {
                     PacketType::RespStream => {
                         if !is_head && !body_slice.is_empty() {
-                            body_len += body_slice.len();
-                            if body_len > MAX_BODY_CAP {
+                            if body_len + body_slice.len() > MAX_BODY_CAP {
+                                // Outgrew the inline cap: the rest streams from the socket.
+                                let result = live(&acc, head_from, head_end, pos, body_acc, stream);
                                 return_read_buf(acc);
-                                return (AttemptResult::Fallback, begin_buf);
+                                return (result, begin_buf);
                             }
+                            body_len += body_slice.len();
                             match &mut body_acc {
                                 BodyAcc::Empty => {
                                     if let Some(len) = enforced_len
@@ -625,8 +926,10 @@ async fn run_once(
                         break false;
                     }
                     PacketType::InternalError => {
+                        // Same verdict as the Tokio reader gives its own responses.
+                        let result = live(&acc, head_from, head_end, pos, body_acc, stream);
                         return_read_buf(acc);
-                        return (AttemptResult::Fallback, begin_buf);
+                        return (result, begin_buf);
                     }
                     _ => {
                         pos = next_pos;
@@ -634,33 +937,47 @@ async fn run_once(
                 }
             }
             Ok(None) => {
-                match read_more(&mut stream, &mut acc, &mut pos, next_deadline(), slot).await {
+                match read_more(
+                    &mut stream,
+                    &mut acc,
+                    &mut pos,
+                    &mut head_from,
+                    &mut head_end,
+                    next_deadline(),
+                    slot,
+                )
+                .await
+                {
                     Ok(Ok(0)) => break false,
                     Ok(Ok(_)) => {}
-                    Ok(Err(_)) | Err(()) => {
+                    Ok(Err(e)) => {
                         return_read_buf(acc);
-                        return (AttemptResult::Fallback, begin_buf);
+                        return (read_failed(&e), begin_buf);
+                    }
+                    Err(()) => {
+                        return_read_buf(acc);
+                        return (timed_out(), begin_buf);
                     }
                 }
             }
             Err(()) => {
                 return_read_buf(acc);
-                return (AttemptResult::Fallback, begin_buf);
+                return (failed("lsapi resp parse"), begin_buf);
             }
         }
     };
-
+    // The response is over (RESP_END, CONN_CLOSE or EOF were consumed here), so a body
+    // without RESP_END or short of its declared length is decided now: a handover would
+    // leave the Tokio reader waiting on a socket that has nothing more to say.
+    if (!clean_end && enforced_len.is_none())
+        || enforced_len.is_some_and(|len| (body_len as u64) < len)
+    {
+        return_read_buf(acc);
+        return (failed("lsapi response body truncated"), begin_buf);
+    }
     let trailing = pos < acc.len();
     return_read_buf(acc);
 
-    if !clean_end && enforced_len.is_none() {
-        return (AttemptResult::Fallback, begin_buf);
-    }
-    if let Some(len) = enforced_len
-        && (body_len as u64) < len
-    {
-        return (AttemptResult::Fallback, begin_buf);
-    }
     let over_delivered = enforced_len.is_some_and(|len| body_len as u64 > len);
     let final_len = enforced_len.map_or(body_len, |len| len as usize);
     let body = match body_acc {
@@ -681,9 +998,16 @@ async fn run_once(
         let raw_fd = stream.into_raw_fd();
         // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
         let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
-        target
-            .pool
-            .push_monoio_idle(std_stream, generation, super::write_watch::coarse_now());
+        let now = super::write_watch::coarse_now();
+        if request_body.is_some() {
+            // Only once lsphp has taken every byte of the body: what it left queued
+            // would be read as the next request on this socket.
+            target
+                .pool
+                .push_monoio_idle_after_body(std_stream, generation, now);
+        } else {
+            target.pool.push_monoio_idle(std_stream, generation, now);
+        }
     }
 
     *response.body_mut() = if is_head {
@@ -692,4 +1016,1116 @@ async fn run_once(
         Body::Full(body)
     };
     (AttemptResult::Response(response), begin_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const TEST_READ_TIMEOUT: Duration = Duration::from_millis(400);
+
+    fn tmp_sock(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hj-monoio-lsapi-{}-{name}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn put_packet(buf: &mut Vec<u8>, ptype: PacketType, body: &[u8]) {
+        let total = PACKET_HEADER_LEN + body.len();
+        buf.extend_from_slice(b"LS");
+        buf.push(ptype as u8);
+        buf.push(HOST_LSAPI_ENDIAN);
+        buf.extend_from_slice(&(total as u32).to_le_bytes());
+        buf.extend_from_slice(body);
+    }
+
+    #[test]
+    fn a_packet_longer_than_the_protocol_cap_is_a_framing_error() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"LS");
+        buf.push(PacketType::RespStream as u8);
+        buf.push(HOST_LSAPI_ENDIAN);
+        buf.extend_from_slice(&((hj_lsapi::proto::MAX_PACKET_LEN + 1) as u32).to_ne_bytes());
+        assert!(try_parse_packet(&buf, 0).is_err());
+        buf.truncate(4);
+        buf.extend_from_slice(&(hj_lsapi::proto::MAX_PACKET_LEN as u32).to_ne_bytes());
+        assert!(matches!(try_parse_packet(&buf, 0), Ok(None)));
+    }
+
+    fn resp_header_body(status: i32, headers: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(headers.len() as i32).to_le_bytes());
+        body.extend_from_slice(&status.to_le_bytes());
+        let lines: Vec<String> = headers.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+        for line in &lines {
+            body.extend_from_slice(&((line.len() + 1) as u16).to_le_bytes());
+        }
+        for line in &lines {
+            body.extend_from_slice(line.as_bytes());
+            body.push(0);
+        }
+        body
+    }
+
+    /// Take one whole packet framed by [`put_packet`] off the front of `bytes`.
+    fn take_packet(bytes: &mut &[u8]) -> (PacketType, Vec<u8>) {
+        assert!(bytes.len() >= PACKET_HEADER_LEN, "truncated packet header");
+        let (head, rest) = bytes.split_at(PACKET_HEADER_LEN);
+        let total = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        assert!(
+            rest.len() >= total - PACKET_HEADER_LEN,
+            "truncated packet body"
+        );
+        let (body, rest) = rest.split_at(total - PACKET_HEADER_LEN);
+        *bytes = rest;
+        (
+            PacketType::from_u8(head[2]).expect("packet type"),
+            body.to_vec(),
+        )
+    }
+
+    /// Payload of the RESP_STREAM packets in `bytes`.
+    fn stream_payload(mut bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while bytes.len() >= PACKET_HEADER_LEN {
+            let (ptype, body) = take_packet(&mut bytes);
+            if ptype == PacketType::RespStream {
+                out.extend_from_slice(&body);
+            }
+        }
+        out
+    }
+
+    /// One accepted connection of the fake backend, for its script to answer on.
+    struct MockConn<'a>(&'a std::os::unix::net::UnixStream);
+
+    impl MockConn<'_> {
+        /// Write everything, waiting for the reader whenever the socket buffer is full.
+        fn send(&self, bytes: &[u8]) {
+            let mut writer = self.0.try_clone().expect("clone the socket");
+            let mut sent = 0;
+            while sent < bytes.len() {
+                use std::io::Write;
+                match writer.write(&bytes[sent..]) {
+                    Ok(0) => panic!("the web tier closed the socket"),
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("write: {e}"),
+                }
+            }
+        }
+
+        fn close(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// What the fake backend received.
+    struct Backend {
+        path: PathBuf,
+        report: std::sync::mpsc::Receiver<(usize, usize)>,
+    }
+
+    impl Backend {
+        /// Wait for the backend to go quiet: (connections accepted, requests received).
+        fn report(&self) -> (usize, usize) {
+            self.report.recv().expect("the backend reports")
+        }
+    }
+
+    /// Fake lsphp: counts every BEGIN_REQUEST on every connection and answers each
+    /// with `serve`. It stops after no connection has produced bytes for a while.
+    fn mock_lsphp(name: &str, serve: impl Fn(usize, &MockConn<'_>) + Send + 'static) -> Backend {
+        let path = tmp_sock(name);
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let (tx, report) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut count = 0usize;
+            let mut connections = 0usize;
+            let mut last_byte = Instant::now();
+            let mut open: Vec<(std::os::unix::net::UnixStream, Vec<u8>)> = Vec::new();
+            while last_byte.elapsed() < Duration::from_millis(600) {
+                if let Ok((stream, _)) = listener.accept() {
+                    stream.set_nonblocking(true).expect("nonblocking stream");
+                    open.push((stream, Vec::new()));
+                    connections += 1;
+                    last_byte = Instant::now();
+                }
+                open.retain_mut(|(stream, buf)| {
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        use std::io::Read;
+                        match stream.read(&mut chunk) {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                last_byte = Instant::now();
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("mock read: {e}"),
+                        }
+                    }
+                    while buf.len() >= PACKET_HEADER_LEN {
+                        let total = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+                        if buf.len() < total {
+                            break;
+                        }
+                        let ptype = PacketType::from_u8(buf[2]).expect("packet type");
+                        buf.drain(..total);
+                        if ptype == PacketType::BeginRequest {
+                            count += 1;
+                            serve(count, &MockConn(stream));
+                        }
+                    }
+                    true
+                });
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = tx.send((connections, count));
+        });
+        Backend { path, report }
+    }
+
+    fn server() -> Arc<hj_core::config::ServerConfig> {
+        use hj_core::config::{ServerConfig, Tuning};
+        Arc::new(ServerConfig {
+            server_root: PathBuf::from("/usr/local/lsws"),
+            server_name: "it".into(),
+            user: "nobody".into(),
+            group: "nobody".into(),
+            index_files: vec!["index.php".into()],
+            tuning: Tuning::default(),
+            quic_enable: false,
+            use_ip_in_proxy_header: 0,
+            expires: Default::default(),
+            cache: Default::default(),
+            security: Default::default(),
+            suexec: Default::default(),
+            ext_processors: vec![],
+            php_config: None,
+            listeners: vec![],
+            vhosts: Default::default(),
+            vhost_order: vec![],
+            mime: Default::default(),
+        })
+    }
+
+    fn ctx() -> ReqCtx {
+        use hj_core::config::VHostConfig;
+        let vhost = VHostConfig {
+            doc_root: PathBuf::from("/web/test"),
+            ..Default::default()
+        };
+        ReqCtx {
+            server: server(),
+            vhost_name: "test".into(),
+            vhost: Arc::new(vhost),
+            peer_ip: "127.0.0.1".parse().expect("loopback"),
+            client_ip: "127.0.0.1".parse().expect("loopback"),
+            is_tls: false,
+            protocol: hj_core::Proto::Http1,
+            trusted_proxy: false,
+            forwarding_trusted: false,
+            env: vec![],
+            local_addr: "127.0.0.1:8080".parse().expect("addr"),
+            peer_port: 0,
+            peer_unix: false,
+            request_time: std::time::SystemTime::now(),
+            request_id: Default::default(),
+            tls: None,
+            redirect_guard: None,
+        }
+    }
+
+    fn target(path: &std::path::Path) -> MonoioPoolTarget {
+        let pool = Arc::new(
+            hj_lsapi::LsapiPool::new(path, 4, Duration::from_secs(1))
+                .idle_ttl(Duration::from_secs(5)),
+        );
+        MonoioPoolTarget {
+            socket_path: path.to_path_buf(),
+            handler: Arc::new(hj_lsapi::Lsapi::new(pool.clone()).read_timeout(TEST_READ_TIMEOUT)),
+            pool,
+        }
+    }
+
+    async fn dispatch(target: &MonoioPoolTarget, method: &str) -> InlineDispatch {
+        let script = LsapiScript {
+            script: PathBuf::from("/web/test/index.php"),
+            script_name: Some("/index.php".into()),
+            path_info: None,
+            special_env: Vec::new(),
+        };
+        let request = http::Request::builder()
+            .method(method)
+            .uri("/index.php")
+            .header("Host", "test")
+            .body(hj_core::empty_incoming())
+            .expect("request");
+        dispatch_bodyless(target, &request, &ctx(), &script).await
+    }
+
+    fn describe(result: &InlineDispatch) -> &'static str {
+        match result {
+            InlineDispatch::Response(..) => "response",
+            InlineDispatch::NotSent => "not sent",
+            InlineDispatch::Executed(_) => "executed",
+        }
+    }
+
+    /// The live handover of a dispatch result; everything else panics.
+    fn live(result: InlineDispatch) -> hj_lsapi::LiveResume {
+        let InlineDispatch::Executed(resume) = result else {
+            panic!("expected a handover, got {}", describe(&result));
+        };
+        match resume.take() {
+            Some(hj_lsapi::LsapiOutcome::Live(live)) => live,
+            _ => panic!("expected a live handover"),
+        }
+    }
+
+    /// Everything the backend still sends on a handed-over socket.
+    fn drain_rest(socket: &std::os::unix::net::UnixStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut socket = socket.try_clone().expect("clone the socket");
+        let mut rest = Vec::new();
+        let mut chunk = [0u8; 65536];
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        socket.set_nonblocking(false).expect("blocking socket");
+        loop {
+            match socket.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("drain: {e}"),
+            }
+        }
+        rest
+    }
+
+    /// The request ran once: a non-200 read on-core comes back as that response.
+    #[test]
+    fn a_non_200_response_is_read_once_and_returned() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("non200", |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(404, &[("Content-Type", "text/html")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"missing");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let InlineDispatch::Response(response, _, _) = &result else {
+                panic!(
+                    "a 404 read on-core is a response, got {}",
+                    describe(&result)
+                );
+            };
+            assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+            match response.body() {
+                Body::Full(body) => assert_eq!(&body[..], b"missing"),
+                other => panic!("unexpected body kind: {:?}", std::mem::discriminant(other)),
+            }
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A body too large for the inline cap is handed over from its head, and the
+    /// request is not sent again.
+    #[test]
+    fn a_large_declared_body_is_handed_over_with_its_head_read_once() {
+        const LEN: usize = 300_000;
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("large", move |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Length", &LEN.to_string())]),
+                );
+                conn.send(&out);
+                std::thread::sleep(Duration::from_millis(60));
+                let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+                for piece in payload.chunks(50_000) {
+                    let mut out = Vec::new();
+                    put_packet(&mut out, PacketType::RespStream, piece);
+                    conn.send(&out);
+                }
+                let mut end = Vec::new();
+                put_packet(&mut end, PacketType::RespEnd, b"");
+                conn.send(&end);
+            });
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let path = backend.path.clone();
+            let live = live(result);
+            let mut head: &[u8] = &live.from_head;
+            let (ptype, _) = take_packet(&mut head);
+            assert_eq!(
+                ptype,
+                PacketType::RespHeader,
+                "the handover starts at the head"
+            );
+            // Bytes read after the head but not parsed yet may travel with it; the head
+            // itself exactly once.
+            let mut rest: &[u8] = head;
+            while rest.len() >= PACKET_HEADER_LEN {
+                let total = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
+                if rest.len() < total {
+                    break;
+                }
+                let (ptype, _) = take_packet(&mut rest);
+                assert_ne!(
+                    ptype,
+                    PacketType::RespHeader,
+                    "the head is handed over exactly once"
+                );
+            }
+            assert!(live.consumed_body.is_empty());
+            let mut all = live.from_head.to_vec();
+            all.extend_from_slice(&drain_rest(&live.socket));
+            assert_eq!(
+                stream_payload(&all).len(),
+                LEN,
+                "every body byte is handed over"
+            );
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// A body with no declared length that outgrows the inline cap mid-stream is
+    /// handed over as head + unparsed bytes plus the payload parsed before, each
+    /// body byte exactly once.
+    #[test]
+    fn a_body_outgrowing_the_cap_is_handed_over_without_duplication() {
+        let first = vec![b'a'; 150 * 1024];
+        let second = vec![b'b'; 150 * 1024];
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let (len_a, len_b) = (first.len(), second.len());
+            let backend = mock_lsphp("outgrow", move |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, &first);
+                conn.send(&out);
+                std::thread::sleep(Duration::from_millis(60));
+                let mut out = Vec::new();
+                put_packet(&mut out, PacketType::RespStream, &second);
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let path = backend.path.clone();
+            let live = live(result);
+            let mut consumed = live.consumed_body.to_vec();
+            assert_eq!(
+                consumed.len(),
+                len_a,
+                "the half that fitted was parsed on-core"
+            );
+            let mut rest = live.from_head.to_vec();
+            {
+                let mut cursor: &[u8] = &rest;
+                let (ptype, _) = take_packet(&mut cursor);
+                assert_eq!(
+                    ptype,
+                    PacketType::RespHeader,
+                    "the handover starts at the head"
+                );
+            }
+            rest.extend_from_slice(&drain_rest(&live.socket));
+            consumed.extend_from_slice(&stream_payload(&rest));
+            assert_eq!(consumed.len(), len_a + len_b);
+            assert!(consumed[..len_a].iter().all(|&b| b == b'a'));
+            assert!(consumed[len_a..].iter().all(|&b| b == b'b'));
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// The script ran, so a hung backend is a final 504 for this request.
+    #[test]
+    fn a_timeout_before_the_head_is_terminal_not_a_second_dispatch() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("timeout", |_n, _conn| {});
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let InlineDispatch::Executed(resume) = &result else {
+                panic!(
+                    "a sent request is never handed back for dispatch, got {}",
+                    describe(&result)
+                );
+            };
+            match resume.take() {
+                Some(hj_lsapi::LsapiOutcome::Failed {
+                    err: hj_core::HandlerError::GatewayTimeout,
+                    ..
+                }) => {}
+                _ => panic!("a hung backend after the request was sent is a 504"),
+            }
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// RESP_END was read here, so a body short of its Content-Length is a 502 now, not a
+    /// handover to a reader that would wait for an end that already came.
+    #[test]
+    fn a_body_short_of_its_declared_length_is_a_final_502() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("short", |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Length", "100")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"short");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let InlineDispatch::Executed(resume) = &result else {
+                panic!(
+                    "a truncated response is decided here, got {}",
+                    describe(&result)
+                );
+            };
+            match resume.take() {
+                Some(hj_lsapi::LsapiOutcome::Failed { err, .. }) => {
+                    assert_eq!(err.status(), http::StatusCode::BAD_GATEWAY);
+                }
+                _ => panic!("a truncated response is a failure, not a live handover"),
+            }
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A BEGIN_REQUEST write that stalls past its deadline may still be completed by the
+    /// kernel, so lsphp may hold the whole request: it is a final 504, never sent again.
+    #[test]
+    fn a_begin_write_that_times_out_is_terminal_not_a_second_dispatch() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let path = tmp_sock("stalled-write");
+            let listener = UnixListener::bind(&path).expect("bind");
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = accepted.clone();
+            // Accepts and never reads, so the request cannot leave the socket buffer.
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept() {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(stream);
+                }
+            });
+            let target = target(&path);
+            let script = LsapiScript {
+                script: PathBuf::from("/web/test/index.php"),
+                script_name: Some("/index.php".into()),
+                path_info: None,
+                special_env: Vec::new(),
+            };
+            let mut request = http::Request::builder()
+                .method("GET")
+                .uri("/index.php")
+                .header("Host", "test");
+            let filler = "x".repeat(30_000);
+            for n in 0..24 {
+                request = request.header(format!("X-Fill-{n}"), filler.as_str());
+            }
+            let request = request.body(hj_core::empty_incoming()).expect("request");
+            let result = dispatch_bodyless(&target, &request, &ctx(), &script).await;
+            let InlineDispatch::Executed(resume) = &result else {
+                panic!(
+                    "a request that may have reached the backend is not handed back, got {}",
+                    describe(&result)
+                );
+            };
+            match resume.take() {
+                Some(hj_lsapi::LsapiOutcome::Failed {
+                    err: hj_core::HandlerError::GatewayTimeout,
+                    ..
+                }) => {}
+                _ => panic!("a stalled request write is a 504"),
+            }
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "one connection: the request was not sent again"
+            );
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// A backend that closes without answering a fresh request is a final 502.
+    #[test]
+    fn a_backend_closing_before_the_head_is_terminal_on_a_fresh_socket() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("closed", |_n, conn| conn.close());
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let InlineDispatch::Executed(resume) = &result else {
+                panic!(
+                    "a sent request is never handed back for dispatch, got {}",
+                    describe(&result)
+                );
+            };
+            match resume.take() {
+                Some(hj_lsapi::LsapiOutcome::Failed { err, .. }) => {
+                    assert_eq!(err.status(), http::StatusCode::BAD_GATEWAY);
+                }
+                _ => panic!("a closed backend is a failure"),
+            }
+            assert_eq!(backend.report(), (1, 1));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// The unchanged hot path: a response that needs several reads completes on-core
+    /// and leaves the socket clean for the next request on it.
+    #[test]
+    fn a_multi_read_response_completes_inline_and_the_socket_is_reused_cleanly() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("multiread", |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                );
+                conn.send(&out);
+                std::thread::sleep(Duration::from_millis(40));
+                let mut out = Vec::new();
+                put_packet(&mut out, PacketType::RespStream, b"al");
+                conn.send(&out);
+                std::thread::sleep(Duration::from_millis(40));
+                let mut out = Vec::new();
+                put_packet(&mut out, PacketType::RespStream, b"pha");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            for _ in 0..2 {
+                let result = dispatch(&target, "GET").await;
+                let InlineDispatch::Response(response, _, _) = &result else {
+                    panic!(
+                        "a small response is served on-core, got {}",
+                        describe(&result)
+                    );
+                };
+                assert_eq!(response.status(), http::StatusCode::OK);
+                match response.body() {
+                    Body::Full(body) => assert_eq!(&body[..], b"alpha"),
+                    other => panic!("unexpected body kind: {:?}", std::mem::discriminant(other)),
+                }
+            }
+            assert_eq!(target.pool.inflight(), 0, "no pool slot stays checked out");
+            assert_eq!(
+                backend.report(),
+                (1, 2),
+                "two requests on one pooled connection, none left over"
+            );
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// With no backend to send to, nothing is sent and the full pipeline takes over.
+    #[test]
+    fn a_missing_backend_socket_is_not_sent() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let path = tmp_sock("missing");
+            let target = target(&path);
+            let result = dispatch(&target, "GET").await;
+            assert!(matches!(result, InlineDispatch::NotSent));
+        });
+    }
+
+    const POST_BODY: &[u8] = b"event=view&thread=12345";
+
+    /// What a body-aware fake lsphp does with the Nth request it receives.
+    #[derive(Clone, Copy, PartialEq)]
+    enum PostStep {
+        /// Read BEGIN_REQUEST and the body, answer 200, keep the connection.
+        Answer,
+        /// Read BEGIN_REQUEST and the body, answer 200, then close.
+        AnswerThenClose,
+        /// Read BEGIN_REQUEST and the body, then close without a byte.
+        ReadThenClose,
+        /// Read BEGIN_REQUEST and the body, wait 200 ms, answer 200, keep the connection.
+        AnswerLate,
+    }
+
+    struct PostBackend {
+        path: PathBuf,
+        /// (connections accepted, requests fully received, bodies seen in order)
+        report: std::sync::mpsc::Receiver<(usize, usize, Vec<Vec<u8>>)>,
+    }
+
+    /// Fake lsphp for POSTs: each request is one BEGIN_REQUEST packet followed by
+    /// `POST_BODY.len()` raw bytes. `steps[n]` scripts the nth request.
+    fn mock_post_lsphp(name: &str, steps: Vec<PostStep>) -> PostBackend {
+        mock_post_lsphp_at(tmp_sock(name), steps)
+    }
+
+    fn mock_post_lsphp_at(path: PathBuf, steps: Vec<PostStep>) -> PostBackend {
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let (tx, report) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut connections, mut requests) = (0usize, 0usize);
+            let mut bodies = Vec::new();
+            let mut last = Instant::now();
+            let mut open: Vec<(std::os::unix::net::UnixStream, Vec<u8>)> = Vec::new();
+            while last.elapsed() < Duration::from_millis(600) {
+                if let Ok((stream, _)) = listener.accept() {
+                    stream.set_nonblocking(true).expect("nonblocking stream");
+                    open.push((stream, Vec::new()));
+                    connections += 1;
+                    last = Instant::now();
+                }
+                open.retain_mut(|(stream, buf)| {
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        use std::io::Read;
+                        match stream.read(&mut chunk) {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                last = Instant::now();
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => return false,
+                        }
+                    }
+                    loop {
+                        if buf.len() < PACKET_HEADER_LEN {
+                            return true;
+                        }
+                        let begin = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+                        if buf.len() < begin + POST_BODY.len() {
+                            return true;
+                        }
+                        assert_eq!(buf[2], PacketType::BeginRequest as u8);
+                        bodies.push(buf[begin..begin + POST_BODY.len()].to_vec());
+                        buf.drain(..begin + POST_BODY.len());
+                        let step = steps.get(requests).copied().unwrap_or(PostStep::Answer);
+                        requests += 1;
+                        if step == PostStep::ReadThenClose {
+                            return false;
+                        }
+                        if step == PostStep::AnswerLate {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        let mut out = Vec::new();
+                        put_packet(
+                            &mut out,
+                            PacketType::RespHeader,
+                            &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                        );
+                        put_packet(&mut out, PacketType::RespStream, b"ok");
+                        put_packet(&mut out, PacketType::RespEnd, b"");
+                        MockConn(stream).send(&out);
+                        if step == PostStep::AnswerThenClose {
+                            return false;
+                        }
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = tx.send((connections, requests, bodies));
+        });
+        PostBackend { path, report }
+    }
+
+    async fn post(target: &MonoioPoolTarget, body: &'static [u8]) -> InlineDispatch {
+        let script = LsapiScript {
+            script: PathBuf::from("/web/test/index.php"),
+            script_name: Some("/index.php".into()),
+            path_info: None,
+            special_env: Vec::new(),
+        };
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/index.php")
+            .header("Host", "test")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Content-Length", body.len().to_string())
+            .body(hj_core::empty_incoming())
+            .expect("request");
+        dispatch_preread_post(
+            target,
+            &request,
+            &ctx(),
+            &script,
+            &bytes::Bytes::from_static(body),
+        )
+        .await
+    }
+
+    /// The sent report comes once the whole request is on the wire, while the script is
+    /// still running, and the response is still read in full afterwards.
+    #[test]
+    fn the_sent_report_comes_before_a_slow_scripts_response() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp("post-sent", vec![PostStep::AnswerLate]);
+            let target = std::rc::Rc::new(target(&backend.path));
+            let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+            let started = Instant::now();
+            let task_target = target.clone();
+            let dispatch = monoio::spawn(async move {
+                let script = LsapiScript {
+                    script: PathBuf::from("/web/test/index.php"),
+                    script_name: Some("/index.php".into()),
+                    path_info: None,
+                    special_env: Vec::new(),
+                };
+                let request = http::Request::builder()
+                    .method("POST")
+                    .uri("/index.php")
+                    .header("Host", "test")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .header("Content-Length", POST_BODY.len().to_string())
+                    .body(hj_core::empty_incoming())
+                    .expect("request");
+                let result = dispatch_preread_post_reporting_sent(
+                    &task_target,
+                    &request,
+                    &ctx(),
+                    &script,
+                    &bytes::Bytes::from_static(POST_BODY),
+                    sent_tx,
+                )
+                .await;
+                (result, started.elapsed())
+            });
+            sent_rx.await.expect("the request was reported sent");
+            let sent_after = started.elapsed();
+            let (result, done_after) = dispatch.await;
+            assert!(
+                matches!(&result, InlineDispatch::Response(r, _, _) if r.status() == 200),
+                "got {}",
+                describe(&result)
+            );
+            assert!(
+                sent_after < Duration::from_millis(150) && done_after >= Duration::from_millis(200),
+                "sent at {sent_after:?}, answered at {done_after:?}"
+            );
+            let (_, requests, _) = backend.report.recv().expect("report");
+            assert_eq!(requests, 1);
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// An answered request PHP is not there for is sent again until PHP is back, and runs
+    /// once; with no PHP at all it gives up when the window ends.
+    #[test]
+    fn an_answered_request_is_sent_again_until_php_takes_it() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let path = tmp_sock("post-absent");
+            let target = target(&path);
+            let script = LsapiScript {
+                script: PathBuf::from("/web/test/index.php"),
+                script_name: Some("/index.php".into()),
+                path_info: None,
+                special_env: Vec::new(),
+            };
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("/index.php")
+                .header("Host", "test")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Content-Length", POST_BODY.len().to_string())
+                .body(hj_core::empty_incoming())
+                .expect("request");
+            let body = bytes::Bytes::from_static(POST_BODY);
+            let (result, resent) = dispatch_preread_post_until_sent(
+                &target,
+                &request,
+                &ctx(),
+                &script,
+                &body,
+                Duration::from_millis(120),
+                Duration::from_millis(20),
+            )
+            .await;
+            assert!(
+                matches!(result, InlineDispatch::NotSent),
+                "got {}",
+                describe(&result)
+            );
+            assert!(resent >= 2, "tried {resent} more times");
+            // PHP comes up while the request is waiting for it.
+            let late_path = path.clone();
+            let started = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                mock_post_lsphp_at(late_path, vec![PostStep::Answer])
+            });
+            let (result, resent) = dispatch_preread_post_until_sent(
+                &target,
+                &request,
+                &ctx(),
+                &script,
+                &body,
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+            )
+            .await;
+            let backend = started.join().expect("mock");
+            assert!(
+                matches!(&result, InlineDispatch::Response(r, _, _) if r.status() == 200),
+                "got {}",
+                describe(&result)
+            );
+            assert!(resent >= 1, "it waited for PHP");
+            let (_, requests, _) = backend.report.recv().expect("report");
+            assert_eq!(requests, 1, "the script ran once");
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// The body follows BEGIN_REQUEST byte for byte, and the socket is reused.
+    #[test]
+    fn a_small_post_is_sent_once_with_its_body_and_reuses_the_socket() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp("post-ok", vec![PostStep::Answer, PostStep::Answer]);
+            let target = target(&backend.path);
+            for _ in 0..2 {
+                let result = post(&target, POST_BODY).await;
+                let InlineDispatch::Response(response, _, _) = &result else {
+                    panic!("expected a response, got {}", describe(&result));
+                };
+                assert_eq!(response.status(), http::StatusCode::OK);
+            }
+            let (connections, requests, bodies) = backend.report.recv().expect("report");
+            assert_eq!((connections, requests), (1, 2));
+            assert!(bodies.iter().all(|b| b == POST_BODY));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A worker that closed the pooled socket never read the next request: it is sent
+    /// again on a fresh connection, and the script runs once for it.
+    #[test]
+    fn a_post_on_a_socket_the_worker_closed_is_replayed_once() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp(
+                "post-retired",
+                vec![PostStep::AnswerThenClose, PostStep::Answer],
+            );
+            let target = target(&backend.path);
+            assert!(matches!(
+                post(&target, POST_BODY).await,
+                InlineDispatch::Response(..)
+            ));
+            monoio::time::sleep(Duration::from_millis(50)).await;
+            let result = post(&target, POST_BODY).await;
+            assert!(
+                matches!(result, InlineDispatch::Response(..)),
+                "got {}",
+                describe(&result)
+            );
+            let (connections, requests, _) = backend.report.recv().expect("report");
+            assert_eq!((connections, requests), (2, 2), "each request ran once");
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A worker that took the whole request and then closed may have run the script:
+    /// the POST fails here and is never sent a second time.
+    #[test]
+    fn a_post_the_worker_read_and_dropped_is_not_sent_again() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp(
+                "post-dropped",
+                vec![PostStep::Answer, PostStep::ReadThenClose, PostStep::Answer],
+            );
+            let target = target(&backend.path);
+            assert!(matches!(
+                post(&target, POST_BODY).await,
+                InlineDispatch::Response(..)
+            ));
+            let result = post(&target, POST_BODY).await;
+            let InlineDispatch::Executed(resume) = result else {
+                panic!("expected a final failure, got {}", describe(&result));
+            };
+            assert!(matches!(
+                resume.take(),
+                Some(hj_lsapi::LsapiOutcome::Failed { .. })
+            ));
+            let (_, requests, _) = backend.report.recv().expect("report");
+            assert_eq!(requests, 2, "the dropped request was not replayed");
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A worker that answered without taking the body leaves it queued on the socket,
+    /// where lsphp would read it as the next request: that socket is closed, never
+    /// pooled, and the next request gets a connection of its own.
+    #[test]
+    fn a_socket_with_an_unread_post_body_is_not_pooled() {
+        use std::io::{Read, Write};
+        let path = tmp_sock("post-unread");
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let (tx, served) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut connections = 0usize;
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                connections += 1;
+                // Exactly the BEGIN_REQUEST packet and not one byte of the body.
+                let mut head = [0u8; PACKET_HEADER_LEN];
+                stream.read_exact(&mut head).expect("packet header");
+                let total = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                let mut rest = vec![0u8; total - PACKET_HEADER_LEN];
+                stream.read_exact(&mut rest).expect("begin request");
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"ok");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                stream.write_all(&out).expect("response");
+                // Keep the socket open, body still unread, while the next request runs.
+                let _ = tx.send(connections);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let target = target(&path);
+            for expected in 1..=2usize {
+                let result = post(&target, POST_BODY).await;
+                assert!(
+                    matches!(result, InlineDispatch::Response(..)),
+                    "got {}",
+                    describe(&result)
+                );
+                assert_eq!(
+                    served.recv().expect("served"),
+                    expected,
+                    "the socket holding an unread body was reused"
+                );
+            }
+            assert_eq!(target.pool.stats().unread_body_drops, 2);
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// Bodies the pooled path must take are declined before anything is sent.
+    #[test]
+    fn posts_outside_the_preread_class_are_not_sent_on_core() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp("post-declined", Vec::new());
+            let target = target(&backend.path);
+            let script = LsapiScript {
+                script: PathBuf::from("/web/test/index.php"),
+                script_name: Some("/index.php".into()),
+                path_info: None,
+                special_env: Vec::new(),
+            };
+            let build = |ct: Option<&str>, cl: Option<&str>, te: bool| {
+                let mut b = http::Request::builder()
+                    .method("POST")
+                    .uri("/index.php")
+                    .header("Host", "test");
+                if let Some(ct) = ct {
+                    b = b.header("Content-Type", ct);
+                }
+                if let Some(cl) = cl {
+                    b = b.header("Content-Length", cl);
+                }
+                if te {
+                    b = b.header("Transfer-Encoding", "chunked");
+                }
+                b.body(hj_core::empty_incoming()).expect("request")
+            };
+            let len = POST_BODY.len().to_string();
+            let body = bytes::Bytes::from_static(POST_BODY);
+            let cases = [
+                (
+                    "multipart",
+                    build(Some("multipart/form-data; boundary=x"), Some(&len), false),
+                ),
+                ("no content type", build(None, Some(&len), false)),
+                ("no content length", build(Some("text/plain"), None, false)),
+                (
+                    "wrong content length",
+                    build(Some("text/plain"), Some("5"), false),
+                ),
+                (
+                    "transfer coding",
+                    build(Some("text/plain"), Some(&len), true),
+                ),
+            ];
+            for (name, request) in &cases {
+                let result = dispatch_preread_post(&target, request, &ctx(), &script, &body).await;
+                assert!(
+                    matches!(result, InlineDispatch::NotSent),
+                    "{name}: {}",
+                    describe(&result)
+                );
+            }
+            let big = bytes::Bytes::from(vec![b'a'; hj_lsapi::ONCORE_POST_MAX + 1]);
+            let request = build(Some("text/plain"), Some(&big.len().to_string()), false);
+            assert!(matches!(
+                dispatch_preread_post(&target, &request, &ctx(), &script, &big).await,
+                InlineDispatch::NotSent
+            ));
+            let (connections, requests, _) = backend.report.recv().expect("report");
+            assert_eq!(
+                (connections, requests),
+                (0, 0),
+                "nothing reached the backend"
+            );
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
 }

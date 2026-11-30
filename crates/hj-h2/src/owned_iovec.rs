@@ -159,10 +159,6 @@ impl OwnedIoVec {
         Ok(())
     }
 
-    /// Recover the owned allocations after the final completion.
-    pub fn into_backings(self) -> Vec<Bytes> {
-        self.backings
-    }
     pub fn into_reusable_parts(self) -> (Vec<Bytes>, IoVecStorage) {
         let Self {
             mut iovecs,

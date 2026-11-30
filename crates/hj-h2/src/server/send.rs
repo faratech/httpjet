@@ -23,7 +23,7 @@ use crate::frame::{self, FrameHeader, error_code, flags, kind};
 pub(super) type PullResult = (
     u32,
     hj_core::StreamBody,
-    Option<Result<Bytes, hj_core::BoxError>>,
+    Option<Result<http_body::Frame<Bytes>, hj_core::BoxError>>,
 );
 
 /// In-flight next-chunk pulls for active streaming bodies, multiplexed on the connection
@@ -32,8 +32,7 @@ pub(super) type Pulls = futures_util::stream::FuturesUnordered<
     std::pin::Pin<Box<dyn Future<Output = PullResult> + Send>>,
 >;
 
-/// Pull the next DATA chunk from a streaming body (skipping trailer frames — trailers are
-/// not yet forwarded), returning the body so the caller can pull again.
+/// Pull a data or trailer frame, yielding periodically over empty DATA frames.
 async fn pull_next(
     sid: u32,
     mut body: hj_core::StreamBody,
@@ -49,15 +48,8 @@ async fn pull_next(
         };
         match frame {
             Some(Ok(frame)) => {
-                match frame.into_data() {
-                    // Empty DATA carries no wire progress. Returning it would make
-                    // `apply_pull` install an empty pending buffer and `pump_streams`
-                    // immediately schedule another pull; an always-ready source of
-                    // empty frames could therefore spin this connection task at 100%
-                    // CPU without producing a byte. The H1 bridge and H3 forwarders
-                    // discard the same frames before handing them to their writers.
-                    Ok(data) if !data.is_empty() => return (sid, body, Some(Ok(data))),
-                    Ok(_) | Err(_) => {}
+                if frame.data_ref().is_none_or(|data| !data.is_empty()) {
+                    return (sid, body, Some(Ok(frame)));
                 }
                 skipped_frames += 1;
                 if skipped_frames == 64 {
@@ -202,13 +194,18 @@ pub(super) fn begin_ready_response(
 ) {
     // Ultra-fast path for warm borrowed-memo H2 hits (`SharedFull` + HPACK replay hit):
     // skips `Response::new().into_parts()`, `HeaderMap::get_all(LINK)`, and `OnceLock`
-    // checks because `remember_shared_response` only caches status-200, non-103-hint,
-    // pre-sanitized header maps.
+    // checks because `remember_shared_response` only caches status-200, pre-sanitized
+    // header maps (with the 103 Early Hints block they were sent with, if any).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let response = match response {
         super::ReadyResponse::SharedFull(shared) if !is_head => {
-            if let Some(wire) = enc.replay_shared_response(&shared.headers) {
+            if let Some((hints, wire)) = enc.replay_shared_response_with_hints(&shared.headers) {
                 let mf = (peer.max_frame_size as usize).max(1);
+                // The encode path sends a response's preload hints as a 103 first; so
+                // does its replay.
+                if !hints.is_empty() {
+                    out.frames(|b| write_field_block(b, stream_id, 0, hints, mf));
+                }
                 let bytes = shared.body;
                 #[cfg(feature = "monoio")]
                 if let Some(timing) = out.timing.as_mut()
@@ -360,6 +357,23 @@ pub(super) fn begin_ready_response(
     // assets while the (often large/slow) body is still in flight. The hints stay on the
     // final response too. Same connection HPACK encoder; END_HEADERS but NOT END_STREAM
     // (§8.1 allows one or more interim 1xx HEADERS before the final response HEADERS).
+    // A shared (memoized) header map is remembered with its 103 block once an encode left
+    // the dynamic table where it was, and replayed from the top of this function after that.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let replay_candidate = {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        shared_for_replay.filter(|_| {
+            matches!(&body, Body::Empty | Body::Full(_))
+                && *ENABLED.get_or_init(|| {
+                    std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref()
+                        != Some(std::ffi::OsStr::new("0"))
+                })
+        })
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let replay_before = replay_candidate.and_then(|_| enc.table_position());
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut hint_copy: Vec<u8> = Vec::new();
     let mut any_hint = false;
     if head.status.is_success() {
         // One scan decides hint-ness per Link value (bit i ⇒ value i is a hint), so the
@@ -384,25 +398,18 @@ pub(super) fn begin_ready_response(
                     enc.encode_header(block_scratch, "link", v.as_bytes());
                 }
             }
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if replay_candidate.is_some() {
+                hint_copy.extend_from_slice(block_scratch);
+            }
             out.frames(|b| write_field_block(b, stream_id, 0, block_scratch, mf));
         }
     }
 
+    // Here only a block without hints is replayed: a response that already sent its 103
+    // above is encoded, and remembered together with that 103.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let replay_headers = {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        shared_for_replay.filter(|_| {
-            let replayable_body = matches!(&body, Body::Empty | Body::Full(_));
-            replayable_body
-                && *ENABLED.get_or_init(|| {
-                    std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref()
-                        != Some(std::ffi::OsStr::new("0"))
-                })
-                // Ordinary Link fields belong to the final block. Keep
-                // responses that emitted a separate 103 on the encode path.
-                && !any_hint
-        })
-    };
+    let replay_headers = replay_candidate.filter(|_| !any_hint);
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = shared_for_replay;
 
@@ -418,8 +425,6 @@ pub(super) fn begin_ready_response(
             out.frames(|b| write_field_block(b, stream_id, lead_flags, wire, mf));
             return;
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let before = replay_headers.and_then(|_| enc.table_position());
         out.frames(|b| {
             let hdr_pos = b.len();
             b.resize(hdr_pos + 9, 0);
@@ -429,8 +434,8 @@ pub(super) fn begin_ready_response(
             }
             let block_len = b.len() - (hdr_pos + 9);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if let Some(shared) = replay_headers {
-                enc.remember_shared_response(shared, before, &b[hdr_pos + 9..]);
+            if let Some(shared) = replay_candidate {
+                enc.remember_shared_response(shared, replay_before, &hint_copy, &b[hdr_pos + 9..]);
             }
             if block_len <= mf {
                 let mut hdr_bytes = [0u8; 9];
@@ -799,6 +804,10 @@ fn pump_one_frame(
         }
         *send_conn -= n as i64;
         st.window -= n as i64;
+        // Present only on a response whose owner asked how much of it was sent.
+        if let Some(completion) = &st.completion {
+            completion.add_sent(n as u64);
+        }
         if last {
             st.done = true;
             if let Some(completion) = st.completion.take() {
@@ -1061,13 +1070,73 @@ pub(super) fn cancel_outstream(outstreams: &mut FxHashMap<u32, OutStream>, sid: 
 
 /// Apply a completed chunk pull to its stream: re-home the body and buffer the chunk, mark
 /// EOF, or reset the stream on a body error.
+/// Kill switch for [`pump_streams_merged`]: env `HJ_H2_HEADERS_MERGE=0` (read once).
+fn headers_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("HJ_H2_HEADERS_MERGE").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Most passes [`pump_streams_merged`] makes over chunks that are already queued.
+const MERGE_PASSES: usize = 8;
+/// A pass is worth making only while a whole frame still fits in the flush's DATA budget.
+const MERGE_MIN_BUDGET: usize = 16 * 1024;
+
+/// [`pump_streams`], then, when it started a body read, further passes over the chunks that are
+/// already queued behind it. A response head is flushed with whatever DATA is ready by the end
+/// of the passes; the bridge sends the head and the first chunks back to back, but each read
+/// only starts in `pump_streams`, after the previous drain, so the head used to leave in a flush
+/// of its own and every further chunk in one more. Merging saves one TLS record, one write and
+/// one TCP segment per chunk that was ready. The passes stop when no read has resolved, when
+/// the flush's DATA budget is spent, or after [`MERGE_PASSES`], so a body that is always ready
+/// cannot hold the connection loop.
+pub(super) fn pump_streams_merged(
+    outstreams: &mut FxHashMap<u32, OutStream>,
+    send_schedule: &mut SendSchedule,
+    out: &mut OutQueue,
+    send_conn: &mut i64,
+    pulls: &mut Pulls,
+    drain_idle: &mut FxHashMap<u32, std::time::Instant>,
+    peer: &PeerSettings,
+    enc: &mut Encoder,
+) -> bool {
+    let before = pulls.len();
+    let mut again = pump_streams(outstreams, send_schedule, out, send_conn, pulls, peer);
+    if pulls.len() <= before || !headers_merge_enabled() {
+        return again;
+    }
+    for _ in 0..MERGE_PASSES {
+        let mut applied = false;
+        while let Some((sid, body, res)) =
+            futures_util::FutureExt::now_or_never(futures_util::StreamExt::next(pulls)).flatten()
+        {
+            if !drain_idle.is_empty() {
+                drain_idle.remove(&sid);
+            }
+            apply_pull(sid, body, res, outstreams, out, send_schedule, enc, peer);
+            applied = true;
+        }
+        if !applied {
+            break;
+        }
+        again = pump_streams(outstreams, send_schedule, out, send_conn, pulls, peer);
+        if out.remaining_data() < MERGE_MIN_BUDGET {
+            break;
+        }
+    }
+    again
+}
+
 pub(super) fn apply_pull(
     sid: u32,
     body: hj_core::StreamBody,
-    res: Option<Result<Bytes, hj_core::BoxError>>,
+    res: Option<Result<http_body::Frame<Bytes>, hj_core::BoxError>>,
     outstreams: &mut FxHashMap<u32, OutStream>,
     out: &mut OutQueue,
     schedule: &mut SendSchedule,
+    enc: &mut Encoder,
+    peer: &PeerSettings,
 ) {
     let Some(st) = outstreams.get_mut(&sid) else {
         return; // stream was reset/dropped while the pull was in flight
@@ -1075,26 +1144,67 @@ pub(super) fn apply_pull(
     st.pulling = false;
     schedule.wake(sid, st);
     match res {
-        Some(Ok(data)) => {
-            st.body = Some(body);
-            // We only pull when `pending` is empty, so this just sets the next chunk.
-            if st.pending_is_empty() {
-                st.pending = data;
-                st.pending_off = 0;
-                st.out_backing = None;
-            } else {
-                // Rare coalesce (we normally only pull with `pending` empty). This Vec is NOT a
-                // poolable scratch: it becomes `st.pending` and is written to the wire by
-                // `pump_streams` (zero-copy `Bytes`), so it escapes the request — it must own.
-                let slice = st.pending_slice();
-                let mut v = Vec::with_capacity(slice.len() + data.len());
-                v.extend_from_slice(slice);
-                v.extend_from_slice(&data);
-                st.pending = Bytes::from(v);
-                st.pending_off = 0;
-                st.out_backing = None;
+        Some(Ok(frame)) => match frame.into_data() {
+            Ok(data) => {
+                st.body = Some(body);
+                // We only pull when `pending` is empty, so this just sets the next chunk.
+                if st.pending_is_empty() {
+                    st.pending = data;
+                    st.pending_off = 0;
+                    st.out_backing = None;
+                } else {
+                    // Rare coalesce (we normally only pull with `pending` empty). This Vec is NOT a
+                    // poolable scratch: it becomes `st.pending` and is written to the wire by
+                    // `pump_streams` (zero-copy `Bytes`), so it escapes the request — it must own.
+                    let slice = st.pending_slice();
+                    let mut v = Vec::with_capacity(slice.len() + data.len());
+                    v.extend_from_slice(slice);
+                    v.extend_from_slice(&data);
+                    st.pending = Bytes::from(v);
+                    st.pending_off = 0;
+                    st.out_backing = None;
+                }
             }
-        }
+            Err(frame) => {
+                let trailers = frame.into_trailers().ok();
+                if let Some(trailers) = trailers
+                    && st.pending_is_empty()
+                    && hj_core::trailers::validate_trailers(
+                        &trailers,
+                        peer.max_header_list_size.min(64 * 1024),
+                    )
+                    .is_ok()
+                {
+                    let mut block = Vec::new();
+                    enc.begin_block(&mut block);
+                    for (name, value) in &trailers {
+                        enc.encode_header(&mut block, name.as_str(), value.as_bytes());
+                    }
+                    out.frames(|bytes| {
+                        write_field_block(
+                            bytes,
+                            sid,
+                            flags::END_STREAM,
+                            &block,
+                            peer.max_frame_size as usize,
+                        )
+                    });
+                    st.done = true;
+                    out.trailer_bodies.push(body);
+                    if let Some(completion) = st.completion.take() {
+                        out.completions.push(completion);
+                    }
+                } else {
+                    if let Some(completion) = st.completion.take() {
+                        completion.finish(hj_core::ResponseEnd::Error);
+                    }
+                    out.frames(|bytes| {
+                        frame::write_rst_stream(bytes, sid, error_code::INTERNAL_ERROR)
+                    });
+                    st.done = true;
+                }
+            }
+        },
         None => st.eof = true,
         Some(Err(_e)) => {
             if let Some(completion) = st.completion.take() {
@@ -1139,7 +1249,10 @@ mod tests {
             pull_next(7, body, tokio_util::sync::CancellationToken::new()).await;
 
         assert_eq!(sid, 7);
-        assert_eq!(result.unwrap().unwrap(), Bytes::from_static(b"payload"));
+        assert_eq!(
+            result.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"payload")
+        );
         let (_, _, eof) = pull_next(sid, body, tokio_util::sync::CancellationToken::new()).await;
         assert!(eof.is_none());
     }
@@ -1180,7 +1293,10 @@ mod tests {
         );
         let (sid, _, result) = pull.await;
         assert_eq!(sid, 11);
-        assert_eq!(result.unwrap().unwrap(), Bytes::from_static(b"done"));
+        assert_eq!(
+            result.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"done")
+        );
     }
 
     #[test]
@@ -1752,6 +1868,8 @@ mod tests {
                 &mut outstreams,
                 &mut out,
                 &mut SendSchedule::default(),
+                &mut Encoder::new(),
+                &PeerSettings::default(),
             );
             match sid {
                 1 => {

@@ -124,7 +124,7 @@ impl HttpBody for StallingBody {
 
 fn empty_body() -> IncomingBody {
     Empty::<Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 

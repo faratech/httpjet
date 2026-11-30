@@ -167,3 +167,70 @@ fn ipv6_and_mapped_peers() {
         AccessDecision::Denied
     );
 }
+
+/// `Require` and `Order`/`Allow`/`Deny` are separate checks and a request passes only
+/// when both do: an appended legacy blocklist must not reopen a `Require all denied`.
+#[test]
+fn a_legacy_blocklist_after_require_all_denied_does_not_reopen_the_directory() {
+    let h =
+        Htaccess::parse("Require all denied\nOrder deny,allow\nDeny from 203.0.113.5\n").unwrap();
+    for ip in ["203.0.113.5", "198.51.100.1"] {
+        assert_eq!(
+            h.access_decision_for("/admin/", "GET", &subject(ip)),
+            AccessDecision::Denied,
+            "{ip}"
+        );
+    }
+}
+
+#[test]
+fn a_later_require_all_granted_does_not_lift_a_legacy_ip_ban() {
+    let h =
+        Htaccess::parse("Order deny,allow\nDeny from 203.0.113.5\nRequire all granted\n").unwrap();
+    assert_eq!(
+        h.access_decision_for("/x", "GET", &subject("203.0.113.5")),
+        AccessDecision::Denied
+    );
+    assert_eq!(
+        h.access_decision_for("/x", "GET", &subject("198.51.100.1")),
+        AccessDecision::Granted
+    );
+}
+
+#[test]
+fn a_legacy_allow_in_a_files_section_does_not_override_a_files_require_denied() {
+    let h = Htaccess::parse(
+        "<Files \"secret.txt\">\nRequire all denied\n</Files>\n\
+         <Files \"secret.txt\">\nOrder allow,deny\nAllow from all\n</Files>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        h.access_decision_for("/secret.txt", "GET", &subject("198.51.100.1")),
+        AccessDecision::Denied
+    );
+    assert_eq!(
+        h.access_decision_for("/other.txt", "GET", &subject("198.51.100.1")),
+        AccessDecision::NoOpinion
+    );
+}
+
+/// Within one family the later, more specific section still wins.
+#[test]
+fn each_family_keeps_its_own_later_wins_merge() {
+    let h = Htaccess::parse(
+        "Require all denied\n<Files \"open.txt\">\nRequire all granted\n</Files>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        h.access_decision_for("/open.txt", "GET", &subject("198.51.100.1")),
+        AccessDecision::Granted
+    );
+    let h = Htaccess::parse(
+        "Order deny,allow\nDeny from all\n<Files \"open.txt\">\nOrder allow,deny\nAllow from all\n</Files>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        h.access_decision_for("/open.txt", "GET", &subject("198.51.100.1")),
+        AccessDecision::Granted
+    );
+}

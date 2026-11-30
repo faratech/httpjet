@@ -71,25 +71,30 @@ impl Handler for ProxyHandler {
 
 /// Proxy a WebSocket upgrade: open the upstream, relay the 101, then bridge the
 /// two upgraded streams.
-pub(super) async fn proxy_websocket(
-    state: &ServerState,
-    ctx: &ReqCtx,
+// Keep the optional TLS/Unix upgrade dial state out of every ordinary HTTP
+// request's async state. Construct and allocate it only for an actual upgrade.
+#[inline(never)]
+pub(super) fn proxy_websocket<'a>(
+    state: &'a ServerState,
+    ctx: &'a ReqCtx,
     req: Request,
     target: ProxyTarget,
-) -> Response {
-    #[cfg(feature = "otel")]
-    if crate::otel::enabled() {
-        return crate::otel::backend(crate::otel::BackendKind::WebSocket, async {
-            let mut req = req;
-            if target.name.is_some() {
-                crate::otel::inject(req.headers_mut());
-            }
-            Ok(proxy_websocket_inner(state, ctx, req, target).await)
-        })
-        .await
-        .unwrap_or_else(|e| error_page(e.status()));
-    }
-    proxy_websocket_inner(state, ctx, req, target).await
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
+    Box::pin(async move {
+        #[cfg(feature = "otel")]
+        if crate::otel::enabled() {
+            return crate::otel::backend(crate::otel::BackendKind::WebSocket, async {
+                let mut req = req;
+                if target.name.is_some() {
+                    crate::otel::inject(req.headers_mut());
+                }
+                Ok(proxy_websocket_inner(state, ctx, req, target).await)
+            })
+            .await
+            .unwrap_or_else(|e| error_page(e.status()));
+        }
+        proxy_websocket_inner(state, ctx, req, target).await
+    })
 }
 
 async fn proxy_websocket_inner(
@@ -122,8 +127,9 @@ async fn proxy_websocket_inner(
     };
     let resp = upgrade.response;
     let reservation = upgrade.reservation.take();
-    // (#583) Default-target maxConns permit; held for the relay's lifetime.
-    let permit = upgrade.permit.take();
+    // (#583) Default-target maxConns permit and the relay slot; held for the relay's
+    // lifetime.
+    let permit = (upgrade.permit.take(), upgrade.relay_slot.take());
 
     if let Some(handoff) = uring_upgrade {
         let io = start_uring_upgrade_relay(
@@ -167,7 +173,7 @@ pub(crate) const UPGRADE_HALF_CLOSE_DRAIN: std::time::Duration = std::time::Dura
 fn start_uring_upgrade_relay<U>(
     upstream: U,
     reservation: Option<hj_proxy::RequestReservation>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: impl Send + 'static,
 ) -> UringUpgradeIo
 where
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -178,7 +184,7 @@ where
 fn start_uring_upgrade_relay_with_drain<U>(
     upstream: U,
     reservation: Option<hj_proxy::RequestReservation>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: impl Send + 'static,
     drain: std::time::Duration,
 ) -> UringUpgradeIo
 where
@@ -352,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn uring_upgrade_relay_moves_bytes_both_directions() {
         let (client, mut upstream_peer) = tokio::io::duplex(1024);
-        let mut io = start_uring_upgrade_relay(client, None, None);
+        let mut io = start_uring_upgrade_relay(client, None, ());
 
         io.to_upstream
             .send(bytes::Bytes::from_static(b"client-frame"))
@@ -376,7 +382,7 @@ mod tests {
         let UringUpgradeIo {
             to_upstream,
             mut from_upstream,
-        } = start_uring_upgrade_relay(client, None, None);
+        } = start_uring_upgrade_relay(client, None, ());
 
         to_upstream
             .send(bytes::Bytes::from_static(b"close-frame"))

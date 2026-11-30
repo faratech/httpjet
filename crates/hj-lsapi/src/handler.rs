@@ -161,6 +161,11 @@ const IDEMPOTENT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
 /// post_max_size, so PHP has always read it in full before the script runs.
 const PREREAD_POST_MAX: i32 = 64 * 1024;
 
+/// Largest POST body the on-core path sends itself. Well inside the default
+/// AF_UNIX send buffer, so the body goes out in one write behind `BEGIN_REQUEST`
+/// without lsphp having to read first.
+pub const ONCORE_POST_MAX: usize = 16 * 1024;
+
 /// Whether PHP reads a POST of this Content-Type in full at request start: any
 /// non-empty media type except `multipart/*`, whose rfc1867 handler reads lazily
 /// and may stop early. The media type is cut where PHP's sapi_activate cuts it
@@ -263,6 +268,10 @@ pub struct LsapiTiming {
     /// response byte (RESP_HEADER): lsphp worker pickup + render-to-first-byte. A
     /// fat tail with a SMALL `acquire` = lsphp workers are saturated (more workers).
     pub ttfb: Duration,
+    /// Set when the on-core path had already sent the request: how long the backend
+    /// took from then until this handler had the response head. The pipeline uses it
+    /// in place of the time it measured around its own call.
+    pub resumed: Option<Duration>,
 }
 
 /// Attached to the response when the dispatch was RETRIED, so the pipeline's
@@ -279,9 +288,9 @@ enum RetryKind {
     /// Failure BEFORE the request was flushed (acquire / write / flush begin). The
     /// worker may be down, so recover (nudge a restart + clear stale sockets) first.
     PreFlush,
-    /// A post-flush reset/EOF BEFORE any response byte, on an IDEMPOTENT request the
-    /// client has seen nothing of. Covers both the stale-keep-alive race (a reused
-    /// socket lsphp recycled) AND a fresh dial that reset during a recycle burst
+    /// A post-flush reset or close BEFORE any packet from lsphp, on an IDEMPOTENT
+    /// request the client has seen nothing of. Covers both the stale-keep-alive race (a
+    /// reused socket lsphp recycled) AND a fresh dial that reset during a recycle burst
     /// (the pool mid-respawn). Safe to replay on a fresh dial (NO restart); retried
     /// up to `IDEMPOTENT_RETRY_MAX` times with a short backoff so a burst can
     /// resolve, bounded so a real outage can't amplify load.
@@ -377,6 +386,18 @@ struct ReadFail {
     unread: bool,
 }
 
+/// The peer closed before any response head. Replayable only when it had sent nothing:
+/// lsphp answers as soon as it has taken a request (its PID on a new connection, a
+/// REQ_RECEIVED acknowledgement on a reused one) and only then starts the script, so a
+/// close after a packet may have interrupted a script that already ran.
+fn closed_before_headers(saw_packet: bool) -> ReadFail {
+    let mut fail = ReadFail::retryable(HandlerError::BadGateway(
+        "lsapi closed before headers".into(),
+    ));
+    fail.retryable = !saw_packet;
+    fail
+}
+
 impl ReadFail {
     fn terminal(err: HandlerError) -> Self {
         ReadFail {
@@ -415,7 +436,7 @@ impl ReadFail {
 fn empty_incoming_body() -> hj_core::IncomingBody {
     use http_body_util::{BodyExt, Empty};
     Empty::<Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 
@@ -428,7 +449,7 @@ fn full_incoming_body(body: Bytes, lease: Option<Arc<BodyBufferLease>>) -> hj_co
             let _held = &lease;
             frame
         })
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 
@@ -452,6 +473,62 @@ pub struct LsapiScript {
     /// (`\x01\x02`) is applied PHP_INI_PERDIR (PHP rejects SYSTEM-level settings);
     /// `Admin` (`\x01\x04`) is PHP_INI_SYSTEM. See [`SpecialEnvType`].
     pub special_env: Vec<(SpecialEnvType, String, String)>,
+}
+
+/// The outcome of an on-core LSAPI attempt whose BEGIN_REQUEST was sent in full. The
+/// script has run for that request, so the pipeline finishes from here and the request
+/// is never sent again.
+pub enum LsapiOutcome {
+    /// Head and body were read on-core; `elapsed` is how long the backend took.
+    Done {
+        response: Response,
+        elapsed: Duration,
+        acquire: Duration,
+    },
+    /// The head was read; body bytes are still arriving on the socket.
+    Live(LiveResume),
+    /// The backend failed after the request was sent.
+    Failed {
+        err: HandlerError,
+        elapsed: Duration,
+    },
+}
+
+/// Request extension carrying an [`LsapiOutcome`] to the handler. The outcome owns a
+/// socket or a response, so it cannot be cloned; the first [`Self::take`] gets it and
+/// later callers find nothing.
+#[derive(Clone)]
+pub struct LsapiResume(Arc<parking_lot::Mutex<Option<LsapiOutcome>>>);
+
+impl LsapiResume {
+    pub fn new(outcome: LsapiOutcome) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(Some(outcome))))
+    }
+
+    pub fn take(&self) -> Option<LsapiOutcome> {
+        self.0.lock().take()
+    }
+}
+
+pub struct LiveResume {
+    pub socket: std::os::unix::net::UnixStream,
+    /// The pool slot held since the request was sent.
+    pub permit: crate::pool::PoolPermit,
+    /// Pool generation snapshotted when the request was sent.
+    pub generation: u64,
+    pub is_head: bool,
+    /// When BEGIN_REQUEST reached the backend: the total processing deadline counts from here.
+    pub sent_at: Instant,
+    pub acquire: Duration,
+    pub ttfb: Duration,
+    /// Bytes from the start of the RESP_HEADER packet: that packet, then every later
+    /// byte read from the socket and not parsed yet.
+    pub from_head: Bytes,
+    /// RESP_STREAM payload already parsed off the socket.
+    pub consumed_body: Bytes,
+    /// A request body was written on this socket: it is closed when the response
+    /// ends, never pooled again.
+    pub carried_body: bool,
 }
 
 /// LSAPI terminal handler. Construct one per lsphp socket (shared via `Arc`).
@@ -626,12 +703,6 @@ pub fn log_lsapi_stderr(body: &[u8]) {
     log_stderr(body);
 }
 
-/// Assemble an inline body from collected RESP_STREAM chunks identically to the
-/// Tokio handler.
-pub fn finalize_inline_body(chunks: Vec<Bytes>, len: usize) -> Bytes {
-    inline_body(chunks, len)
-}
-
 /// Single-pass parser from raw LSAPI `RESP_HEADER` bytes straight into an
 /// `http::Response` head + `(enforced_content_length, unbuffered_flag)`,
 /// eliminating the intermediate `Vec<(HeaderName, HeaderValue)>` allocation.
@@ -734,9 +805,11 @@ pub fn parse_inline_response_head_raw(
     *response.status_mut() = status;
     *response.headers_mut() = head;
     if let Some((acquire, ttfb)) = timing {
-        response
-            .extensions_mut()
-            .insert(LsapiTiming { acquire, ttfb });
+        response.extensions_mut().insert(LsapiTiming {
+            acquire,
+            ttfb,
+            resumed: None,
+        });
     }
     Ok((response, enforced_len, unbuffered))
 }
@@ -768,67 +841,6 @@ fn parse_single_content_length_value(
         return Err("empty Content-Length");
     }
     Ok(())
-}
-
-/// Parse a `RESP_HEADER` packet into an `http::Response` head plus
-/// `(enforced_content_length, unbuffered_flag)` identically to the Tokio handler.
-pub fn parse_inline_response_head(
-    resp_header: RespHeader,
-    is_head: bool,
-    acquire: Duration,
-    ttfb: Duration,
-) -> Result<(Response, Option<u64>, bool), HandlerError> {
-    let declared_len = parse_response_content_length(&resp_header.headers).map_err(|reason| {
-        HandlerError::BadGateway(format!("invalid lsapi Content-Length: {reason}"))
-    })?;
-    let status = http::StatusCode::from_u16(resp_header.status).unwrap_or(http::StatusCode::OK);
-    let mut head = http::HeaderMap::with_capacity(
-        resp_header.headers.len() + usize::from(declared_len.is_some()) + RESPONSE_HEADER_SLACK,
-    );
-    let mut has_status_header = None;
-    for (name, value) in resp_header.headers {
-        if name.as_str().eq_ignore_ascii_case("status") {
-            if let Some(code) = value
-                .to_str()
-                .ok()
-                .and_then(|v| v.split_whitespace().next())
-                .and_then(|c| c.parse::<u16>().ok())
-                .and_then(|c| http::StatusCode::from_u16(c).ok())
-            {
-                has_status_header = Some(code);
-            }
-            continue;
-        }
-        if name == http::header::CONTENT_LENGTH {
-            continue;
-        }
-        head.try_append(name, value)
-            .map_err(|e| HandlerError::Other(format!("build response: {e}")))?;
-    }
-    if let Some(len) = declared_len {
-        head.try_append(http::header::CONTENT_LENGTH, len.into())
-            .map_err(|e| HandlerError::Other(format!("build response: {e}")))?;
-    }
-    let status = has_status_header.unwrap_or(status);
-    if status.is_informational() {
-        return Err(HandlerError::BadGateway(format!(
-            "lsapi final status {} is informational",
-            status.as_u16()
-        )));
-    }
-    let enforced_len = if hj_core::response_body_forbidden(is_head, status) {
-        None
-    } else {
-        declared_len
-    };
-    let unbuffered = accel_buffering_off(&head);
-    let mut response = Response::new(Body::Empty);
-    *response.status_mut() = status;
-    *response.headers_mut() = head;
-    response
-        .extensions_mut()
-        .insert(LsapiTiming { acquire, ttfb });
-    Ok((response, enforced_len, unbuffered))
 }
 
 impl Lsapi {
@@ -875,6 +887,66 @@ impl Lsapi {
         })
     }
 
+    /// Encode `BEGIN_REQUEST` for a small POST the on-core path may send itself:
+    /// `Ok(false)` when the request is not one of those, and the pooled path must
+    /// take it. The body is one PHP reads whole before the script starts
+    /// ([`php_prereads_post`]), so no tail can be left unread on the socket and a
+    /// reset before any response byte means the script never ran. It must be
+    /// exactly `body_len` bytes, declared once by `Content-Length`, with no
+    /// transfer coding, and at most [`ONCORE_POST_MAX`] bytes.
+    pub fn encode_preread_post_begin_request(
+        &self,
+        req: &Request,
+        ctx: &ReqCtx,
+        ls: &LsapiScript,
+        body_len: usize,
+        out: &mut bytes::BytesMut,
+    ) -> Result<bool, HandlerError> {
+        let declared = single_header(req.headers(), http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        if req.method() != http::Method::POST
+            || body_len == 0
+            || body_len > ONCORE_POST_MAX
+            || body_len as u64 > self.max_body
+            || declared != Some(body_len as u64)
+            || req.headers().contains_key(http::header::TRANSFER_ENCODING)
+            || !php_prereads_post(req, body_len as u64, &ls.special_env)
+        {
+            return Ok(false);
+        }
+        let mut builder = CgiEnvBuilder::new(&ls.script)
+            .extra_ref(&self.base_env)
+            .header_block(!self.full_header_env);
+        if let Some(sn) = &ls.script_name {
+            builder = builder.script_name(sn.as_str());
+        }
+        if let Some(pi) = &ls.path_info {
+            builder = builder.path_info(pi.as_str());
+        }
+        let length = body_len.to_string();
+        let mut scratch = crate::cgi::CgiStackScratch::new();
+        with_tls_begin_scratch(|env, headers| {
+            builder.build_with_content_length_scratch_into(
+                req,
+                ctx,
+                Some(length.as_str()),
+                &mut scratch,
+                env,
+            );
+            collect_wire_headers_into(req, Some(length.as_str()), ctx.forwarding_trusted, headers);
+            crate::proto::try_build_begin_request_framed_into(
+                out,
+                env,
+                &ls.special_env,
+                headers,
+                body_len as i32,
+            )
+            .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
+        })?;
+        Ok(true)
+    }
+
     /// Dispatch while returning the consumed request's head to the caller. The
     /// server pipeline needs the original headers only if post-dispatch target
     /// auth or ErrorDocument policy runs. Consuming the request lets the
@@ -886,6 +958,16 @@ impl Lsapi {
         ctx: &mut ReqCtx,
         mut req: Request,
     ) -> (Result<Response, HandlerError>, http::request::Parts) {
+        if let Some(outcome) = req
+            .extensions()
+            .get::<LsapiResume>()
+            .and_then(LsapiResume::take)
+        {
+            let (parts, body) = req.into_parts();
+            drop(body);
+            return (self.finish_resumed(outcome).await, parts);
+        }
+
         let script = self.script_filename(ctx, &req);
 
         // Resolve a pipeline-supplied SCRIPT_NAME / PATH_INFO split + the php.ini
@@ -1090,6 +1172,62 @@ impl Lsapi {
         return_begin_buf(begin);
         drop(inflight);
         (result, parts)
+    }
+
+    /// Finish a request the on-core path already sent. Nothing here sends to the
+    /// backend, so a failure is final: replaying would run the script a second time.
+    async fn finish_resumed(&self, outcome: LsapiOutcome) -> Result<Response, HandlerError> {
+        let live = match outcome {
+            LsapiOutcome::Done {
+                mut response,
+                elapsed,
+                acquire,
+            } => {
+                response.extensions_mut().insert(LsapiTiming {
+                    acquire,
+                    ttfb: elapsed,
+                    resumed: Some(elapsed),
+                });
+                return Ok(response);
+            }
+            LsapiOutcome::Failed { err, .. } => return Err(err),
+            LsapiOutcome::Live(live) => live,
+        };
+        let sent_at = live.sent_at;
+        let acquire = live.acquire;
+        let ttfb = live.ttfb;
+        let conn = match self
+            .pool
+            .adopt_monoio(live.socket, live.permit, live.generation)
+        {
+            Ok(conn) => conn,
+            Err(e) => return Err(HandlerError::BadGateway(format!("lsapi adopt: {e}"))),
+        };
+        let inflight = self.monitor.as_ref().map(|m| m.inflight().begin());
+        let read = self
+            .read_response_unsplit(
+                conn,
+                false,
+                live.carried_body,
+                acquire,
+                sent_at,
+                live.is_head,
+                Some((live.from_head, live.consumed_body)),
+            )
+            .await;
+        drop(inflight);
+        match read {
+            Ok(mut response) => {
+                response.extensions_mut().insert(LsapiTiming {
+                    acquire,
+                    ttfb,
+                    resumed: Some(sent_at.elapsed()),
+                });
+                Ok(response)
+            }
+            // The request was already sent once: a failure here is final, never a replay.
+            Err(fail) => Err(fail.err),
+        }
     }
 }
 
@@ -1465,6 +1603,7 @@ impl Lsapi {
         // this flushes). The request body is NOT touched until after the flush
         // below, so a failure here is still safely replayable.
         let begin_fail_kind = begin_failure_kind(idempotent && body_len == 0, conn.is_reused());
+        conn.begin_request();
         if let Err(e) = conn.stream_mut().write_all(begin).await {
             conn.poison();
             return Attempt::Retry {
@@ -1686,6 +1825,7 @@ impl Lsapi {
         // packet is incomplete, Accept never returns, the script never starts), so
         // it is genuinely replayable.
         let begin_fail_kind = begin_failure_kind(idempotent && body.is_empty(), conn.is_reused());
+        conn.begin_request();
         if let Err(e) = conn.stream_mut().write_all(begin).await {
             conn.poison();
             return Attempt::Retry {
@@ -1767,7 +1907,7 @@ impl Lsapi {
 
         let sent_at = Instant::now();
         let read_result = if body.is_empty() {
-            self.read_response_unsplit(conn, body_preread, false, acquire, sent_at, is_head)
+            self.read_response_unsplit(conn, body_preread, false, acquire, sent_at, is_head, None)
                 .await
         } else {
             let (read_half, write_half, guard) = conn.into_split();
@@ -1817,9 +1957,19 @@ impl Lsapi {
         acquire: Duration,
         sent_at: Instant,
         is_head: bool,
+        resumed: Option<(Bytes, Bytes)>,
     ) -> Result<Response, ReadFail> {
-        let deadline = self.max_process_time.map(|d| Instant::now() + d);
+        let deadline = self.max_process_time.map(|d| sent_at + d);
         let mut reader = PacketReader::with_deadline(self.read_timeout, deadline);
+        // A resumed read starts at bytes the on-core path already holds: the raw
+        // RESP_HEADER packet onward, plus the body payload it parsed before handing over.
+        let mut prelude: Vec<Bytes> = Vec::new();
+        if let Some((from_head, consumed_body)) = resumed {
+            reader.push_prefetched(&from_head);
+            if !consumed_body.is_empty() {
+                prelude.push(consumed_body);
+            }
+        }
         let mut accept_worker_pid = true;
         let mut saw_packet = false;
         let resp_header = loop {
@@ -1878,9 +2028,7 @@ impl Lsapi {
                 },
                 Ok(None) => {
                     conn.poison();
-                    return Err(ReadFail::retryable(HandlerError::BadGateway(
-                        "lsapi closed before headers".into(),
-                    )));
+                    return Err(closed_before_headers(saw_packet));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     conn.poison();
@@ -1971,13 +2119,14 @@ impl Lsapi {
         let mut response = Response::new(Body::Empty);
         *response.status_mut() = status;
         *response.headers_mut() = head;
-        response
-            .extensions_mut()
-            .insert(LsapiTiming { acquire, ttfb });
+        response.extensions_mut().insert(LsapiTiming {
+            acquire,
+            ttfb,
+            resumed: None,
+        });
 
         let complete_at = enforced_len.filter(|&len| len <= INLINE_BODY_CAP as u64 && !unbuffered);
-        let mut prelude: Vec<Bytes> = Vec::new();
-        let mut prelude_len: usize = 0;
+        let mut prelude_len: usize = prelude.iter().map(Bytes::len).sum();
         let mut fills = 0;
         enum InlineEnd {
             Repool,
@@ -2013,6 +2162,7 @@ impl Lsapi {
                         if prelude_len as u64 >= len {
                             break Some(InlineEnd::Tail(len));
                         }
+                        reader.expect_body((len - prelude_len as u64) as usize);
                         if fills < INLINE_FILL_READS && reader.try_fill_stream(conn.stream_mut()) {
                             fills += 1;
                             continue;
@@ -2029,6 +2179,7 @@ impl Lsapi {
             }
         };
 
+        reader.expect_body(0);
         if let Some(end) = inline_end {
             if matches!(end, InlineEnd::Poison) && enforced_len.is_none() {
                 conn.poison();
@@ -2057,6 +2208,7 @@ impl Lsapi {
                 {
                     // Clean inline completion: dropping `conn` returns the unsplit
                     // UnixStream straight to the idle pool — zero split/Arc/Mutex.
+                    conn.request_complete();
                     drop(conn);
                     ResponseBodyPath::Inline
                 }
@@ -2257,12 +2409,10 @@ impl Lsapi {
                     }
                 },
                 Ok(None) => {
-                    // EOF before any response byte: a reused keep-alive socket lsphp
-                    // closed (the stale-reuse race) → retryable on a fresh dial.
+                    // EOF before any response head: replayable only when lsphp sent
+                    // nothing, i.e. a reused keep-alive socket it had already closed.
                     fail(&guard, &cancel);
-                    return Err(ReadFail::retryable(HandlerError::BadGateway(
-                        "lsapi closed before headers".into(),
-                    )));
+                    return Err(closed_before_headers(saw_packet));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     // A hung worker, not a stale socket — a retry would just hang
@@ -2377,9 +2527,11 @@ impl Lsapi {
         let mut response = Response::new(Body::Empty);
         *response.status_mut() = status;
         *response.headers_mut() = head;
-        response
-            .extensions_mut()
-            .insert(LsapiTiming { acquire, ttfb });
+        response.extensions_mut().insert(LsapiTiming {
+            acquire,
+            ttfb,
+            resumed: None,
+        });
 
         // FAST PATH (the common PHP response): lsphp usually delivers the whole
         // response (RESP_HEADER + RESP_STREAM + RESP_END) in one socket write, so the
@@ -2437,6 +2589,7 @@ impl Lsapi {
                         if prelude_len as u64 >= len {
                             break Some(InlineEnd::Tail(len));
                         }
+                        reader.expect_body((len - prelude_len as u64) as usize);
                         if fills < INLINE_FILL_READS && reader.try_fill(&read_half) {
                             fills += 1;
                             continue;
@@ -2455,6 +2608,7 @@ impl Lsapi {
             }
         };
 
+        reader.expect_body(0);
         if let Some(end) = inline_end {
             if matches!(end, InlineEnd::Poison) && enforced_len.is_none() {
                 fail(&guard, &cancel);
@@ -3208,6 +3362,65 @@ fn lsapi_worker_pid(body: &[u8]) -> Option<u32> {
 /// drops, on whichever thread that happens. Control frames are copied out, so they
 /// never freeze a buffer, and the next read moves the unparsed tail into a fresh
 /// pooled buffer once.
+/// Kill switch for [`read_now`]: env `HJ_LSAPI_READ_NOW=0` reads with `try_read_buf`, which
+/// leaves tokio's read readiness set after a short read.
+fn read_now_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("HJ_LSAPI_READ_NOW").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Kill switch for sizing refills to the declared body: env `HJ_LSAPI_SIZED_REFILL=0`.
+fn sized_refill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("HJ_LSAPI_SIZED_REFILL").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Read what the socket already holds into `buf`'s spare room, without waiting. A read
+/// that comes back short has drained the socket: like tokio's own `poll_read`, it clears
+/// the stream's read readiness, taken before the read so an event that arrives during
+/// it is kept. `try_read_buf` clears readiness only on EAGAIN, so after a short read the
+/// next read on this socket would be a syscall that returns EAGAIN: one wasted `recvfrom`
+/// per buffered response.
+fn read_now(s: &tokio::net::UnixStream, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut got = 0usize;
+    let res = s.try_io(tokio::io::Interest::READABLE, || {
+        let spare = buf.spare_capacity_mut();
+        let want = spare.len();
+        // SAFETY: `recv` writes at most `want` bytes into the spare capacity of a Vec this
+        // function borrows mutably; nothing else aliases it.
+        let n = unsafe {
+            libc::recv(
+                s.as_raw_fd(),
+                spare.as_mut_ptr().cast(),
+                want,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = n as usize;
+        // SAFETY: the kernel initialised the first `n` bytes of the spare capacity.
+        unsafe { buf.set_len(buf.len() + n) };
+        got = n;
+        if n > 0 && n < want {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(())
+        }
+    });
+    match res {
+        Ok(()) => Ok(got),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && got > 0 => Ok(got),
+        Err(e) => Err(e),
+    }
+}
+
 struct PacketReader {
     /// Writable read buffer; the unparsed bytes are `buf[start..]`. Empty while
     /// `frozen` holds the current buffer.
@@ -3224,6 +3437,11 @@ struct PacketReader {
     /// A socket error a non-blocking [`Self::try_fill`] hit, returned by the next
     /// read that would otherwise have reached the socket (and seen it there).
     parked: Option<std::io::Error>,
+    /// Body bytes the response has declared and not yet delivered (0 = unknown). A refill
+    /// is then sized for the rest of the response, so it arrives in one read instead of
+    /// 64 KiB at a time (lsphp flushes 65,568 bytes, so every fixed refill stopped inside
+    /// a packet and copied its tail again).
+    expect: usize,
 }
 
 impl PacketReader {
@@ -3244,7 +3462,27 @@ impl PacketReader {
             timeout,
             deadline,
             parked: None,
+            expect: 0,
         }
+    }
+
+    /// The response's remaining declared body bytes, for sizing the next refill.
+    fn expect_body(&mut self, remaining: usize) {
+        self.expect = if sized_refill_enabled() { remaining } else { 0 };
+    }
+
+    /// The pool a buffer of this capacity returns to, and that pool's keep limit.
+    fn pool_for(capacity: usize) -> (&'static hj_core::recycle::TieredPool<Vec<u8>>, usize) {
+        if capacity > Self::READ_CHUNK {
+            (&hj_core::BODY_BUFS, hj_core::BODY_BUF_CAP)
+        } else {
+            (&PACKET_BUFS, Self::READ_CHUNK)
+        }
+    }
+
+    /// Start already holding `bytes` of the response, read by another path.
+    fn push_prefetched(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
     }
 
     fn unparsed(&self) -> &[u8] {
@@ -3285,10 +3523,17 @@ impl PacketReader {
     /// gathered in one buffer instead of being re-copied on every read).
     fn ensure_read_room(&mut self) {
         let unparsed = self.unparsed().len();
-        let need = Self::MIN_READ_ROOM.max(self.pending_packet_len().saturating_sub(unparsed));
+        let mut need = Self::MIN_READ_ROOM.max(self.pending_packet_len().saturating_sub(unparsed));
+        if self.expect > 0 {
+            // Body + an 8-byte header per 16 KiB packet + RESP_END, less what is buffered.
+            let wire = self.expect + 8 * (self.expect / 16_384 + 2);
+            need = need.max(wire.saturating_sub(unparsed));
+        }
         if let Some(frozen) = self.frozen.take() {
             let tail = frozen.get(self.start..).unwrap_or_default();
-            let mut buf = PACKET_BUFS.take_buf(tail.len() + need, Self::READ_CHUNK);
+            let want = (tail.len() + need).min(hj_core::BODY_BUF_CAP);
+            let (pool, keep) = Self::pool_for(want);
+            let mut buf = pool.take_buf(want.max(tail.len() + Self::MIN_READ_ROOM), keep);
             buf.extend_from_slice(tail);
             self.buf = buf;
             self.start = 0;
@@ -3307,25 +3552,7 @@ impl PacketReader {
     /// were appended. An error is parked for the next read rather than lost; EOF
     /// recurs on that read by itself.
     fn try_fill(&mut self, r: &OwnedReadHalf) -> bool {
-        if self.parked.is_some() {
-            return false;
-        }
-        self.ensure_read_room();
-        match r.try_read_buf(&mut self.buf) {
-            Ok(n) => n > 0,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                false
-            }
-            Err(e) => {
-                self.parked = Some(e);
-                false
-            }
-        }
+        self.try_fill_stream(r.as_ref())
     }
 
     fn try_fill_stream(&mut self, r: &tokio::net::UnixStream) -> bool {
@@ -3333,7 +3560,12 @@ impl PacketReader {
             return false;
         }
         self.ensure_read_room();
-        match r.try_read_buf(&mut self.buf) {
+        let read = if read_now_enabled() {
+            read_now(r, &mut self.buf)
+        } else {
+            r.try_read_buf(&mut self.buf)
+        };
+        match read {
             Ok(n) => n > 0,
             Err(e)
                 if matches!(
@@ -3484,7 +3716,10 @@ impl PacketReader {
             let body_at = self.start + PACKET_HEADER_LEN..self.start + total;
             let buf = &mut self.buf;
             self.frozen
-                .get_or_insert_with(|| PACKET_BUFS.freeze(std::mem::take(buf), Self::READ_CHUNK))
+                .get_or_insert_with(|| {
+                    let (pool, keep) = Self::pool_for(buf.capacity());
+                    pool.freeze(std::mem::take(buf), keep)
+                })
                 .slice(body_at)
         } else {
             Bytes::copy_from_slice(
@@ -3508,7 +3743,8 @@ impl Drop for PacketReader {
     /// body slice drops.
     fn drop(&mut self) {
         if self.frozen.is_none() {
-            PACKET_BUFS.give_buf(std::mem::take(&mut self.buf), Self::READ_CHUNK);
+            let (pool, keep) = Self::pool_for(self.buf.capacity());
+            pool.give_buf(std::mem::take(&mut self.buf), keep);
         }
     }
 }
@@ -3832,7 +4068,7 @@ mod body_budget_tests {
     /// A single-frame body of `len` bytes (one data frame => one budget acquire).
     fn body_of(len: usize) -> IncomingBody {
         http_body_util::Full::<Bytes>::new(vec![0u8; len].into())
-            .map_err(|e| Box::new(e) as hj_core::BoxError)
+            .map_err(|e| -> hj_core::BoxError { match e {} })
             .boxed()
     }
 
@@ -3845,7 +4081,7 @@ mod body_budget_tests {
         assert!(transport.reserve(4096));
         let frame = transport.into_bytes(vec![7u8; 4096]);
         let mut body: IncomingBody = http_body_util::Full::<Bytes>::new(frame)
-            .map_err(|e| Box::new(e) as hj_core::BoxError)
+            .map_err(|e| -> hj_core::BoxError { match e {} })
             .boxed();
         let (collected, lease) = collect_to_cap(&mut body, 1 << 20, Some(4096), &budget)
             .await

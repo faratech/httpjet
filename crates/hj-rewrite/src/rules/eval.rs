@@ -688,6 +688,9 @@ pub(super) struct EvalState {
     /// The working URI is an absolute URL from a substitution without `[R]`;
     /// `evaluate` promotes it to a 302 once the rule loop ends (#665).
     pub(super) pending_absolute: bool,
+    /// An `[R]` rule without `[L]` fired: later rules still run on its target, and
+    /// `evaluate` answers with this status and the final URL.
+    pub(super) pending_redirect: Option<u16>,
     /// The working URI holds a substitution (URI-escaped, decoded once by the
     /// pipeline) instead of the decoded request path: a value taken from it is
     /// already escaped, so its `%` is not literal.
@@ -742,6 +745,81 @@ impl EvalState {
             })
             .collect()
     }
+}
+
+/// Build a `Set-Cookie` value from an expanded `[CO=]` spec
+/// (`name:value:domain[:lifetime[:path[:secure[:httponly[:samesite]]]]]`, or the same
+/// fields separated by `;` when the spec starts with one). The fields can hold request
+/// text (backreferences), so anything that could start another attribute or another
+/// header makes the cookie not apply.
+fn render_cookie(spec: &str) -> Option<(&str, String)> {
+    let (sep, body) = match spec.strip_prefix(';') {
+        Some(rest) => (';', rest),
+        None => (':', spec),
+    };
+    let mut fields = body.split(sep);
+    let name = fields.next()?;
+    let value = fields.next()?;
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
+    };
+    if !token(name) || !plain(value) {
+        return None;
+    }
+    let mut out = format!("{name}={value}");
+    let domain = fields.next().unwrap_or("");
+    let lifetime = fields.next().unwrap_or("");
+    let path = fields.next().unwrap_or("");
+    let secure = fields.next().unwrap_or("");
+    let http_only = fields.next().unwrap_or("");
+    let same_site = fields.next().unwrap_or("");
+    let on = |s: &str, word: &str| {
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case(word)
+    };
+    out.push_str("; Path=");
+    if path.starts_with('/') && plain(path) {
+        out.push_str(path);
+    } else {
+        out.push('/');
+    }
+    if !domain.is_empty() {
+        if !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return None;
+        }
+        out.push_str("; Domain=");
+        out.push_str(domain);
+    }
+    // Minutes, as in mod_rewrite; 0 or absent leaves a session cookie.
+    if let Ok(minutes) = lifetime.parse::<i64>()
+        && minutes != 0
+    {
+        out.push_str("; Max-Age=");
+        out.push_str(&minutes.saturating_mul(60).max(0).to_string());
+    }
+    if on(secure, "secure") {
+        out.push_str("; Secure");
+    }
+    if on(http_only, "httponly") {
+        out.push_str("; HttpOnly");
+    }
+    if !same_site.is_empty()
+        && !same_site.eq_ignore_ascii_case("false")
+        && same_site != "0"
+        && same_site.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        out.push_str("; SameSite=");
+        out.push_str(same_site);
+    }
+    Some((name, out))
 }
 
 pub(super) enum PassResult {
@@ -999,9 +1077,14 @@ fn apply_rule(
             proxy_host = Some(val);
             continue;
         }
+        if key == super::REWRITE_COOKIE_KEY_PREFIX {
+            if let Some((name, header)) = render_cookie(&val) {
+                state.record_env(format!("{key}{name}"), header);
+            }
+            continue;
+        }
         state.record_env(key, val);
     }
-
     // `[F]` forbidden.
     if rule.flags.forbidden {
         return Some(RuleApply::Terminal(RewriteOutcome::Forbidden {
@@ -1096,6 +1179,26 @@ fn apply_rule(
         // QSA on a redirect appends original query; QSD discards it.
         let effective_query = if rule.flags.qsd { "" } else { &state.query };
         let location = apply_query_to_location(&location, effective_query, rule.flags.qsa, input);
+        // Without `[L]`/`[END]` the redirect is only recorded: OLS `processRule` sets
+        // the action and `processRuleSet` goes on to the next rule, so a later rule
+        // can still change the target, and `evaluate` sends the final URL.
+        // (`[R,N]` stays terminal: restarting on the redirect's own target would loop.)
+        if !rule.flags.last && !rule.flags.end && !rule.flags.next {
+            let (path, query) = split_subst(&location);
+            state.query = query.unwrap_or("").to_string();
+            state.uri = path.to_string();
+            state.uri_escaped = true;
+            state.pending_absolute = false;
+            state.pending_redirect = Some(code);
+            state
+                .env
+                .insert("REDIRECT_STATUS".to_string(), code.to_string());
+            state.prefilter_valid = false;
+            return Some(RuleApply::Matched {
+                last: false,
+                end: false,
+            });
+        }
         // Apache fully-qualifies a path-only redirect target to an absolute URL
         // (scheme + authority from the request) before sending `Location`.
         let location = fully_qualify_redirect(&location, input);
@@ -1790,7 +1893,7 @@ fn hex_upper(nibble: u8) -> char {
 /// scheme + authority. A target that already carries a scheme (`http://...`,
 /// `https://...`) is returned unchanged. A protocol-relative `//host/...` and a
 /// non-path target (e.g. a `mailto:`-style with a scheme) are left as-is.
-fn fully_qualify_redirect(location: &str, input: &RewriteInput) -> String {
+pub(super) fn fully_qualify_redirect(location: &str, input: &RewriteInput) -> String {
     if has_scheme(location) || location.starts_with("//") {
         return location.to_string();
     }

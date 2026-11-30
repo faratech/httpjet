@@ -9,8 +9,8 @@ Type=simple
 DynamicUser=yes
 StateDirectory=httpjet
 WorkingDirectory=/var/lib/httpjet
-ExecStartPre=/usr/bin/httpjet --root /etc/httpjet/litespeed check --strict
-ExecStart=/usr/bin/httpjet --root /etc/httpjet/litespeed serve --http-addr 127.0.0.1:8080 --https-addr= --workers 1 --no-php
+ExecStartPre=/usr/bin/httpjet --root /etc/httpjet/litespeed check --strict --listener-mode legacy
+ExecStart=/usr/bin/httpjet --root /etc/httpjet/litespeed serve --listener-mode legacy --http-addr 127.0.0.1:8080 --https-addr= --workers 1 --no-php
 Environment=RUST_LOG=httpjet=info
 Restart=on-failure
 RestartSec=2
@@ -21,6 +21,8 @@ LimitNOFILE=65536
 UMask=0027
 
 NoNewPrivileges=yes
+# The process holds TLS private keys and session secrets: no core files.
+LimitCORE=0
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectClock=yes

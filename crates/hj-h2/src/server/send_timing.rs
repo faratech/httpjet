@@ -29,7 +29,9 @@ impl SendTiming {
             } else {
                 &mut self.short_only_us
             };
-            histogram[bucket] += 1;
+            if let Some(count) = histogram.get_mut(bucket) {
+                *count += 1;
+            }
         }
     }
 }

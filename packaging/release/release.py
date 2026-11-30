@@ -154,7 +154,7 @@ def create_manifest(directory, output):
                 raise ValueError(f'native builds disagree on {field}')
         if provenance['architecture'] != arch or provenance['debian_version'] != release_version + '-1':
             raise ValueError('invalid package version/architecture')
-        if provenance['tag'] != 'v' + release_version or provenance['rustc_version'] != '1.100.0':
+        if provenance['tag'] != 'v' + release_version or provenance['rustc_version'] != '1.100.1':
             raise ValueError('tag/Cargo identity or toolchain mismatch')
         if not re.fullmatch(r'[0-9a-f]{40}', provenance['commit']):
             raise ValueError('invalid source commit')

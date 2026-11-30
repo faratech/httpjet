@@ -317,6 +317,30 @@ async fn enforce_resource(
     request_path: &str,
     authenticated: &mut Vec<AuthRealm>,
 ) -> Result<(), Response> {
+    let root = ctx.vhost.doc_root.clone();
+    enforce_resource_under(
+        state,
+        ctx,
+        request,
+        &root,
+        path,
+        request_path,
+        authenticated,
+    )
+    .await
+}
+
+/// [`enforce_resource`] for a resource at `path` beneath `root`, whose access files
+/// are read from `root` down.
+async fn enforce_resource_under(
+    state: &ServerState,
+    ctx: &mut ReqCtx,
+    request: ResourceRequest<'_>,
+    root: &Path,
+    path: &str,
+    request_path: &str,
+    authenticated: &mut Vec<AuthRealm>,
+) -> Result<(), Response> {
     if !ctx
         .vhost
         .overrides_enabled(ctx.vhost.rewrite.auto_load_htaccess)
@@ -325,18 +349,25 @@ async fn enforce_resource(
     }
     let chain: Vec<_> = state
         .rewrite_cache
-        .load_chain_with_dirs(
-            &ctx.vhost.doc_root,
-            path,
-            ctx.vhost.access_file_name_or_default(),
-        )
+        .load_chain_with_dirs(root, path, ctx.vhost.access_file_name_or_default())
         .into_iter()
         .map(|(_, ht)| ht)
         .collect();
     // Preserve the loader's deny-all sentinel when malformed auth could not
     // produce an AuthPolicy, as well as the resource's ordinary host ACLs.
     let denied = match chain_access_ctx(state, ctx, &chain, request, path) {
-        Ok(access_ctx) => access_denied(&chain, path, request.method, &access_ctx),
+        // Beneath the docroot the file's path is its URL; beneath a context's own
+        // root it is not, and URL-based rules there read the request.
+        Ok(access_ctx) if root == ctx.vhost.doc_root => {
+            access_denied(&chain, path, request.method, &access_ctx)
+        }
+        Ok(access_ctx) => super::htaccess_apply::access_denied_at(
+            chain.iter().map(AsRef::as_ref),
+            path,
+            request_path,
+            request.method,
+            &access_ctx,
+        ),
         Err(reason) => {
             tracing::error!(request_id = %ctx.request_id, reason, "target SetEnvIf evaluation failed closed");
             return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
@@ -400,9 +431,52 @@ impl LastEnforced {
             let path = format!("/{}", relative.to_string_lossy());
             self.resource(state, ctx, request, &path, request_path, authenticated)
                 .await?;
+        } else if let Some((root, path)) = outside_context_root(ctx, target) {
+            enforce_resource_under(
+                state,
+                ctx,
+                request,
+                &root,
+                &path,
+                request_path,
+                authenticated,
+            )
+            .await?;
         }
         Ok(())
     }
+}
+
+/// A static `<context>` can map a URL onto a directory outside the docroot, as an
+/// Apache `Alias` does. A file served from there is governed by the access files of
+/// that directory tree, which the URL-path chain under the docroot never reads.
+/// Returns the context's directory and the target's path beneath it.
+fn outside_context_root(ctx: &ReqCtx, target: &Path) -> Option<(PathBuf, String)> {
+    ctx.vhost
+        .contexts
+        .iter()
+        .filter(|context| context.kind == hj_config::ContextKind::Static)
+        .filter_map(|context| context.location.as_deref())
+        .filter_map(|location| {
+            let relative = match target.strip_prefix(location) {
+                Ok(relative) => relative.to_path_buf(),
+                Err(_) => target
+                    .strip_prefix(location.canonicalize().ok()?)
+                    .ok()?
+                    .to_path_buf(),
+            };
+            // A context that names one file is governed by that file's directory.
+            if relative.as_os_str().is_empty() {
+                let root = location.parent()?.to_path_buf();
+                let name = location.file_name()?.to_string_lossy().into_owned();
+                return Some((root, format!("/{name}")));
+            }
+            Some((
+                location.to_path_buf(),
+                format!("/{}", relative.to_string_lossy()),
+            ))
+        })
+        .max_by_key(|(root, _)| root.as_os_str().len())
 }
 
 fn relative_to_doc_root(ctx: &ReqCtx, target: &Path) -> Option<PathBuf> {
@@ -567,7 +641,7 @@ fn target_policy_inner(
             policy.targets.push(target);
             continue;
         }
-        let Some(checked) = opened_target_policy(state, ctx, request, &target) else {
+        let Some(checked) = opened_target_policy(state, ctx, request, path, &target) else {
             continue;
         };
         policy.deadline = Some(
@@ -618,9 +692,9 @@ pub(super) fn served_target_policy(
     {
         return None;
     }
-    // A target outside the docroot has no .htaccess chain: dispatch()'s
-    // enforce_target skips it the same way.
-    let checked = opened_target_policy(state, ctx, request, &target)?;
+    // A target outside the docroot and outside every static context has no
+    // .htaccess chain: dispatch()'s enforce_target skips it the same way.
+    let checked = opened_target_policy(state, ctx, request, path, &target)?;
     Some(ServedTargetPolicy {
         protected: checked.protected,
         denied: checked.denied,
@@ -652,12 +726,21 @@ fn opened_target_policy(
     state: &ServerState,
     ctx: &ReqCtx,
     request: ResourceRequest<'_>,
+    request_path: &str,
     target: &Path,
 ) -> Option<CheckedTarget> {
-    let rel = relative_to_doc_root(ctx, target)?;
-    let resource = format!("/{}", rel.to_string_lossy());
+    let (root, resource, url) = match relative_to_doc_root(ctx, target) {
+        Some(rel) => {
+            let resource = format!("/{}", rel.to_string_lossy());
+            (ctx.vhost.doc_root.clone(), resource.clone(), resource)
+        }
+        None => {
+            let (root, resource) = outside_context_root(ctx, target)?;
+            (root, resource, request_path.to_owned())
+        }
+    };
     let (entries, until) = state.rewrite_cache.load_chain_with_dirs_and_deadline(
-        &ctx.vhost.doc_root,
+        &root,
         &resource,
         ctx.vhost.access_file_name_or_default(),
     );
@@ -665,7 +748,13 @@ fn opened_target_policy(
     // A failed env phase bridges: dispatch() renders its 500.
     let (denied, env_failed) = match chain_access_ctx(state, ctx, &chain, request, &resource) {
         Ok(access_ctx) => (
-            access_denied(&chain, &resource, request.method, &access_ctx),
+            super::htaccess_apply::access_denied_at(
+                chain.iter().map(AsRef::as_ref),
+                &resource,
+                &url,
+                request.method,
+                &access_ctx,
+            ),
             false,
         ),
         Err(_) => (false, true),
@@ -695,7 +784,7 @@ pub(super) fn resolved_target_has_auth(
         // first), so only an aliased target needs its own chain load. This keeps the
         // load off every front-controller cache hit (`/threads/..` -> `/index.php`).
         && target != ctx.vhost.doc_root.join(path.trim_start_matches('/'))
-        && opened_target_policy(state, ctx, request, target).is_some_and(|checked| checked.protected)
+        && opened_target_policy(state, ctx, request, path, target).is_some_and(|checked| checked.protected)
 }
 
 /// Prefer the opened inode over a lexical target hint for the final backstop.

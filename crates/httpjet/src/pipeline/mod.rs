@@ -34,6 +34,7 @@ use crate::lscache;
 use crate::state::ServerState;
 use fast_bridge::FastBridge;
 
+pub(crate) mod ack_first;
 #[cfg(test)]
 pub(crate) mod e2e;
 pub(crate) mod early_bridge;
@@ -44,8 +45,6 @@ pub(crate) mod fast_memo;
 mod htaccess_apply;
 mod proxy_glue;
 mod response_util;
-#[cfg(test)]
-mod rewrite_differential;
 mod rewrite_glue;
 mod scoped_auth;
 pub(crate) use scoped_auth::{AuthLimiter, set_auth_user_file_roots};
@@ -621,7 +620,7 @@ pub(crate) fn probe_borrowed_h2_memo(
             let purge_epoch = state
                 .page_cache
                 .as_ref()
-                .map_or(0, |store| store.purge_epoch());
+                .map_or(0, |store| store.memo_epoch());
             let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
             let fast_hit = H2_MEMO_HINTS.with(|cell| {
                 let table = cell.borrow();
@@ -911,7 +910,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
             == state
                 .page_cache
                 .as_ref()
-                .map_or(0, |store| store.purge_epoch())
+                .map_or(0, |store| store.memo_epoch())
         && hint.response_epoch.as_deref() == state.response_cache_epoch.as_deref()
         && now < hint.expires
     {
@@ -1191,7 +1190,7 @@ fn probe_borrowed_memo_inner(
     let purge_epoch = state
         .page_cache
         .as_ref()
-        .map_or(0, |store| store.purge_epoch());
+        .map_or(0, |store| store.memo_epoch());
     let key = fast_memo::MemoKey {
         generation: state.generation,
         allow_page_responses: state
@@ -1241,7 +1240,7 @@ fn probe_borrowed_memo_inner(
             state
                 .page_cache
                 .as_ref()
-                .is_none_or(|store| store.purge_epoch() == epoch)
+                .is_none_or(|store| store.memo_epoch() == epoch)
         },
         (),
     ) else {
@@ -1475,7 +1474,8 @@ pub(crate) async fn fast_serve_uring(
 /// Thread-local (`!Send`) on-core fast path for monoio H1/H2 connections:
 /// extends [`fast_serve_uring`] with direct `monoio::net::UnixStream` LSAPI
 /// dispatch for eligible bodyless GET/HEAD PHP requests when the page cache
-/// is off.
+/// is off. A script request this path sent is sent once: whatever it does not
+/// finalize here leaves through `resume`, for the bridged dispatch to finish.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fast_serve_uring_local(
     state: &Arc<ServerState>,
@@ -1488,8 +1488,9 @@ pub(crate) async fn fast_serve_uring_local(
     peer_unix: bool,
     proto: Proto,
     tls: Option<&hj_core::TlsParams>,
-    req: &Request,
+    req: &mut Request,
     skip_memo_probe: bool,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
 ) -> Option<Response> {
     let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
     if let Some(resp) = fast_serve_inner(
@@ -1512,22 +1513,267 @@ pub(crate) async fn fast_serve_uring_local(
     {
         return Some(resp);
     }
-    if let Some(prep) = lsapi_prep {
-        if let Some(resp) = crate::uring::monoio_lsapi::dispatch_bodyless(
+    let Some(prep) = lsapi_prep else {
+        return None;
+    };
+    let dispatched = if req.method() == http::Method::POST {
+        // The transport buffered the body; it is taken out to be sent and put back,
+        // so a request this path does not send still carries it into dispatch.
+        let Some(body) = buffered_small_body(req).await else {
+            return bridge(state, FastBridge::RequestBody);
+        };
+        if let Some(slot) = ack_first::try_slot(req.uri().path(), req.uri().query().unwrap_or("")) {
+            return ack_first_dispatch(state, prep, req, body, slot, resume).await;
+        }
+        crate::uring::monoio_lsapi::dispatch_preread_post(
             &prep.target,
             req,
             &prep.ctx,
             &prep.script,
+            &body,
         )
         .await
-        {
-            if let Some(done) = finish_fast_lsapi(state, *prep, req, resp) {
-                return Some(done);
+    } else {
+        crate::uring::monoio_lsapi::dispatch_bodyless(&prep.target, req, &prep.ctx, &prep.script)
+            .await
+    };
+    settle_inline_dispatch(state, prep, req, dispatched, resume)
+}
+
+/// What an on-core dispatch's result becomes: finalized here, or handed to the bridged
+/// pipeline without sending the request again.
+fn settle_inline_dispatch(
+    state: &Arc<ServerState>,
+    prep: Box<PreparedFastLsapi>,
+    req: &Request,
+    dispatched: crate::uring::monoio_lsapi::InlineDispatch,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    match dispatched {
+        InlineDispatch::Response(resp, sent_at, acquire) => {
+            match finish_fast_lsapi(state, *prep, req, resp, sent_at, acquire) {
+                Ok(done) => Some(done),
+                Err(response) => {
+                    *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                        response,
+                        elapsed: sent_at.elapsed(),
+                        acquire,
+                    }));
+                    bridge(state, FastBridge::ScriptExecuted)
+                }
             }
         }
-        return bridge(state, FastBridge::Script);
+        InlineDispatch::Executed(executed) => {
+            note_handback(req.method(), 8);
+            *resume = Some(executed);
+            bridge(state, FastBridge::ScriptExecuted)
+        }
+        InlineDispatch::NotSent => bridge(state, FastBridge::Script),
     }
-    None
+}
+
+/// The script's response to an acknowledged request: timing and the slow log as for any
+/// on-core response, purge headers executed, the rest discarded. `.htaccess` header
+/// directives do not run on it, and a cookie it sets is never seen by the client, so a
+/// listed path must be one whose response nobody reads.
+fn ack_first_finish(
+    state: &Arc<ServerState>,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    dispatched: crate::uring::monoio_lsapi::InlineDispatch,
+) -> bool {
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    match dispatched {
+        InlineDispatch::Response(mut resp, sent_at, acquire) => {
+            record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire);
+            if lscache::has_purge_header(resp.headers()) {
+                lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+            }
+            resp.status().as_u16() < 400
+        }
+        InlineDispatch::Executed(_) | InlineDispatch::NotSent => false,
+    }
+}
+
+/// How long an acknowledged request PHP dropped unread keeps being sent again: the
+/// on-core path's own limit for getting a worker.
+const ACK_FIRST_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The dispatch of a listed beacon POST (`--ack-first-paths`). It runs in a task of its
+/// own on this core, which reports when the whole request is on the wire to PHP; at
+/// that point the client is answered `204`, and the task reads the script's response
+/// afterwards (purge headers are still executed; a body or cookie is discarded). A
+/// script that answers before that report, or a request PHP never received, ends as
+/// it would without the feature: the client gets PHP's own response.
+async fn ack_first_dispatch(
+    state: &Arc<ServerState>,
+    prep: Box<PreparedFastLsapi>,
+    req: &Request,
+    body: bytes::Bytes,
+    slot: ack_first::Slot,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    use std::sync::atomic::Ordering::Relaxed;
+    type Done = (
+        crate::uring::monoio_lsapi::InlineDispatch,
+        Box<PreparedFastLsapi>,
+    );
+    let Ok(mut head) = http::Request::builder()
+        .method(req.method().clone())
+        .uri(req.uri().clone())
+        .version(req.version())
+        .body(hj_core::empty_incoming())
+    else {
+        let dispatched = crate::uring::monoio_lsapi::dispatch_preread_post(
+            &prep.target,
+            req,
+            &prep.ctx,
+            &prep.script,
+            &body,
+        )
+        .await;
+        return settle_inline_dispatch(state, prep, req, dispatched, resume);
+    };
+    *head.headers_mut() = req.headers().clone();
+    let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Done>();
+    let (ctx, proto, req_start, vhost_idx) =
+        (prep.ctx.clone(), prep.proto, prep.req_start, prep.vhost_idx);
+    let acked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let task_acked = acked.clone();
+    let task_state = state.clone();
+    monoio::spawn(async move {
+        let _slot = slot;
+        let dispatched = crate::uring::monoio_lsapi::dispatch_preread_post_reporting_sent(
+            &prep.target,
+            &head,
+            &prep.ctx,
+            &prep.script,
+            &body,
+            sent_tx,
+        )
+        .await;
+        if !task_acked.get() {
+            match done_tx.send((dispatched, prep)) {
+                Ok(()) => return,
+                // The client went away before anything was decided for it: the script's
+                // purge headers still run, but nothing was acknowledged.
+                Err((dispatched, prep)) => {
+                    ack_first::COUNTERS
+                        .unanswered
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ack_first_finish(&task_state, &prep, &head, dispatched);
+                }
+            }
+            return;
+        }
+        // Acknowledged, but PHP dropped the request unread (a retiring worker reset the
+        // reused socket, then the fresh dial failed): the script never ran, so it is sent
+        // again until PHP takes it, for as long as a request may wait for a worker.
+        let dispatched = if matches!(
+            dispatched,
+            crate::uring::monoio_lsapi::InlineDispatch::NotSent
+        ) {
+            let (dispatched, resent) =
+                crate::uring::monoio_lsapi::dispatch_preread_post_until_sent(
+                    &prep.target,
+                    &head,
+                    &prep.ctx,
+                    &prep.script,
+                    &body,
+                    ACK_FIRST_RESEND_WINDOW,
+                    std::time::Duration::from_millis(50),
+                )
+                .await;
+            ack_first::COUNTERS
+                .resent
+                .fetch_add(u64::from(resent) + 1, std::sync::atomic::Ordering::Relaxed);
+            dispatched
+        } else {
+            dispatched
+        };
+        let ok = ack_first_finish(&task_state, &prep, &head, dispatched);
+        let counter = if ok {
+            &ack_first::COUNTERS.script_ok
+        } else {
+            &ack_first::COUNTERS.script_error
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    // PHP's own answer, when it is already here, always wins over the acknowledgement.
+    let finished = |done: Done, req: &Request, resume: &mut Option<hj_lsapi::LsapiResume>| {
+        ack_first::COUNTERS.not_acked.fetch_add(1, Relaxed);
+        settle_inline_dispatch(state, done.1, req, done.0, resume)
+    };
+    // The task never ends without handing its result over or settling it; a lost one
+    // (a panic) answers 502 rather than `None`, which would dispatch the request again.
+    let lost = || {
+        let mut resp = Response::new(Body::Empty);
+        *resp.status_mut() = StatusCode::BAD_GATEWAY;
+        Some(resp)
+    };
+    let sent = tokio::select! {
+        biased;
+        done = &mut done_rx => {
+            return match done {
+                Ok(done) => finished(done, req, resume),
+                Err(_) => lost(),
+            };
+        }
+        sent = &mut sent_rx => sent.is_ok(),
+    };
+    if let Ok(done) = done_rx.try_recv() {
+        return finished(done, req, resume);
+    }
+    if !sent {
+        return match done_rx.await {
+            Ok(done) => finished(done, req, resume),
+            Err(_) => lost(),
+        };
+    }
+    // Sent, but the client is over its rate: no acknowledgement; PHP's response goes
+    // to the pipeline, which answers the request as it would any other refused one.
+    if !state
+        .client_throttle
+        .allow_deferring_rejection(ctx.client_ip)
+    {
+        return match done_rx.await {
+            Ok(done) => {
+                ack_first::COUNTERS.throttled.fetch_add(1, Relaxed);
+                match done.0 {
+                    crate::uring::monoio_lsapi::InlineDispatch::Response(
+                        resp,
+                        sent_at,
+                        acquire,
+                    ) => {
+                        note_handback(req.method(), 7);
+                        *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                            response: resp,
+                            elapsed: sent_at.elapsed(),
+                            acquire,
+                        }));
+                        bridge(state, FastBridge::ScriptExecuted)
+                    }
+                    other => settle_inline_dispatch(state, done.1, req, other, resume),
+                }
+            }
+            Err(_) => lost(),
+        };
+    }
+    acked.set(true);
+    ack_first::COUNTERS.acked.fetch_add(1, Relaxed);
+    let mut resp = Response::new(Body::Empty);
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp = hj_core::stamp_date_at(resp, ctx.request_time);
+    apply_request_id_header(state, &ctx, &mut resp);
+    Some(record_served_response_with_vhost_idx(
+        state, &ctx, proto, req, req_start, vhost_idx, resp,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1552,7 +1798,7 @@ async fn fast_serve_inner(
     let memo_purge_epoch = state
         .page_cache
         .as_ref()
-        .map_or(0, |store| store.purge_epoch());
+        .map_or(0, |store| store.memo_epoch());
 
     // The on-core memo/static/page-cache path cannot perform asynchronous WAF
     // inspection. When a sidecar is configured, force every request through the
@@ -1560,6 +1806,14 @@ async fn fast_serve_inner(
     if state.waf.is_some()
         || state.extensions.has_pre_handlers()
         || req.headers().contains_key(http::header::RANGE)
+        || req
+            .extensions()
+            .get::<hj_core::body::StreamingRequest>()
+            .is_some()
+        || req
+            .extensions()
+            .get::<hj_core::body::RequestTrailers>()
+            .is_some()
     {
         return bridge(state, FastBridge::PreHandler);
     }
@@ -1574,30 +1828,41 @@ async fn fast_serve_inner(
     // bridge, but this on-core fast path runs FIRST — without the same gate here,
     // any GET/HEAD probe could be answered by vhost content instead of the
     // endpoint contract (`classify()` accepts every method by design).
-    if let Some(pp) = state.peer_purge.as_ref() {
+    if let Some(pp) = state.purge.as_ref() {
         match pp.handle_inbound(req, peer_ip, state) {
-            Some(crate::peer_purge::Inbound::Respond(resp)) => {
+            Some(crate::purge::Inbound::Respond(resp)) => {
                 return Some(record_unrouted(
                     state, proto, peer_ip, peer_unix, req, req_start, resp,
                 ));
             }
             // A purge holds the store's commit lock and unlinks files: never on a
             // serving core. `handle()` runs it on the blocking pool.
-            Some(crate::peer_purge::Inbound::Purge(_)) => {
+            Some(crate::purge::Inbound::Purge(..)) => {
                 return bridge(state, FastBridge::Method);
             }
             None => {}
         }
     }
     let method = req.method().clone();
-    if method != http::Method::GET && method != http::Method::HEAD {
+    // A small POST may reach the on-core LSAPI path and nothing else here: it never
+    // probes or stores a memo, never takes the page-cache branch and is never served a
+    // file. `hj_lsapi` decides later whether its body is one that path may send.
+    // A coded body is decoded by the bridge (H2) before dispatch sees it, so it stays
+    // on that path.
+    let post_oncore = method == http::Method::POST
+        && lsapi_out.is_some()
+        && oncore_lsapi_enabled()
+        && !req.headers().contains_key(http::header::CONTENT_ENCODING)
+        && exact_request_body_size(req)
+            .is_some_and(|len| len != 0 && len <= hj_lsapi::ONCORE_POST_MAX as u64);
+    if method != http::Method::GET && method != http::Method::HEAD && !post_oncore {
         return bridge(state, FastBridge::Method);
     }
     // Request bodies are outside the on-core memo/cache/static contract. The
     // final routed path may rewrite into a capped context, and body bytes are
     // not part of any fast-path cache key, so always bridge nonempty or inexact
     // bodies before probing a finished response.
-    if exact_request_body_size(req) != Some(0) {
+    if !post_oncore && exact_request_body_size(req) != Some(0) {
         return bridge(state, FastBridge::RequestBody);
     }
     // (SEC1) request-target length cap — bridge the 414 to the full pipeline.
@@ -1625,8 +1890,10 @@ async fn fast_serve_inner(
             None => return bridge(state, FastBridge::NoHost),
         },
     };
-    let Some((vhost_name, vhost_cfg, route_exact)) =
-        state.router.resolve_ref_with_exact(listener, route_key)
+    let Some((vhost_name, vhost_cfg, route_exact)) = state
+        .router
+        .resolve_ref_with_match(listener, route_key)
+        .map(|(name, config, kind)| (name, config, kind.is_configured()))
     else {
         return bridge(state, FastBridge::NoVhost);
     };
@@ -1739,7 +2006,7 @@ async fn fast_serve_inner(
                 state
                     .page_cache
                     .as_ref()
-                    .is_none_or(|store| store.purge_epoch() == want_epoch)
+                    .is_none_or(|store| store.memo_epoch() == want_epoch)
             },
             FastBridge::MemoChanged,
         ) {
@@ -1771,6 +2038,11 @@ async fn fast_serve_inner(
     // prefix: names only, values never read — the benign-only share among cookied
     // requests decides whether extending the fast path past literally-cookieless guests
     // is worth building.
+    // A request whose cookies name no member session can never take the private route,
+    // so the public entries under its path are all the page cache could answer with: the
+    // presence filter speaks for it exactly as for a cookieless request.
+    let mut benign_cookie_only = false;
+    let mut member_cookie = false;
     if let Some(store) = state.page_cache.as_ref() {
         let cfg = store.config();
         let class = match cookie_hdr.and_then(|v| v.to_str().ok()) {
@@ -1786,21 +2058,36 @@ async fn fast_serve_inner(
             }
             Some(_) => FastCookieClass::BenignOnly,
         };
+        member_cookie = matches!(class, FastCookieClass::MemberSession);
         let counter = match class {
             FastCookieClass::None => &state.metrics.fast_cookie_none,
             FastCookieClass::MemberSession => &state.metrics.fast_cookie_member_session,
             FastCookieClass::BenignOnly => &state.metrics.fast_cookie_benign_only,
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        benign_cookie_only = has_cookie && matches!(class, FastCookieClass::BenignOnly);
     }
     let mode = state.early_bridge.mode();
-    let early_script_cache_absent = !has_cookie
-        && suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path)
+    let early_eligible = !has_cookie || benign_cookie_only;
+    // A script URL the on-core LSAPI path could still take is not bridged early: a POST
+    // on any vhost, a GET only where no page cache stands in front of the script.
+    // Once per request: a page URL that names no script (most cache hits) skips the script
+    // memo's hash and presence-filter probe entirely.
+    let is_script = suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path);
+    let oncore_script = is_script
+        && lsapi_out.is_some()
+        && oncore_lsapi_enabled()
+        && (post_oncore
+            || !vhost_has_cache_policy(state, vhost_name, vhost_cfg)
+            || memo_script_get(state, vhost_name, &orig_path, orig_query, member_cookie));
+    let early_script_cache_absent = early_eligible
+        && !post_oncore
+        && is_script
         && early_cache_decline(state, vhost_name, &orig_path, false).is_some();
     if mode == early_bridge::Mode::Scripts
         && lsapi_out.is_none()
-        && !has_cookie
-        && suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path)
+        && early_eligible
+        && is_script
         && let Some(why) = early_cache_decline(state, vhost_name, &orig_path, false)
     {
         // A script cannot use the static path, and the presence filter rules
@@ -1858,7 +2145,8 @@ async fn fast_serve_inner(
     // provably cannot answer it either.
     let mut early_predicted = false;
     if matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
-        && !has_cookie
+        && early_eligible
+        && !oncore_script
         && let Some(why) = early_bridge_reason(state, &ctx, &orig_path, host_foreign)
     {
         if mode == early_bridge::Mode::On {
@@ -1892,6 +2180,9 @@ async fn fast_serve_inner(
     // the 401 challenge / credential verification before anything else.
     if chain.iter().any(|h| h.has_auth()) {
         return bridge(state, FastBridge::Auth);
+    }
+    if chain.iter().any(|h| h.has_request_headers()) {
+        return bridge(state, FastBridge::PreHandler);
     }
     // (#349) Memo store eligibility — the response must be a pure function of
     // the memo key plus the entry's vary-set. Each chain file's verdict is
@@ -2006,11 +2297,17 @@ async fn fast_serve_inner(
         RwResult::Unchanged { env } => {
             rewrite_env_empty = env.is_empty();
             cache_vary_env = merge_rewrite_env(&mut ctx, env);
+            if !rewrite_env_empty && has_rewrite_cookie(&ctx) {
+                return bridge(state, FastBridge::Rewritten);
+            }
             (Cow::Borrowed(&orig_path), Cow::Borrowed(&orig_rel))
         }
         RwResult::Proxy { env, .. } => {
             rewrite_env_empty = env.is_empty();
             cache_vary_env = merge_rewrite_env(&mut ctx, env);
+            if !rewrite_env_empty && has_rewrite_cookie(&ctx) {
+                return bridge(state, FastBridge::Rewritten);
+            }
             (Cow::Borrowed(&orig_path), Cow::Borrowed(&orig_rel))
         }
         RwResult::Rewritten { path, query, env } => {
@@ -2035,6 +2332,9 @@ async fn fast_serve_inner(
                 }
             }
             cache_vary_env = merge_rewrite_env(&mut ctx, env);
+            if has_rewrite_cookie(&ctx) {
+                return bridge(state, FastBridge::Rewritten);
+            }
             // A rewrite INTO a non-ancestor directory makes dispatch() reload the
             // destination chain (#8); the on-core path bridges instead of guessing.
             if !url_parent_dir(&orig_path).starts_with(url_parent_dir(&path)) {
@@ -2072,6 +2372,7 @@ async fn fast_serve_inner(
         .page_cache
         .as_ref()
         .is_some_and(|store| !has_cookie || store.config().private_enabled)
+        && !post_oncore
         && !early_script_cache_absent
         && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
         && lscache::raw_host_is_cache_canonical(req, ctx.is_tls)
@@ -2083,7 +2384,6 @@ async fn fast_serve_inner(
         && !host_foreign
         && !proxy_rewrite
         && !local_rewrite
-        && orig_query.is_empty()
         && rewrite_env_empty
         && !has_conditional_or_auth
         && let Some(cached_script) = probe_script_target_cache(
@@ -2157,6 +2457,10 @@ async fn fast_serve_inner(
             return None;
         }
         return bridge(state, why);
+    }
+    // A POST had exactly one way to be answered here, the on-core LSAPI path above.
+    if post_oncore {
+        return bridge(state, FastBridge::Method);
     }
 
     // A symlinked target's own chain may deny by env or client IP, so it is judged
@@ -2289,6 +2593,18 @@ async fn fast_serve_inner(
                     .extensions()
                     .get::<lscache::PublicResponseMemo>()
                     .is_some()
+                && fast_memo::page_hit_seen_recently(
+                    &[
+                        ctx.vhost_name.as_bytes(),
+                        route_key.as_deref().unwrap_or("").as_bytes(),
+                        req.uri().path().as_bytes(),
+                        req.uri().query().unwrap_or("").as_bytes(),
+                        ae_bytes,
+                        guest_cookie_vary.as_deref().unwrap_or("").as_bytes(),
+                        &[u8::from(effective_https)],
+                    ],
+                    req_start,
+                )
                 && let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
                 && let Some(vary) = page_memo_vary(req, resp.headers(), vary)
                 && fast_memo::store_until(
@@ -2460,7 +2776,7 @@ async fn fast_serve_inner(
         // A DENIED sibling falls back to the identity file exactly as dispatch()
         // does; one that only demands auth bridges (only dispatch() can tell
         // whether the client's credentials admit it).
-        let denied = resolved_static_target_denied(&state.acl, &resp);
+        let denied = resolved_static_target_denied(&ctx, &state.acl, &chain, &resp);
         let policy = if denied {
             None
         } else {
@@ -2556,7 +2872,8 @@ async fn fast_serve_inner(
         resp.extensions_mut().insert(hj_compress::HeadResponse);
     }
     // Header transforms (expires / Alt-Svc / compress) — they see an in-memory body now,
-    // so CacheStaticTransform is a no-op (no block_in_place) and Compress negotiates per AE.
+    // so caching small static files is a no-op (no block_in_place) and compression
+    // negotiates per AE.
     apply_response_transforms(state, &ctx, &mut resp, false).await;
     stamp_bandwidth(
         &ctx,
@@ -2885,23 +3202,59 @@ fn prepare_fast_lsapi(
     pre_split: Option<(PathBuf, String, String)>,
     pre_cached_script: Option<(Arc<LsapiScript>, usize)>,
 ) -> Option<PreparedFastLsapi> {
-    if state.page_cache.as_ref().is_some_and(|store| {
-        store.config().is_standards_vhost(&ctx.vhost_name)
-            || ctx
-                .vhost
-                .cache_policy
-                .as_ref()
-                .is_some_and(|p| p.enable_cache || p.enable_private)
-    }) || !state.extensions.is_empty()
-        || state.php_slow.is_some()
+    // A GET/HEAD in front of a page cache belongs to dispatch (lookup, single flight,
+    // store). A POST is never looked up or stored: what the store step does for its
+    // response (purges, a login change) is handed back by `finish_fast_lsapi`. A
+    // standards-mode vhost keeps every method on dispatch, except a POST to a path on
+    // --ack-first-paths: it is never stored there either, and its purges are executed
+    // by the acknowledged path or handed back like any other on-core response.
+    let is_post = req.method() == http::Method::POST;
+    // A visitor with a member session never takes the memo route: the session-end step of the
+    // store runs on the request's cookie, which a resumed GET does not carry.
+    let member_cookie = state.page_cache.as_ref().is_some_and(|store| {
+        let cfg = store.config();
+        req.headers()
+            .get(http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| {
+                has_member_session_cookie(c, &cfg.private_session_cookie, &cfg.private_user_cookie)
+            })
+    });
+    let ack_listed =
+        is_post && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""));
+    let cache_in_front = state.page_cache.as_ref().is_some_and(|store| {
+        (store.config().is_standards_vhost(&ctx.vhost_name)
+            && !ack_listed
+            && (is_post
+                || !memo_script_get(state, &ctx.vhost_name, orig_path, orig_query, member_cookie)))
+            || (!is_post
+                && ctx
+                    .vhost
+                    .cache_policy
+                    .as_ref()
+                    .is_some_and(|p| p.enable_cache || p.enable_private)
+                && !memo_script_get(state, &ctx.vhost_name, orig_path, orig_query, member_cookie))
+    });
+    let body_ok = if is_post {
+        // Sized here; `Lsapi::encode_preread_post_begin_request` judges the rest.
+        !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+            && matching_max_body_limit(&ctx, orig_path, u64::MAX).is_none()
+    } else {
+        hj_core::body::is_empty_incoming(req.body())
+            && !req.headers().contains_key(http::header::CONTENT_LENGTH)
+            && !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+    };
+    if cache_in_front
+        || !state.extensions.is_empty()
         || host_foreign
         || proxy_rewrite
         || local_rewrite
         || sub_filter_matches(&ctx, orig_path)
-        || !hj_core::body::is_empty_incoming(req.body())
-        || req.headers().contains_key(http::header::CONTENT_LENGTH)
-        || req.headers().contains_key(http::header::TRANSFER_ENCODING)
+        || !body_ok
     {
+        return None;
+    }
+    if !oncore_lsapi_enabled() {
         return None;
     }
     let registry = state.lsapi.as_ref()?;
@@ -2925,10 +3278,10 @@ fn prepare_fast_lsapi(
     // 1-second thread-local cache of verified non-symlink script targets:
     // eliminates `scoped_auth::target_policy` (openat2+fstat+close), duplicate
     // `split_script_path`, `allowed_script_target`, and `php_directives` on
-    // repeated hits to the same PHP endpoint within the same `.htaccess` chain.
-    let cacheable = orig_query.is_empty()
-        && rewrite_env_empty
-        && !req.headers().contains_key(http::header::AUTHORIZATION);
+    // repeated hits to the same PHP endpoint within the same `.htaccess` chain. The query string
+    // is not part of the resolved target (a rewrite that read it left `rewrite_env_empty` or
+    // `local_rewrite` set for this request), so `/proxy.php?image=...` shares one entry.
+    let cacheable = rewrite_env_empty && !req.headers().contains_key(http::header::AUTHORIZATION);
     let state_ptr = std::ptr::from_ref(&**state) as usize;
     if let Some((script, vhost_idx)) = pre_cached_script.or_else(|| {
         cacheable
@@ -2995,6 +3348,9 @@ fn prepare_fast_lsapi(
     } else {
         allowed_script_target(&state.acl, &script_abs)?
     };
+    if script_through_withdrawn_symlink(&ctx, &chain, &script_abs, &pinned) {
+        return None;
+    }
     let mut script_rel_matches_orig = false;
     if let Ok(rel) = script_abs.strip_prefix(&ctx.vhost.doc_root) {
         let orig_rel_trimmed = orig_rel.trim_start_matches('/');
@@ -3085,35 +3441,308 @@ fn prepare_fast_lsapi(
     })
 }
 
-fn finish_fast_lsapi(
+/// True when a page cache stands in front of this vhost's scripts (a cache policy, or
+/// standards mode): a GET there is looked up and stored by dispatch.
+fn vhost_has_cache_policy(
+    state: &ServerState,
+    vhost_name: &str,
+    vhost: &hj_core::config::VHostConfig,
+) -> bool {
+    state.page_cache.as_ref().is_some_and(|store| {
+        store.config().is_standards_vhost(vhost_name)
+            || vhost
+                .cache_policy
+                .as_ref()
+                .is_some_and(|p| p.enable_cache || p.enable_private)
+    })
+}
+
+/// A GET to a script behind a cache policy that may still run on the serving core: dispatch
+/// has seen the path answer without any cache opt-in (`script_memo`), and the page-cache
+/// presence filter proves no entry for it is resident, so nothing is skipped that dispatch
+/// would have served. A capsule vhost's `/index.php` never qualifies (its shell is stored). A
+/// response the store step would act on is handed back by `finish_fast_lsapi`, judged by the
+/// page cache's own classifier, so standards-mode vhosts qualify too.
+fn memo_script_get(
+    state: &ServerState,
+    vhost_name: &str,
+    orig_path: &str,
+    orig_query: &str,
+    member_cookie: bool,
+) -> bool {
+    let Some(store) = state.page_cache.as_ref() else {
+        return false;
+    };
+    !member_cookie
+        && crate::script_memo::allows(state.generation, vhost_name, orig_path, orig_query)
+        && !store.may_hold_path(lscache::vhost_id_hash(vhost_name), orig_path)
+        && !lscache::capsule_script_path(state, vhost_name, orig_path)
+}
+
+/// Kill switch for the on-core LSAPI path (env `HJ_ONCORE_LSAPI=0`, read once): every
+/// PHP request then takes the pooled Tokio path.
+fn oncore_lsapi_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var("HJ_ONCORE_LSAPI").is_ok_and(|v| v == "0"))
+}
+
+/// PHP counters, backend timing and the slow log for a response read on-core. The whole
+/// response is in hand here, so the time to the response stands in for the time to its
+/// first byte.
+fn record_oncore_lsapi(
     state: &Arc<ServerState>,
-    mut prep: PreparedFastLsapi,
+    ctx: &ReqCtx,
     req: &Request,
-    mut resp: Response,
-) -> Option<Response> {
-    // Only finalize clean 200 OK responses without purge/cache-control headers
-    // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
-    // response (when page cache is active) falls back to dispatch() so page-cache
-    // store, ErrorDocument, self-redirect, and purge handling run identically.
-    if resp.status() != StatusCode::OK
-        || lscache::has_purge_header(resp.headers())
-        || (state.page_cache.is_some() && lscache::has_control_header(resp.headers()))
-    {
-        return None;
-    }
-    if lscache::has_control_header(resp.headers()) {
-        lscache::strip_static_control_headers(resp.headers_mut());
-    }
+    resp: &Response,
+    sent_at: std::time::Instant,
+    acquire: std::time::Duration,
+) {
     state
         .telemetry
         .shard()
         .served_php
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lsapi_elapsed = sent_at.elapsed();
+    {
+        let shard = state.telemetry.shard();
+        shard.lsapi_dispatch.record(lsapi_elapsed);
+        shard.lsapi_acquire.record(acquire);
+        shard.lsapi_ttfb.record(lsapi_elapsed);
+    }
+    if let Some(slow) = state.php_slow.as_ref() {
+        let bytes = resp.body().content_length().unwrap_or(0);
+        let xf_cache = resp
+            .headers()
+            .get("x-xf-cache-status")
+            .and_then(|v| v.to_str().ok());
+        slow.record(
+            || {
+                crate::phpslow::PreCapture::from_request(
+                    req,
+                    lscache::request_host(req, ctx),
+                    ctx.request_id.to_string(),
+                )
+            },
+            Some((acquire, lsapi_elapsed)),
+            lsapi_elapsed,
+            resp.status().as_u16(),
+            bytes,
+            ctx.peer_ip.is_loopback(),
+            "-",
+            xf_cache,
+        );
+    }
+}
+
+fn script_memo_flip(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    why: crate::script_memo::Flip,
+) {
+    // Only a plain GET judges a URL: a HEAD, a Range or a conditional request gets statuses (405,
+    // 206, 304) that say nothing about what the URL answers to everyone else.
+    let h = req.headers();
+    let plain_get = *req.method() == http::Method::GET
+        && !h.contains_key(http::header::RANGE)
+        && !h.contains_key(http::header::IF_RANGE)
+        && !h.contains_key(http::header::IF_NONE_MATCH)
+        && !h.contains_key(http::header::IF_MODIFIED_SINCE)
+        && !h.contains_key(http::header::IF_MATCH)
+        && !h.contains_key(http::header::IF_UNMODIFIED_SINCE);
+    if plain_get {
+        let path = prep
+            .orig_path_override
+            .as_deref()
+            .unwrap_or_else(|| req.uri().path());
+        crate::script_memo::flip(
+            state.generation,
+            &prep.ctx.vhost_name,
+            path,
+            req.uri().query().unwrap_or(""),
+            why,
+        );
+    }
+}
+
+/// A script GET learned as never opting in came back with something the store step acts on.
+fn forget_script_memo(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    resp: &Response,
+) {
+    use crate::script_memo::Flip;
+    let why = if lscache::has_purge_header(resp.headers()) {
+        Flip::Purge
+    } else if lscache::has_control_header(resp.headers()) {
+        Flip::Control
+    } else if resp.headers().contains_key(http::header::SET_COOKIE) {
+        Flip::Cookie
+    } else if matches!(resp.status().as_u16(), 200 | 204) {
+        Flip::Control
+    } else {
+        Flip::Status
+    };
+    script_memo_flip(state, prep, req, why);
+}
+
+/// Finalize an on-core LSAPI response. `Err` hands the response back untouched:
+/// the script already ran for it, so the bridged dispatch finishes that response
+/// instead of sending the request again. Every `Err` exit is therefore above the
+/// first transform and the first counter.
+const HANDBACK_REASONS: [&str; 10] = [
+    "redirect",
+    "client_error",
+    "server_error",
+    "other_status",
+    "purge",
+    "set_cookie",
+    "cacheable",
+    "throttle",
+    "live",
+    "login_cookie",
+];
+const HANDBACK_METHODS: [&str; 3] = ["get", "post", "other"];
+/// On-core PHP responses finished by dispatch instead, by method and reason
+/// (`httpjet_oncore_handback_total`).
+static HANDBACKS: [std::sync::atomic::AtomicU64; 30] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+
+fn note_handback(method: &http::Method, reason: usize) {
+    let m = match *method {
+        http::Method::GET | http::Method::HEAD => 0,
+        http::Method::POST => 1,
+        _ => 2,
+    };
+    HANDBACKS[m * HANDBACK_REASONS.len() + reason]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Why an on-core response must be finished by dispatch: an index into [`HANDBACK_REASONS`].
+fn handback_reason(state: &ServerState, status: StatusCode, headers: &http::HeaderMap) -> usize {
+    match status.as_u16() {
+        200 | 204 => {}
+        300..=399 => return 0,
+        400..=499 => return 1,
+        500..=599 => return 2,
+        _ => return 3,
+    }
+    if lscache::has_purge_header(headers) {
+        4
+    } else if lscache::response_changes_login(state, headers) {
+        9
+    } else if headers.contains_key(http::header::SET_COOKIE) {
+        5
+    } else {
+        6
+    }
+}
+
+/// Counter lines for `/metrics`.
+pub(crate) fn render_handbacks(out: &mut String) {
+    out.push_str("# HELP httpjet_oncore_handback_total On-core PHP responses handed to dispatch to finish, by method and reason.\n# TYPE httpjet_oncore_handback_total counter\n");
+    for (mi, m) in HANDBACK_METHODS.iter().enumerate() {
+        for (ri, r) in HANDBACK_REASONS.iter().enumerate() {
+            let n = HANDBACKS[mi * HANDBACK_REASONS.len() + ri]
+                .load(std::sync::atomic::Ordering::Relaxed);
+            out.push_str(&format!(
+                "httpjet_oncore_handback_total{{method=\"{m}\",reason=\"{r}\"}} {n}\n"
+            ));
+        }
+    }
+}
+
+/// Which hand-back classes a POST answered on the core may finish there instead of in
+/// dispatch: env `HJ_ONCORE_FINISH` as a bit mask, read once (default 1; 0 = none).
+/// 1: a 200/204 that sets cookies other than the private tier's session and user cookies
+/// (windowsforum's beacons: about a tenth of its requests were handed over for this alone).
+/// 2: a redirect (3xx). Dispatch would only strip headers for these: a POST is never stored,
+/// ErrorDocument does not apply below 400, and purges and login changes stay excluded.
+fn oncore_finish_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("HJ_ONCORE_FINISH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+fn oncore_finish_allowed(state: &ServerState, req: &Request, resp: &Response) -> bool {
+    let mask = oncore_finish_mask();
+    if mask == 0
+        || *req.method() != http::Method::POST
+        || lscache::has_purge_header(resp.headers())
+        || lscache::has_control_header(resp.headers())
+        || lscache::response_changes_login(state, resp.headers())
+    {
+        return false;
+    }
+    match resp.status().as_u16() {
+        200 | 204 => mask & 1 != 0,
+        300..=399 => {
+            mask & 2 != 0
+                && (mask & 1 != 0 || !resp.headers().contains_key(http::header::SET_COOKIE))
+        }
+        _ => false,
+    }
+}
+
+fn finish_fast_lsapi(
+    state: &Arc<ServerState>,
+    mut prep: PreparedFastLsapi,
+    req: &Request,
+    mut resp: Response,
+    sent_at: std::time::Instant,
+    acquire: std::time::Duration,
+) -> Result<Response, Response> {
+    // Only clean 200 OK responses without purge/cache-control headers finalize
+    // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
+    // response (when page cache is active) goes to dispatch() so page-cache
+    // store, ErrorDocument, self-redirect, and purge handling run identically.
+    // With a page cache, a response that sets a cookie goes to dispatch too: the store
+    // step is where a login change ends the session's private pages.
+    let get_with_cache = state.page_cache.is_some()
+        && matches!(*req.method(), http::Method::GET | http::Method::HEAD);
+    let needs_dispatch = if get_with_cache {
+        lscache::oncore_get_needs_dispatch(state, &prep.ctx, resp.status(), resp.headers())
+    } else {
+        !matches!(resp.status(), StatusCode::OK | StatusCode::NO_CONTENT)
+            || lscache::has_purge_header(resp.headers())
+            || (state.page_cache.is_some()
+                && (lscache::has_control_header(resp.headers())
+                    || resp.headers().contains_key(http::header::SET_COOKIE)))
+    };
+    if needs_dispatch && !oncore_finish_allowed(state, req, &resp) {
+        note_handback(
+            req.method(),
+            handback_reason(state, resp.status(), resp.headers()),
+        );
+        forget_script_memo(state, &prep, req, &resp);
+        return Err(resp);
+    }
+    if !state
+        .client_throttle
+        .allow_deferring_rejection(prep.ctx.client_ip)
+    {
+        note_handback(req.method(), 7);
+        return Err(resp);
+    }
+    if lscache::has_control_header(resp.headers()) {
+        lscache::strip_static_control_headers(resp.headers_mut());
+    }
+    if *req.method() == http::Method::GET
+        && vhost_has_cache_policy(state, &prep.ctx.vhost_name, &prep.ctx.vhost)
+    {
+        crate::script_memo::SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire);
     let orig_path = prep
         .orig_path_override
         .as_deref()
         .unwrap_or_else(|| req.uri().path());
-    // Status is 200 OK, so ErrorDocument is a no-op; run header steps
+    // Status is 2xx or 3xx, so ErrorDocument is a no-op; run header steps
     // synchronously without constructing an async `finalize_response` future.
     // Skip entirely when the directory chain has no `.htaccess` files.
     if !prep.chain.is_empty() {
@@ -3125,18 +3754,17 @@ fn finish_fast_lsapi(
             orig_rel,
             script_basename,
             orig_path,
-            StatusCode::OK,
+            resp.status(),
             &mut resp,
         );
         // (#1311) `.htaccess` `Header set X-LiteSpeed-*` / `X-WF-Capsule*` directives
-        // run inside `apply_error_response_headers` above: bridge any purge to `dispatch()`
-        // and strip non-purge control headers so they never leak to clients.
+        // run inside `apply_error_response_headers` above: hand any purge to the
+        // blocking pool and strip the control headers here.
         if lscache::has_control_header(resp.headers()) {
-            if lscache::has_purge_header(resp.headers()) {
-                return None;
-            }
-            lscache::strip_static_control_headers(resp.headers_mut());
+            script_memo_flip(state, &prep, req, crate::script_memo::Flip::Control);
         }
+        lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+        lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
     }
     mark_auth_sensitive(
         req.headers().contains_key(http::header::AUTHORIZATION),
@@ -3154,7 +3782,7 @@ fn finish_fast_lsapi(
     state.compress.transform_sync(&prep.ctx, &mut resp);
     DenyRedirectCdnTransform::apply(&prep.ctx, &mut resp);
     if prep.ctx.tls.is_some() && prep.ctx.protocol != Proto::Http3 {
-        if let Some(alt) = &state.alt_svc {
+        if let Some(alt) = state.alt_svc_for(prep.ctx.local_addr) {
             if !resp.headers().contains_key(http::header::ALT_SVC) {
                 resp.headers_mut()
                     .insert(http::header::ALT_SVC, alt.clone());
@@ -3172,14 +3800,8 @@ fn finish_fast_lsapi(
     // Stamp Date from `ctx.request_time` so `fast_local`'s `stamp_date` skips
     // an extra `SystemTime::now()` vDSO call on every PHP response.
     resp = hj_core::stamp_date_at(resp, prep.ctx.request_time);
-    if !state
-        .client_throttle
-        .allow_deferring_rejection(prep.ctx.client_ip)
-    {
-        return None;
-    }
     apply_request_id_header(state, &prep.ctx, &mut resp);
-    Some(record_served_response_with_vhost_idx(
+    Ok(record_served_response_with_vhost_idx(
         state,
         &prep.ctx,
         prep.proto,
@@ -3315,6 +3937,9 @@ fn fast_post_rewrite_bridges(
         let Some(target) = target else {
             return true;
         };
+        if script_through_withdrawn_symlink(ctx, chain, &script_abs, &target) {
+            return true;
+        }
         if rewritten
             && scoped_auth::resolved_target_has_auth(state, ctx, request, cur_path, &target)
         {
@@ -3519,7 +4144,11 @@ fn record_served_response_with_vhost_idx(
     // no per-line channel send. The chunk path measured ~11% throughput hidden
     // in per-request logging.
     {
-        if let Some(body_bytes) = resp.body().content_length() {
+        if let Some(body_bytes) = resp
+            .body()
+            .content_length()
+            .filter(|len| !logs_at_completion(*len))
+        {
             let mask = log.format().header_mask();
             let header = |name| req.headers().get(name).map(http::HeaderValue::as_bytes);
             let referer = if (mask & 1) != 0 {
@@ -3716,6 +4345,20 @@ async fn apply_response_transforms(
     if !state.extensions.is_empty() {
         state.extensions.run_response_transforms(ctx, resp).await;
     }
+    if resp
+        .extensions()
+        .get::<hj_core::grpc::GrpcResponse>()
+        .is_some()
+    {
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store, no-transform"),
+        );
+        resp.headers_mut().remove("cloudflare-cdn-cache-control");
+        resp.headers_mut().remove("cdn-cache-control");
+        resp.headers_mut().remove(http::header::EXPIRES);
+        return;
+    }
     // 1. Cache small static files in RAM (sync).
     maybe_cache_static(
         &state.static_cache,
@@ -3764,7 +4407,7 @@ async fn apply_response_transforms(
     DenyRedirectCdnTransform::apply(ctx, resp);
     // 6. Advertise HTTP/3 via Alt-Svc on TLS H1/H2 responses (sync).
     if ctx.tls.is_some() && ctx.protocol != Proto::Http3 {
-        if let Some(alt) = &state.alt_svc {
+        if let Some(alt) = state.alt_svc_for(ctx.local_addr) {
             if !resp.headers().contains_key(http::header::ALT_SVC) {
                 resp.headers_mut()
                     .insert(http::header::ALT_SVC, alt.clone());
@@ -3940,16 +4583,16 @@ async fn handle_inner(
         *req.uri_mut() = uri;
     }
 
-    // (OPS3) Cross-node page-cache purge, intercepted on the EXISTING listener
-    // (no extra port): a reserved path plus a raw-peer-IP allowlist, checked
+    // Page-cache purge and readiness endpoints, intercepted on the EXISTING listener
+    // (no extra port): reserved paths gated on a loopback raw peer IP, checked
     // before vhost routing / the mTLS gate. For all normal traffic this is a
-    // single path comparison; anything not from loopback or a configured peer
-    // (incl. CF-sourced probes) falls through to normal handling.
-    if let Some(pp) = state.peer_purge.as_ref() {
+    // single path comparison; anything not from loopback (incl. CF-sourced
+    // probes) falls through to normal handling.
+    if let Some(pp) = state.purge.as_ref() {
         let resp = match pp.handle_inbound(&req, peer_ip, &state) {
-            Some(crate::peer_purge::Inbound::Respond(resp)) => Some(resp),
-            Some(crate::peer_purge::Inbound::Purge(purge)) => {
-                Some(crate::peer_purge::apply(purge, &state).await)
+            Some(crate::purge::Inbound::Respond(resp)) => Some(resp),
+            Some(crate::purge::Inbound::Purge(purge)) => {
+                Some(crate::purge::apply(purge, &state).await)
             }
             None => None,
         };
@@ -3962,7 +4605,8 @@ async fn handle_inner(
 
     let (resolved, route_exact) = match state
         .router
-        .resolve_with_exact(listener, route_key.as_deref())
+        .resolve_with_match(listener, route_key.as_deref())
+        .map(|(resolved, kind)| (resolved, kind.is_configured()))
     {
         Some(r) => r,
         None => {
@@ -4000,9 +4644,9 @@ async fn handle_inner(
     // unauthenticated backend is never touched).
     //
     // Exemptions (peers already inside the trust boundary, mirroring the :443
-    // app-layer client-cert exemption in `hj-tls`): loopback / private-LAN peers
+    // app-layer client-cert exemption in `hj-tls`): loopback peers
     // (`is_trusted_internal_peer`) reach plaintext :80 directly — on-box and
-    // internal callers (health checks, the peer node, services that hit the vhost
+    // internal callers (health checks, services that hit the vhost
     // over `/etc/hosts`→127.0.0.1) must not be bounced to HTTPS. The other
     // plaintext exception is the ACME http-01 challenge (handled in
     // `mtls_https_redirect_target`), which must stay reachable for cert issuance.
@@ -4195,7 +4839,9 @@ async fn handle_inner(
 
     // Terminals that skip `cache_store` (generated error pages, redirects, extension
     // responses) still owe their purges and must never egress the control headers.
-    lscache::settle_control_headers(&state, resp.headers_mut());
+    lscache::settle_control_headers(&state, &ctx.vhost_name, resp.headers_mut());
+    // After every store: a rewrite cookie belongs to this request's response only.
+    emit_rewrite_cookies(&mut ctx, &mut resp);
 
     if let Some(p) = &bw_path {
         stamp_bandwidth(&ctx, p, state.serve_config.bandwidth_limit, &mut resp);
@@ -4207,11 +4853,10 @@ async fn handle_inner(
         resp.extensions_mut().insert(hj_compress::HeadResponse);
     }
     // ---- Response-transform pipeline (the post-handler stage) --------------
-    // Runs ServerState::transforms in order: cache-small-static (so gzip can compress it)
+    // `apply_response_transforms`, in order: cache-small-static (so gzip can compress it)
     // -> expires -> compress -> deny-CDN-cache-on-redirects (the "Too Many Redirects" loop
     // class, on the single funnel so it covers backend AND page-cache 301s) -> advertise-h3
-    // on TLS. A new transform plugs into the Vec without editing handle(). The requests_total
-    // counter + access log below stay OUTSIDE the loop (they are not response transforms).
+    // on TLS. The requests_total counter + access log below are not response transforms.
     let _ct = state
         .telemetry
         .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
@@ -4228,7 +4873,7 @@ async fn handle_inner(
     // foreign-host static asset can't keep the `public` header `apply_expires` added, and
     // covers EVERY status (the existing redirect-decache only covers 3xx). Inert for
     // canonical hosts. Independent of `--page-cache`.
-    if host_foreign {
+    if host_foreign || ctx.get_env("HJ_REQUEST_HEADER_PRIVATE").is_some() {
         deny_foreign_host_cdn_caching(&mut resp);
     }
     apply_request_id_header(&state, &ctx, &mut resp);
@@ -4505,13 +5150,38 @@ pub(crate) fn flush_access_chunks() {
     });
 }
 
+/// A body at least this large has its access line written when the response ends
+/// rather than when it starts, so a download the client abandoned is logged with the
+/// bytes written and not with the size it would have had. Smaller bodies almost always
+/// go out whole in one write, and keep the cheaper immediate line.
+const LOG_AT_COMPLETION_MIN: u64 = 1024 * 1024;
+
+fn logs_at_completion(len: u64) -> bool {
+    len >= LOG_AT_COMPLETION_MIN
+}
+
 fn log_access(
     log: &Arc<hj_log::AccessLogger>,
-    resp: Response,
+    mut resp: Response,
     mut record: hj_log::AccessRecord,
     extra: Option<String>,
 ) -> Response {
     if let Some(len) = resp.body().content_length() {
+        if logs_at_completion(len) {
+            let log = log.clone();
+            hj_core::ResponseCompletion::counting(move |end, sent| {
+                // A transport that did not count, or a response that completed,
+                // logs the body's length as before. The count includes the response
+                // head, so it is capped at the body.
+                record.bytes = match (end, sent) {
+                    (hj_core::ResponseEnd::Complete, _) | (_, None) => len,
+                    (_, Some(sent)) => sent.min(len),
+                };
+                log.log_with_extra(record, extra);
+            })
+            .attach(resp.extensions_mut());
+            return resp;
+        }
         record.bytes = len;
         log.log_with_extra(record, extra);
         return resp;
@@ -5057,6 +5727,62 @@ fn exact_request_body_size(req: &Request) -> Option<u64> {
     (hint.upper() == Some(hint.lower())).then_some(hint.lower())
 }
 
+/// The whole of a small buffered request body, for the on-core LSAPI path. The body is
+/// left in place (as an equal buffered body) whatever the answer, so the request can
+/// still be dispatched in full. `None` when it is not a plain body of at most
+/// `ONCORE_POST_MAX` bytes: it has trailers, is larger, or failed to read.
+async fn buffered_small_body(req: &mut Request) -> Option<bytes::Bytes> {
+    use http_body_util::BodyExt;
+    let body = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
+    let mut frames = std::collections::VecDeque::new();
+    let mut data: Option<bytes::Bytes> = None;
+    let mut joined: Vec<u8> = Vec::new();
+    let mut plain = true;
+    let mut total = 0u64;
+    let mut body = body;
+    loop {
+        match body.frame().await {
+            None => break,
+            Some(Err(_)) => {
+                // Nothing usable is left; dispatch reports the broken body.
+                *req.body_mut() = body;
+                return None;
+            }
+            Some(Ok(frame)) => {
+                match frame.data_ref() {
+                    Some(chunk) => {
+                        total += chunk.len() as u64;
+                        if total <= hj_lsapi::ONCORE_POST_MAX as u64 {
+                            match data.take() {
+                                None if joined.is_empty() => data = Some(chunk.clone()),
+                                first => {
+                                    if let Some(first) = first {
+                                        joined.extend_from_slice(&first);
+                                    }
+                                    joined.extend_from_slice(chunk);
+                                }
+                            }
+                        }
+                    }
+                    None => plain = false,
+                }
+                frames.push_back(frame);
+            }
+        }
+    }
+    *req.body_mut() = http_body_util::BodyExt::boxed(BufferedRequestBody {
+        frames,
+        remaining_data: total,
+    });
+    if !plain || total == 0 || total > hj_lsapi::ONCORE_POST_MAX as u64 {
+        return None;
+    }
+    Some(match data {
+        Some(single) => single,
+        None => bytes::Bytes::from(joined),
+    })
+}
+
 struct BufferedRequestBody {
     frames: std::collections::VecDeque<http_body::Frame<bytes::Bytes>>,
     remaining_data: u64,
@@ -5119,6 +5845,16 @@ async fn enforce_context_body_limit(
         } else {
             Err(StatusCode::PAYLOAD_TOO_LARGE)
         };
+    }
+
+    if req
+        .extensions()
+        .get::<hj_core::body::StreamingRequest>()
+        .is_some()
+    {
+        let body = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
+        *req.body_mut() = hj_core::body::limit_incoming(body, limit);
+        return Ok(());
     }
 
     use http_body_util::BodyExt;
@@ -5804,6 +6540,13 @@ async fn dispatch(
     ctx: &mut ReqCtx,
     mut req: Request,
 ) -> Response {
+    let has_request_trailers = req
+        .extensions()
+        .get::<hj_core::body::RequestTrailers>()
+        .is_some();
+    if has_request_trailers {
+        ctx.set_env("HJ_REQUEST_HEADER_PRIVATE", "1");
+    }
     // (SEC1) Enforce LiteSpeed `maxReqURLLen` (default 8192): reject an over-long
     // request-target (path + `?query`) with 414 before doing any work. The header
     // size limit is enforced at the transport layer (hyper `max_buf_size` /
@@ -5880,8 +6623,11 @@ async fn dispatch(
     // decides whether that request shape is allowed. Sidecar errors obey the
     // explicit process-lifetime failure policy (closed by default).
     if let Some(waf) = &state.waf {
-        let include_body =
-            exact_request_body_size(&req).is_some_and(|length| length <= waf.inspect_body_max());
+        let include_body = req
+            .extensions()
+            .get::<hj_core::body::StreamingRequest>()
+            .is_none()
+            && exact_request_body_size(&req).is_some_and(|length| length <= waf.inspect_body_max());
         match waf.inspect(ctx, &mut req, &orig_path, include_body).await {
             Ok(crate::waf::Verdict::Allow) => {}
             Ok(crate::waf::Verdict::Block) => return error_page(StatusCode::FORBIDDEN),
@@ -6390,7 +7136,8 @@ async fn dispatch(
             original_target
                 .take()
                 .filter(|target| !state.acl.deny_dir_match(target))
-        };
+        }
+        .filter(|target| !script_through_withdrawn_symlink(ctx, &chain, script_abs, target));
         let Some(target) = target else {
             return error_doc_or_page(
                 state,
@@ -6476,6 +7223,51 @@ async fn dispatch(
         .await;
     }
 
+    // A rewrite into another directory is an internal redirect: that directory's own
+    // mod_alias `Redirect`s judge the rewritten URL, once its access rules, its context
+    // and its realm have passed (an unauthenticated client learns no target).
+    // (The originating chain's redirects were judged on the requested URL, with the
+    // rewrite.)
+    if reloaded
+        && let Some((code, mut location)) = chain
+            .iter()
+            .rev()
+            .filter(|ht| ht.has_alias_redirects())
+            .find_map(|ht| ht.alias_redirect(&cur_path, req.method().as_str(), percent_encode_path))
+    {
+        if !cur_query.is_empty() && !location.contains('?') {
+            location.push('?');
+            location.push_str(&cur_query);
+        }
+        let mut resp = redirect(code, &location);
+        apply_response_headers_for_request(ctx, &chain, &rel_path, &orig_path, &mut resp);
+        return resp;
+    }
+    // Late RequestHeader fixups run only after the final resource's access and
+    // authentication decisions. The originating client identity remains pinned.
+    if chain.iter().any(|ht| ht.has_request_headers()) {
+        let target_basename = script_split
+            .as_ref()
+            .and_then(|(path, _, _)| path.file_name())
+            .and_then(|name| name.to_str());
+        match hj_rewrite::apply_request_headers(
+            chain.iter().map(AsRef::as_ref),
+            &rel_path,
+            target_basename,
+            &orig_path,
+            &ctx.env,
+            req.headers_mut(),
+            state.server.tuning.max_req_header_size,
+        ) {
+            Ok(true) => ctx.set_env("HJ_REQUEST_HEADER_PRIVATE", "1"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, request_id = %ctx.request_id, "request header mutation failed");
+                return error_page(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
+
     // ---- 4c. Origin full-page cache lookup (LSCache equivalent) ----------
     // Runs AFTER rewrite/ACL merged the `[E=no-cache]` env (so logged-in/AJAX
     // bypass is visible) but keys by the ORIGINAL request URI `orig_path`/
@@ -6489,7 +7281,18 @@ async fn dispatch(
     // Do not replay a cached response across a route that is script-shaped but
     // unresolved in the main docroot (an alternate static root may contain the
     // source), or across a precompressed script representation.
+    // A GET whose script already ran on the serving core (`LsapiResume`) is finished here, never
+    // looked up or stored: the lookup could answer from the cache and drop the executed
+    // response with its purge headers, or park behind a single-flight leader holding it. The
+    // store step still executes its purges and strips its control headers.
+    let resumed_get = matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+        && req.extensions().get::<hj_lsapi::LsapiResume>().is_some();
+    if resumed_get {
+        crate::script_memo::RESUMED_GET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let cache_on = state.page_cache.is_some()
+        && !has_request_trailers
+        && !resumed_get
         && !unresolved_script_candidate
         && !precompressed_script_candidate
         && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
@@ -6518,7 +7321,9 @@ async fn dispatch(
     // Reuse the host already computed in `handle()` (B4) instead of recomputing the identical
     // value; dropped unused when the cache is off (cache_host stays empty as before).
     let cache_host = if cache_on { req_host } else { String::new() };
-    let cache_cookie = if cache_keyed {
+    // A resumed GET is not looked up or stored (`cache_on` is off), but the store step still ends a
+    // private session on a response that replaces its cookie, which it reads from this value.
+    let cache_cookie = if cache_keyed || resumed_get {
         cookie_header_joined(req.headers())
     } else {
         None
@@ -7211,14 +8016,19 @@ async fn dispatch(
             // auth/ErrorDocument policy can inspect the original headers without
             // either cloning the full map or allocating an empty replacement body.
             let (mut resp, req_head) = run_lsapi_retaining_head(lsapi.as_ref(), ctx, req).await;
-            let lsapi_elapsed = lsapi_start.elapsed();
-            state.telemetry.shard().lsapi_dispatch.record(lsapi_elapsed);
             // Split: pool-acquire (httpjet contention) vs TTFB (lsphp worker pickup
             // + render start) — distinguishes "needs more workers" from "slow PHP".
             let lsapi_timing = resp
                 .extensions()
                 .get::<hj_lsapi::LsapiTiming>()
                 .map(|t| (t.acquire, t.ttfb));
+            // A request the on-core path had already sent counts from when it reached lsphp.
+            let lsapi_elapsed = resp
+                .extensions()
+                .get::<hj_lsapi::LsapiTiming>()
+                .and_then(|t| t.resumed)
+                .unwrap_or_else(|| lsapi_start.elapsed());
+            state.telemetry.shard().lsapi_dispatch.record(lsapi_elapsed);
             if let Some((acquire, ttfb)) = lsapi_timing {
                 state.telemetry.shard().lsapi_acquire.record(acquire);
                 state.telemetry.shard().lsapi_ttfb.record(ttfb);
@@ -7441,7 +8251,7 @@ async fn dispatch(
                 .await;
             }
         }
-        if resolved_static_target_denied(&state.acl, &resp) {
+        if resolved_static_target_denied(ctx, &state.acl, &chain, &resp) {
             if sibling {
                 req.extensions_mut()
                     .insert(hj_static::NoPrecompressedSibling);
@@ -7517,10 +8327,100 @@ fn forwarding_trusted(
     trusted_proxy && (!client_auth_requested || tls.is_some_and(|t| t.client_cert.is_some()))
 }
 
-fn resolved_static_target_denied(acl: &hj_acl::AccessControl, resp: &Response) -> bool {
+fn resolved_static_target_denied(
+    ctx: &ReqCtx,
+    acl: &hj_acl::AccessControl,
+    chain: &[Arc<Htaccess>],
+    resp: &Response,
+) -> bool {
+    resolved_target_in_deny_dir(acl, resp) || symlink_withdrawn(ctx, chain, resp)
+}
+
+fn resolved_target_in_deny_dir(acl: &hj_acl::AccessControl, resp: &Response) -> bool {
     resp.extensions()
         .get::<hj_static::ResolvedTargetPath>()
         .is_some_and(|target| acl.deny_dir_match(&target.0))
+}
+
+/// Whether an `.htaccess` in the chain withdraws symlink following. A withdrawal
+/// stands for everything below it: a deeper file (which may itself sit behind a
+/// symlinked directory) cannot grant it back.
+fn symlinks_withdrawn<'a>(chain: impl IntoIterator<Item = &'a Htaccess>) -> bool {
+    chain
+        .into_iter()
+        .any(|ht| ht.follow_symlinks == Some(false))
+}
+
+/// Whether `opened` (the canonical path of the opened inode) was reached from
+/// `lexical` through a symlink BELOW the root that serves it: the docroot or a
+/// context location. A symlink in the root's own path is the operator's layout, so the
+/// comparison starts from the root's canonical form.
+fn reached_through_symlink(ctx: &ReqCtx, lexical: &Path, opened: &Path) -> bool {
+    let root = std::iter::once(ctx.vhost.doc_root.as_path())
+        .chain(
+            ctx.vhost
+                .contexts
+                .iter()
+                .filter_map(|context| context.location.as_deref()),
+        )
+        .filter(|root| lexical.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len());
+    let Some(root) = root else {
+        return opened != lexical;
+    };
+    let Ok(relative) = lexical.strip_prefix(root) else {
+        return true;
+    };
+    canonical_root(root).is_none_or(|canonical| {
+        if relative.as_os_str().is_empty() {
+            opened != canonical
+        } else {
+            opened != canonical.join(relative)
+        }
+    })
+}
+
+/// `root.canonicalize()`, remembered per thread for a second: where a chain withdraws
+/// symlinks and the docroot's own path holds one, this is asked on every static
+/// request, and the answer changes only when an operator relinks the root.
+fn canonical_root(root: &Path) -> Option<PathBuf> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(1);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(PathBuf, Option<PathBuf>, std::time::Instant)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((cached_root, canonical, at)) = last.as_ref()
+            && cached_root == root
+            && at.elapsed() < TTL
+        {
+            return canonical.clone();
+        }
+        let canonical = root.canonicalize().ok();
+        *last = Some((
+            root.to_path_buf(),
+            canonical.clone(),
+            std::time::Instant::now(),
+        ));
+        canonical
+    })
+}
+
+/// The served file was reached through a symlink under a directory whose `.htaccess`
+/// chain withdraws symlink following.
+fn symlink_withdrawn(ctx: &ReqCtx, chain: &[Arc<Htaccess>], resp: &Response) -> bool {
+    if !symlinks_withdrawn(chain.iter().map(AsRef::as_ref)) {
+        return false;
+    }
+    let extensions = resp.extensions();
+    match (
+        extensions.get::<hj_static::LexicalTargetPath>(),
+        extensions.get::<hj_static::ResolvedTargetPath>(),
+    ) {
+        (Some(lexical), Some(resolved)) => reached_through_symlink(ctx, &lexical.0, &resolved.0),
+        _ => false,
+    }
 }
 
 fn resolved_static_target_is_script(
@@ -7546,6 +8446,17 @@ fn resolved_static_target_is_script(
         &resolved.0,
         chain.iter().map(AsRef::as_ref),
     )
+}
+
+/// [`symlink_withdrawn`] for a script: `target` is the opened inode of `script`.
+fn script_through_withdrawn_symlink(
+    ctx: &ReqCtx,
+    chain: &[Arc<Htaccess>],
+    script: &Path,
+    target: &Path,
+) -> bool {
+    symlinks_withdrawn(chain.iter().map(AsRef::as_ref))
+        && reached_through_symlink(ctx, script, target)
 }
 
 fn allowed_script_target(acl: &hj_acl::AccessControl, script: &Path) -> Option<PathBuf> {
@@ -8225,7 +9136,7 @@ async fn acme_plaintext_static(
     if !matches!(resp.status().as_u16(), 200 | 206 | 304) {
         return error_page(resp.status());
     }
-    if resolved_static_target_denied(&state.acl, &resp) {
+    if resolved_static_target_denied(ctx, &state.acl, chain, &resp) {
         return error_page(StatusCode::FORBIDDEN);
     }
     if resolved_static_target_is_script(state, ctx, orig_path, chain, &resp) {
@@ -8458,8 +9369,8 @@ fn acme_challenge_token(path: &str) -> Option<String> {
 /// (#2) Whether the mTLS trust-boundary gate should force a plaintext request to
 /// HTTPS. True only when the request is NOT already on TLS, its vhost is one a
 /// secure listener requires a client cert for, AND the peer is not an exempt
-/// loopback / private-LAN internal caller. Internal peers (on-box services, the
-/// active-active peer node, health checks — same exemption as the `:443`
+/// loopback internal caller. Internal peers (on-box services,
+/// health checks — same exemption as the `:443`
 /// app-layer client-cert check in `hj-tls`) reach plaintext `:80` directly.
 /// Pure for testing.
 fn mtls_gate_redirects(is_tls: bool, vhost_requires_mtls: bool, peer_ip: IpAddr) -> bool {
@@ -8661,6 +9572,32 @@ async fn enforce_hop_access(
     Ok(())
 }
 
+/// `ctx.env` key of a rewrite `[CO=]` cookie waiting for its response: the value is a
+/// complete `Set-Cookie` value. Under the reserved `HJ_` prefix, so config cannot
+/// write it and the CGI env builder does not forward it.
+const REWRITE_COOKIE_ENV: &str = "HJ_REWRITE_COOKIE";
+
+/// True when a rewrite rule set a cookie for this request.
+fn has_rewrite_cookie(ctx: &ReqCtx) -> bool {
+    ctx.env.iter().any(|(k, _)| k == REWRITE_COOKIE_ENV)
+}
+
+/// Move the request's rewrite `[CO=]` cookies onto its response.
+fn emit_rewrite_cookies(ctx: &mut ReqCtx, resp: &mut Response) {
+    if !has_rewrite_cookie(ctx) {
+        return;
+    }
+    ctx.env.retain(|(k, v)| {
+        if k != REWRITE_COOKIE_ENV {
+            return true;
+        }
+        if let Ok(value) = http::HeaderValue::from_str(v) {
+            resp.headers_mut().append(http::header::SET_COOKIE, value);
+        }
+        false
+    });
+}
+
 /// Merge rewrite-chain `[E=…]` sets into `ctx.env`. Names under the internal
 /// `HJ_` prefix are reserved for request-identity plumbing (e.g.
 /// `HJ_CACHE_REFRESH`) that a config rule must never be able to overwrite.
@@ -8671,6 +9608,14 @@ async fn enforce_hop_access(
 fn merge_rewrite_env(ctx: &mut ReqCtx, env: Vec<(String, String)>) -> bool {
     let mut cache_vary = false;
     for (k, v) in env {
+        if let Some(name) = k.strip_prefix(hj_rewrite::REWRITE_COOKIE_KEY_PREFIX) {
+            // A later `[CO=]` for the same cookie replaces the earlier one.
+            ctx.env.retain(|(key, value)| {
+                key != REWRITE_COOKIE_ENV || value.split_once('=').is_none_or(|(n, _)| n != name)
+            });
+            ctx.env.push((REWRITE_COOKIE_ENV.to_string(), v));
+            continue;
+        }
         cache_vary |= lscache::is_cache_vary_env(&k, &v);
         htaccess_apply::apply_env_assignment(ctx, k, v, "rewrite [E=]");
     }
@@ -8830,13 +9775,21 @@ fn cache_control_blocks_shared_cache(value: &str) -> bool {
 /// backend set (no token surgery); `Expires` is dropped too, since it is an independent
 /// shared-cache freshness signal that could otherwise keep a `no-store` response cacheable.
 fn deny_foreign_host_cdn_caching(resp: &mut Response) {
+    let grpc = resp
+        .extensions()
+        .get::<hj_core::grpc::GrpcResponse>()
+        .is_some();
     let h = resp.headers_mut();
     h.remove("cloudflare-cdn-cache-control");
     h.remove("cdn-cache-control");
     h.remove(http::header::EXPIRES);
     h.insert(
         http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static("private, no-store"),
+        http::HeaderValue::from_static(if grpc {
+            "private, no-store, no-transform"
+        } else {
+            "private, no-store"
+        }),
     );
 }
 
@@ -9130,26 +10083,9 @@ pub(super) fn apply_expires(expires: &hj_compress::ExpiresRules, now: i64, resp:
 }
 
 // ---- Response-transform pipeline (the post-handler stage) ------------------
-// Each transform mutates the outgoing response in order; a future transform plugs into
-// `ServerState::transforms` without touching handle(). The Vec order reproduces the
-// historical sequence exactly: cache-small-static (so gzip can compress it) -> expires ->
-// compress -> deny-CDN-cache-on-redirects -> advertise-h3. Built once per ServerState.
-
-/// Promote a small static `Body::File` to an in-memory `Body::Full` (lets gzip run).
-#[allow(dead_code)]
-pub(crate) struct CacheStaticTransform {
-    pub static_cache: std::sync::Arc<hj_pagecache::PageStore>,
-}
-#[async_trait]
-impl ResponseTransform for CacheStaticTransform {
-    async fn transform(&self, ctx: &ReqCtx, resp: &mut Response) {
-        maybe_cache_static(
-            &self.static_cache,
-            crate::lscache::vhost_id_hash(&ctx.vhost_name),
-            resp,
-        );
-    }
-}
+// Transforms applied by `apply_response_transforms`, in the historical order: cache-small-
+// static (so gzip can compress it) -> expires -> compress -> deny-CDN-cache-on-redirects ->
+// advertise-h3. Cache-small-static and Alt-Svc run inline there.
 
 /// Apply `expiresByType` Cache-Control/Expires to cacheable static responses.
 pub(crate) struct ExpiresTransform {
@@ -9312,25 +10248,6 @@ fn redirect_target_host(loc: &str) -> Option<String> {
     // pipeline / page-cache host key already use (it also lowercases).
     let host = hj_core::host_without_port(host);
     (!host.is_empty()).then_some(host)
-}
-
-/// Advertise HTTP/3 to TLS clients via `Alt-Svc` (cheap pre-parsed HeaderValue clone).
-#[allow(dead_code)]
-pub(crate) struct AltSvcTransform {
-    pub alt_svc: Option<http::HeaderValue>,
-}
-#[async_trait]
-impl ResponseTransform for AltSvcTransform {
-    async fn transform(&self, ctx: &ReqCtx, resp: &mut Response) {
-        if ctx.tls.is_some() && ctx.protocol != Proto::Http3 {
-            if let Some(alt) = &self.alt_svc {
-                if !resp.headers().contains_key(http::header::ALT_SVC) {
-                    resp.headers_mut()
-                        .insert(http::header::ALT_SVC, alt.clone());
-                }
-            }
-        }
-    }
 }
 
 /// Marker on a response that httpjet itself synthesized as an error page (every
@@ -9860,13 +10777,13 @@ mod tests {
         let mut resp = Response::new(Body::Empty);
         resp.extensions_mut()
             .insert(hj_static::ResolvedTargetPath("/srv/denied/file.txt".into()));
-        assert!(resolved_static_target_denied(&acl, &resp));
+        assert!(resolved_target_in_deny_dir(&acl, &resp));
 
         let mut allowed = Response::new(Body::Empty);
         allowed
             .extensions_mut()
             .insert(hj_static::ResolvedTargetPath("/srv/public/file.txt".into()));
-        assert!(!resolved_static_target_denied(&acl, &allowed));
+        assert!(!resolved_target_in_deny_dir(&acl, &allowed));
     }
 
     #[cfg(unix)]
@@ -10342,10 +11259,9 @@ mod tests {
         assert!(mtls_gate_redirects(false, true, cdn));
         // Loopback always reaches :80 directly (on-box `/etc/hosts` fetches).
         assert!(!mtls_gate_redirects(false, true, lo));
-        // (audit-2026-06-19 narrowing) With no `--cache-peer` allow-list installed in
-        // this test process, an arbitrary RFC1918/LAN host is NO LONGER exempt — it is
-        // bounced to HTTPS like any other non-loopback peer. Only loopback + the
-        // explicitly-installed sibling node are exempt (covered in hj-core::net tests).
+        // (audit-2026-06-19 narrowing) An arbitrary RFC1918/LAN host is NOT exempt — it
+        // is bounced to HTTPS like any other non-loopback peer. Only loopback is exempt
+        // (covered in hj-core::net tests).
         assert!(mtls_gate_redirects(false, true, lan));
         assert!(mtls_gate_redirects(false, true, lan2));
         // Already on TLS, or a vhost that doesn't require mTLS: never redirect.

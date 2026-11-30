@@ -115,6 +115,9 @@ pub(crate) struct SniCertMap {
     /// Names mapped to a vhost that has no usable certificate: OLS serves the
     /// listener's own context for them (`pVHost->getSslContext()` is null).
     default_names: HashSet<String>,
+    wildcard_domains: Vec<String>,
+    #[cfg(feature = "managed-certificates")]
+    catalog: Option<ManagedCatalogBinding>,
     /// The catch-all (`*`) vhost's certificate chains.
     catch_all: Vec<Arc<CertifiedKey>>,
     #[cfg(feature = "ocsp")]
@@ -129,6 +132,17 @@ impl SniCertMap {
         name: Option<&str>,
         schemes: &[rustls::SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
+        #[cfg(feature = "managed-certificates")]
+        if let Some(binding) = &self.catalog {
+            let generation = binding.catalog.0.load();
+            let map = &generation.listeners.get(&binding.listener)?.0;
+            let key = map.resolve_managed_name(name, schemes)?;
+            #[cfg(feature = "ocsp")]
+            if let Some(slots) = &map.stapling {
+                return slots.resolve(key);
+            }
+            return Some(key);
+        }
         if self.by_name.is_empty() {
             return None;
         }
@@ -146,6 +160,7 @@ impl SniCertMap {
     /// certificate name-match check: the configured mapping is authoritative,
     /// exactly as OLS treats its vhost domain map.
     pub(crate) fn add(&mut self, name: &str, ck: Arc<CertifiedKey>) {
+        self.remember_wildcard(name);
         self.by_name
             .entry(name.to_ascii_lowercase())
             .or_default()
@@ -159,7 +174,20 @@ impl SniCertMap {
 
     /// Record that `name` is mapped to a vhost without a usable certificate.
     pub(crate) fn add_listener_default(&mut self, name: &str) {
+        self.remember_wildcard(name);
         self.default_names.insert(name.to_ascii_lowercase());
+    }
+
+    fn remember_wildcard(&mut self, name: &str) {
+        if !hj_config::domain_map::is_suffix_wildcard(name) {
+            return;
+        }
+        let name = name.to_ascii_lowercase();
+        if !self.wildcard_domains.contains(&name) {
+            self.wildcard_domains.push(name);
+            self.wildcard_domains
+                .sort_by_key(|name| std::cmp::Reverse(name.len()));
+        }
     }
 
     /// Every registered chain (OCSP slot registration).
@@ -197,6 +225,15 @@ impl SniCertMap {
         if name != "*" {
             if let Some(hit) = mapped(&name) {
                 return hit;
+            }
+            // Patterns are validated and ordered at configuration time. With no wildcard
+            // mappings this loop performs no name allocation or suffix scan.
+            for pattern in &self.wildcard_domains {
+                if hj_config::domain_map::wildcard_domain_matches(pattern, &name)
+                    && let Some(hit) = mapped(pattern)
+                {
+                    return hit;
+                }
             }
             if let Some(bare) = name.strip_prefix("www.")
                 && let Some(hit) = mapped(bare)
@@ -326,6 +363,76 @@ impl ResolvesServerCert for ReloadableResolver {
     }
 }
 
+/// Validated managed key material for one identifier set.
+#[cfg(feature = "managed-certificates")]
+#[derive(Clone)]
+pub struct ManagedCertificate {
+    pub domains: Vec<String>,
+    pub key: Arc<CertifiedKey>,
+}
+
+#[cfg(feature = "managed-certificates")]
+#[derive(Clone)]
+pub struct ManagedCertificateSet(Arc<SniCertMap>);
+
+#[cfg(feature = "managed-certificates")]
+#[derive(Default)]
+struct ManagedCatalogGeneration {
+    listeners: HashMap<Arc<str>, ManagedCertificateSet>,
+}
+
+/// One atomic managed generation shared by TCP, QUIC and kTLS listener views.
+#[cfg(feature = "managed-certificates")]
+#[derive(Clone)]
+pub struct ManagedCertificateCatalog(Arc<ArcSwap<ManagedCatalogGeneration>>);
+
+#[cfg(feature = "managed-certificates")]
+impl Default for ManagedCertificateCatalog {
+    fn default() -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(
+            ManagedCatalogGeneration::default(),
+        )))
+    }
+}
+
+#[cfg(feature = "managed-certificates")]
+impl std::fmt::Debug for ManagedCertificateCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ManagedCertificateCatalog")
+    }
+}
+
+#[cfg(feature = "managed-certificates")]
+#[derive(Clone, Debug)]
+struct ManagedCatalogBinding {
+    catalog: ManagedCertificateCatalog,
+    listener: Arc<str>,
+}
+
+#[cfg(feature = "managed-certificates")]
+pub struct PreparedManagedCatalog(Arc<ManagedCatalogGeneration>);
+
+#[cfg(feature = "managed-certificates")]
+impl ManagedCertificateCatalog {
+    pub fn prepare(
+        &self,
+        listeners: impl IntoIterator<Item = (Arc<str>, ManagedCertificateSet)>,
+    ) -> Result<PreparedManagedCatalog> {
+        let mut generation = ManagedCatalogGeneration::default();
+        for (name, certificates) in listeners {
+            anyhow::ensure!(
+                generation.listeners.insert(name, certificates).is_none(),
+                "duplicate managed listener"
+            );
+        }
+        Ok(PreparedManagedCatalog(Arc::new(generation)))
+    }
+
+    pub fn publish(&self, generation: PreparedManagedCatalog) {
+        self.0.store(generation.0);
+    }
+}
+
 /// Handle to live-reload a listener's TLS certificates (OPS9). Held by the
 /// server; on SIGHUP it re-reads the configured cert files and swaps them into
 /// the running resolver — an ACME renewal (new cert at the same path) takes
@@ -343,6 +450,11 @@ impl CertReloadHandle {
     /// key pair and bounds here. File-based SIGHUP reloads cannot erase the overlay.
     /// This never changes client-certificate verification or listener properties.
     pub fn replace_managed(&self, domains: &[String], key: Arc<CertifiedKey>) -> Result<()> {
+        #[cfg(feature = "managed-certificates")]
+        anyhow::ensure!(
+            self.1.load().catalog.is_none(),
+            "managed overlay belongs to a shared catalog"
+        );
         anyhow::ensure!(
             !domains.is_empty() && domains.len() <= 100,
             "invalid managed certificate domain count"
@@ -366,6 +478,49 @@ impl CertReloadHandle {
         }
         self.1.store(Arc::new(map));
         Ok(())
+    }
+
+    #[cfg(feature = "managed-certificates")]
+    pub fn prepare_managed_set(
+        &self,
+        certificates: &[ManagedCertificate],
+    ) -> Result<ManagedCertificateSet> {
+        let mut map = SniCertMap::new();
+        for certificate in certificates {
+            anyhow::ensure!(
+                !certificate.domains.is_empty() && certificate.domains.len() <= 100,
+                "invalid managed identifier count"
+            );
+            certificate
+                .key
+                .keys_match()
+                .map_err(|_| anyhow!("managed certificate key mismatch"))?;
+            for domain in &certificate.domains {
+                let base = domain.strip_prefix("*.").unwrap_or(domain);
+                anyhow::ensure!(
+                    base.len() <= 253
+                        && rustls::pki_types::DnsName::try_from(base.to_owned()).is_ok(),
+                    "invalid managed certificate domain"
+                );
+                anyhow::ensure!(
+                    !map.by_name.contains_key(domain),
+                    "duplicate managed certificate domain"
+                );
+                map.add(domain, certificate.key.clone());
+            }
+        }
+        #[cfg(feature = "ocsp")]
+        if let Some(stapling) = self.2.load_full() {
+            map.stapling = Some(stapling.register(map.keys())?);
+        }
+        Ok(ManagedCertificateSet(Arc::new(map)))
+    }
+
+    #[cfg(feature = "managed-certificates")]
+    pub fn bind_managed_catalog(&self, catalog: ManagedCertificateCatalog, listener: Arc<str>) {
+        let mut view = SniCertMap::new();
+        view.catalog = Some(ManagedCatalogBinding { catalog, listener });
+        self.1.store(Arc::new(view));
     }
 
     /// Re-read `listener`'s default + per-vhost certificates from `server` and
@@ -856,11 +1011,16 @@ struct DepthLimitedClientVerifier {
     /// DER of the configured trust anchors: a client that sends its root along with the
     /// chain is not one intermediate deeper (OpenSSL verify_depth counts the built path).
     anchors: Vec<CertificateDer<'static>>,
-    /// Reuse a verified chain only for the identical verifier UnixTime. A new
-    /// handshake time must recheck certificate and revocation validity. Exact
-    /// DER keys and per-policy verifier instances retain the trust boundary.
-    /// Published via `ArcSwap` so the read hot path is lock-free and allocation-free.
+    /// Reuse a verified chain for an identical DER chain. With a CRL configured only for the
+    /// identical verifier UnixTime (revocation can change); without one, for the memo's
+    /// lifetime while the handshake time stays inside every certificate's validity window,
+    /// since nothing else in the verdict depends on the time. The handshake signature is
+    /// verified every time either way. Exact DER keys and per-policy verifier instances
+    /// retain the trust boundary. Published via `ArcSwap` so the read hot path is lock-free
+    /// and allocation-free.
     chain_memo: ArcSwap<Vec<ChainMemo>>,
+    /// A CRL is checked by `inner`: then a verdict is only reused within the same second.
+    crl_configured: bool,
     chain_memo_write: parking_lot::Mutex<()>,
 }
 
@@ -870,6 +1030,9 @@ struct ChainMemo {
     intermediates: Box<[Box<[u8]>]>,
     verified_at: u64,
     valid_until: std::time::Instant,
+    /// Unix seconds within which every certificate of the chain is valid (the latest
+    /// notBefore and the earliest notAfter); a verdict outside them is never reused.
+    window: (i64, i64),
 }
 
 impl ChainMemo {
@@ -905,6 +1068,7 @@ impl DepthLimitedClientVerifier {
         inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
         max_intermediates: usize,
         anchors: Vec<CertificateDer<'static>>,
+        crl_configured: bool,
     ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
         Arc::new(DepthLimitedClientVerifier {
             inner,
@@ -912,8 +1076,25 @@ impl DepthLimitedClientVerifier {
             anchors,
             chain_memo: ArcSwap::from_pointee(Vec::new()),
             chain_memo_write: parking_lot::Mutex::new(()),
+            crl_configured,
         })
     }
+}
+
+/// The span (Unix seconds) in which every certificate of the chain is valid, or `None`
+/// when one does not parse (such a verdict is then never reused across seconds).
+fn chain_validity_window(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+) -> Option<(i64, i64)> {
+    let mut window = (i64::MIN, i64::MAX);
+    for der in std::iter::once(end_entity).chain(intermediates) {
+        let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+        let validity = cert.validity();
+        window.0 = window.0.max(validity.not_before.timestamp());
+        window.1 = window.1.min(validity.not_after.timestamp());
+    }
+    (window.0 <= window.1).then_some(window)
 }
 
 impl rustls::server::danger::ClientCertVerifier for DepthLimitedClientVerifier {
@@ -953,9 +1134,13 @@ impl rustls::server::danger::ClientCertVerifier for DepthLimitedClientVerifier {
         let mono_now = std::time::Instant::now();
         {
             let memo = self.chain_memo.load();
+            let secs = now.as_secs();
             if memo.iter().any(|m| {
                 m.valid_until > mono_now
-                    && m.verified_at == now.as_secs()
+                    && (m.verified_at == secs
+                        || (!self.crl_configured
+                            && m.window.0 <= secs as i64
+                            && (secs as i64) < m.window.1))
                     && m.matches(end_entity, intermediates)
             }) {
                 return Ok(rustls::server::danger::ClientCertVerified::assertion());
@@ -983,6 +1168,8 @@ impl rustls::server::danger::ClientCertVerifier for DepthLimitedClientVerifier {
                 .collect(),
             verified_at: now.as_secs(),
             valid_until: mono_now + CHAIN_MEMO_TTL,
+            // An unparsable chain gets an empty window: reused only within its own second.
+            window: chain_validity_window(end_entity, intermediates).unwrap_or((1, 0)),
         });
         self.chain_memo.store(Arc::new(next));
         Ok(verified)
@@ -1087,10 +1274,10 @@ pub fn build_server_config_reloadable(
 ///
 /// Both TCP and QUIC use the *optional* verifier for `clientVerify=2`: the TLS
 /// handshake completes without a client cert, and the application layer then
-/// refuses any non-loopback / non-private-LAN peer that presented none. On TCP
+/// refuses any non-loopback peer that presented none. On TCP
 /// this is `server::is_trusted_internal_peer` in the https accept loop; on QUIC
-/// it is the explicit check in `hj_http::h3::serve_h3_connection` (see
-/// `h3.rs` around the `require_client_cert` guard). A *presented* cert is always
+/// it is the explicit check `h3_client_eligible` in
+/// `crates/httpjet/src/uring/h3.rs` (the `require_client_cert` guard). A *presented* cert is always
 /// validated against the CA by the optional verifier, so external peers still
 /// need a valid Cloudflare authenticated-origin-pull certificate.
 ///
@@ -1298,7 +1485,12 @@ fn build_listener_verifier(
             Some(ca) => read_certs(ca)?,
             None => Vec::new(),
         };
-        DepthLimitedClientVerifier::wrap(base_verifier, tls.verify_depth as usize, anchors)
+        DepthLimitedClientVerifier::wrap(
+            base_verifier,
+            tls.verify_depth as usize,
+            anchors,
+            tls.crl_file.is_some(),
+        )
     } else {
         base_verifier
     })
@@ -1360,15 +1552,6 @@ impl KtlsConfigTemplate {
     }
 }
 
-/// Build a [`KtlsConfigTemplate`] (+ a [`CertReloadHandle`] for SIGHUP cert reload) for the
-/// io_uring `--ktls` path. Mirrors [`build_server_config_inner`]'s verifier/resolver/ALPN.
-pub fn build_ktls_template(
-    cfg: &ServerConfig,
-    listener: &Listener,
-) -> Result<(KtlsConfigTemplate, CertReloadHandle)> {
-    build_ktls_template_with_bootstrap(cfg, listener, false)
-}
-
 /// Explicit certificate-free bootstrap; verifier policy remains unchanged.
 pub fn build_ktls_template_with_bootstrap(
     cfg: &ServerConfig,
@@ -1418,8 +1601,8 @@ pub fn build_ktls_template_with_bootstrap(
 /// QUIC/HTTP3 entry point. Like [`build_server_config`] (the TCP entry), uses
 /// the *optional* verifier for `clientVerify=2`: the handshake completes without
 /// a client cert, and the QUIC accept path enforces "a valid cert is required
-/// UNLESS the peer is loopback / private-LAN" at the application layer
-/// (see [`hj_core::is_trusted_internal_peer`] and `hj_http::h3::serve_h3_connection`).
+/// UNLESS the peer is loopback" at the application layer
+/// (see [`hj_core::is_trusted_internal_peer`] and `h3_client_eligible` in `httpjet`'s `uring/h3.rs`).
 /// A *presented* cert is still validated against the CF origin-pull CA, so external
 /// peers still need a valid one. See [`build_server_config_inner`] for the assembly.
 pub fn build_server_config_alpn(
@@ -1753,6 +1936,38 @@ mod tests {
             vhost_order: vec![],
             mime: Default::default(),
         }
+    }
+
+    #[test]
+    fn file_sni_selects_exact_then_longest_suffix_wildcard() {
+        let scheme = rustls::SignatureScheme::ECDSA_NISTP256_SHA256;
+        let make = || exact_scheme_cert(rustls::SignatureAlgorithm::ECDSA, scheme);
+        let exact = make();
+        let broad = make();
+        let narrow = make();
+        let fallback = make();
+        let mut map = SniCertMap::new();
+        map.add("*.example.test", broad.clone());
+        map.add("*.nested.example.test", narrow.clone());
+        map.add("a.nested.example.test", exact.clone());
+        map.add_catch_all(fallback.clone());
+        for (host, expected) in [
+            ("a.nested.example.test", &exact),
+            ("b.nested.example.test", &narrow),
+            ("a.b.example.test", &broad),
+            ("example.test", &fallback),
+            ("badexample.test", &fallback),
+        ] {
+            assert!(Arc::ptr_eq(
+                &map.select(Some(host), &[scheme]).unwrap(),
+                expected
+            ));
+        }
+        map.add_listener_default("*.private.example.test");
+        assert!(
+            map.select(Some("a.private.example.test"), &[scheme])
+                .is_none()
+        );
     }
 
     #[test]
@@ -2337,6 +2552,88 @@ mod tests {
         assert!(map.select(None, P256_SCHEMES).is_none());
     }
 
+    #[cfg(feature = "managed-certificates")]
+    #[test]
+    fn managed_catalog_keeps_independent_sites_and_publishes_all_listener_views() {
+        ensure_provider();
+        let catalog = ManagedCertificateCatalog::default();
+        let a = exact_scheme_cert(rustls::SignatureAlgorithm::ECDSA, P256_SCHEMES[0]);
+        let b = exact_scheme_cert(rustls::SignatureAlgorithm::ECDSA, P256_SCHEMES[0]);
+        let make_set = |both: bool| {
+            let mut map = SniCertMap::new();
+            map.add("a.example", a.clone());
+            if both {
+                map.add("b.example", b.clone());
+            }
+            ManagedCertificateSet(Arc::new(map))
+        };
+        let mut tcp = SniCertMap::new();
+        tcp.catalog = Some(ManagedCatalogBinding {
+            catalog: catalog.clone(),
+            listener: Arc::from("tcp"),
+        });
+        let mut quic = SniCertMap::new();
+        quic.catalog = Some(ManagedCatalogBinding {
+            catalog: catalog.clone(),
+            listener: Arc::from("quic"),
+        });
+        let publish = |both| {
+            catalog.publish(
+                catalog
+                    .prepare([
+                        (Arc::from("tcp"), make_set(both)),
+                        (Arc::from("quic"), make_set(both)),
+                    ])
+                    .unwrap(),
+            )
+        };
+        publish(true);
+        for view in [&tcp, &quic] {
+            assert!(Arc::ptr_eq(
+                &view
+                    .resolve_managed_name(Some("a.example"), P256_SCHEMES)
+                    .unwrap(),
+                &a
+            ));
+            assert!(Arc::ptr_eq(
+                &view
+                    .resolve_managed_name(Some("b.example"), P256_SCHEMES)
+                    .unwrap(),
+                &b
+            ));
+        }
+        // Preparing a removal cannot change the live generation.
+        let candidate = catalog
+            .prepare([
+                (Arc::from("tcp"), make_set(false)),
+                (Arc::from("quic"), make_set(false)),
+            ])
+            .unwrap();
+        assert!(
+            tcp.resolve_managed_name(Some("b.example"), P256_SCHEMES)
+                .is_some()
+        );
+        catalog.publish(candidate);
+        for view in [&tcp, &quic] {
+            assert!(
+                view.resolve_managed_name(Some("a.example"), P256_SCHEMES)
+                    .is_some()
+            );
+            assert!(
+                view.resolve_managed_name(Some("b.example"), P256_SCHEMES)
+                    .is_none()
+            );
+        }
+        assert!(
+            catalog
+                .prepare([
+                    (Arc::from("tcp"), make_set(false)),
+                    (Arc::from("tcp"), make_set(true))
+                ])
+                .is_err()
+        );
+    }
+
     #[test]
     fn mismatched_key_pair_is_rejected() {
         ensure_provider();
@@ -2544,6 +2841,7 @@ mod tests {
             anchors: vec![root.clone()],
             chain_memo: ArcSwap::from_pointee(Vec::new()),
             chain_memo_write: parking_lot::Mutex::new(()),
+            crl_configured: false,
         };
         let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
             1_700_000_000,
@@ -2991,8 +3289,8 @@ mod tests {
     #[test]
     fn quic_clientverify2_completes_handshake_without_client_cert() {
         // Both TCP and QUIC use the optional verifier: the handshake completes without
-        // a client cert, and the app layer (h3::serve_h3_connection) refuses any
-        // non-loopback / non-private-LAN peer that presented none. This test pins
+        // a client cert, and the app layer (`h3_client_eligible`) refuses any
+        // non-loopback peer that presented none. This test pins
         // that invariant — the handshake MUST succeed here; enforcement is post-handshake.
         handshake_without_client_cert(|cfg, l| {
             build_server_config_alpn(cfg, l, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
@@ -3466,7 +3764,7 @@ mod resumption_tests {
             inner: webpki,
             calls: AtomicUsize::new(0),
         });
-        let verifier = DepthLimitedClientVerifier::wrap(counting.clone(), 3, Vec::new());
+        let verifier = DepthLimitedClientVerifier::wrap(counting.clone(), 3, Vec::new(), false);
 
         let now = rustls::pki_types::UnixTime::now();
         let leaf = client_cert.der().clone();
@@ -3484,8 +3782,16 @@ mod resumption_tests {
         assert!(verifier.verify_client_cert(&leaf, &[], later).is_ok());
         assert_eq!(
             counting.calls.load(Ordering::Relaxed),
-            2,
-            "a different handshake time requires fresh verification"
+            1,
+            "without a CRL, a later handshake inside the validity window reuses the verdict"
+        );
+        let with_crl = DepthLimitedClientVerifier::wrap(counting.clone(), 3, Vec::new(), true);
+        assert!(with_crl.verify_client_cert(&leaf, &[], now).is_ok());
+        assert!(with_crl.verify_client_cert(&leaf, &[], later).is_ok());
+        assert_eq!(
+            counting.calls.load(Ordering::Relaxed),
+            3,
+            "with a CRL, a different handshake time requires fresh verification"
         );
         let expired =
             rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(

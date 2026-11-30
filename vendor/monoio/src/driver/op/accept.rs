@@ -70,7 +70,7 @@ impl super::MultiOp<AcceptMulti> {
 impl OpAble for AcceptMulti {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         opcode::AcceptMulti::new(types::Fd(self.fd.raw_fd()))
-            .flags(libc::SOCK_CLOEXEC)
+            .flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
             .build()
     }
 
@@ -99,7 +99,7 @@ impl OpAble for Accept {
             self.addr.0.as_mut_ptr() as *mut _,
             &mut self.addr.1,
         )
-        .flags(libc::SOCK_CLOEXEC)
+        .flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
         .build()
     }
 

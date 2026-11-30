@@ -109,10 +109,9 @@ async fn get(handler: &Lsapi, doc_root: &Path, path: &str) -> Result<String, Str
         .method("GET")
         .uri(path)
         .header("Host", "localhost")
-        .body(BoxBody::new(Empty::<Bytes>::new().map_err(|e| {
-            let e: hj_core::BoxError = Box::new(e);
-            e
-        })))
+        .body(BoxBody::new(
+            Empty::<Bytes>::new().map_err(|e| -> hj_core::BoxError { match e {} }),
+        ))
         .unwrap();
     let mut ctx = ctx(doc_root);
     let response = handler

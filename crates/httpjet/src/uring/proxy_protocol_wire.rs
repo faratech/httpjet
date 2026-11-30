@@ -22,9 +22,9 @@ pub(crate) fn claimed_source_forbidden(ip: IpAddr) -> bool {
 /// Parsed header outcome. `src` is absent for identity-preserving LOCAL (v2) or
 /// UNKNOWN (v1) commands; callers then retain the socket peer. `consumed` is the
 /// exact header length and is asserted by tests.
-#[allow(dead_code)]
 pub struct ProxyHeader {
     pub src: Option<SocketAddr>,
+    #[allow(dead_code)] // asserted by tests only
     pub consumed: usize,
 }
 

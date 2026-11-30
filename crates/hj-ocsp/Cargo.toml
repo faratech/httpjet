@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 base64 = "0.23"
@@ -15,3 +17,6 @@ foreign-types = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
+
+[lints]
+workspace = true

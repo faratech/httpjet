@@ -79,7 +79,7 @@ crates/httpjet/src/main.rs expect_used 4
 crates/httpjet/src/main.rs indexing_slicing 5
 crates/httpjet/src/metrics.rs expect_used 1
 crates/httpjet/src/metrics.rs indexing_slicing 5
-crates/httpjet/src/peer_purge.rs unwrap_used 3
+crates/httpjet/src/purge.rs unwrap_used 3
 crates/httpjet/src/pipeline/fast_memo.rs indexing_slicing 2
 crates/httpjet/src/pipeline/mod.rs expect_used 3
 crates/httpjet/src/pipeline/mod.rs indexing_slicing 2

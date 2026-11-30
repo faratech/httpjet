@@ -24,6 +24,8 @@ TimeoutStopSec=90
 LimitNOFILE=65536
 
 NoNewPrivileges=yes
+# PHP workers hold application secrets and database credentials: no core files.
+LimitCORE=0
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict

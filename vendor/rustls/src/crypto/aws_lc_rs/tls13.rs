@@ -190,6 +190,9 @@ impl AeadAlgorithm {
                 key.as_ref(),
             )
             .unwrap(),
+            gather: gather_enabled()
+                .then(|| hj_gcm::GatherGcm::new(key.as_ref()))
+                .flatten(),
             iv,
         })
     }
@@ -303,8 +306,26 @@ impl MessageDecrypter for AeadMessageDecrypter {
 
 struct GcmMessageEncrypter {
     enc_key: aead::TlsRecordSealingKey,
+    /// Multi-part AES-GCM over the same key, for records whose plaintext is several
+    /// chunks (an HTTP/2 frame header plus body): they are encrypted straight into the
+    /// record instead of being copied there first and sealed in place. Output is
+    /// identical (tested in hj-gcm against aws-lc-rs' own seal).
+    gather: Option<hj_gcm::GatherGcm>,
     iv: Iv,
 }
+
+/// Records with at least this much plaintext take [`hj_gcm::GatherGcm`]; below it the copy is
+/// cheaper than the extra cipher calls.
+const GATHER_MIN: usize = 2048;
+
+/// Kill switch: env `RUSTLS_HJ_GATHER_SEAL=0` (read once) keeps the copy-then-seal path.
+fn gather_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RUSTLS_HJ_GATHER_SEAL").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 
 impl MessageEncrypter for GcmMessageEncrypter {
     fn encrypt(
@@ -333,6 +354,31 @@ impl MessageEncrypter for GcmMessageEncrypter {
                 )
                 .map_err(|_| Error::EncryptError)?;
             payload
+        } else if let Some(sealed) = self
+            .gather
+            .as_mut()
+            // Never record 0: `TlsRecordSealingKey` derives its nonce mask from the first
+            // record it seals, assuming sequence 0, and then refuses any nonce that does
+            // not increase. It must see record 0 itself; the gaps the gather path leaves
+            // after that are allowed.
+            .filter(|_| plain_len >= GATHER_MIN && seq != 0)
+            .and_then(|g| {
+                let nonce = Nonce::new(&self.iv, seq).0;
+                let aad = make_tls13_aad(total_len);
+                let typ = msg.typ.to_array();
+                PrefixedPayload::with_payload_appended_by(total_len, |out| {
+                    g.seal_append(
+                        &nonce,
+                        &aad,
+                        plain_len,
+                        |visit| msg.payload.for_each_slice(|c| visit(c)),
+                        &typ,
+                        out,
+                    )
+                })
+            })
+        {
+            sealed
         } else {
             let mut payload = PrefixedPayload::with_capacity(total_len);
             payload.extend_from_chunks(&msg.payload);

@@ -82,6 +82,27 @@ impl<'a> OutboundChunks<'a> {
     }
 
     /// Append all bytes to a vector
+    /// Visit the bytes in order, one contiguous slice at a time.
+    pub fn for_each_slice(&self, mut visit: impl FnMut(&[u8])) {
+        match *self {
+            Self::Single(chunk) => visit(chunk),
+            Self::Multiple { chunks, start, end } => {
+                let mut size = 0;
+                for chunk in chunks.iter() {
+                    let psize = size;
+                    let len = chunk.len();
+                    size += len;
+                    if size <= start || psize >= end {
+                        continue;
+                    }
+                    let start = start.saturating_sub(psize);
+                    let end = if end - psize < len { end - psize } else { len };
+                    visit(&chunk[start..end]);
+                }
+            }
+        }
+    }
+
     pub fn copy_to_vec(&self, vec: &mut Vec<u8>) {
         match *self {
             Self::Single(chunk) => vec.extend_from_slice(chunk),
@@ -360,6 +381,23 @@ impl PrefixedPayload {
         let mut prefixed_payload = Vec::with_capacity(HEADER_SIZE + capacity);
         prefixed_payload.resize(HEADER_SIZE, 0);
         Self(prefixed_payload)
+    }
+
+    /// A record buffer whose payload (`payload_len` bytes) `fill` appends to the given
+    /// vector, which holds only the record header; `None` when `fill` returns false.
+    /// Saves the copy into the buffer when the writer produces the payload itself (an
+    /// out-of-place cipher).
+    pub fn with_payload_appended_by(
+        payload_len: usize,
+        fill: impl FnOnce(&mut Vec<u8>) -> bool,
+    ) -> Option<Self> {
+        let Self(mut v) = Self::with_capacity(payload_len);
+        if !fill(&mut v) || v.len() != HEADER_SIZE + payload_len {
+            #[cfg(feature = "std")]
+            record_pool::recycle(v);
+            return None;
+        }
+        Some(Self(v))
     }
 
     #[inline]

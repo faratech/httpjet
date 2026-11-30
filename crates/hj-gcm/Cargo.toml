@@ -1,0 +1,20 @@
+[package]
+name = "hj-gcm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[dependencies]
+# The aws-lc build aws-lc-rs already links (same version: one aws-lc in the binary).
+aws-lc-sys = "0.47"
+
+[dev-dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+
+[lints]
+workspace = true

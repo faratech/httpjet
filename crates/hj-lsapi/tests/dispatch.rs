@@ -35,10 +35,7 @@ fn tmp_sock(name: &str) -> PathBuf {
 }
 
 fn empty_incoming() -> hj_core::IncomingBody {
-    BoxBody::new(Empty::<Bytes>::new().map_err(|e| {
-        let e: hj_core::BoxError = Box::new(e);
-        e
-    }))
+    BoxBody::new(Empty::<Bytes>::new().map_err(|e| -> hj_core::BoxError { match e {} }))
 }
 
 fn full_incoming(bytes: &'static [u8]) -> hj_core::IncomingBody {
@@ -5006,6 +5003,9 @@ enum WarmNext {
     DropUnread,
     /// Reads the whole request, then dies before answering.
     ReadThenDie,
+    /// Reads the whole request, acknowledges it the way lsphp does on a reused
+    /// connection (REQ_RECEIVED, sent before the script starts), then dies.
+    AckThenDie,
 }
 
 /// One warm pooled worker that served a GET, then `next` for the request under test;
@@ -5062,6 +5062,15 @@ async fn dispatch_past_warm_worker(
                             let _ = read_packet(&mut s).await.unwrap();
                             let mut body = vec![0u8; body_len];
                             s.read_exact(&mut body).await.unwrap();
+                        }
+                        WarmNext::AckThenDie => {
+                            let _ = read_packet(&mut s).await.unwrap();
+                            let mut body = vec![0u8; body_len];
+                            s.read_exact(&mut body).await.unwrap();
+                            let mut ack = BytesMut::new();
+                            put_packet(&mut ack, PacketType::ReqReceived, b"");
+                            s.write_all(&ack).await.unwrap();
+                            s.flush().await.unwrap();
                         }
                     }
                     drop(s);
@@ -5199,4 +5208,416 @@ async fn post_read_in_full_before_the_worker_died_is_not_replayed() {
         "a POST the worker read must not be replayed"
     );
     assert_eq!(served, 0);
+}
+
+// ---- Resumed dispatch: a request the on-core path already sent ----
+//
+// The handler must finish such a request from what it is given and never send to the
+// backend again. The backend end of the socket pair only ever writes; anything the
+// handler sent would be counted and fail the test.
+
+/// Run a resumed request over a socket pair. `prefetched` is what the on-core path
+/// had already read (from the RESP_HEADER packet onward), `consumed` the body payload
+/// it had already parsed, and `backend` writes whatever is still in flight. The third
+/// item is the task counting bytes that reached the backend after the handover.
+async fn resume(
+    tag: &str,
+    prefetched: Bytes,
+    consumed: &'static [u8],
+    backend: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> (
+    Result<hj_core::Response, HandlerError>,
+    Arc<LsapiPool>,
+    tokio::task::JoinHandle<usize>,
+) {
+    let (handler_end, backend_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let path = tmp_sock(tag);
+    let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(1)));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(1));
+    let permit = pool
+        .acquire_monoio_owned_permit()
+        .await
+        .expect("the slot held since the request was sent");
+    let backend_writer = backend_end.try_clone().unwrap();
+    std::thread::spawn(move || backend(backend_writer));
+    let sent = tokio::spawn(async move {
+        let mut unexpected = 0usize;
+        let mut buf = [0u8; 256];
+        backend_end.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(backend_end).unwrap();
+        while let Ok(n) = tokio::time::timeout(Duration::from_millis(300), peer.read(&mut buf))
+            .await
+            .unwrap_or(Ok(0))
+        {
+            if n == 0 {
+                break;
+            }
+            unexpected += n;
+        }
+        unexpected
+    });
+
+    let mut request = http::Request::builder()
+        .method("GET")
+        .uri("/index.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Live(
+            hj_lsapi::LiveResume {
+                socket: handler_end,
+                permit,
+                generation: pool.generation(),
+                is_head: false,
+                sent_at: std::time::Instant::now(),
+                acquire: Duration::ZERO,
+                ttfb: Duration::from_millis(3),
+                from_head: prefetched,
+                consumed_body: Bytes::from_static(consumed),
+                carried_body: false,
+            },
+        )));
+    let mut context = ctx("/web/test");
+    let (result, parts) = handler.handle_retaining_head(&mut context, request).await;
+    assert!(
+        parts.uri.path() == "/index.php",
+        "the request head is handed back like any other"
+    );
+    let _ = std::fs::remove_file(path);
+    (result, pool, sent)
+}
+
+#[tokio::test]
+async fn resumed_done_response_is_returned_as_is() {
+    let path = tmp_sock("resume-done");
+    let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(1)));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(1));
+    let body = Bytes::from_static(b"not found page");
+    let response = http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/html")
+        .header("X-App", "kept")
+        .body(hj_core::Body::Full(body.clone()))
+        .unwrap();
+    let mut request = http::Request::builder()
+        .method("GET")
+        .uri("/index.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+            response,
+            elapsed: Duration::from_millis(7),
+            acquire: Duration::from_millis(2),
+        }));
+    let (result, _) = handler
+        .handle_retaining_head(&mut ctx("/web/test"), request)
+        .await;
+    let response = result.expect("a finished response is not an error");
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.headers()["x-app"], "kept");
+    assert_eq!(collect_body(response).await, body);
+    // No listener exists at the socket path: any dispatch would have failed.
+    assert_eq!(pool.inflight(), 0, "nothing was dispatched");
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn resumed_live_body_joins_consumed_prefetched_and_in_flight_bytes() {
+    let mut head = BytesMut::new();
+    put_packet(
+        &mut head,
+        PacketType::RespHeader,
+        &resp_header_body(200, &[("Content-Type", "text/plain")]),
+    );
+    put_packet(&mut head, PacketType::RespStream, b"hello ");
+    let (result, pool, sent) = resume("resume-live", head.freeze(), b"abc", |mut peer| {
+        use std::io::Write;
+        let mut out = BytesMut::new();
+        put_packet(&mut out, PacketType::RespStream, b"world");
+        put_packet(&mut out, PacketType::RespEnd, b"");
+        peer.write_all(&out).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    })
+    .await;
+    let response = result.expect("the body completes");
+    assert_eq!(response.status(), 200);
+    assert_eq!(collect_body(response).await, &b"abchello world"[..]);
+    assert_eq!(sent.await.unwrap(), 0, "the request was not sent again");
+    assert_eq!(pool.inflight(), 0, "the pool slot is released");
+}
+
+#[tokio::test]
+async fn resumed_live_large_body_streams_with_its_declared_length() {
+    const LEN: usize = 300_000;
+    let mut head = BytesMut::new();
+    put_packet(
+        &mut head,
+        PacketType::RespHeader,
+        &resp_header_body(200, &[("Content-Length", &LEN.to_string())]),
+    );
+    let (result, pool, sent) = resume("resume-large", head.freeze(), b"", |mut peer| {
+        use std::io::Write;
+        let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        for piece in payload.chunks(40_000) {
+            let mut out = BytesMut::new();
+            put_packet(&mut out, PacketType::RespStream, piece);
+            peer.write_all(&out).unwrap();
+        }
+        let mut end = BytesMut::new();
+        put_packet(&mut end, PacketType::RespEnd, b"");
+        peer.write_all(&end).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    })
+    .await;
+    let response = result.expect("the head is valid");
+    assert_eq!(response.headers()["content-length"], LEN.to_string());
+    let collected = collect_body(response).await;
+    assert_eq!(collected.len(), LEN);
+    assert!(
+        collected
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8)
+    );
+    assert_eq!(sent.await.unwrap(), 0, "the request was not sent again");
+    assert_eq!(pool.inflight(), 0, "the pool slot is released");
+}
+
+#[tokio::test]
+async fn resumed_live_body_cut_short_ends_the_body_with_an_error() {
+    // Same outcome as a native response cut short after its head: the head is already
+    // a 200 with a Content-Length, so the body stream fails instead of completing.
+    let mut head = BytesMut::new();
+    put_packet(
+        &mut head,
+        PacketType::RespHeader,
+        &resp_header_body(200, &[("Content-Length", "10")]),
+    );
+    put_packet(&mut head, PacketType::RespStream, b"abc");
+    let (result, _, sent) = resume("resume-short", head.freeze(), b"", |mut peer| {
+        use std::io::Write;
+        let mut out = BytesMut::new();
+        put_packet(&mut out, PacketType::RespStream, b"de");
+        peer.write_all(&out).unwrap();
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+    })
+    .await;
+    let response = result.expect("the head was already read");
+    assert_eq!(response.headers()["content-length"], "10");
+    let collected = match response.into_body() {
+        hj_core::Body::Stream(stream) => stream.collect().await.map(|b| b.to_bytes()),
+        other => panic!("unexpected body kind: {:?}", std::mem::discriminant(&other)),
+    };
+    assert!(collected.is_err(), "a cut body must not complete cleanly");
+    assert_eq!(sent.await.unwrap(), 0, "the request was not replayed");
+}
+
+#[tokio::test]
+async fn resumed_live_truncated_inline_body_is_a_final_bad_gateway() {
+    // A cut body the reader completes inline is refused before any head exists.
+    let mut head = BytesMut::new();
+    put_packet(
+        &mut head,
+        PacketType::RespHeader,
+        &resp_header_body(200, &[("Content-Length", "10")]),
+    );
+    put_packet(&mut head, PacketType::RespStream, b"abcde");
+    put_packet(&mut head, PacketType::ConnClose, b"");
+    let (result, _, sent) = resume("resume-truncated", head.freeze(), b"", |peer| {
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+    })
+    .await;
+    match result {
+        Err(HandlerError::BadGateway(_)) => {}
+        Ok(response) => panic!("a truncated body must not be a {}", response.status()),
+        Err(other) => panic!("a truncated body is a 502, got {other}"),
+    }
+    assert_eq!(sent.await.unwrap(), 0, "the request was not replayed");
+}
+
+#[tokio::test]
+async fn resumed_failure_is_returned_without_touching_the_backend() {
+    let path = tmp_sock("resume-failed");
+    let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(1)));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(1));
+    let mut request = http::Request::builder()
+        .method("GET")
+        .uri("/index.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Failed {
+            err: HandlerError::GatewayTimeout,
+            elapsed: Duration::from_secs(2),
+        }));
+    let (result, _) = handler
+        .handle_retaining_head(&mut ctx("/web/test"), request)
+        .await;
+    assert!(matches!(result, Err(HandlerError::GatewayTimeout)));
+    assert_eq!(pool.inflight(), 0);
+    let _ = std::fs::remove_file(path);
+}
+
+/// lsphp acknowledges a request the moment it has taken it (REQ_RECEIVED on a reused
+/// connection, sent before the script starts). A worker that dies after that may have
+/// run the script, so even a GET is answered 502 and never sent again.
+#[tokio::test]
+async fn get_whose_worker_acknowledged_then_died_is_not_replayed() {
+    let req = http::Request::builder()
+        .method("GET")
+        .uri("/once.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    let (result, served, _, _) =
+        dispatch_past_warm_worker("ack-then-die", WarmNext::AckThenDie, req, 0).await;
+    match result {
+        Err(hj_core::HandlerError::BadGateway(_)) => {}
+        Ok(response) => panic!("a request whose worker died is not a {}", response.status()),
+        Err(other) => panic!("expected a 502, got {other}"),
+    }
+    assert_eq!(served, 0, "the GET was not sent again");
+}
+
+/// lsphp advertises its PID as it accepts a new connection, before it reads anything,
+/// then reads the request and starts the script. A worker that dies after that may have
+/// run the script: the request is answered 502 and not sent again.
+#[tokio::test]
+async fn get_whose_fresh_worker_advertised_then_died_is_not_replayed() {
+    let path = tmp_sock("pid-then-die");
+    let listener = UnixListener::bind(&path).unwrap();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = requests.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut pid = BytesMut::new();
+            put_packet(&mut pid, PacketType::StderrStream, b"\0PID*\0\0\0");
+            s.write_all(&pid).await.unwrap();
+            s.flush().await.unwrap();
+            if read_packet(&mut s).await.is_err() {
+                return;
+            }
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(s);
+        }
+    });
+
+    let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(1)));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(1));
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("/once.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    let result = handler.handle(&mut ctx("/web/test"), request).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server_task.abort();
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Err(hj_core::HandlerError::BadGateway(_)) => {}
+        Ok(response) => panic!("a request whose worker died is not a {}", response.status()),
+        Err(other) => panic!("expected a 502, got {other}"),
+    }
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the GET was sent exactly once"
+    );
+}
+
+/// A client reset drops the dispatch future while lsphp still runs the script. That
+/// socket carries the script's response later, so it must not serve another request.
+#[tokio::test]
+async fn request_cancelled_mid_script_does_not_lend_its_socket_to_the_next_request() {
+    let path = tmp_sock("cancel-mid-script");
+    let listener = UnixListener::bind(&path).unwrap();
+    let taken = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mock_taken, mock_release, mock_served) = (taken.clone(), release.clone(), served.clone());
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let (taken, release, served) = (
+                mock_taken.clone(),
+                mock_release.clone(),
+                mock_served.clone(),
+            );
+            tokio::spawn(async move {
+                while let Ok((ptype, _)) = read_packet(&mut s).await {
+                    assert_eq!(ptype, PacketType::BeginRequest as u8);
+                    let nth = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if nth == 1 {
+                        taken.notify_one();
+                        release.notified().await;
+                    }
+                    let body = format!("script-{nth}");
+                    let mut out = BytesMut::new();
+                    let rh = resp_header_body(200, &[("Content-Type", "text/plain")]);
+                    put_packet(&mut out, PacketType::RespHeader, &rh);
+                    put_packet(&mut out, PacketType::RespStream, body.as_bytes());
+                    put_packet(&mut out, PacketType::RespEnd, b"");
+                    if s.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
+    let handler = Arc::new(Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(2)));
+    let get = |uri: &str| {
+        http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("Host", "test")
+            .body(empty_incoming())
+            .unwrap()
+    };
+
+    let first = {
+        let handler = handler.clone();
+        let req = get("/slow.php");
+        tokio::spawn(async move { handler.handle(&mut ctx("/web/test"), req).await.map(|_| ()) })
+    };
+    taken.notified().await;
+    first.abort();
+    let _ = first.await;
+    let idle_mid_script = pool.idle_count();
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let resp = handler
+        .handle(&mut ctx("/web/test"), get("/next.php"))
+        .await
+        .expect("second request");
+    let body = match resp.into_body() {
+        hj_core::Body::Full(b) => b,
+        _ => panic!("expected an inline body"),
+    };
+    server_task.abort();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        &body[..],
+        b"script-2",
+        "the second request got its own response"
+    );
+    assert_eq!(
+        idle_mid_script, 0,
+        "a socket with a script running is not idle"
+    );
 }

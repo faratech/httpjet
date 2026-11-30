@@ -281,25 +281,6 @@ impl<'a> CgiEnvBuilder<'a> {
         self.build_inner(req, ctx, content_length, None)
     }
 
-    /// Like [`Self::build_with_content_length`], but formats numeric and IP CGI
-    /// variables (`REMOTE_ADDR`, `REMOTE_PORT`, `SERVER_ADDR`, `SERVER_PORT`,
-    /// `REQUEST_TIME`, `REQUEST_TIME_FLOAT`) into `scratch` with zero heap
-    /// allocations.
-    pub fn build_with_content_length_scratch<'r>(
-        self,
-        req: &'r Request,
-        ctx: &'r ReqCtx,
-        content_length: Option<&'r str>,
-        scratch: &'r mut CgiStackScratch,
-    ) -> Vec<(Cow<'r, str>, Cow<'r, str>)>
-    where
-        'a: 'r,
-    {
-        let mut env = Vec::with_capacity(24 + req.headers().len());
-        self.build_inner_into(req, ctx, content_length, Some(scratch), &mut env);
-        env
-    }
-
     /// Populate a caller-owned `Vec` with the CGI env entries using stack
     /// scratch, allowing repeated bodyless requests to reuse one TLS `Vec`.
     pub fn build_with_content_length_scratch_into<'r>(
@@ -1024,10 +1005,7 @@ pub(crate) mod tests {
     use http_body_util::{BodyExt, Empty, combinators::BoxBody};
 
     fn empty_incoming() -> hj_core::IncomingBody {
-        BoxBody::new(Empty::<bytes::Bytes>::new().map_err(|e| {
-            let e: hj_core::BoxError = Box::new(e);
-            e
-        }))
+        BoxBody::new(Empty::<bytes::Bytes>::new().map_err(|e| -> hj_core::BoxError { match e {} }))
     }
 
     fn server() -> Arc<ServerConfig> {

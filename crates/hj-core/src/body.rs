@@ -21,7 +21,7 @@ pub type IncomingBody = BoxBody<Bytes, BoxError>;
 /// `ErrorDocument` re-dispatch that carries no request body).
 pub fn empty_incoming() -> IncomingBody {
     http_body_util::Empty::<Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 
@@ -29,6 +29,122 @@ pub fn empty_incoming() -> IncomingBody {
 #[inline]
 pub fn is_empty_incoming(body: &IncomingBody) -> bool {
     HttpBody::is_end_stream(body)
+}
+
+/// The transport dispatched the request head while its body is still arriving.
+#[derive(Clone, Copy)]
+pub struct StreamingRequest;
+
+/// Names of the transport-validated trailing request fields.
+#[derive(Clone)]
+pub struct RequestTrailers(pub Vec<http::HeaderName>);
+
+/// Apply a cumulative body limit without buffering or losing trailer frames.
+pub fn limit_incoming(body: IncomingBody, limit: u64) -> IncomingBody {
+    struct Limited {
+        body: IncomingBody,
+        received: u64,
+        limit: u64,
+        failed: bool,
+    }
+    impl HttpBody for Limited {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            if self.failed {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        self.received = self.received.saturating_add(data.len() as u64);
+                        if self.received > self.limit {
+                            self.failed = true;
+                            return Poll::Ready(Some(Err(
+                                "streamed request body exceeds its configured limit".into(),
+                            )));
+                        }
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                result => result,
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.failed || self.body.is_end_stream()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let mut hint = SizeHint::new();
+            hint.set_upper(self.limit.saturating_sub(self.received));
+            hint
+        }
+    }
+    Limited {
+        body,
+        received: 0,
+        limit,
+        failed: false,
+    }
+    .boxed()
+}
+
+/// Retain a buffered transport's trailing section as a body frame for HTTP gateways.
+pub fn with_incoming_trailers(body: IncomingBody, trailers: http::HeaderMap) -> IncomingBody {
+    with_leased_incoming_trailers(body, trailers, None)
+}
+
+pub fn with_leased_incoming_trailers(
+    body: IncomingBody,
+    trailers: http::HeaderMap,
+    lease: Option<crate::budget::BodyBufferLease>,
+) -> IncomingBody {
+    struct WithTrailers {
+        body: IncomingBody,
+        trailers: Option<http::HeaderMap>,
+        ended: bool,
+        _lease: Option<crate::budget::BodyBufferLease>,
+    }
+    impl HttpBody for WithTrailers {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            if !self.ended {
+                match Pin::new(&mut self.body).poll_frame(cx) {
+                    Poll::Ready(None) => self.ended = true,
+                    result => return result,
+                }
+            }
+            Poll::Ready(
+                self.trailers
+                    .take()
+                    .map(|trailers| Ok(Frame::trailers(trailers))),
+            )
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.ended && self.trailers.is_none()
+        }
+        fn size_hint(&self) -> SizeHint {
+            self.body.size_hint()
+        }
+    }
+    WithTrailers {
+        body,
+        trailers: Some(trailers),
+        ended: false,
+        _lease: lease,
+    }
+    .boxed()
 }
 
 /// A streaming response body.

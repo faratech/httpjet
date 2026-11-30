@@ -1,8 +1,7 @@
 //! Shared HTTP message-hygiene helpers used by the native HTTP/2 ([`hj-h2`]) and
-//! HTTP/3 ([`hj-http`]) transports.
+//! HTTP/3 (`httpjet`'s `uring/h3.rs`) transports.
 //!
 //! [`hj-h2`]: ../../hj_h2/index.html
-//! [`hj-http`]: ../../hj_http/index.html
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -107,22 +106,11 @@ pub fn sanitize_h2_h3_body_headers(
     }
 }
 
-/// Connection-specific REQUEST header field names that are illegal over HTTP/2 (RFC 9113 §8.2.2)
-/// and HTTP/3 (RFC 9114 §4.2). A request carrying any of these is malformed. (`te` is *separately*
-/// illegal unless its value is exactly `trailers`, so it is handled at the call site, not here.)
-///
-/// Single-sourced so the native h2 decoder (`hj-h2` `decode_block_from`) and the h3 request
-/// validation (`hj-http` `h3.rs`) cannot drift apart on which names they reject.
-pub const CONNECTION_SPECIFIC_REQUEST_HEADERS: [&str; 5] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "transfer-encoding",
-    "upgrade",
-];
-
-/// Whether a lowercase request header `name` is connection-specific and thus illegal over h2/h3.
-/// See [`CONNECTION_SPECIFIC_REQUEST_HEADERS`].
+/// Whether a lowercase request header `name` is connection-specific and thus illegal over h2/h3
+/// (RFC 9113 §8.2.2, RFC 9114 §4.2): `connection`, `keep-alive`, `proxy-connection`,
+/// `transfer-encoding`, `upgrade`. (`te` is separately illegal unless its value is exactly
+/// `trailers`, so callers handle it themselves.) Single-sourced so the native h2 decoder and the
+/// h3 request validation cannot drift apart.
 #[inline]
 pub fn is_connection_specific_request_header(name: &str) -> bool {
     match name.len() {

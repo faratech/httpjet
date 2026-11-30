@@ -520,7 +520,6 @@ impl WorkerGroup {
 
     /// Bind a prepared TCP successor to the old workers' explicit kernel-accept
     /// completion acknowledgments. This does not stop the predecessor itself.
-    #[allow(dead_code)] // Resource topology acquisition wires this before publication.
     pub(crate) fn follow_acceptors(&self, predecessor: AcceptHandoff) -> io::Result<()> {
         if self.activation.is_cancelled()
             || self.shutdown.is_cancelled()

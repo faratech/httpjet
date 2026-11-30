@@ -1,0 +1,304 @@
+//! HTTP/2 gRPC forwarding with one lifetime shared by upload and response.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::BodyExt;
+
+use crate::{
+    Body, BoxError, HandlerError, Proxy, ProxyTarget, ReqCtx, Request, Response, StreamBody,
+};
+
+struct RpcLifetime {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    reservation: parking_lot::Mutex<Option<crate::pool::RequestReservation>>,
+}
+
+// Hyper may keep an upload task parked on upstream flow control after the
+// response head. Own the inbound body in our cancellable task instead, so a
+// response drop releases it even when Hyper never polls its body again.
+struct UploadOwner(tokio::task::AbortHandle);
+impl Drop for UploadOwner {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct UploadBody(tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, BoxError>>);
+impl HttpBody for UploadBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn own_upload(mut body: StreamBody) -> (StreamBody, UploadOwner) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        while let Some(frame) = body.frame().await {
+            let failed = frame.is_err();
+            if sender.send(frame).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+    (
+        UploadBody(receiver).boxed(),
+        UploadOwner(task.abort_handle()),
+    )
+}
+
+struct RpcBody {
+    inner: StreamBody,
+    lifetime: Option<Arc<RpcLifetime>>,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    require_status: bool,
+    terminal: bool,
+    connection: Option<crate::pool::DedicatedConnection>,
+    upload: Option<UploadOwner>,
+}
+
+impl RpcBody {
+    fn new(
+        inner: StreamBody,
+        lifetime: Arc<RpcLifetime>,
+        deadline: Option<std::time::Instant>,
+        require_status: bool,
+    ) -> Self {
+        Self {
+            inner,
+            lifetime: Some(lifetime),
+            deadline: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into()))),
+            require_status,
+            terminal: false,
+            connection: None,
+            upload: None,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.terminal = true;
+        self.upload.take();
+        self.connection.take();
+        self.lifetime.take();
+        self.inner = crate::empty_stream_body();
+    }
+}
+
+fn valid_status(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all("grpc-status").iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    values.next().is_none()
+        && value.to_str().ok().is_some_and(|value| {
+            !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value.parse::<u32>().is_ok_and(|status| status <= 16)
+        })
+}
+
+impl HttpBody for RpcBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if self.terminal {
+            return Poll::Ready(None);
+        }
+        if self
+            .deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
+        {
+            self.finish();
+            return Poll::Ready(Some(Err("gRPC deadline exceeded".into())));
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    if self.require_status && !valid_status(trailers)
+                        || hj_core::trailers::validate_trailers(trailers, 64 * 1024).is_err()
+                    {
+                        self.finish();
+                        return Poll::Ready(Some(Err("invalid gRPC status trailers".into())));
+                    }
+                    self.finish();
+                } else if !self.require_status && self.inner.is_end_stream() {
+                    self.lifetime.take();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) => {
+                let missing_status = self.require_status;
+                self.finish();
+                if missing_status {
+                    Poll::Ready(Some(Err(
+                        "gRPC response ended without status trailers".into()
+                    )))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+            Poll::Ready(Some(Err(error))) => {
+                self.finish();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.terminal || (!self.require_status && self.inner.is_end_stream())
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Proxy {
+    // Construct the RPC future only inside this cold helper. Boxing an async
+    // fn at its call site still reserves its construction temporary in the
+    // ordinary HTTP caller's debug stack frame, even for non-RPC requests.
+    #[inline(never)]
+    pub(crate) fn forward_grpc<'a>(
+        &'a self,
+        ctx: &'a ReqCtx,
+        req: Request,
+        target: &'a ProxyTarget,
+        timeout_override: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<Response, HandlerError>> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.protocol != hj_core::Proto::Http2 || req.method() != http::Method::POST {
+                return Err(HandlerError::BadRequest);
+            }
+            if !target.http2 {
+                return Err(HandlerError::BadGateway(
+                    "gRPC requires an h2:// or h2s:// upstream".into(),
+                ));
+            }
+            let timeout =
+                hj_core::grpc::timeout(req.headers()).map_err(|_| HandlerError::BadRequest)?;
+            let deadline = req
+                .extensions()
+                .get::<hj_core::grpc::Deadline>()
+                .map(|deadline| deadline.0)
+                .or_else(|| {
+                    timeout.and_then(|duration| std::time::Instant::now().checked_add(duration))
+                });
+            if deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()) {
+                return Err(HandlerError::GatewayTimeout);
+            }
+            let forward_head = async {
+                let (upstream, reservation) = self.pool.select(
+                    target,
+                    target.max_conns.unwrap_or(self.default_max_conns),
+                    target.keep_alive.unwrap_or(self.default_keep_alive),
+                    target
+                        .connect_timeout
+                        .unwrap_or(self.default_connect_timeout),
+                )?;
+                let head_timeout = timeout_override
+                    .map(std::time::Duration::from_secs)
+                    .unwrap_or_else(|| upstream.response_timeout());
+                let permit = upstream
+                    .acquire()
+                    .await
+                    .ok_or(HandlerError::ServiceUnavailable)?;
+                let lifetime = Arc::new(RpcLifetime {
+                    _permit: permit,
+                    reservation: parking_lot::Mutex::new(reservation),
+                });
+                let mut connection = upstream
+                    .checkout_dedicated()
+                    .await
+                    .map_err(HandlerError::from)?;
+                let mut outbound =
+                    crate::build_forward_request(ctx, req, target, &upstream.authority)?;
+                if let Some(deadline) = deadline {
+                    let remaining = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .ok_or(HandlerError::GatewayTimeout)?;
+                    outbound.headers_mut().insert(
+                        "grpc-timeout",
+                        hj_core::grpc::format_timeout(remaining)
+                            .parse()
+                            .map_err(|_| HandlerError::BadRequest)?,
+                    );
+                }
+                let (parts, upload) = outbound.into_parts();
+                let upload = RpcBody::new(upload, lifetime.clone(), deadline, false).boxed();
+                let (upload, upload_owner) = own_upload(upload);
+                let (outbound, eof, progress) = crate::wrap_body_inactivity_timeout(
+                    http::Request::from_parts(parts, upload),
+                    crate::BODY_INACTIVITY_TIMEOUT,
+                );
+                let response = tokio::select! {
+                    biased;
+                    response = connection.send_request(outbound) => response.map_err(|error| crate::ProxyError::Request(error.to_string()))?,
+                    _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
+                    _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
+                };
+                if let Some(reservation) = lifetime.reservation.lock().as_mut() {
+                    reservation.response_received();
+                }
+                Ok::<_, HandlerError>((response, lifetime, connection, upload_owner))
+            };
+            let (upstream, lifetime, connection, upload_owner) = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), forward_head)
+                    .await
+                    .map_err(|_| HandlerError::GatewayTimeout)??,
+                None => forward_head.await?,
+            };
+            let grpc_response = upstream.status() == http::StatusCode::OK;
+            if grpc_response && !hj_core::grpc::is_grpc(upstream.headers()) {
+                return Err(HandlerError::BadGateway(
+                    "gRPC upstream returned an invalid content type".into(),
+                ));
+            }
+            let trailers_only = upstream.headers().contains_key("grpc-status");
+            if grpc_response
+                && trailers_only
+                && (!valid_status(upstream.headers()) || !upstream.body().is_end_stream())
+            {
+                return Err(HandlerError::BadGateway(
+                    "invalid gRPC trailers-only response".into(),
+                ));
+            }
+            if grpc_response && !trailers_only && upstream.body().is_end_stream() {
+                return Err(HandlerError::BadGateway(
+                    "gRPC response ended without status trailers".into(),
+                ));
+            }
+            let mut response = crate::into_streaming_response(upstream, None);
+            response
+                .extensions_mut()
+                .insert(hj_core::grpc::GrpcResponse);
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                "no-store, no-transform"
+                    .parse()
+                    .map_err(|_| HandlerError::BadRequest)?,
+            );
+            if let Body::Stream(body) = std::mem::replace(response.body_mut(), Body::Empty) {
+                let mut body =
+                    RpcBody::new(body, lifetime, deadline, grpc_response && !trailers_only);
+                body.connection = Some(connection);
+                body.upload = Some(upload_owner);
+                *response.body_mut() = Body::Stream(body.boxed());
+            }
+            Ok(response)
+        })
+    }
+}

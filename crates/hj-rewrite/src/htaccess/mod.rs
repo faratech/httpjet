@@ -15,6 +15,7 @@ pub use auth_scope::{
 };
 mod mod_access;
 mod parse;
+pub use parse::HeaderCompatibilityDiagnostic;
 mod php;
 mod scope_index;
 
@@ -26,7 +27,6 @@ use crate::rules::RuleSet;
 
 pub use cache::{CacheDirectives, CacheKeyModifier, cache_directives, chain_cacheable_for_default};
 pub use mod_access::{AccessOrder, AccessSubject, HostAccess, HostEntry, LimitedAccess};
-#[allow(unused_imports)]
 // Public downstream API; this crate does not call the iterator itself.
 pub use php::{
     ResolvedPhp, content_type_override, default_charset, php_directives, php_handler_forced,
@@ -47,6 +47,7 @@ pub(crate) use scope_index::{build_access_index, build_header_index};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeaderDirective {
     pub(crate) action: HeaderAction,
+    pub(crate) edit: Option<crate::HeaderEdit>,
     pub(crate) name: String,
     /// The value (already de-quoted). Empty for `unset`.
     pub(crate) value: String,
@@ -187,6 +188,9 @@ pub enum ScopeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderAction {
     Set,
+    SetIfEmpty,
+    Edit,
+    EditAll,
     Add,
     Append,
     Merge,
@@ -633,6 +637,183 @@ pub struct AccessRule {
     /// verdict depends on the request subject (client IP / env) — see
     /// [`AccessRule::denies`].
     pub host_access: Option<HostAccess>,
+    /// A mod_alias `Redirect`/`RedirectMatch` that answers an error status. It is a
+    /// third check beside `Require` and the legacy block: no grant overrides it.
+    pub alias: bool,
+}
+
+/// One mod_alias redirect to a URL.
+#[derive(Debug)]
+pub(crate) struct AliasRedirect {
+    /// `Redirect`: the URL-path prefix. `RedirectMatch`: `None`, and `regex` decides.
+    pub(crate) prefix: Option<String>,
+    pub(crate) regex: Option<Regex>,
+    pub(crate) status: u16,
+    pub(crate) target: String,
+    /// The enclosing `<Files*>` / `<If>` / `<Limit>` sections, as an access rule's
+    /// matchers; empty at the top level of the file.
+    pub(crate) scope: AccessRule,
+}
+
+impl Htaccess {
+    /// Whether this file redirects any URL through mod_alias.
+    pub fn has_alias_redirects(&self) -> bool {
+        !self.alias_redirects.is_empty()
+    }
+
+    /// The first `Redirect` / `RedirectMatch` matching `url_path`, as the status and
+    /// `Location` to answer. The part of the request the directive carries into the
+    /// target (the rest of the path, or a capture) goes through `encode`, so nothing
+    /// decoded from the request reaches the header raw.
+    pub fn alias_redirect(
+        &self,
+        url_path: &str,
+        method: &str,
+        encode: impl Fn(&str) -> String,
+    ) -> Option<(u16, String)> {
+        let rel_path = match url_path.strip_suffix('/') {
+            Some(p) if !p.is_empty() => p,
+            _ => url_path,
+        };
+        let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        self.alias_redirects.iter().find_map(|redirect| {
+            if !redirect.scope.matches(rel_path, url_path, basename, method) {
+                return None;
+            }
+            if let Some(prefix) = &redirect.prefix {
+                let rest = url_path.strip_prefix(prefix.as_str())?;
+                if !(rest.is_empty() || rest.starts_with('/') || prefix.ends_with('/')) {
+                    return None;
+                }
+                let slash = if needs_path_slash(&redirect.target, rest) {
+                    "/"
+                } else {
+                    ""
+                };
+                return Some((
+                    redirect.status,
+                    same_host_path(format!("{}{slash}{}", redirect.target, encode(rest))),
+                ));
+            }
+            let captures = redirect.regex.as_ref()?.captures(url_path).ok()??;
+            let target = redirect.target.as_str();
+            // The authority of an absolute target, as the operator wrote it: from
+            // after `://` (only when that opens the target) to the first `/`, `?` or
+            // `#`. Captures the request fills in are judged by where the TEMPLATE puts
+            // them, never by what they contain.
+            let authority = target
+                .split_once("://")
+                .filter(|(scheme, _)| {
+                    !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .map(|(scheme, rest)| {
+                    let start = scheme.len() + 3;
+                    start..start + rest.find(['/', '?', '#']).unwrap_or(rest.len())
+                });
+            let mut location = String::with_capacity(target.len());
+            // Set once a capture has begun the path inside what the template wrote as
+            // one unbroken authority (`https://site.example$1.html` with `/page`).
+            let mut path_begun = false;
+            let mut at = 0;
+            while let Some(c) = target.get(at..).and_then(|rest| rest.chars().next()) {
+                let group = target
+                    .get(at + 1..)
+                    .and_then(|rest| rest.chars().next())
+                    .and_then(|d| d.to_digit(10))
+                    .filter(|_| c == '$');
+                let Some(group) = group else {
+                    location.push(c);
+                    at += c.len_utf8();
+                    continue;
+                };
+                at += 2;
+                let capture = captures.get(group as usize).map_or("", |m| m.as_str());
+                let Some(span) = authority
+                    .as_ref()
+                    .filter(|span| !path_begun && span.contains(&(at - 2)))
+                else {
+                    location.push_str(&encode(capture));
+                    continue;
+                };
+                // Before an `@` the template is still writing userinfo: text that ends
+                // there is not a host, and a capture has no business in it.
+                if target
+                    .get(at..span.end)
+                    .is_some_and(|rest| rest.contains('@'))
+                {
+                    return None;
+                }
+                let host_done = location
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == ']')
+                    && location.len() > span.start;
+                // The template goes on with `.label` straight after the capture, still
+                // inside the authority (`https://www.$1.example.com/`): the capture is a
+                // host label. It fills exactly one, only where the template begins one
+                // (after `://`, `.` or `@`), and never a path. After text that already
+                // reads as a host it would extend that host, and a port or other
+                // punctuation after it would leave the host itself to the request.
+                let mut after = target.get(at..span.end).unwrap_or("").chars();
+                let anchored = after.next() == Some('.')
+                    && after.next().is_some_and(|c| c.is_ascii_alphanumeric());
+                if anchored {
+                    let label = !host_done
+                        && !capture.is_empty()
+                        && capture
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                    if !label {
+                        return None;
+                    }
+                    location.push_str(capture);
+                    continue;
+                }
+                // A capture that begins with `/` ends the host the operator wrote,
+                // exactly there, and is a path from then on.
+                if capture.starts_with('/') {
+                    if !host_done {
+                        return None;
+                    }
+                    path_begun = true;
+                    location.push_str(&encode(capture));
+                    continue;
+                }
+                // Nothing anchors it, so the request would choose where the authority
+                // ends. After a finished host it is a path; anywhere else (an empty or
+                // half-written host, a port) the redirect does not apply.
+                if !host_done {
+                    return None;
+                }
+                if !capture.is_empty() {
+                    location.push('/');
+                    path_begun = true;
+                }
+                location.push_str(&encode(capture));
+            }
+            Some((redirect.status, same_host_path(location)))
+        })
+    }
+}
+
+/// Whether `carried` (the rest of the request path, or a capture) would be appended
+/// straight onto an authority: `https://site` + `.evil.example` or `@evil.example`
+/// names another host. What the request carries always starts a path.
+fn needs_path_slash(so_far: &str, carried: &str) -> bool {
+    !carried.is_empty()
+        && !carried.starts_with('/')
+        && so_far
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty() && !rest.contains(['/', '?', '#']))
+}
+
+/// A redirect to a path stays on this host: `//name` is a reference to another one,
+/// which a carried path or capture beginning with `/` would otherwise produce.
+fn same_host_path(location: String) -> String {
+    if !location.starts_with("//") {
+        return location;
+    }
+    format!("/{}", location.trim_start_matches('/'))
 }
 
 impl AccessRule {
@@ -727,9 +908,20 @@ pub struct Htaccess {
     pub rules: RuleSet,
     /// `Header` ops in source order (each carries its enclosing scope).
     pub(crate) headers: Vec<HeaderDirective>,
+    /// Late request mutations in source order.
+    pub(crate) request_headers: Vec<HeaderDirective>,
     /// `ErrorDocument code target` classified into path / inline / external.
     /// Queried via [`Htaccess::error_document`].
     pub(crate) error_docs: BTreeMap<u16, crate::directives::ErrorDoc>,
+    /// Top-level `Options` in this file: `Some(false)` when it withdraws symlink
+    /// following (`-FollowSymLinks`, a replacing list without `FollowSymLinks`, or
+    /// `SymLinksIfOwnerMatch`, whose owner test is not made and so is treated as the
+    /// stricter rule), `Some(true)` when it names it. A withdrawal anywhere in a
+    /// chain stands: nothing deeper re-grants it.
+    pub follow_symlinks: Option<bool>,
+    /// mod_alias `Redirect` / `RedirectMatch` directives that send the client to a
+    /// URL, in source order. See [`Htaccess::alias_redirect`].
+    pub(crate) alias_redirects: Vec<AliasRedirect>,
     /// All access decisions in source order, each scoped by the conjunction of
     /// its enclosing blocks (Files/Directory/If). This is the authoritative
     /// model consulted by [`Htaccess::access_decision`] / [`Htaccess::is_forbidden`]:
@@ -809,6 +1001,13 @@ pub struct Htaccess {
     /// Some access rule has a path, basename or `<If>` matcher, so matching is worth
     /// [`Self::access_memo`]; otherwise the scan is cheaper than the memo probe.
     pub(crate) access_memo_useful: bool,
+    /// Which `headers` directives match a response by path, basename and status class
+    /// (index 0: an error status, 1: a success), memoized for this parse like
+    /// [`Self::access_memo`]. Env guards and `%{VAR}` interpolation are still evaluated per
+    /// response over the memoized subset, so a hit gives exactly what a scan would.
+    pub(crate) header_memo: [access_memo::AccessMatchMemo; 2],
+    /// Some header directive has a scope or `expr=` matcher, so the memo pays off.
+    pub(crate) header_memo_useful: bool,
 }
 
 /// Resolve `.htaccess` expiry policy across a root-to-leaf chain for one

@@ -81,22 +81,31 @@ const fn uri_sub_delim(byte: u8) -> bool {
 /// colon in userinfo are handled separately.
 const URI_COMPONENT_PLAIN: [bool; 256] = {
     let mut table = [false; 256];
-    let mut i = 0;
-    while i < table.len() {
-        let b = i as u8;
-        table[i] =
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') || uri_sub_delim(b);
-        i += 1;
+    let mut rest: &mut [bool] = &mut table;
+    let mut byte: u8 = 0;
+    while let [slot, tail @ ..] = rest {
+        *slot = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || uri_sub_delim(byte);
+        rest = tail;
+        byte = byte.wrapping_add(1);
     }
     table
 };
+
+#[inline]
+fn uri_component_plain(byte: u8) -> bool {
+    URI_COMPONENT_PLAIN
+        .get(usize::from(byte))
+        .is_some_and(|plain| *plain)
+}
 
 fn valid_uri_component(value: &str, allow_colon: bool) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if URI_COMPONENT_PLAIN[usize::from(b)] || (allow_colon && b == b':') {
+        if uri_component_plain(b) || (allow_colon && b == b':') {
             i += 1;
         } else if b == b'%'
             && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
@@ -125,9 +134,7 @@ fn valid_ip_literal(value: &str) -> bool {
     !version.is_empty()
         && version.bytes().all(|b| b.is_ascii_hexdigit())
         && !address.is_empty()
-        && address
-            .bytes()
-            .all(|b| b == b':' || URI_COMPONENT_PLAIN[usize::from(b)])
+        && address.bytes().all(|b| b == b':' || uri_component_plain(b))
 }
 
 /// RFC 3986 §3.2 authority syntax. This validates the generic grammar rather

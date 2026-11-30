@@ -414,7 +414,7 @@ fn render(state: &ServerState) -> String {
         state.telemetry.requests_total(),
         state.metrics.active_conns.load(Ordering::Relaxed),
         state.metrics.active_requests.load(),
-        PeerPurgeCounters {
+        PurgeCounters {
             received: state.metrics.purges_received.load(Ordering::Relaxed),
         },
         state.metrics.fast_memo_hits.load(Ordering::Relaxed),
@@ -436,6 +436,7 @@ fn render(state: &ServerState) -> String {
     append_body_budget_metrics(&mut body, &state.body_budget);
     append_buffered_work_metrics(&mut body, &state.buffered_work);
     append_fast_bridge_metrics(&mut body, &state.metrics.fast_bridge);
+    append_ack_first_metrics(&mut body);
     append_pagecache_lookup_metrics(&mut body, &state.metrics.pagecache_lookup);
     append_early_bridge_metrics(
         &mut body,
@@ -824,6 +825,16 @@ fn append_connection_metrics(out: &mut String, metrics: &crate::state::Metrics) 
             "httpjet_h2_peer_settings_total{{param=\"{param}\",bucket=\"{bucket}\"}} {count}\n"
         ));
     }
+    let (blocks, hpack, decoded) = hj_h2::server::header_block_counts();
+    out.push_str(&format!(
+        "# HELP httpjet_h2_request_header_blocks_total HTTP/2 request header blocks decoded (a block replayed from the per-connection stable-head memo is not counted).\n\
+         # TYPE httpjet_h2_request_header_blocks_total counter\n\
+         httpjet_h2_request_header_blocks_total {blocks}\n\
+         # HELP httpjet_h2_request_header_bytes_total Bytes of those blocks: as received (hpack) and as decoded names plus values (decoded).\n\
+         # TYPE httpjet_h2_request_header_bytes_total counter\n\
+         httpjet_h2_request_header_bytes_total{{form=\"hpack\"}} {hpack}\n\
+         httpjet_h2_request_header_bytes_total{{form=\"decoded\"}} {decoded}\n"
+    ));
     let h3 = crate::uring::h3::admission_counts();
     out.push_str(&format!(
         "# HELP httpjet_h3_retry_sent_total QUIC Retry packets sent to unvalidated addresses under handshake pressure.\n\
@@ -1533,6 +1544,17 @@ fn mimalloc_stats_text() -> String {
     buf
 }
 
+fn append_ack_first_metrics(out: &mut String) {
+    out.push_str(
+        "# HELP httpjet_ack_first_total Listed beacon POSTs (--ack-first-paths): acknowledged, over the cap, answered by PHP before acknowledgement, and the scripts' results after acknowledgement.\n# TYPE httpjet_ack_first_total counter\n",
+    );
+    for (result, n) in crate::pipeline::ack_first::COUNTERS.snapshot() {
+        out.push_str(&format!(
+            "httpjet_ack_first_total{{result=\"{result}\"}} {n}\n"
+        ));
+    }
+}
+
 fn append_fast_bridge_metrics(
     out: &mut String,
     counters: &crate::pipeline::fast_bridge::FastBridgeCounters,
@@ -1579,6 +1601,10 @@ fn append_early_bridge_metrics(
             "httpjet_fast_early_forfeit_total{{branch=\"{branch}\"}} {n}\n"
         ));
     }
+    crate::script_memo::render(out);
+    crate::lscache::render_fill_ends(out);
+    crate::pipeline::render_handbacks(out);
+    render_thread_classes(out);
     if let Some(r) = fill_ratio {
         out.push_str(&format!(
             "# HELP httpjet_pagecache_path_filter_fill_ratio Share of the page-cache path-presence filter's bits set.\n# TYPE httpjet_pagecache_path_filter_fill_ratio gauge\nhttpjet_pagecache_path_filter_fill_ratio {r:.6}\n"
@@ -1599,7 +1625,7 @@ fn append_background_inflight_metrics(out: &mut String, pools: [(&str, usize); 3
 
 /// (OPS3) Loopback purge-endpoint counters, snapshotted for the metrics render.
 #[derive(Clone, Copy, Default)]
-struct PeerPurgeCounters {
+struct PurgeCounters {
     received: u64,
 }
 
@@ -1608,7 +1634,7 @@ fn render_metrics(
     requests: u64,
     active: u64,
     active_requests: u64,
-    peer_purge: PeerPurgeCounters,
+    purge: PurgeCounters,
     fast_memo_hits: u64,
     fast_memo_stores: u64,
     fast_memo_ineligible: u64,
@@ -1647,7 +1673,7 @@ fn render_metrics(
         "httpjet_pagecache_purges_received_total",
         "counter",
         "Loopback page-cache purges received on /__hj_cache_purge and applied.",
-        peer_purge.received.to_string(),
+        purge.received.to_string(),
     );
     metric(
         "httpjet_fast_memo_hits_total",
@@ -1806,13 +1832,13 @@ fn render_metrics(
         metric(
             "httpjet_pagecache_tag_purge_tombstones",
             "gauge",
-            "Exact retained tag-purge wall stamps protecting peer-fill adoption.",
+            "Exact retained tag-purge wall stamps protecting against resurrecting a purged entry.",
             s.tag_purge_tombstones.to_string(),
         );
         metric(
             "httpjet_pagecache_tag_purge_floor_milliseconds",
             "gauge",
-            "Persisted coarse wall floor subsuming pruned peer-fill tag tombstones.",
+            "Persisted coarse wall floor subsuming pruned tag tombstones.",
             s.tag_purge_floor_ms.to_string(),
         );
         metric(
@@ -2069,7 +2095,7 @@ mod tests {
             42,
             3,
             1,
-            PeerPurgeCounters::default(),
+            PurgeCounters::default(),
             0,
             0,
             0,
@@ -2114,7 +2140,7 @@ mod tests {
             100,
             2,
             0,
-            PeerPurgeCounters::default(),
+            PurgeCounters::default(),
             0,
             0,
             0,
@@ -2198,7 +2224,7 @@ mod tests {
             0,
             0,
             0,
-            PeerPurgeCounters::default(),
+            PurgeCounters::default(),
             0,
             0,
             0,
@@ -2600,5 +2626,86 @@ mod request_policy_tests {
             ),
             Err(400)
         );
+    }
+}
+
+/// CPU time and context switches of the live threads, by class (serving cores, tokio workers,
+/// the rest), read from `/proc/self/task` at most every 10 s. Threads that have exited (blocking-pool
+/// threads, detached sweepers) are not counted, so these can go down; rate them only between
+/// scrapes of one process.
+fn render_thread_classes(out: &mut String) {
+    // Reading three /proc files per thread costs ~550 syscalls; a scraper polling in a loop
+    // (benchmark harnesses do) would pay that every time. The block is reused for 10 s.
+    static CACHED: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, block)) = cached.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(10)
+    {
+        out.push_str(block);
+        return;
+    }
+    let mut block = String::new();
+    read_thread_classes(&mut block);
+    out.push_str(&block);
+    *cached = Some((std::time::Instant::now(), block));
+}
+
+fn read_thread_classes(out: &mut String) {
+    const CLASSES: [&str; 3] = ["core", "tokio", "other"];
+    let mut cpu_ticks = [0u64; 3];
+    let mut voluntary = [0u64; 3];
+    let mut involuntary = [0u64; 3];
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for task in dir.flatten() {
+        let path = task.path();
+        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
+        let class = if comm.starts_with("hj-uring-tls") {
+            0
+        } else if comm.starts_with("tokio") {
+            1
+        } else {
+            2
+        };
+        if let Ok(stat) = std::fs::read_to_string(path.join("stat"))
+            && let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r)
+        {
+            let f: Vec<&str> = rest.split_ascii_whitespace().collect();
+            // Fields after the command: state is index 0, utime 11, stime 12.
+            if let (Some(u), Some(s)) = (f.get(11), f.get(12)) {
+                cpu_ticks[class] += u.parse::<u64>().unwrap_or(0) + s.parse::<u64>().unwrap_or(0);
+            }
+        }
+        if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+            for line in status.lines() {
+                if let Some(v) = line.strip_prefix("voluntary_ctxt_switches:") {
+                    voluntary[class] += v.trim().parse::<u64>().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                    involuntary[class] += v.trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    // SAFETY: sysconf only reads a system constant.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    out.push_str("# HELP httpjet_thread_cpu_seconds Cumulative CPU of the live threads, by class.\n# TYPE httpjet_thread_cpu_seconds gauge\n");
+    for (i, c) in CLASSES.iter().enumerate() {
+        out.push_str(&format!(
+            "httpjet_thread_cpu_seconds{{class=\"{c}\"}} {:.2}\n",
+            cpu_ticks[i] as f64 / hz
+        ));
+    }
+    out.push_str("# HELP httpjet_thread_context_switches Cumulative context switches of the live threads, by class and kind.\n# TYPE httpjet_thread_context_switches gauge\n");
+    for (i, c) in CLASSES.iter().enumerate() {
+        out.push_str(&format!(
+            "httpjet_thread_context_switches{{class=\"{c}\",kind=\"voluntary\"}} {}\nhttpjet_thread_context_switches{{class=\"{c}\",kind=\"involuntary\"}} {}\n",
+            voluntary[i], involuntary[i]
+        ));
     }
 }

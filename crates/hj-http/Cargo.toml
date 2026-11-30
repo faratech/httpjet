@@ -6,7 +6,12 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 # `ServeConfig` is derived from the LiteSpeed `<tuning>` block.
 hj-core = { workspace = true }
+
+[lints]
+workspace = true

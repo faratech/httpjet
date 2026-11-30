@@ -58,7 +58,7 @@ fn ctx() -> ReqCtx {
 
 fn empty_body() -> IncomingBody {
     Empty::<bytes::Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed()
 }
 

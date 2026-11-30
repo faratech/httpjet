@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 hj-core = { workspace = true }
@@ -25,7 +27,6 @@ memmap2 = { workspace = true }
 memchr = "2"
 
 [dev-dependencies]
-tokio = { workspace = true }
 
 [lints]
 workspace = true

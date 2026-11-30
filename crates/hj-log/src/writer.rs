@@ -22,7 +22,9 @@ use crate::fmt;
 
 const WRITER_BUF_CAPACITY: usize = 64 * 1024;
 const MAX_ARCHIVE_JOBS: usize = 4;
-const ACCESS_COALESCE: Duration = Duration::from_millis(2);
+/// A record waits at most this long for company before its flush. Bridged requests log one record
+/// each, so at tens of requests a second a shorter window never batches and costs a flush per line.
+const ACCESS_COALESCE: Duration = Duration::from_millis(250);
 const MAX_RETAINED_RECORD_BYTES: usize = 16 * 1024;
 static ARCHIVE_JOB_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_ARCHIVE_JOBS)));
@@ -237,13 +239,23 @@ impl Writer {
 /// Open (or create) the live log for appending without following a link at its
 /// name: a log directory can be group-writable by the unprivileged web account
 /// while a root-run instance writes to it.
+///
+/// That account can also plant a FIFO there. Opening one for writing blocks until
+/// a reader appears, so the open is non-blocking and a FIFO is refused.
 async fn open_live(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .await
+        .await?;
+    if std::os::unix::fs::FileTypeExt::is_fifo(&file.metadata().await?.file_type()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log path is a FIFO",
+        ));
+    }
+    Ok(file)
 }
 
 /// Build a rolled-file path `<stem>.<stamp><ext>` that does not yet exist,
@@ -609,6 +621,29 @@ mod tests {
         p.push(uniq);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// A FIFO at the log's name, with or without a reader, is refused at once.
+    #[tokio::test]
+    async fn a_fifo_at_the_log_path_is_refused_without_blocking() {
+        let dir = temp_dir("fifo");
+        let path = dir.join("access.log");
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let opened = tokio::time::timeout(Duration::from_secs(2), open_live(&path))
+            .await
+            .expect("the open did not wait for a reader");
+        assert!(opened.is_err());
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .await
+            .unwrap();
+        let err = open_live(&path).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     async fn send_line(tx: &mpsc::UnboundedSender<Msg>, s: &str) {

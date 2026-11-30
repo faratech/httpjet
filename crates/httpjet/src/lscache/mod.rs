@@ -247,7 +247,7 @@ fn private_route(
 /// member request routing PUBLIC shares one entry across guests and every
 /// member session instead of duplicating bytes per session and re-rendering
 /// each member's first view through PHP. `count` gates the metrics so only the
-/// once-per-request lookup site bumps them — the store/peer-fill re-derivations
+/// once-per-request lookup site bumps them — the store-side re-derivations
 /// of the same routing decision stay uncounted.
 fn shared_path_public_allows(
     state: &ServerState,
@@ -426,19 +426,66 @@ pub(crate) fn has_control_header(headers: &HeaderMap) -> bool {
     .any(|h| headers.contains_key(*h))
 }
 
-/// Execute every `X-LiteSpeed-Purge` directive in `headers` against `store`.
-fn execute_purges(store: &hj_pagecache::PageStore, headers: &HeaderMap) {
+/// Joins a tag to the vhost it is scoped to. A control byte, so no header value (and
+/// therefore no tag a backend names) can contain it or forge another vhost's scope.
+const TAG_SCOPE_SEP: char = '\u{1f}';
+
+fn scoped_tag(vhost_id: u32, tag: &str) -> Arc<str> {
+    Arc::from(format!("{tag}{TAG_SCOPE_SEP}{vhost_id:08x}"))
+}
+
+/// The tag a response named, without the vhost scope an isolated store adds.
+fn tag_name(tag: &str) -> &str {
+    tag.split(TAG_SCOPE_SEP).next().unwrap_or(tag)
+}
+
+/// The tags an entry of `vhost_name` is stored under. With vhost purge isolation each
+/// is scoped to that vhost, plus the empty tag that stands for "everything of this
+/// vhost" (what its `*` purge names).
+fn entry_tags(
+    store: &hj_pagecache::PageStore,
+    vhost_name: &str,
+    tags: Vec<Arc<str>>,
+) -> Vec<Arc<str>> {
+    if !store.config().isolate_vhost_purges {
+        return tags;
+    }
+    let vhost_id = vhost_id_hash(vhost_name);
+    let mut scoped: Vec<Arc<str>> = Vec::with_capacity(tags.len() + 1);
+    scoped.extend(tags.iter().map(|tag| scoped_tag(vhost_id, tag)));
+    scoped.push(scoped_tag(vhost_id, ""));
+    scoped
+}
+
+/// Execute every `X-LiteSpeed-Purge` directive a response of `vhost_name` carries.
+fn execute_purges(store: &hj_pagecache::PageStore, vhost_name: &str, headers: &HeaderMap) {
     for p in headers
         .get_all(HDR_PURGE)
         .iter()
         .filter_map(|v| v.to_str().ok())
     {
-        match parse_purge(p) {
-            Purge::All => store.purge_all(),
-            Purge::Tags(tags) => {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                store.purge_tags(&refs);
-            }
+        execute_vhost_purge(store, vhost_name, parse_purge(p));
+    }
+}
+
+/// Run one purge that `vhost_name` asked for: its own entries under vhost purge
+/// isolation, the server's otherwise.
+pub(crate) fn execute_vhost_purge(store: &hj_pagecache::PageStore, vhost_name: &str, purge: Purge) {
+    let isolate = store.config().isolate_vhost_purges;
+    match purge {
+        Purge::All if isolate => {
+            store.purge_tags(&[&scoped_tag(vhost_id_hash(vhost_name), "")]);
+        }
+        Purge::All => store.purge_all(),
+        Purge::Tags(tags) if isolate => {
+            let vhost_id = vhost_id_hash(vhost_name);
+            let scoped: Vec<Arc<str>> = tags.iter().map(|tag| scoped_tag(vhost_id, tag)).collect();
+            let refs: Vec<&str> = scoped.iter().map(AsRef::as_ref).collect();
+            store.purge_tags(&refs);
+        }
+        Purge::Tags(tags) => {
+            let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            store.purge_tags(&refs);
         }
     }
 }
@@ -458,12 +505,44 @@ pub(crate) fn strip_static_control_headers(headers: &mut HeaderMap) {
     strip_control_headers(headers);
 }
 
-pub(crate) fn settle_control_headers(state: &ServerState, headers: &mut HeaderMap) {
+/// Remove the purge directives from `headers` and run them on the blocking pool: a
+/// purge takes the store's commit lock and unlinks files, which must not happen on
+/// an io_uring serving core. Before the pipeline runtime exists they are left in place
+/// for [`settle_control_headers`] to run inline.
+pub(crate) fn defer_purges(state: &Arc<ServerState>, vhost_name: &str, headers: &mut HeaderMap) {
+    if !headers.contains_key(HDR_PURGE) || state.page_cache.is_none() {
+        return;
+    }
+    // The on-core caller is a monoio thread with no ambient Tokio runtime:
+    // `pipeline_handle` falls back to the pipeline's.
+    let Some(runtime) = pipeline_handle() else {
+        return;
+    };
+    let mut purges = HeaderMap::new();
+    if let http::header::Entry::Occupied(entry) = headers.entry(HDR_PURGE) {
+        for value in entry.remove_entry_mult().1 {
+            purges.append(HDR_PURGE, value);
+        }
+    }
+    let state = state.clone();
+    let vhost_name = vhost_name.to_owned();
+    runtime.spawn_blocking(move || {
+        if let Some(store) = state.page_cache.as_ref() {
+            execute_purges(store, &vhost_name, &purges);
+        }
+    });
+}
+
+pub(crate) fn settle_control_headers(
+    state: &ServerState,
+    vhost_name: &str,
+    headers: &mut HeaderMap,
+) {
     if !has_control_header(headers) {
         return;
     }
     if let Some(store) = state.page_cache.as_ref() {
-        execute_purges(store, headers);
+        execute_purges(store, vhost_name, headers);
     }
     // The capsule status marker shares the control header's name: a capsule hit's
     // `hit…` stamp is egress (the deploy capsule gate reads it), not a directive (#932).
@@ -1032,7 +1111,7 @@ fn lookup(
     }
     let memo_epoch =
         (memo_requested && mode == LookupMode::FastPath && store.config().response_memo)
-            .then(|| store.purge_epoch());
+            .then(|| store.memo_epoch());
     let now = Instant::now();
     let probed = match mode {
         LookupMode::Full => store.get_entry_hashed_ref(key_hash, &key_ref, identity, now),
@@ -1641,9 +1720,9 @@ fn spawn_compact_zstd(
             if let Ok(Some(encoded)) = result
                 && store.install_compact_zstd(&key, &identity, stored_at, encoded)
                 && let Some(index) = variant_codec_index("zstd")
+                && let Some(fills) = state.metrics.pagecache_variant_fills.get(index)
             {
-                state.metrics.pagecache_variant_fills[index]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         });
     });
@@ -2902,7 +2981,7 @@ fn capsule_entry_shell_capable(entry: &CachedResponse) -> bool {
         && entry
             .tags
             .iter()
-            .any(|tag| tag.as_ref() == CAPSULE_SHELL_TAG)
+            .any(|tag| tag_name(tag) == CAPSULE_SHELL_TAG)
 }
 
 fn stored_headers_from(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
@@ -3970,6 +4049,82 @@ pub(crate) fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str
     }
 }
 
+/// Whether the response a script GET got on the serving core must be finished by dispatch: the
+/// store step would act on it. Judged by the page cache's own classifier, so it holds for both
+/// opt-in styles (`X-LiteSpeed-Cache-Control`, and `Cache-Control: public` on a standards-mode
+/// vhost). A purge, a cookie, or any status but 200/204 always goes to dispatch, as does a
+/// control header on a capsule vhost (the capsule store reads it).
+pub(crate) fn oncore_get_needs_dispatch(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(store) = state.page_cache.as_ref() else {
+        return false;
+    };
+    if !matches!(status.as_u16(), 200 | 204)
+        || has_purge_header(headers)
+        || headers.contains_key(http::header::SET_COOKIE)
+    {
+        return true;
+    }
+    let cfg = store.config();
+    let disposition = classify_response(
+        &Method::GET,
+        status.as_u16(),
+        headers,
+        no_cache_env(ctx),
+        cfg,
+        cfg.is_standards_vhost(&ctx.vhost_name),
+    );
+    !matches!(disposition, Disposition::Bypass(_))
+        || (has_control_header(headers) && capsule_vhost_allowed(state, ctx))
+}
+
+/// Capsule vhosts keep `/index.php` on dispatch: the capsule shell is stored for it. No other
+/// literal script path is a capsule candidate (`capsule_safe_get_candidate`).
+pub(crate) fn capsule_script_path(state: &ServerState, vhost_name: &str, path: &str) -> bool {
+    path.eq_ignore_ascii_case("/index.php")
+        && state
+            .xf_capsule
+            .vhosts
+            .contains(&vhost_name.to_ascii_lowercase())
+}
+
+/// A plain GET answered 200/204 that the page cache would not store (no opt-in, or an explicit
+/// no-store/private), with no purge, control header or cookie, for a
+/// visitor with no member session, on a vhost where the page cache is a LiteSpeed-style
+/// opt-in: remember the path, so its next GETs may run on the serving core (`script_memo`).
+fn learn_script_memo(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    cc: &CacheCtx<'_>,
+    disposition: &Disposition,
+    status: StatusCode,
+    headers: &HeaderMap,
+) {
+    let Some(store) = state.page_cache.as_ref() else {
+        return;
+    };
+    let cfg = store.config();
+    if !matches!(disposition, Disposition::Bypass(_))
+        || *cc.method != Method::GET
+        || !matches!(status.as_u16(), 200 | 204)
+        || cc.host_foreign
+        || cc.has_range
+        || headers.contains_key(http::header::SET_COOKIE)
+        || has_purge_header(headers)
+        || has_control_header(headers)
+        || capsule_script_path(state, &ctx.vhost_name, cc.req_path)
+        || cookie_value(cc.cookie, &cfg.private_session_cookie).is_some()
+        || cookie_value(cc.cookie, &cfg.private_user_cookie).is_some()
+    {
+        return;
+    }
+    crate::script_memo::learn(state.generation, &ctx.vhost_name, cc.req_path, cc.req_query);
+}
+
 pub async fn cache_store(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
@@ -4014,7 +4169,25 @@ pub async fn cache_store_leading(
     //    write request returns a purge directive for the content it changed).
     //    A backend may emit MORE THAN ONE `X-LiteSpeed-Purge`; execute every one
     //    so no invalidation is dropped.
-    execute_purges(store, &parts.headers);
+    execute_purges(store, &ctx.vhost_name, &parts.headers);
+    // A response that changes the login (a new session, a logout) ends the pages
+    // cached for the session the request came with. Only a session that HAS pages:
+    // the cookie is the client's to invent, and a purge is not free (commit lock,
+    // every worker's memo epoch, a journal record).
+    if store.config().private_enabled
+        && sets_session_cookie(&parts.headers, store.config())
+        && let Some(session) = cookie_value(cc.cookie, &store.config().private_session_cookie)
+            .filter(|s| !s.is_empty())
+    {
+        let owner = fnv64(session.as_bytes(), OWNER_BASIS_A);
+        // Always remembered, so a page of that session still rendering is not
+        // stored when it finishes; purged only when there is something to purge.
+        note_session_ended(owner);
+        let tag = owner_tag(owner);
+        if store.tag_entry_count(&tag) > 0 {
+            store.purge_tags(&[&tag]);
+        }
+    }
 
     // Keep the request-side route decision authoritative on the store side too.
     // Purges above remain response side-effects even when this response itself
@@ -4039,6 +4212,7 @@ pub async fn cache_store_leading(
     // (telemetry) Count the response-level disposition so :9090 shows the
     // cacheable-vs-why-bypassed mix (decides the private-cache go/no-go).
     state.telemetry.record_cache_disposition(&disposition);
+    learn_script_memo(state, ctx, cc, &disposition, parts.status, &parts.headers);
     let is_sse = parts
         .headers
         .get(CONTENT_TYPE)
@@ -4069,6 +4243,8 @@ pub async fn cache_store_leading(
         // requests bypass the cache lookup too, so a 206 only reaches here via a backend that
         // marked a partial cacheable — refuse it.
         status != 206
+        // A body that ends at the upstream's close cannot be told from one cut short.
+        && parts.extensions.get::<hj_core::CloseDelimitedBody>().is_none()
         // Never STORE under a foreign catch-all Host: the entry is keyed by the resolved
         // (default) vhost, so storing a foreign host's response would poison that vhost's
         // own page for legitimate visitors. The control headers are still stripped below.
@@ -4142,8 +4318,14 @@ pub async fn cache_store_leading(
         // Set-Cookie is stripped from the stored copy below like any entry;
         // X-LiteSpeed-Vary/style-vary is subsumed by the per-session owner key.
         // No SWR/SIE windows: a private page is re-rendered, never served stale.
+        // A response that issues the session or user cookie is replacing the session
+        // the request came with: stored under that old value it would be readable by
+        // whoever else knows it (a session planted in the browser beforehand).
         (Disposition::StorePrivate { ttl_secs }, PrivateRoute::Private { owner, .. })
-            if base_eligible && private_vary_ok =>
+            if base_eligible
+                && private_vary_ok
+                && !sets_session_cookie(&parts.headers, cfg)
+                && !session_ended_since(*owner, ctx.request_time) =>
         {
             (*ttl_secs, 0, 0, PageScope::Private { owner_hash: *owner })
         }
@@ -4301,12 +4483,13 @@ pub async fn cache_store_leading(
                 identity,
                 url_vary,
                 status,
-                tags,
+                tags: with_owner_tag(entry_tags(store, &ctx.vhost_name, tags), &scope),
                 scope,
                 ttl: Duration::from_secs(ttl_secs as u64),
                 swr: Duration::from_secs(stale_secs as u64),
                 sie: Duration::from_secs(sie_secs as u64),
                 render_epoch,
+                started: ctx.request_time,
             },
             headers: stored_headers_from(&parts.headers),
             content_type: parts
@@ -4330,11 +4513,20 @@ pub async fn cache_store_leading(
             .pagecache_stream_fills
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let copy = Arc::new(std::sync::Mutex::new(FillCopy {
-            buf: hj_core::BODY_BUFS.take_buf(COLLECT_DEFAULT_CAPACITY, hj_core::BODY_BUF_CAP),
+            buf: take_fill_buf(COLLECT_DEFAULT_CAPACITY.max(fill_capacity(
+                &FILL_IDENTITY_HINT,
+                usize::try_from(cfg.max_obj_bytes).unwrap_or(usize::MAX),
+            ))),
             encoded_len: 0,
             lease: Some(lease),
             max_bytes: cfg.max_obj_bytes,
             dead: false,
+            admit_limit: admissible_len(state.page_cache_admission.estimate(key_hash), admit_base),
+            recheck: Some(AdmitRecheck {
+                state: state.clone(),
+                key_hash,
+                admit_base,
+            }),
         }));
         let tap = FillTap {
             inner,
@@ -4365,7 +4557,12 @@ pub async fn cache_store_leading(
             FillPump {
                 source,
                 copy,
-                encoded: encodes.then(Vec::new),
+                encoded: encodes.then(|| {
+                    Vec::with_capacity(fill_capacity(
+                        &FILL_ENCODED_HINT,
+                        usize::try_from(cfg.max_obj_bytes).unwrap_or(usize::MAX),
+                    ))
+                }),
                 commit: Some(commit),
                 tx,
                 queue: queue.clone(),
@@ -4588,7 +4785,7 @@ pub async fn cache_store_leading(
                     variants: Vec::new(),
                     variants_filled: false,
                     dict_gen: 0,
-                    tags: capsule_tags(&parts.headers, &tags),
+                    tags: entry_tags(store, &ctx.vhost_name, capsule_tags(&parts.headers, &tags)),
                     vary_cookie_name: String::new(),
                     vary_value: String::new(),
                     scope: PageScope::Public,
@@ -4644,12 +4841,13 @@ pub async fn cache_store_leading(
                 identity,
                 url_vary,
                 status,
-                tags,
+                tags: with_owner_tag(entry_tags(store, &ctx.vhost_name, tags), &scope),
                 scope,
                 ttl: Duration::from_secs(ttl_secs as u64),
                 swr: Duration::from_secs(stale_secs as u64),
                 sie: Duration::from_secs(sie_secs as u64),
                 render_epoch,
+                started: ctx.request_time,
             },
         );
         if let Some(entry) = entry {
@@ -4759,6 +4957,8 @@ struct PendingEntry {
     swr: Duration,
     sie: Duration,
     render_epoch: u64,
+    /// When the request began, for the logout check on a private entry.
+    started: std::time::SystemTime,
 }
 
 /// Where an admitted body's at-rest zstd form comes from
@@ -4792,10 +4992,20 @@ fn store_admitted(
     // near-unique so the sketch never accumulates reuse for them, and the
     // whole point is serving the SAME session's next request.
     retire_superseded_url_vary(store, &entry.url_vary);
+    // What a private entry skips in admission it is held to in number: one session
+    // keeps at most `PRIVATE_ENTRIES_PER_SESSION` pages, so a member requesting
+    // endless URL variants cannot push the public set out of the cache.
     let is_private = matches!(entry.scope, PageScope::Private { .. });
-    let admitted = is_private
-        || state.page_cache_admission.estimate(entry.key_hash)
-            >= admission_threshold(entry.admit_base, bytes.len() as u64);
+    let admitted = match entry.scope {
+        PageScope::Private { owner_hash } => {
+            !session_ended_since(owner_hash, entry.started)
+                && store.tag_entry_count(&owner_tag(owner_hash)) < PRIVATE_ENTRIES_PER_SESSION
+        }
+        PageScope::Public => {
+            state.page_cache_admission.estimate(entry.key_hash)
+                >= admission_threshold(entry.admit_base, bytes.len() as u64)
+        }
+    };
     state.telemetry.record_cache_admission(admitted);
     if !admitted {
         return None;
@@ -4842,6 +5052,10 @@ fn store_admitted(
     // is spent only on entries proven hot by being SERVED. Dictionary compression is NOT
     // deferred that way: it shrinks the entry's footprint in the capacity-bound file tier,
     // which it occupies whether or not it is ever served (see `spawn_store_finalize`).
+    let private_owner = match entry.scope {
+        PageScope::Private { owner_hash } => Some(owner_hash),
+        PageScope::Public => None,
+    };
     let stored_at = Instant::now();
     let stored = store.store_if_not_purged_since_hashed(
         entry.key_hash,
@@ -4868,6 +5082,17 @@ fn store_admitted(
         },
         entry.render_epoch,
     );
+    // A logout records the session as ended BEFORE it counts that session's entries,
+    // and this looks AFTER the entry is committed: whichever way the two interleave,
+    // either the logout's purge sees the entry or this check sees the logout. The
+    // checks before the body was read only save the work.
+    if stored
+        && let Some(owner) = private_owner
+        && session_ended_since(owner, entry.started)
+    {
+        store.invalidate_key(&entry.key);
+        return None;
+    }
     if stored
         && let Some(uv) = &entry.url_vary
         && !store.url_vary_confirm(&uv.base, uv.base_hash, &uv.names, entry.key_hash)
@@ -4942,6 +5167,7 @@ impl FillCommit {
                     empty = bytes.is_empty(),
                     "page-cache: refusing to store empty/error streamed body"
                 );
+                note_fill_end(FillEnd::RefusedBody, bytes.len());
             } else {
                 let status = entry.status;
                 // Frames that went out as identity were encoded per frame downstream, so
@@ -4975,6 +5201,8 @@ impl FillCommit {
                             &content_type,
                         );
                     }
+                } else {
+                    note_fill_end(FillEnd::NotStored, bytes.len());
                 }
             }
         }
@@ -4986,6 +5214,182 @@ impl FillCommit {
 /// its store and follows the client's pace, so a stalled reader pins a bounded amount.
 const FILL_QUEUE_MAX: u64 = 4 * 1024 * 1024;
 
+/// Recent sizes of finished streamed fills (a moving average, in bytes): the identity copy and
+/// the encoded copy. A new fill sizes its buffers from them, so a body past the pooled 256 KiB
+/// is written into one allocation instead of growing by doubling `realloc`s. Every doubling
+/// copies the body into pages that fault in fresh under the prod allocator's immediate purge.
+static FILL_IDENTITY_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FILL_ENCODED_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Largest buffer a hint asks for up front; bigger bodies grow past it as before.
+const FILL_HINT_MAX: usize = 4 * 1024 * 1024;
+
+/// Identity copies past the pooled 256 KiB are kept in this small pool (two buffers, each at most
+/// `FILL_HINT_MAX` plus its 1/8 slack: about 9 MiB resident at the very most), so the next large fill writes into pages that
+/// are already resident instead of first-touching a fresh allocation (a fault per 4 KiB under the
+/// prod allocator's immediate purge, ~1,000 per fill for a 2 MB page).
+static FILL_BIG_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const FILL_BIG_BUFS_KEEP: usize = 2;
+
+/// An empty buffer with room for `min` bytes: pooled when `min` fits the shared body buffers,
+/// else the smallest big pooled buffer that fits, else a fresh allocation.
+fn take_fill_buf(min: usize) -> Vec<u8> {
+    if min <= hj_core::BODY_BUF_CAP {
+        return hj_core::BODY_BUFS.take_buf(min, hj_core::BODY_BUF_CAP);
+    }
+    let mut pool = FILL_BIG_BUFS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let best = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.capacity() >= min)
+        .min_by_key(|(_, b)| b.capacity())
+        .map(|(i, _)| i);
+    match best {
+        Some(i) => pool.swap_remove(i),
+        None => {
+            drop(pool);
+            Vec::with_capacity(min)
+        }
+    }
+}
+
+/// Return a fill buffer: the shared pool takes the small ones, the big pool two of the rest.
+fn give_fill_buf(mut buf: Vec<u8>) {
+    if buf.capacity() <= hj_core::BODY_BUF_CAP {
+        hj_core::BODY_BUFS.give_buf(buf, hj_core::BODY_BUF_CAP);
+        return;
+    }
+    if buf.capacity() > FILL_HINT_MAX + FILL_HINT_MAX / 8 + 4096 {
+        return; // a body that grew far past the hint is not worth keeping resident
+    }
+    buf.clear();
+    let mut pool = FILL_BIG_BUFS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    keep_big_fill_buf(&mut pool, buf);
+}
+
+/// Keep `buf` in `pool` when there is room, or in place of the smallest held buffer when it is
+/// larger: a pool left holding two small buffers after the size hint grew would never serve the
+/// bigger fills again.
+fn keep_big_fill_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if pool.len() < FILL_BIG_BUFS_KEEP {
+        pool.push(buf);
+        return;
+    }
+    if let Some(smallest) = pool.iter_mut().min_by_key(|b| b.capacity())
+        && smallest.capacity() < buf.capacity()
+    {
+        *smallest = buf;
+    }
+}
+
+/// The finished identity copy as `Bytes` whose buffer returns to the fill pool on the last drop.
+fn freeze_fill_buf(buf: Vec<u8>) -> Bytes {
+    if buf.capacity() <= hj_core::BODY_BUF_CAP {
+        return hj_core::BODY_BUFS.freeze(buf, hj_core::BODY_BUF_CAP);
+    }
+    struct FillBuf(Vec<u8>);
+    impl AsRef<[u8]> for FillBuf {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for FillBuf {
+        fn drop(&mut self) {
+            give_fill_buf(std::mem::take(&mut self.0));
+        }
+    }
+    Bytes::from_owner(FillBuf(buf))
+}
+
+/// Capacity for the next fill's buffer: the average plus an eighth of headroom (so a page a
+/// little over the average does not realloc), page-rounded, never above `limit`.
+fn fill_capacity(hint: &std::sync::atomic::AtomicUsize, limit: usize) -> usize {
+    let avg = hint.load(std::sync::atomic::Ordering::Relaxed);
+    ((avg + avg / 8 + 4095) & !4095)
+        .min(FILL_HINT_MAX)
+        .min(limit)
+}
+
+/// Fold a finished fill's size into the moving average (weight 1/4).
+fn fill_observed(hint: &std::sync::atomic::AtomicUsize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let old = hint.load(Relaxed);
+    hint.store(if old == 0 { len } else { (old * 3 + len) / 4 }, Relaxed);
+}
+
+/// Why a streamed fill ended without a store (`httpjet_pagecache_stream_fill_ends_total`).
+#[derive(Clone, Copy)]
+enum FillEnd {
+    /// The body grew past what the URL's sightings can admit at commit.
+    Admission,
+    /// The body outgrew the object cap.
+    OverCap,
+    /// The fill budget had no room for the copy.
+    Budget,
+    /// The client fell a whole queue behind.
+    ClientQueue,
+    /// The backend body failed.
+    BackendError,
+    /// The finished body was empty or an error page.
+    RefusedBody,
+    /// The store step refused the finished body (admission at commit, purge, or racing entry).
+    NotStored,
+}
+
+const FILL_END_NAMES: [&str; 7] = [
+    "admission",
+    "over_cap",
+    "budget",
+    "client_queue",
+    "backend_error",
+    "refused_body",
+    "not_stored",
+];
+static FILL_ENDS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Identity bytes a fill had copied when it ended without a store.
+static FILL_END_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_fill_end(why: FillEnd, copied: usize) {
+    FILL_ENDS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FILL_END_BYTES.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counter lines for `/metrics`.
+pub(crate) fn render_fill_ends(out: &mut String) {
+    out.push_str("# HELP httpjet_pagecache_stream_fill_ends_total Streamed fills that ended without a store, by reason.\n# TYPE httpjet_pagecache_stream_fill_ends_total counter\n");
+    for (i, name) in FILL_END_NAMES.iter().enumerate() {
+        out.push_str(&format!(
+            "httpjet_pagecache_stream_fill_ends_total{{reason=\"{name}\"}} {}\n",
+            FILL_ENDS[i].load(std::sync::atomic::Ordering::Relaxed)
+        ));
+    }
+    out.push_str(&format!(
+        "# HELP httpjet_pagecache_stream_fill_end_bytes_total Identity bytes copied by fills that ended without a store.\n# TYPE httpjet_pagecache_stream_fill_end_bytes_total counter\nhttpjet_pagecache_stream_fill_end_bytes_total {}\n",
+        FILL_END_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    ));
+}
+
+/// What a fill needs to look at its URL's sightings again before giving up on admission.
+struct AdmitRecheck {
+    state: Arc<ServerState>,
+    key_hash: u64,
+    admit_base: u8,
+}
+
+/// Largest body (exclusive) that `estimate` sightings admit under the size-weighted bar of
+/// [`admission_threshold`]; 0 when not even an empty body would be admitted.
+fn admissible_len(estimate: u8, admit_base: u8) -> u64 {
+    const LARGE_OBJ_UNIT: u64 = 256 * 1024;
+    if estimate < admit_base {
+        return 0;
+    }
+    (u64::from(estimate - admit_base) + 1) * LARGE_OBJ_UNIT
+}
+
 /// The identity copy of a streamed fill, taken by [`FillTap`] as the backend's frames pass.
 struct FillCopy {
     buf: Vec<u8>,
@@ -4996,14 +5400,46 @@ struct FillCopy {
     max_bytes: u64,
     /// The body outgrew the object cap or the fill budget: nothing will be stored.
     dead: bool,
+    /// Past this many bytes the commit's size-weighted admission bar cannot be met by the
+    /// sightings seen so far. The copy is dropped there instead of being finished and
+    /// discarded: a large document a crawler fetches a few times was copied whole on every
+    /// fetch (megabytes of fresh pages, the bulk of voidrune's page faults).
+    admit_limit: u64,
+    /// Looked at once when the body first passes `admit_limit`, in case the URL was seen
+    /// again while it streamed.
+    recheck: Option<AdmitRecheck>,
 }
 
 impl FillCopy {
-    fn abandon(&mut self) {
+    fn abandon(&mut self, why: FillEnd) {
+        if !self.dead {
+            note_fill_end(why, self.buf.len());
+        }
         self.dead = true;
         self.encoded_len = 0;
-        hj_core::BODY_BUFS.give_buf(std::mem::take(&mut self.buf), hj_core::BODY_BUF_CAP);
+        give_fill_buf(std::mem::take(&mut self.buf));
         self.lease = None;
+    }
+
+    /// False once the body is larger than the URL's sightings can admit at commit.
+    /// Kill switch: env `HJ_FILL_ADMIT_ABANDON=0` (read once) copies to the end as before.
+    fn admissible(&mut self, len: u64) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if len < self.admit_limit
+            || !*ON.get_or_init(|| {
+                std::env::var_os("HJ_FILL_ADMIT_ABANDON").as_deref()
+                    != Some(std::ffi::OsStr::new("0"))
+            })
+        {
+            return true;
+        }
+        if let Some(r) = self.recheck.take() {
+            self.admit_limit = admissible_len(
+                r.state.page_cache_admission.estimate(r.key_hash),
+                r.admit_base,
+            );
+        }
+        len < self.admit_limit
     }
 
     /// Charge `more` bytes to the lease; false abandons the copy.
@@ -5017,16 +5453,20 @@ impl FillCopy {
             need <= held || lease.reserve(need - held)
         });
         if !fits {
-            self.abandon();
+            self.abandon(FillEnd::Budget);
         }
         fits
     }
 
     fn push(&mut self, data: &[u8]) {
-        if (self.buf.len() + data.len()) as u64 > self.max_bytes {
-            if !self.dead {
-                self.abandon();
-            }
+        if self.dead {
+            return;
+        }
+        let len = (self.buf.len() + data.len()) as u64;
+        if len > self.max_bytes {
+            self.abandon(FillEnd::OverCap);
+        } else if !self.admissible(len) {
+            self.abandon(FillEnd::Admission);
         } else if self.charge(data.len() as u64) {
             self.buf.extend_from_slice(data);
         }
@@ -5123,10 +5563,10 @@ struct FillPump {
 }
 
 impl FillPump {
-    fn abandon(&mut self) {
+    fn abandon(&mut self, why: FillEnd) {
         self.commit = None;
         self.encoded = None;
-        fill_copy(&self.copy).abandon();
+        fill_copy(&self.copy).abandon(why);
     }
 
     async fn run(mut self) {
@@ -5134,7 +5574,7 @@ impl FillPump {
             let frame = match self.source.frame().await {
                 Some(Ok(frame)) => frame,
                 Some(Err(e)) => {
-                    self.abandon();
+                    self.abandon(FillEnd::BackendError);
                     let _ = self.tx.send((Err(e), 0));
                     return;
                 }
@@ -5154,7 +5594,9 @@ impl FillPump {
                     _ => !fill_copy(&self.copy).dead,
                 };
                 if !kept {
-                    self.abandon();
+                    // A dead copy already counted its own reason; otherwise the encoded
+                    // copy did not fit the budget.
+                    self.abandon(FillEnd::Budget);
                 }
             }
             if !self.forward(frame).await {
@@ -5176,8 +5618,12 @@ impl FillPump {
             if copy.dead {
                 return;
             }
+            fill_observed(&FILL_IDENTITY_HINT, copy.buf.len());
+            if let Some(encoded) = &encoded {
+                fill_observed(&FILL_ENCODED_HINT, encoded.len());
+            }
             (
-                hj_core::BODY_BUFS.freeze(std::mem::take(&mut copy.buf), hj_core::BODY_BUF_CAP),
+                freeze_fill_buf(std::mem::take(&mut copy.buf)),
                 copy.lease.take(),
             )
         };
@@ -5196,7 +5642,7 @@ impl FillPump {
             } else {
                 // The client is behind by the whole queue: stop holding the leader for it
                 // and follow its pace, as an unstored stream does.
-                self.abandon();
+                self.abandon(FillEnd::ClientQueue);
                 loop {
                     let drained = self.queue.drained.notified();
                     if self.queue.try_add(len) {
@@ -5291,6 +5737,118 @@ fn standard_vary_supported(headers: &HeaderMap) -> bool {
 /// Defense-in-depth: a public response must not be cached if it sets a cookie
 /// the operator marked private/session-bearing (the app should mark such pages
 /// no-cache; this guards against a misconfiguration leaking a session).
+/// Whether the response sets (or deletes) the session or the user cookie of the
+/// private tier: the login is starting, changing or ending.
+/// True when the response sets or deletes the private tier's session or user cookie: the
+/// store step's cue to end the session's private pages.
+pub(crate) fn response_changes_login(state: &ServerState, headers: &HeaderMap) -> bool {
+    state.page_cache.as_ref().is_some_and(|store| {
+        store.config().private_enabled && sets_session_cookie(headers, store.config())
+    })
+}
+
+fn sets_session_cookie(headers: &HeaderMap, cfg: &hj_pagecache::StoreConfig) -> bool {
+    headers.get_all(SET_COOKIE).iter().any(|v| {
+        let Ok(s) = v.to_str() else { return true };
+        let name = s.split('=').next().unwrap_or("").trim();
+        [&cfg.private_session_cookie, &cfg.private_user_cookie]
+            .into_iter()
+            .any(|p| !p.is_empty() && hj_pagecache::php_cookie_name_eq(name, p))
+    })
+}
+
+/// The most pages one session keeps in the private tier at a time. A member reading
+/// the site stays far below it inside the 300 s private TTL cap.
+const PRIVATE_ENTRIES_PER_SESSION: usize = 256;
+
+/// Sessions a response ended (a logout, a login under a new session), and when. A
+/// page of such a session whose request began before that moment is not stored: the
+/// cheap half of what a purge does, kept apart from it because the session cookie is
+/// the client's to invent and a purge is not cheap. Bounded: at the cap, entries
+/// older than the longest render are swept; while it stays full, new ones raise
+/// [`ENDED_ALL_BEFORE_MS`] instead of being added.
+static ENDED_SESSIONS: std::sync::LazyLock<dashmap::DashMap<u64, std::time::SystemTime>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+const ENDED_SESSIONS_CAP: usize = 65_536;
+/// Longer than any render can run (the backend read timeout and processing deadline
+/// are far below it), short enough that a burst of invented sessions is swept soon.
+const ENDED_SESSION_KEEP: Duration = Duration::from_secs(180);
+
+/// While the map is full: every session counts as ended up to this moment
+/// (milliseconds since the epoch). Overflow must refuse stores, not allow them.
+static ENDED_ALL_BEFORE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unix_ms(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn note_session_ended(owner: u64) {
+    /// Last sweep of old markers, milliseconds since the epoch: at most one a second.
+    static SWEPT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now();
+    if ENDED_SESSIONS.len() >= ENDED_SESSIONS_CAP {
+        let now_ms = unix_ms(now);
+        let swept = SWEPT_MS.load(Ordering::Acquire);
+        if now_ms.saturating_sub(swept) >= 1000
+            && SWEPT_MS
+                .compare_exchange(swept, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            // A marker dated in the future (the clock stepped back) is kept.
+            ENDED_SESSIONS.retain(|_, at| {
+                now.duration_since(*at)
+                    .map_or(true, |age| age < ENDED_SESSION_KEEP)
+            });
+        }
+        if ENDED_SESSIONS.len() >= ENDED_SESSIONS_CAP {
+            // Still full (a flood of invented sessions): nothing is dropped and this
+            // one is not added. It is recorded as "everything that began up to now
+            // has ended" instead, which covers it and refuses more, never less.
+            ENDED_ALL_BEFORE_MS.fetch_max(now_ms, Ordering::AcqRel);
+            return;
+        }
+    }
+    ENDED_SESSIONS.insert(owner, now);
+}
+
+/// Whether `owner`'s session was ended at or after `since` (a request's start).
+fn session_ended_since(owner: u64, since: std::time::SystemTime) -> bool {
+    let all_before = ENDED_ALL_BEFORE_MS.load(std::sync::atomic::Ordering::Acquire);
+    (all_before != 0 && unix_ms(since) <= all_before)
+        || ENDED_SESSIONS
+            .get(&owner)
+            .is_some_and(|ended| *ended >= since)
+}
+
+/// Two vhost names whose purge scope ids collide, if any: under vhost purge isolation
+/// they would share their purges.
+pub(crate) fn purge_scope_collision<'a>(
+    names: impl Iterator<Item = &'a String>,
+) -> Option<(String, String)> {
+    let mut ids = std::collections::BTreeMap::new();
+    for name in names {
+        if let Some(other) = ids.insert(vhost_id_hash(name), name) {
+            return Some((other.clone(), name.clone()));
+        }
+    }
+    None
+}
+
+/// The tag every private entry of one session carries, so the session's pages can
+/// be dropped together. The separator keeps a backend from naming it.
+fn owner_tag(owner: u64) -> Arc<str> {
+    Arc::from(format!("{TAG_SCOPE_SEP}o{owner:016x}"))
+}
+
+fn with_owner_tag(mut tags: Vec<Arc<str>>, scope: &PageScope) -> Vec<Arc<str>> {
+    if let PageScope::Private { owner_hash } = scope {
+        tags.push(owner_tag(*owner_hash));
+    }
+    tags
+}
+
 fn sets_private_cookie(headers: &HeaderMap, private_cookies: &[String]) -> bool {
     if private_cookies.is_empty() {
         return false;
@@ -6154,6 +6712,36 @@ mod tests {
             .expect("guarded task ran on the captured pipeline runtime");
     }
 
+    /// The on-core caller has no ambient Tokio runtime. The purge must still leave
+    /// the thread: 0.2.9 looked only for an ambient runtime and ran it inline there.
+    #[test]
+    fn a_purge_is_deferred_from_a_thread_without_a_runtime() {
+        let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+        let _ = PIPELINE_RT.set(rt.handle().clone());
+        // The state is built on the runtime (its log writer needs one); the call
+        // under test is made from a thread that is in none.
+        let (state, ctx, _store) = {
+            let _on_runtime = rt.enter();
+            cache_test_ctx()
+        };
+        let vhost = ctx.vhost_name.clone();
+        let deferred = std::thread::spawn(move || {
+            let mut headers = HeaderMap::new();
+            headers.insert(HDR_PURGE, HeaderValue::from_static("tag=T1"));
+            defer_purges(&state, &vhost, &mut headers);
+            !headers.contains_key(HDR_PURGE)
+        })
+        .join()
+        .unwrap();
+        assert!(deferred, "the purge left the calling thread");
+    }
+
     #[test]
     fn dict_saturation_warning_is_rate_limited_per_vhost() {
         let last = std::sync::atomic::AtomicU64::new(0);
@@ -6709,6 +7297,172 @@ mod tests {
         cache_test_ctx_with_capsule(crate::state::XfCapsuleConfig::disabled())
     }
 
+    fn script_hdrs(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    /// The on-core handover for a script GET is the page cache's own verdict: a plain response
+    /// finishes on the serving core; anything the store step would act on goes to dispatch.
+    #[test]
+    fn fill_capacity_follows_the_recent_average_with_headroom() {
+        use std::sync::atomic::AtomicUsize;
+        let hint = AtomicUsize::new(0);
+        assert_eq!(
+            fill_capacity(&hint, usize::MAX),
+            0,
+            "no history: the default capacity decides"
+        );
+        fill_observed(&hint, 800_000);
+        assert_eq!(hint.load(std::sync::atomic::Ordering::Relaxed), 800_000);
+        let cap = fill_capacity(&hint, usize::MAX);
+        assert!(
+            cap >= 900_000 && cap % 4096 == 0,
+            "an eighth of headroom, page-rounded: {cap}"
+        );
+        fill_observed(&hint, 400_000);
+        assert_eq!(
+            hint.load(std::sync::atomic::Ordering::Relaxed),
+            700_000,
+            "weight 1/4"
+        );
+        fill_observed(&hint, 100 << 20);
+        assert!(
+            fill_capacity(&hint, usize::MAX) <= FILL_HINT_MAX,
+            "a huge body never asks for more than the cap"
+        );
+        assert!(
+            fill_capacity(&hint, 10_000) <= 10_000,
+            "the limit always wins"
+        );
+    }
+
+    #[test]
+    fn a_larger_returned_buffer_replaces_the_smallest_in_a_full_pool() {
+        let cap = |n: usize| Vec::<u8>::with_capacity(n);
+        let mut pool = vec![cap(300_000), cap(500_000)];
+        keep_big_fill_buf(&mut pool, cap(200_000));
+        let mut sizes: Vec<_> = pool.iter().map(Vec::capacity).collect();
+        sizes.sort();
+        assert!(
+            sizes[0] >= 300_000 && sizes[1] >= 500_000,
+            "a smaller one is not kept"
+        );
+        keep_big_fill_buf(&mut pool, cap(900_000));
+        let mut sizes: Vec<_> = pool.iter().map(Vec::capacity).collect();
+        sizes.sort();
+        assert!(
+            sizes[0] >= 500_000 && sizes[1] >= 900_000,
+            "the smallest was replaced"
+        );
+        assert_eq!(pool.len(), FILL_BIG_BUFS_KEEP);
+    }
+
+    #[test]
+    fn big_fill_buffers_are_reused_but_only_two_are_kept() {
+        let big = hj_core::BODY_BUF_CAP + 4096;
+        let a = take_fill_buf(big);
+        assert!(a.capacity() >= big);
+        let a_ptr = a.as_ptr();
+        give_fill_buf(a);
+        let again = take_fill_buf(big);
+        assert_eq!(
+            again.as_ptr(),
+            a_ptr,
+            "the pooled buffer comes back, already resident"
+        );
+        assert!(again.is_empty());
+        let (b, c, d) = (take_fill_buf(big), take_fill_buf(big), take_fill_buf(big));
+        give_fill_buf(again);
+        give_fill_buf(b);
+        give_fill_buf(c);
+        give_fill_buf(d);
+        let kept = FILL_BIG_BUFS.lock().unwrap().len();
+        assert!(
+            kept <= FILL_BIG_BUFS_KEEP,
+            "at most two kept resident, saw {kept}"
+        );
+        FILL_BIG_BUFS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn a_frozen_big_fill_buffer_returns_to_the_pool_on_the_last_drop() {
+        FILL_BIG_BUFS.lock().unwrap().clear();
+        let mut buf = take_fill_buf(hj_core::BODY_BUF_CAP * 2);
+        buf.extend_from_slice(&[7u8; 1000]);
+        let ptr = buf.as_ptr();
+        let bytes = freeze_fill_buf(buf);
+        let slice = bytes.slice(10..20);
+        drop(bytes);
+        assert_eq!(
+            FILL_BIG_BUFS.lock().unwrap().len(),
+            0,
+            "a slice still holds the buffer"
+        );
+        drop(slice);
+        let pool = FILL_BIG_BUFS.lock().unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].as_ptr(), ptr);
+        assert!(pool[0].is_empty());
+    }
+
+    #[tokio::test]
+    async fn oncore_script_get_handover_follows_the_classifier() {
+        let (state, ctx, _store) = cache_test_ctx();
+        let ok = StatusCode::OK;
+        let needs = |status, h: &HeaderMap| oncore_get_needs_dispatch(&state, &ctx, status, h);
+        assert!(
+            !needs(ok, &script_hdrs(&[("content-type", "text/plain")])),
+            "plain 200 stays on-core"
+        );
+        assert!(!needs(StatusCode::NO_CONTENT, &script_hdrs(&[])));
+        assert!(
+            needs(
+                ok,
+                &script_hdrs(&[("x-litespeed-cache-control", "public,max-age=60")])
+            ),
+            "opt-in"
+        );
+        let nocache = script_hdrs(&[("x-litespeed-cache-control", "no-cache")]);
+        let mut plain = ctx.clone();
+        plain.vhost_name = "plain.example".into();
+        assert!(
+            !oncore_get_needs_dispatch(&state, &plain, ok, &nocache),
+            "an explicit no-cache is never stored: finished on-core"
+        );
+        assert!(
+            needs(ok, &nocache),
+            "a control header on a capsule vhost is read by the capsule store"
+        );
+        assert!(
+            needs(ok, &script_hdrs(&[("x-litespeed-purge", "tag=T1")])),
+            "purge"
+        );
+        assert!(needs(ok, &script_hdrs(&[("set-cookie", "a=b")])), "cookie");
+        assert!(
+            needs(StatusCode::NOT_FOUND, &script_hdrs(&[])),
+            "any other status"
+        );
+        assert!(needs(
+            StatusCode::FOUND,
+            &script_hdrs(&[("location", "/x")])
+        ));
+    }
+
+    #[tokio::test]
+    async fn capsule_vhost_keeps_only_index_php_off_the_script_memo() {
+        let mut cfg = capsule_member_config();
+        cfg.vhosts = std::collections::HashSet::from(["forum.example".to_string()]);
+        let (state, _ctx, _store) = cache_test_ctx_with_capsule(cfg);
+        assert!(capsule_script_path(&state, "forum.example", "/index.php"));
+        assert!(capsule_script_path(&state, "Forum.Example", "/index.php"));
+        assert!(!capsule_script_path(&state, "forum.example", "/proxy.php"));
+        assert!(!capsule_script_path(&state, "other.example", "/index.php"));
+    }
+
     /// #492: with the opt-in configured, an app-opted 404 and a `/whats-new/` 303 are stored and
     /// then hit; a 303 elsewhere, a self-redirecting 303, and a 404 that sets a private cookie
     /// are not.
@@ -6936,6 +7690,328 @@ mod tests {
             panic!("the admitted miss was stored");
         };
         assert_eq!(hit.headers().get(ETAG), Some(&fill_etag));
+    }
+
+    /// One session keeps a bounded number of private pages; the rest are served
+    /// without being stored.
+    #[tokio::test]
+    async fn one_session_keeps_a_bounded_number_of_private_pages() {
+        let (state, mut ctx, store) =
+            cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                cfg.private_enabled = true;
+            });
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            cache_policy: Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_public: true,
+                enable_private: true,
+            }),
+            ..Default::default()
+        });
+        let get = Method::GET;
+        for n in 0..PRIVATE_ENTRIES_PER_SESSION + 20 {
+            let path: &'static str = Box::leak(format!("/page-{n}/").into_boxed_str());
+            let identity: &'static str =
+                Box::leak(format!("https\nforum.example\n{path}").into_boxed_str());
+            let cc = CacheCtx {
+                cookie: Some("xf_user=1; xf_session=greedy"),
+                ..page_cc(&get, path, identity, store.purge_epoch())
+            };
+            let resp = http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/html")
+                .header(HDR_CACHE_CONTROL, "private,max-age=60")
+                .body(Body::Full(Bytes::from_static(b"<p>member</p>")))
+                .unwrap();
+            let served = cache_store(&state, &ctx, &cc, resp).await;
+            assert_eq!(served.status(), 200);
+        }
+        assert_eq!(store.entry_count(), PRIVATE_ENTRIES_PER_SESSION as u64);
+    }
+
+    /// The on-core path hands a purge to the blocking pool: the header leaves the
+    /// response at once and the entry is gone shortly after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferred_purge_leaves_the_response_and_still_purges() {
+        let (state, ctx, store) = cache_test_ctx();
+        let get = Method::GET;
+        let identity = "https\nforum.example\n/deferred/";
+        let cc = page_cc(&get, "/deferred/", identity, store.purge_epoch());
+        let fill = http::Response::builder()
+            .status(200)
+            .header(CONTENT_TYPE, "text/html")
+            .header(HDR_CACHE_CONTROL, "public,max-age=60")
+            .header(HDR_TAG, "T9")
+            .body(Body::Full(Bytes::from_static(b"<p>page</p>")))
+            .unwrap();
+        for _ in 0..3 {
+            let _ = cache_lookup(&state, &ctx, &cc, None, false, None);
+        }
+        let _ = cache_store(&state, &ctx, &cc, fill).await;
+        assert!(store.entry_count() > 0, "the page was stored");
+        let mut headers = HeaderMap::new();
+        headers.insert(HDR_PURGE, HeaderValue::from_static("tag=T9"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        defer_purges(&state, &ctx.vhost_name, &mut headers);
+        assert!(!headers.contains_key(HDR_PURGE));
+        assert!(headers.contains_key(CONTENT_TYPE));
+        for _ in 0..200 {
+            if store.entry_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the deferred purge never ran");
+    }
+
+    /// A member page whose response issues a new session is not stored under the
+    /// session the request came with, and a response that changes the login drops
+    /// what that session had cached.
+    #[tokio::test]
+    async fn a_session_change_is_never_stored_and_ends_the_old_sessions_pages() {
+        let (state, mut ctx, store) =
+            cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                cfg.private_enabled = true;
+            });
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            cache_policy: Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_public: true,
+                enable_private: true,
+            }),
+            ..Default::default()
+        });
+        let get = Method::GET;
+        let page = |path: &'static str, identity: &'static str| CacheCtx {
+            cookie: Some("xf_user=1; xf_session=planted"),
+            ..page_cc(&get, path, identity, store.purge_epoch())
+        };
+        let member_page = |set_cookie: Option<&'static str>| {
+            let mut resp = http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/html")
+                .header(HDR_CACHE_CONTROL, "private,max-age=60");
+            if let Some(value) = set_cookie {
+                resp = resp.header(SET_COOKIE, value);
+            }
+            resp.body(Body::Full(Bytes::from_static(b"<p>member</p>")))
+                .unwrap()
+        };
+
+        // The app restored the login and issued a new session: nothing is stored.
+        let first = page("/account/", "https\nforum.example\n/account/");
+        let _ = cache_store(
+            &state,
+            &ctx,
+            &first,
+            member_page(Some("xf_session=fresh; Path=/")),
+        )
+        .await;
+        assert_eq!(store.entry_count(), 0);
+        assert!(matches!(
+            cache_lookup(&state, &ctx, &first, None, false, None),
+            CacheOutcome::Miss(_)
+        ));
+
+        // An ordinary member page, requested afterwards, is stored and served to its
+        // session.
+        ctx.request_time = std::time::SystemTime::now() + Duration::from_secs(1);
+        let second = page("/watched/", "https\nforum.example\n/watched/");
+        let _ = cache_store(&state, &ctx, &second, member_page(None)).await;
+        assert!(matches!(
+            cache_lookup(&state, &ctx, &second, None, false, None),
+            CacheOutcome::Hit(_)
+        ));
+
+        // Logging out (the cookie is deleted) drops that session's pages.
+        let post = Method::POST;
+        let logout = CacheCtx {
+            method: &post,
+            ..page("/logout/", "https\nforum.example\n/logout/")
+        };
+        let gone = http::Response::builder()
+            .status(303)
+            .header(SET_COOKIE, "xf_user=deleted; Max-Age=0; Path=/")
+            .body(Body::Empty)
+            .unwrap();
+        let _ = cache_store(&state, &ctx, &logout, gone).await;
+        assert!(matches!(
+            cache_lookup(&state, &ctx, &second, None, false, None),
+            CacheOutcome::Miss(_)
+        ));
+    }
+
+    /// A logout that finds nothing cached must still stop a page of that session that
+    /// was rendering at the time from being stored when it finishes.
+    #[tokio::test]
+    async fn a_page_rendering_across_a_logout_is_not_stored() {
+        let (state, mut ctx, store) =
+            cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                cfg.private_enabled = true;
+            });
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            cache_policy: Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_public: true,
+                enable_private: true,
+            }),
+            ..Default::default()
+        });
+        let get = Method::GET;
+        let post = Method::POST;
+        let member = |path: &'static str, identity: &'static str| CacheCtx {
+            cookie: Some("xf_user=1; xf_session=acrosslogout"),
+            ..page_cc(&get, path, identity, store.purge_epoch())
+        };
+        let page = || {
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/html")
+                .header(HDR_CACHE_CONTROL, "private,max-age=60")
+                .body(Body::Full(Bytes::from_static(b"<p>member</p>")))
+                .unwrap()
+        };
+        // The page's request began (ctx.request_time) before the logout below.
+        ctx.request_time = std::time::SystemTime::now() - Duration::from_secs(2);
+        let slow = member("/slow/", "https\nforum.example\n/slow/");
+        let logout = CacheCtx {
+            method: &post,
+            ..member("/logout/", "https\nforum.example\n/logout/")
+        };
+        let gone = http::Response::builder()
+            .status(303)
+            .header(SET_COOKIE, "xf_user=deleted; Max-Age=0; Path=/")
+            .body(Body::Empty)
+            .unwrap();
+        let epoch = store.purge_epoch();
+        let _ = cache_store(&state, &ctx, &logout, gone).await;
+        assert_eq!(
+            store.purge_epoch(),
+            epoch,
+            "nothing cached, so no purge ran"
+        );
+        let _ = cache_store(&state, &ctx, &slow, page()).await;
+        assert_eq!(store.entry_count(), 0, "the page that straddled the logout");
+        // The same holds when the logout lands while the body is still being read:
+        // the entry is looked at again after it is committed.
+        ctx.request_time = std::time::SystemTime::now();
+        let mid = member("/mid/", "https\nforum.example\n/mid/");
+        let PrivateRoute::Private { owner, .. } = private_route(&state, &ctx, &store, &mid, false)
+        else {
+            panic!("a member request takes the private route");
+        };
+        /// A body whose first poll is the moment the logout is processed.
+        struct LogoutMidBody(Option<u64>);
+        impl http_body::Body for LogoutMidBody {
+            type Data = Bytes;
+            type Error = hj_core::BoxError;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+                std::task::Poll::Ready(self.0.take().map(|owner| {
+                    note_session_ended(owner);
+                    Ok(http_body::Frame::data(Bytes::from_static(b"<p>member</p>")))
+                }))
+            }
+        }
+        let streaming = http::Response::builder()
+            .status(200)
+            .header(CONTENT_TYPE, "text/html")
+            .header(HDR_CACHE_CONTROL, "private,max-age=60")
+            .body(Body::Stream(http_body_util::BodyExt::boxed(LogoutMidBody(
+                Some(owner),
+            ))))
+            .unwrap();
+        let served = cache_store(&state, &ctx, &mid, streaming).await;
+        if let Body::Stream(body) = served.into_body() {
+            let _ = http_body_util::BodyExt::collect(body).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            store.entry_count(),
+            0,
+            "the page whose body straddled the logout"
+        );
+        // A request that begins afterwards is a new use of the session.
+        ctx.request_time = std::time::SystemTime::now() + Duration::from_secs(1);
+        let later = member("/later/", "https\nforum.example\n/later/");
+        let _ = cache_store(&state, &ctx, &later, page()).await;
+        assert_eq!(store.entry_count(), 1);
+    }
+
+    /// A response whose body ended at the upstream's close is never stored: it cannot
+    /// be told from one that was cut short.
+    #[tokio::test]
+    async fn a_close_delimited_response_is_not_stored() {
+        let (state, ctx, store) = cache_test_ctx();
+        let get = Method::GET;
+        let cc = page_cc(
+            &get,
+            "/feed/",
+            "https\nforum.example\n/feed/",
+            store.purge_epoch(),
+        );
+        let response = |marked: bool| {
+            let mut resp = http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/html")
+                .header(HDR_CACHE_CONTROL, "public,max-age=60")
+                .body(Body::Full(Bytes::from_static(b"<p>part of a pa")))
+                .unwrap();
+            if marked {
+                resp.extensions_mut().insert(hj_core::CloseDelimitedBody);
+            }
+            resp
+        };
+        for _ in 0..3 {
+            let _ = cache_lookup(&state, &ctx, &cc, None, false, None);
+        }
+        let served = cache_store(&state, &ctx, &cc, response(true)).await;
+        assert_eq!(served.status(), 200);
+        assert_eq!(store.entry_count(), 0);
+        let _ = cache_store(&state, &ctx, &cc, response(false)).await;
+        assert_eq!(
+            store.entry_count(),
+            1,
+            "the same response, framed, is stored"
+        );
+    }
+
+    /// A session nobody cached anything for has nothing to drop: a client inventing
+    /// session values must not be able to make the server purge (each purge takes the
+    /// commit lock, invalidates every worker's memo and appends to the purge journal).
+    #[tokio::test]
+    async fn a_made_up_session_cannot_trigger_a_purge() {
+        let (state, mut ctx, store) =
+            cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                cfg.private_enabled = true;
+            });
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            cache_policy: Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_public: true,
+                enable_private: true,
+            }),
+            ..Default::default()
+        });
+        let get = Method::GET;
+        let epoch = store.purge_epoch();
+        for n in 0..50 {
+            let cookie: &'static str =
+                Box::leak(format!("xf_user=junk; xf_session=invented{n}").into_boxed_str());
+            let cc = CacheCtx {
+                cookie: Some(cookie),
+                ..page_cc(&get, "/help/", "https\nforum.example\n/help/", epoch)
+            };
+            let resp = http::Response::builder()
+                .status(200)
+                .header(SET_COOKIE, "xf_user=deleted; Max-Age=0; Path=/")
+                .body(Body::Full(Bytes::from_static(b"<p>guest</p>")))
+                .unwrap();
+            let _ = cache_store(&state, &ctx, &cc, resp).await;
+        }
+        assert_eq!(store.purge_epoch(), epoch, "no purge ran");
     }
 
     /// #983: a member POST takes no private route on the store side, yet its purge still
@@ -9161,7 +10237,7 @@ mod tests {
             _ => panic!("expected capsule hit for member cookie"),
         };
         // #932: the terminal control-header settle in `handle()` keeps the status marker.
-        settle_control_headers(&state, hit.headers_mut());
+        settle_control_headers(&state, &ctx.vhost_name, hit.headers_mut());
         // (2026-10-04) Served from the shell-capable PUBLIC entry (dedicated stores off).
         assert_eq!(
             hit.headers().get(HDR_XF_CAPSULE_STATUS).unwrap(),
@@ -10445,7 +11521,7 @@ mod tests {
     /// + a preserved unread remainder.
     fn stream_of(chunks: &[&[u8]]) -> Body {
         let mut body: hj_core::StreamBody = http_body_util::Empty::<Bytes>::new()
-            .map_err(|e| Box::new(e) as hj_core::BoxError)
+            .map_err(|e| -> hj_core::BoxError { match e {} })
             .boxed();
         for c in chunks.iter().rev() {
             body = PrefixedBody {
@@ -11548,5 +12624,76 @@ mod tests {
         assert_eq!(store.entry_count(), 1);
         drop((state, store));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With vhost purge isolation a response, or a loopback purge request naming a
+    /// vhost, purges that vhost's entries only.
+    #[test]
+    fn isolated_purges_stay_inside_the_vhost_that_asked() {
+        let store = hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+            isolate_vhost_purges: true,
+            ..Default::default()
+        });
+        let key = |vhost: &str| {
+            hj_pagecache::PageCacheKey::public(vhost_id_hash(vhost), true, vhost, "/p", "")
+        };
+        let put = |vhost: &str| {
+            assert!(store.store(
+                key(vhost),
+                CachedResponse {
+                    status: 200,
+                    identity: "id".into(),
+                    headers: Vec::new(),
+                    prebuilt_headers: None,
+                    body: PageBody::InMem(Bytes::from_static(b"page")),
+                    variants: Vec::new(),
+                    variants_filled: false,
+                    dict_gen: 0,
+                    tags: entry_tags(&store, vhost, vec![Arc::from("T1")]),
+                    vary_cookie_name: String::new(),
+                    vary_value: String::new(),
+                    scope: PageScope::Public,
+                    stored_at: Instant::now(),
+                    ttl: Duration::from_secs(60),
+                    swr: Duration::ZERO,
+                    sie: Duration::ZERO,
+                }
+            ));
+        };
+        let cached = |vhost: &str| store.lookup(&key(vhost), "id", Instant::now()).is_some();
+        let purge = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(HDR_PURGE, HeaderValue::from_static(value));
+            headers
+        };
+
+        put("a.example");
+        put("b.example");
+        execute_purges(&store, "a.example", &purge("tag=T1"));
+        assert!(!cached("a.example"));
+        assert!(cached("b.example"), "another vhost's tag is another tag");
+
+        put("a.example");
+        execute_purges(&store, "a.example", &purge("*"));
+        assert!(!cached("a.example"));
+        assert!(cached("b.example"), "a vhost's `*` clears that vhost");
+
+        // The loopback endpoint purges for the vhost its request names.
+        put("a.example");
+        execute_vhost_purge(&store, "b.example", Purge::Tags(vec!["T1".into()]));
+        assert!(cached("a.example") && !cached("b.example"));
+    }
+
+    /// Without isolation nothing changes: tags are stored and purged as named.
+    #[test]
+    fn purges_are_server_wide_without_isolation() {
+        let store = hj_pagecache::PageStore::new(hj_pagecache::StoreConfig::default());
+        let tags = entry_tags(&store, "a.example", vec![Arc::from("T1")]);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].as_ref(), "T1");
+        assert_eq!(
+            tag_name(&scoped_tag(7, "xf_capsule_shell")),
+            "xf_capsule_shell"
+        );
     }
 }

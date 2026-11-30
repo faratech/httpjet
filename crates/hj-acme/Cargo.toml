@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
@@ -24,3 +26,6 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 x509-parser = "0.18.1"
+
+[lints]
+workspace = true

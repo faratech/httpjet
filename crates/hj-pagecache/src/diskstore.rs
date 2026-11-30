@@ -849,9 +849,8 @@ impl DiskStore {
         }
     }
 
-    /// Adopt a PEER-FETCHED entry: persist its already-encoded HJPC bytes verbatim
-    /// under a filename derived from `key_hash`. Test-only since the cross-node
-    /// peer-fill removal (the injection path for `PageStore::adopt_entry`).
+    /// Persist already-encoded HJPC bytes verbatim under a filename derived from
+    /// `key_hash`. Test-only: the injection path for `PageStore::adopt_entry`.
     #[cfg(test)]
     pub(crate) fn prepare_raw(&self, key_hash: u64, bytes: &[u8]) -> io::Result<PreparedEntry> {
         let corrupt = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
@@ -1383,7 +1382,7 @@ impl DiskStore {
     }
 
     /// Atomically compact the tag-purge journal. `floor_ms` safely subsumes every removed
-    /// exact tag stamp: peer entries at-or-before it are rejected regardless of tag.
+    /// exact tag stamp: entries at-or-before it are rejected regardless of tag.
     pub fn write_tag_purge_state(&self, floor_ms: u64, stamps: &[(u64, u64)]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(
             TAG_PURGE_FLOOR_RECORD_BYTES as usize
@@ -1397,7 +1396,7 @@ impl DiskStore {
     }
 
     /// Recover the compact floor and latest wall stamp for each stable tag hash. Hash
-    /// collisions can only cause a conservative peer-fill miss, never stale adoption.
+    /// collisions can only cause a conservative miss, never stale adoption.
     pub(crate) fn read_tag_purge_state(&self) -> TagPurgeState {
         let Ok(file) = self.open_root_file(TAG_STAMP_NAME, false, true) else {
             return TagPurgeState::default();
@@ -1751,22 +1750,6 @@ pub mod fuzzing {
             self.decoded.encode_meta()
         }
     }
-}
-
-pub fn read_static_meta(path: &Path) -> Result<ScannedStaticEntry, ReadError> {
-    let fd = rustix::fs::openat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(rustix_io)?;
-    let file = fs::File::from(fd);
-    let metadata = validate_owned_file(&file, path, false)?;
-    read_static_meta_file_with_metadata(file, path, metadata)
 }
 
 fn read_static_meta_file_with_metadata(

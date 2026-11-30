@@ -137,18 +137,27 @@ impl CoreHandler {
         &self,
         state: Arc<ServerState>,
         ctx: &BridgeCtx,
-        req: hj_core::Request,
+        mut req: hj_core::Request,
         upgrade: bool,
         skip_memo_probe: bool,
         reusable_head: Option<&mut H1RequestHeadCache>,
     ) -> Option<bridge::BridgeResp> {
-        if !upgrade
-            && let Some(response) = self.fast_local(&state, ctx, &req, skip_memo_probe).await
-        {
-            if let Some(cache) = reusable_head {
-                cache.store(req);
+        if !upgrade {
+            match self
+                .fast_local(&state, ctx, &mut req, skip_memo_probe)
+                .await
+            {
+                Some(FastLocal::Response(response)) => {
+                    if let Some(cache) = reusable_head {
+                        cache.store(req);
+                    }
+                    return Some(bridge::fast_response(response, ctx.direct_file_egress).await);
+                }
+                Some(FastLocal::Executed(resume)) => {
+                    req.extensions_mut().insert(resume);
+                }
+                None => {}
             }
-            return Some(bridge::fast_response(response, ctx.direct_file_egress).await);
         }
         // Only a request that crosses to the Tokio runtime carries its selected
         // generation. Keep it in the bridge sideband so ordinary misses do not
@@ -166,8 +175,12 @@ impl CoreHandler {
         #[cfg(feature = "otel")]
         let trace = self.trace_request(&state, ctx, &mut req);
         let future = async {
-            if let Some(response) = self.fast_local(&state, ctx, &req, false).await {
-                return response;
+            match self.fast_local(&state, ctx, &mut req, false).await {
+                Some(FastLocal::Response(response)) => return response,
+                Some(FastLocal::Executed(resume)) => {
+                    req.extensions_mut().insert(resume);
+                }
+                None => {}
             }
             let mut ctx = ctx.clone();
             ctx.request_generation = Some(RequestGeneration(state));
@@ -179,7 +192,7 @@ impl CoreHandler {
         if let Some(trace) = trace {
             let mut response = crate::otel::in_context(trace.context(), future).await;
             trace.response_head(response.status());
-            response.extensions_mut().insert(trace.completion());
+            trace.completion().attach(response.extensions_mut());
             return response;
         }
         future.await
@@ -191,10 +204,11 @@ impl CoreHandler {
         &self,
         st: &Arc<ServerState>,
         ctx: &BridgeCtx,
-        req: &hj_core::Request,
+        req: &mut hj_core::Request,
         skip_memo_probe: bool,
-    ) -> Option<hj_core::Response> {
-        crate::pipeline::fast_serve_uring_local(
+    ) -> Option<FastLocal> {
+        let mut resume = None;
+        let response = crate::pipeline::fast_serve_uring_local(
             st,
             &self.listener_name,
             ctx.peer.ip(),
@@ -207,13 +221,19 @@ impl CoreHandler {
             ctx.tls.as_ref(),
             req,
             skip_memo_probe,
+            &mut resume,
         )
         .await
         .map(|response| {
             #[cfg(feature = "otel")]
             crate::otel::execution_path(true);
             hj_core::stamp_date(response)
-        })
+        });
+        if response.is_some() {
+            return response.map(FastLocal::Response);
+        }
+        // A script request the on-core path already sent: the bridged dispatch finishes it.
+        resume.map(FastLocal::Executed)
     }
 
     /// Shared on-core entry point for protocol engines that already selected a
@@ -263,6 +283,13 @@ mod otel_test;
 const WORKER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) type WorkerReadyTx = std::sync::mpsc::Sender<Result<(), String>>;
+
+/// What the on-core fast path produced: a finished response, or a script request it
+/// already sent, which the bridged dispatch finishes without sending it again.
+enum FastLocal {
+    Response(hj_core::Response),
+    Executed(hj_lsapi::LsapiResume),
+}
 
 fn wait_for_worker_readiness_with_timeout(
     label: &str,
@@ -468,6 +495,7 @@ async fn accept_drain_loop<F, Fut>(
             if let Some(queued) = &raced {
                 if let Ok(stream) = queued.try_recv() {
                     let peer = stream.peer_addr()?;
+                    stream.set_nonblocking(true)?;
                     return TcpStream::from_std(stream).map(|stream| (stream, peer));
                 }
             }
@@ -593,14 +621,18 @@ async fn accept_drain_loop<F, Fut>(
         "uring core: shutdown signalled — draining in-flight connections"
     );
     let start = std::time::Instant::now();
-    while inflight.get() > 0 && start.elapsed() < URING_DRAIN_GRACE {
+    // Acknowledged requests (--ack-first-paths) have no connection left but run on the
+    // cores: the runtime keeps turning until they have finished too.
+    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::in_flight() > 0;
+    while busy() && start.elapsed() < URING_DRAIN_GRACE {
         monoio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if inflight.get() > 0 {
+    if busy() {
         tracing::warn!(
             core = core_idx,
             secure,
             remaining = inflight.get(),
+            ack_first_in_flight = crate::pipeline::ack_first::in_flight(),
             "uring core: drain grace elapsed; abandoning in-flight connections"
         );
     } else {
@@ -635,71 +667,6 @@ fn transfer_accepted(retirement: &worker_group::AcceptRetirement, stream: TcpStr
     // its sole fd owner detaches it from this monoio runtime before thread transfer.
     let stream = unsafe { std::net::TcpStream::from_raw_fd(stream.into_raw_fd()) };
     retirement.transfer(stream);
-}
-
-/// Dev smoke hook for H1 over the real pipeline with a minimal ServerState.
-/// The production path is `serve` in `main.rs`, which builds the full
-/// state once and calls `spawn_uring_http` / `spawn_uring_https`.
-pub(crate) fn serve_uring(
-    root: &std::path::Path,
-    http_addr: SocketAddr,
-    workers: usize,
-) -> anyhow::Result<()> {
-    let _ = hj_tls::install_crypto_provider();
-    // Build ServerState + the bridge INSIDE a tokio runtime (ServerState/hj-log spawn
-    // tasks that require an ambient runtime). The monoio io_uring cores run on their
-    // own threads and bridge requests back to this runtime. This env-hook variant
-    // builds a MINIMAL state (no lsphp/cache) for quick transport smoke; the
-    // production path is `serve`, which shares serve()'s FULL state.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers.max(2))
-        .thread_stack_size(crate::RUNTIME_THREAD_STACK_BYTES)
-        .on_thread_park(crate::memtrim::collect_if_requested_on_thread)
-        .on_thread_stop(crate::memtrim::force_collect)
-        .enable_all()
-        .build()?;
-    rt.block_on(async move {
-        let cfg = hj_config::load(root)?;
-        let server = Arc::new(cfg);
-        let listener_name: Arc<str> = server
-            .listeners
-            .iter()
-            .find(|l| !l.secure)
-            .or_else(|| server.listeners.first())
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "Default".to_string())
-            .into();
-        let state = ServerState::new(
-            server,
-            None,
-            None,
-            None,
-            Arc::new(hj_compress::PageDictRegistry::empty()),
-            2,
-            crate::state::XfCapsuleConfig::disabled(),
-            None,
-            false,
-            None,
-            false,
-            crate::state::RewriteTuning::default(),
-        )
-        .expect("bridge ServerState construction is config-validated upstream");
-        let holder = Arc::new(arc_swap::ArcSwap::from(state));
-        let admission = pipeline_admission(holder.clone());
-        let http_workers = spawn_uring_http(
-            holder,
-            listener_name,
-            http_addr,
-            workers,
-            None,
-            admission,
-            ListenerBinding::default(),
-        )?;
-        http_workers.activate();
-        // Keep this runtime alive to drive the bridge; the monoio cores run independently.
-        std::future::pending::<()>().await;
-        Ok::<(), anyhow::Error>(())
-    })
 }
 
 /// Spawn the io_uring plaintext-HTTP transport: a cross-runtime bridge on the
@@ -873,6 +840,17 @@ pub(crate) fn allowed_cpus() -> &'static [usize] {
 /// model but makes any placement unevenness permanent, hence the self-gating
 /// condition, the `--no-core-pinning` kill switch, and the pre-registered p99
 /// watch in the campaign notes.
+static H2_HEADER_TABLE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4096);
+
+/// `--h2-header-table-size`, set once at startup.
+pub(crate) fn set_h2_header_table_size(size: u32) {
+    H2_HEADER_TABLE_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn h2_header_table_size() -> u32 {
+    H2_HEADER_TABLE_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn maybe_pin_core_thread(core: usize, workers: usize) -> Option<usize> {
     if !CORE_PINNING.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1972,6 +1950,7 @@ async fn serve_h2_bridged<S>(
 {
     let state = core.holder.load();
     let mut h2_cfg = hj_h2::server::Config::default();
+    h2_cfg.header_table_size = h2_header_table_size();
     h2_cfg.conn_idle_timeout = conn_idle_timeout(&state, &ctx);
     h2_cfg.preface_timeout = state.serve_config.header_read_timeout;
     h2_cfg.frame_read_timeout = state.serve_config.header_read_timeout;
@@ -2057,7 +2036,8 @@ async fn serve_h2_bridged<S>(
             },
         )));
     }
-    let service = move |req: hj_core::Request| {
+    #[allow(unused_mut)]
+    let service = move |mut req: hj_core::Request| {
         let dispatch = Arc::clone(&dispatch);
         #[cfg(feature = "otel")]
         {
@@ -2071,8 +2051,12 @@ async fn serve_h2_bridged<S>(
             async move {
                 let (core, ctx) = dispatch.as_ref();
                 let state = core.holder.load_full();
-                if let Some(response) = core.fast_local(&state, ctx, &req, false).await {
-                    return response;
+                match core.fast_local(&state, ctx, &mut req, false).await {
+                    Some(FastLocal::Response(response)) => return response,
+                    Some(FastLocal::Executed(resume)) => {
+                        req.extensions_mut().insert(resume);
+                    }
+                    None => {}
                 }
                 let mut ctx = ctx.clone();
                 ctx.request_generation = Some(RequestGeneration(state));
@@ -2654,6 +2638,8 @@ async fn handle_h1_bridged<S>(
         // The reservation follows the allocation into dispatch, including body
         // frames retained by a backend writer after the response completes.
         let mut body_lease: Option<hj_core::budget::BodyBufferLease> = None;
+        let mut request_trailers = None;
+        let mut trailer_lease = None;
         let body_bytes: Vec<u8> = match framing {
             BodyFraming::Reject => {
                 end.set(H1ConnEnd::Refused);
@@ -2768,6 +2754,7 @@ async fn handle_h1_bridged<S>(
                 // resumable cursor over `acc`; we read more only when it asks.
                 let mut dec = ChunkedDecoder::new(head_len);
                 dec.max_body = max_body;
+                dec.max_trailers = max_head;
                 dec.max_raw = max_body.saturating_add(1 << 20);
                 // A chunked request always carries a body; honor Expect before draining it.
                 if expect_continue {
@@ -2784,7 +2771,8 @@ async fn handle_h1_bridged<S>(
                 let mut accounted: u64 = 0;
                 let end = loop {
                     let step = dec.advance(&acc);
-                    let buffered = chunked_accounted_bytes(dec.body.len(), acc.len(), head_len);
+                    let buffered = chunked_accounted_bytes(dec.body.len(), acc.len(), head_len)
+                        .saturating_add(dec.trailer_charge() as u64);
                     if buffered > accounted {
                         let ok = body_lease
                             .get_or_insert_with(|| {
@@ -2804,6 +2792,20 @@ async fn handle_h1_bridged<S>(
                     }
                     match step {
                         ChunkStep::Done(end) => break end,
+                        ChunkStep::Bad if dec.trailers_too_large => {
+                            release_refused_body(&mut body_lease, &mut acc);
+                            dec.body = Vec::new();
+                            dec.trailers = None;
+                            end.set(H1ConnEnd::Refused);
+                            write_status_close(
+                                &mut stream,
+                                431,
+                                "Request Header Fields Too Large",
+                                &shutdown,
+                            )
+                            .await;
+                            return;
+                        }
                         ChunkStep::Bad if dec.too_large => {
                             release_refused_body(&mut body_lease, &mut acc);
                             dec.body = Vec::new();
@@ -2857,12 +2859,26 @@ async fn handle_h1_bridged<S>(
                     }
                 };
                 let bb = std::mem::take(&mut dec.body);
+                let metadata = dec.trailer_charge() as u64;
+                request_trailers = dec.trailers.take();
+                if metadata != 0 {
+                    trailer_lease = body_lease
+                        .as_mut()
+                        .and_then(|lease| lease.split_off(metadata));
+                    if trailer_lease.is_none() {
+                        write_status_close(&mut stream, 503, "Service Unavailable", &shutdown)
+                            .await;
+                        return;
+                    }
+                }
                 acc.drain(..end);
                 release_intake_capacity(&mut acc);
                 // Right-size the lease: the raw chunk framing drained above was charged
                 // alongside the decoded body, but only the decoded copy (`bb`) lives on
                 // (any pipelined bytes beyond `end` are re-charged by their own request).
-                let excess = accounted.saturating_sub(bb.len() as u64);
+                let excess = accounted
+                    .saturating_sub(bb.len() as u64)
+                    .saturating_sub(metadata);
                 if excess > 0 {
                     if let Some(lease) = body_lease.as_mut() {
                         lease.release(excess);
@@ -2921,6 +2937,15 @@ async fn handle_h1_bridged<S>(
                 .map_err(|n| match n {})
                 .boxed()
         };
+        let trailer_names = request_trailers
+            .as_ref()
+            .map(|trailers| trailers.keys().cloned().collect());
+        let body = match request_trailers {
+            Some(trailers) => {
+                hj_core::body::with_leased_incoming_trailers(body, *trailers, trailer_lease)
+            }
+            None => body,
+        };
         // (#277) Direct construction — the Method/Uri/HeaderMap were fully
         // validated + materialized ONCE at intake (an httparse-accepted-but-
         // Uri-rejected target answered 400+close there, preserving #233), so
@@ -2931,6 +2956,10 @@ async fn handle_h1_bridged<S>(
         *req.uri_mut() = uri;
         *req.version_mut() = http::Version::HTTP_11;
         *req.headers_mut() = headers;
+        if let Some(names) = trailer_names {
+            req.extensions_mut()
+                .insert(hj_core::body::RequestTrailers(names));
+        }
         if decode_tried {
             req.extensions_mut().insert(request_body::DecodeTried);
         }
@@ -3325,6 +3354,11 @@ fn request_target(
     if raw == "*" {
         return (method == http::Method::OPTIONS).then_some((uri, None));
     }
+    // A network-path target (`//host/path`) parses as a path with no authority, so it would
+    // reach rewrite, cache keys and scripts verbatim (#587); HTTP/3 already refuses it.
+    if is_network_path(raw) {
+        return None;
+    }
     if raw.starts_with('/') {
         return (uri.scheme().is_none() && uri.authority().is_none()).then_some((uri, None));
     }
@@ -3341,11 +3375,63 @@ fn request_target(
     } else {
         uri.path()
     };
+    if is_network_path(path) {
+        return None;
+    }
     let origin = match uri.query() {
         Some(query) => format!("{path}?{query}"),
         None => path.to_owned(),
     };
     Some((origin.parse().ok()?, Some(authority)))
+}
+
+/// `//host` and `/\host`: browsers read both as a reference to another host when a
+/// script echoes the target into a `Location`.
+fn is_network_path(path: &str) -> bool {
+    path.starts_with("//") || path.starts_with("/\\")
+}
+
+#[cfg(test)]
+mod request_target_tests {
+    use super::*;
+
+    fn target(raw: &str) -> Option<(http::Uri, Option<String>)> {
+        let uri = raw.parse().ok()?;
+        request_target(&http::Method::GET, raw, uri)
+    }
+
+    /// Regression (#587, HTTP/1 half): a network-path target carries its own authority but
+    /// `http::Uri` reports none, so it must be refused instead of dispatched as a path.
+    #[test]
+    fn network_path_target_is_refused() {
+        for raw in [
+            "//evil.example/x",
+            "//evil.example",
+            "///x",
+            "/\\evil.example/x",
+        ] {
+            assert!(target(raw).is_none(), "{raw} must be refused");
+        }
+    }
+
+    #[test]
+    fn absolute_target_with_a_network_path_is_refused() {
+        assert!(target("http://example.test//evil.example/x").is_none());
+        assert!(target("https://example.test//evil.example/x?q=1").is_none());
+        assert!(target("http://example.test///x").is_none());
+    }
+
+    #[test]
+    fn origin_absolute_and_inner_double_slash_targets_are_accepted() {
+        let (uri, authority) = target("/a//b?q").expect("inner double slash is a path");
+        assert_eq!(uri.path(), "/a//b");
+        assert_eq!(uri.query(), Some("q"));
+        assert!(authority.is_none());
+        let (uri, authority) = target("http://good.example/x").expect("absolute-form is accepted");
+        assert_eq!(uri.path(), "/x");
+        assert_eq!(authority.as_deref(), Some("good.example"));
+        assert!(target("*").is_none(), "asterisk-form is OPTIONS only");
+    }
 }
 
 // The pure request-framing primitives (`BodyFraming`, `classify_framing`,
@@ -4092,6 +4178,9 @@ struct SendProgress<'a> {
     blocked: std::time::Duration,
     progressed: u64,
     slot: Option<&'a mut write_watch::Slot>,
+    /// A response whose owner wants to know how many bytes were written for it (the
+    /// access line of a large body): every write this tracker sees is reported.
+    counted: Option<hj_core::ResponseCompletion>,
 }
 
 impl<'a> SendProgress<'a> {
@@ -4102,6 +4191,7 @@ impl<'a> SendProgress<'a> {
             blocked: std::time::Duration::ZERO,
             progressed: 0,
             slot: None,
+            counted: None,
         }
     }
 
@@ -4111,6 +4201,7 @@ impl<'a> SendProgress<'a> {
             blocked: std::time::Duration::ZERO,
             progressed: 0,
             slot: Some(slot),
+            counted: None,
         }
     }
 
@@ -4127,6 +4218,9 @@ impl<'a> SendProgress<'a> {
     /// Account one write attempt that moved `sent` bytes after `blocked` waiting. Each
     /// [`H1_SEND_MIN_PROGRESS`] earns one window back; credit never banks past zero.
     fn record(&mut self, sent: usize, blocked: std::time::Duration) -> io::Result<()> {
+        if let Some(counted) = &self.counted {
+            counted.add_sent(sent as u64);
+        }
         let Some(window) = self.window else {
             return Ok(());
         };
@@ -4326,7 +4420,6 @@ fn send_progress_timeout() -> io::Error {
 
 struct WriteOutcome {
     close: bool,
-    #[allow(dead_code)] // observed by optional telemetry
     failed: bool,
 }
 impl WriteOutcome {
@@ -4388,6 +4481,7 @@ where
     let completion = resp.completion.take();
     let mut send_slot = std::mem::take(&mut buffers.send_slot);
     let mut progress = SendProgress::with_slot(send_window, &mut send_slot);
+    progress.counted = completion.clone();
     // (Tier 2) 103 Early Hints over HTTP/1.1 — parity with the h2 emitter: the backend's
     // preload/preconnect Link headers go out as an interim response ahead of the final
     // head, in the same write (the final response is already complete). Upgrades (101)
@@ -4533,6 +4627,26 @@ where
             )
             .await;
             WriteOutcome::new(result.is_err(), keep_alive)
+        }
+        bridge::BridgeBody::Frames { rx, len } => {
+            let interim = emit_103
+                .then(|| build_103_early_hints(&resp.headers))
+                .flatten();
+            write_h1_frames(
+                stream,
+                interim,
+                resp.status,
+                &resp.headers,
+                rx,
+                len,
+                is_head,
+                keep_alive,
+                http10,
+                throttle,
+                &mut progress,
+                shutdown,
+            )
+            .await
         }
         bridge::BridgeBody::Stream { rx, len } => {
             let interim = emit_103
@@ -5312,6 +5426,116 @@ where
     WriteOutcome::new(false, keep_alive)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn write_h1_frames<S: AsyncWriteRent>(
+    stream: &mut S,
+    interim: Option<Vec<u8>>,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    mut rx: tokio::sync::mpsc::Receiver<Result<bridge::StreamFrame, ()>>,
+    length: Option<u64>,
+    is_head: bool,
+    keep_alive: bool,
+    http10: bool,
+    throttle: &mut Option<hj_http::BandwidthThrottle>,
+    progress: &mut SendProgress<'_>,
+    shutdown: &CancellationToken,
+) -> WriteOutcome {
+    let keep_alive = keep_alive && !http10;
+    let head = if http10 {
+        serialize_h1_head_framed(status, headers, H1ResponseFraming::None, false)
+    } else {
+        serialize_h1_stream_head(
+            status,
+            headers,
+            if is_head { length } else { None },
+            is_head,
+            keep_alive,
+        )
+    };
+    if progress
+        .write_all(stream, with_interim(interim, head))
+        .await
+        .is_err()
+    {
+        return WriteOutcome::new(true, keep_alive);
+    }
+    if hj_core::response_body_forbidden(is_head, status) {
+        rx.close();
+        return WriteOutcome::new(false, keep_alive);
+    }
+    let mut stopping = false;
+    loop {
+        let envelope = match next_stream_chunk(&mut rx, shutdown, &mut stopping).await {
+            Ok(Some(Ok(envelope))) => envelope,
+            Ok(None) => break,
+            _ => return WriteOutcome::new(true, keep_alive),
+        };
+        let _trailer_lease = envelope.trailer_lease;
+        match envelope.frame.into_data() {
+            Ok(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                if let Some(throttle) = throttle.as_mut() {
+                    let wait = throttle.acquire(data.len() as u64);
+                    if wait > 0 {
+                        monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
+                    }
+                }
+                let written = if http10 {
+                    progress.write_all(stream, data).await.map(drop)
+                } else {
+                    let mut prefix = Vec::new();
+                    push_u64_hex(&mut prefix, data.len() as u64);
+                    prefix.extend_from_slice(b"\r\n");
+                    progress
+                        .write_vectored(
+                            stream,
+                            vec![
+                                bytes::Bytes::from(prefix),
+                                data,
+                                bytes::Bytes::from_static(b"\r\n"),
+                            ],
+                        )
+                        .await
+                };
+                if written.is_err() {
+                    return WriteOutcome::new(true, keep_alive);
+                }
+            }
+            Err(frame) => {
+                let Ok(trailers) = frame.into_trailers() else {
+                    return WriteOutcome::new(true, keep_alive);
+                };
+                if hj_core::trailers::validate_trailers(&trailers, 64 * 1024).is_err() {
+                    return WriteOutcome::new(true, keep_alive);
+                }
+                if !http10 {
+                    let mut terminal = b"0\r\n".to_vec();
+                    for (name, value) in &trailers {
+                        terminal.extend_from_slice(name.as_str().as_bytes());
+                        terminal.extend_from_slice(b": ");
+                        terminal.extend_from_slice(value.as_bytes());
+                        terminal.extend_from_slice(b"\r\n");
+                    }
+                    terminal.extend_from_slice(b"\r\n");
+                    if progress.write_all(stream, terminal).await.is_err() {
+                        return WriteOutcome::new(true, keep_alive);
+                    }
+                }
+                return WriteOutcome::new(false, keep_alive);
+            }
+        }
+    }
+    let failed = !http10
+        && progress
+            .write_all(stream, bytes::Bytes::from_static(b"0\r\n\r\n"))
+            .await
+            .is_err();
+    WriteOutcome::new(failed, keep_alive)
+}
+
 /// Serialize the HEAD of a STREAMED H1 response. `len: Some(n)` ⇒ `content-length: n`;
 /// `None` ⇒ `transfer-encoding: chunked`. Same hop-by-hop / backend-CL stripping as
 /// [`serialize_h1_response_head`].
@@ -5440,219 +5664,15 @@ fn reuseport_std_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener>
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     sock.listen(1024)?;
     Ok(sock.into())
-}
-
-/// Phase-1 substrate smoke entrypoint: boot one monoio io_uring runtime per
-/// worker thread, each adopting its own `SO_REUSEPORT` listener on `addr`, and
-/// serve a fixed HTTP/1.1 stub over io_uring. Blocks forever (joins the per-core
-/// threads). Reachable via the gated `HJ_URING_SMOKE=<addr>` dev hook in `main`.
-pub(crate) fn serve_smoke(addr: SocketAddr, workers: usize) -> io::Result<()> {
-    let workers = workers.max(1);
-    let mut handles = Vec::with_capacity(workers);
-    for core in 0..workers {
-        // Each thread gets its OWN reuseport socket (built on this thread so the
-        // fd is owned per core), then adopts it into a per-core io_uring runtime.
-        let std_listener = reuseport_std_listener(addr)?;
-        let handle = std::thread::Builder::new()
-            .name(format!("hj-uring-{core}"))
-            .stack_size(crate::RUNTIME_THREAD_STACK_BYTES)
-            .spawn(move || per_core(core, std_listener))?;
-        handles.push(handle);
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-    Ok(())
-}
-
-/// One core's runtime for the SMOKE stub: a monoio io_uring runtime running an
-/// accept loop that spawns a per-connection task. (The production transports
-/// pin their per-core threads via `maybe_pin_core_thread` (#296); the smoke
-/// stub stays unpinned.)
-fn per_core(core: usize, std_listener: std::net::TcpListener) {
-    let mut rt = build_core_runtime().expect("build monoio io_uring runtime");
-    rt.block_on(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(core, error = %e, "uring: adopt reuseport listener failed");
-                return;
-            }
-        };
-        tracing::info!(core, "uring: per-core runtime serving");
-        loop {
-            crate::memtrim::collect_if_requested_on_thread();
-            match listener.accept().await {
-                Ok((stream, _peer)) => {
-                    // Local (per-core) spawn — share-nothing, no cross-core handoff.
-                    monoio::spawn(handle_h1(stream));
-                }
-                Err(e) => tracing::debug!(core, error = %e, "uring: accept failed"),
-            }
-        }
-    });
-}
-
-/// Outcome of trying to parse one request head out of the accumulated bytes.
-enum Parsed {
-    /// (method, path, head_len, content_length, keep_alive)
-    Done(String, String, usize, usize, bool),
-    Partial,
-    Bad,
-}
-
-/// Real HTTP/1.1 connection handler over the monoio io_uring owned-buffer
-/// read/write path: parse each request head with `httparse`, honor keep-alive +
-/// Content-Length, support pipelining (retain bytes past the consumed request),
-/// and write a real `Content-Length` response. This smoke handler intentionally
-/// echoes the parsed method+path; production H1 uses `handle_h1_bridged`, which
-/// dispatches through the tokio pipeline bridge.
-async fn handle_h1(mut stream: TcpStream) {
-    const MAX_HEAD: usize = 64 * 1024;
-    let mut acc: Vec<u8> = Vec::with_capacity(8192);
-    loop {
-        // Parse a complete request head from `acc`, reading more as needed. The
-        // parse borrows `acc`, so it is scoped in a block that drops the borrow
-        // BEFORE we mutate `acc` (read more / drain the consumed request).
-        let parsed = loop {
-            let step = {
-                let mut headers = [httparse::EMPTY_HEADER; 64];
-                let mut req = httparse::Request::new(&mut headers);
-                match req.parse(&acc) {
-                    Ok(httparse::Status::Complete(head_len)) => {
-                        let method = req.method.unwrap_or("GET").to_string();
-                        let path = req.path.unwrap_or("/").to_string();
-                        let http10 = req.version == Some(0);
-                        let mut content_length = 0usize;
-                        let mut conn_close = http10; // HTTP/1.0 defaults to close
-                        for h in req.headers.iter() {
-                            if h.name.eq_ignore_ascii_case("content-length") {
-                                content_length = std::str::from_utf8(h.value)
-                                    .ok()
-                                    .and_then(|s| s.trim().parse().ok())
-                                    .unwrap_or(0);
-                            } else if h.name.eq_ignore_ascii_case("connection") {
-                                if h.value.eq_ignore_ascii_case(b"close") {
-                                    conn_close = true;
-                                } else if h.value.eq_ignore_ascii_case(b"keep-alive") {
-                                    conn_close = false;
-                                }
-                            }
-                        }
-                        Parsed::Done(method, path, head_len, content_length, !conn_close)
-                    }
-                    Ok(httparse::Status::Partial) => Parsed::Partial,
-                    Err(_) => Parsed::Bad,
-                }
-            };
-            match step {
-                Parsed::Done(m, p, hl, cl, ka) => break Parsed::Done(m, p, hl, cl, ka),
-                Parsed::Bad => return,
-                Parsed::Partial => {
-                    if acc.len() > MAX_HEAD {
-                        return; // header block too large
-                    }
-                    let (res, chunk) = stream.read(vec![0u8; 8192]).await;
-                    match res {
-                        Ok(0) | Err(_) => return, // EOF / error
-                        Ok(n) => acc.extend_from_slice(&chunk[..n]),
-                    }
-                }
-            }
-        };
-        let Parsed::Done(method, path, head_len, content_length, keep_alive) = parsed else {
-            return;
-        };
-        // Make sure the full body is buffered, then drop this request from `acc`
-        // (any trailing bytes are the next pipelined request).
-        let total = head_len.saturating_add(content_length);
-        while acc.len() < total {
-            let (res, chunk) = stream.read(vec![0u8; 8192]).await;
-            match res {
-                Ok(0) | Err(_) => return,
-                Ok(n) => acc.extend_from_slice(&chunk[..n]),
-            }
-        }
-        acc.drain(..total);
-
-        let body = format!("ok {method} {path}\n");
-        let conn = if keep_alive { "keep-alive" } else { "close" };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: {}\r\n\r\n{}",
-            body.len(),
-            conn,
-            body,
-        );
-        let (res, _b) = stream.write_all(resp.into_bytes()).await;
-        if res.is_err() || !keep_alive {
-            let _ = stream.shutdown().await;
-            return;
-        }
-    }
-}
-
-/// Phase-3 H2 smoke: per-core monoio io_uring runtimes serving **HTTP/2 (h2c)**
-/// via hj-h2's `serve_local` with a fixed echo service. Reachable via the gated
-/// `HJ_URING_H2_SMOKE=<addr>` dev hook. Proves H2 framing over io_uring end-to-end.
-pub(crate) fn serve_h2_smoke(addr: SocketAddr, workers: usize) -> io::Result<()> {
-    let workers = workers.max(1);
-    let mut handles = Vec::with_capacity(workers);
-    for core in 0..workers {
-        let std_listener = reuseport_std_listener(addr)?;
-        let handle = std::thread::Builder::new()
-            .name(format!("hj-uring-h2-{core}"))
-            .stack_size(crate::RUNTIME_THREAD_STACK_BYTES)
-            .spawn(move || per_core_h2(core, std_listener))?;
-        handles.push(handle);
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-    Ok(())
-}
-
-fn per_core_h2(core: usize, std_listener: std::net::TcpListener) {
-    let mut rt = build_core_runtime().expect("build monoio io_uring runtime");
-    rt.block_on(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(core, error = %e, "uring h2: adopt reuseport listener failed");
-                return;
-            }
-        };
-        tracing::info!(core, "uring h2: per-core runtime serving");
-        loop {
-            crate::memtrim::collect_if_requested_on_thread();
-            match listener.accept().await {
-                Ok((stream, _peer)) => {
-                    monoio::spawn(handle_h2(stream));
-                }
-                Err(e) => tracing::debug!(core, error = %e, "uring h2: accept failed"),
-            }
-        }
-    });
-}
-
-/// h2c connection handler: drive hj-h2's monoio `serve_local` with a fixed echo
-/// service (immediate handler — suits the sequential monoio loop).
-async fn handle_h2(stream: TcpStream) {
-    if let Err(e) =
-        hj_h2::server::serve_local(stream, h2_service, hj_h2::server::Config::default()).await
-    {
-        tracing::debug!(error = %e, "uring h2: connection ended");
-    }
-}
-
-/// The fixed H2 service for the monoio (`serve_local`) h2c smoke handler.
-fn h2_service(_req: hj_core::Request) -> impl std::future::Future<Output = hj_core::Response> {
-    async { hj_core::text_response(http::StatusCode::OK, "httpjet-uring-h2\n") }
 }
 
 /// One read into the CONNECTION-OWNED scratch (reused across every read of the
@@ -10223,12 +10243,16 @@ async fn accept_drain_loop_unix(
     // connections drain independently on the retiring generation.
     retirement.cancel();
     let start = std::time::Instant::now();
-    while inflight.get() > 0 && start.elapsed() < URING_DRAIN_GRACE {
+    // Acknowledged requests (--ack-first-paths) have no connection left but run on the
+    // cores: the runtime keeps turning until they have finished too.
+    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::in_flight() > 0;
+    while busy() && start.elapsed() < URING_DRAIN_GRACE {
         monoio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if inflight.get() > 0 {
+    if busy() {
         tracing::warn!(
             remaining = inflight.get(),
+            ack_first_in_flight = crate::pipeline::ack_first::in_flight(),
             "uring UDS: drain grace elapsed; abandoning in-flight connections"
         );
     }

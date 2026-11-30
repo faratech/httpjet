@@ -17,23 +17,25 @@ pub(crate) struct TransportResources {
     pub(crate) trust_epoch: Arc<()>,
     groups: Vec<WorkerGroup>,
     certificates: std::collections::BTreeMap<Arc<str>, hj_tls::CertReloadHandle>,
-    quic_policy: Option<crate::uring::h3::PreparedQuicPolicy>,
+    quic_policies: Vec<(Arc<str>, crate::uring::h3::PreparedQuicPolicy)>,
     // Declared after workers so shutdown joins their drain before releasing
     // certificate refresh ownership. Retirement stop() intentionally preserves it.
     #[cfg(feature = "ocsp")]
-    ocsp: Option<crate::ocsp_runtime::RefreshTask>,
+    ocsp: Vec<crate::ocsp_runtime::RefreshTask>,
 }
 
 /// Process-lifetime ownership of the bound UDP endpoints. Trust publications
 /// update their accept policy in place; restarting SO_REUSEPORT QUIC workers
 /// would strand established connection IDs on the wrong endpoint.
 pub(crate) struct QuicResources {
+    pub(crate) name: Arc<str>,
     group: WorkerGroup,
     policy: crate::uring::h3::QuicReloadHandle,
 }
 
 impl QuicResources {
     pub(crate) fn new(
+        name: Arc<str>,
         group: WorkerGroup,
         policy: crate::uring::h3::QuicReloadHandle,
         epoch: &Arc<()>,
@@ -42,7 +44,11 @@ impl QuicResources {
             group.stop();
             return Err(ResourceOwnershipError);
         }
-        Ok(Self { group, policy })
+        Ok(Self {
+            name,
+            group,
+            policy,
+        })
     }
 
     pub(crate) fn activate(&self) {
@@ -61,21 +67,34 @@ impl QuicResources {
 impl TransportResources {
     pub(crate) fn with_quic_policy(
         mut self,
+        name: Arc<str>,
         policy: crate::uring::h3::PreparedQuicPolicy,
     ) -> Result<Self, ResourceOwnershipError> {
-        if self.quic_policy.is_some() || !policy.is_prepared_for(&self.trust_epoch) {
+        if self
+            .quic_policies
+            .iter()
+            .any(|(existing, _)| existing == &name)
+            || !policy.is_prepared_for(&self.trust_epoch)
+        {
             return Err(ResourceOwnershipError);
         }
-        self.quic_policy = Some(policy);
+        self.quic_policies.push((name, policy));
+        self.quic_policies.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(self)
     }
 
     pub(crate) fn has_quic_policy(&self) -> bool {
-        self.quic_policy.is_some()
+        !self.quic_policies.is_empty()
     }
 
-    pub(crate) fn take_quic_policy(&mut self) -> Option<crate::uring::h3::PreparedQuicPolicy> {
-        self.quic_policy.take()
+    pub(crate) fn quic_policy_names(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.quic_policies.iter().map(|(name, _)| name)
+    }
+
+    pub(crate) fn take_quic_policies(
+        &mut self,
+    ) -> Vec<(Arc<str>, crate::uring::h3::PreparedQuicPolicy)> {
+        std::mem::take(&mut self.quic_policies)
     }
 
     pub(crate) fn with_certificate(
@@ -105,7 +124,7 @@ impl TransportResources {
     }
     #[cfg(all(test, feature = "ocsp"))]
     pub(crate) fn has_ocsp_refresh(&self) -> bool {
-        self.ocsp.is_some()
+        !self.ocsp.is_empty()
     }
     #[cfg(test)]
     pub(crate) fn group_count(&self) -> usize {
@@ -117,13 +136,11 @@ impl TransportResources {
         manager: Arc<hj_tls::ocsp::Stapling>,
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<Self, ResourceOwnershipError> {
-        if !self.is_prepared_for(&self.trust_epoch)
-            || self.ocsp.is_some()
-            || shutdown.is_cancelled()
-        {
+        if !self.is_prepared_for(&self.trust_epoch) || shutdown.is_cancelled() {
             return Err(ResourceOwnershipError);
         }
-        self.ocsp = Some(crate::ocsp_runtime::RefreshTask::prepare(manager, shutdown));
+        self.ocsp
+            .push(crate::ocsp_runtime::RefreshTask::prepare(manager, shutdown));
         Ok(self)
     }
     pub(crate) fn tcp_handoff_source(
@@ -170,15 +187,15 @@ impl TransportResources {
             trust_epoch,
             groups,
             certificates: Default::default(),
-            quic_policy: None,
+            quic_policies: Vec::new(),
             #[cfg(feature = "ocsp")]
-            ocsp: None,
+            ocsp: Vec::new(),
         })
     }
 
     pub(crate) fn activate(&self) {
         #[cfg(feature = "ocsp")]
-        if let Some(task) = &self.ocsp {
+        for task in &self.ocsp {
             task.activate();
         }
         for group in &self.groups {
@@ -188,7 +205,7 @@ impl TransportResources {
 
     pub(crate) fn is_prepared_for(&self, epoch: &Arc<()>) -> bool {
         #[cfg(feature = "ocsp")]
-        if self.ocsp.as_ref().is_some_and(|task| !task.is_prepared()) {
+        if self.ocsp.iter().any(|task| !task.is_prepared()) {
             return false;
         }
         Arc::ptr_eq(&self.trust_epoch, epoch)
@@ -305,14 +322,14 @@ mod tests {
                 let _ = self.0.take().unwrap().send(());
             }
         }
-        resources.ocsp = Some(crate::ocsp_runtime::RefreshTask::prepare_with(
+        resources.ocsp = vec![crate::ocsp_runtime::RefreshTask::prepare_with(
             &parent,
             move |_| async move {
                 let _guard = OnDrop(Some(dropped_tx));
                 let _ = started_tx.send(());
                 std::future::pending::<()>().await;
             },
-        ));
+        )];
         assert!(resources.is_prepared_for(&epoch));
         resources.activate();
         tokio::time::timeout(std::time::Duration::from_secs(1), started)

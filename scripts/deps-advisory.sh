@@ -40,7 +40,41 @@ else
   { echo '```'; grep -vE '^\s*(Fetching|Loaded|Updating|Scanning)' "$report.audit"; echo '```'; } >>"$report"
 fi
 
-for manifest in Cargo.toml fuzz/Cargo.toml; do
+# The forks under vendor/ are path dependencies, which cargo audit and cargo update skip in
+# the workspace lockfile. Their crates.io releases are pinned in tools/vendor-pins and scanned
+# there. The two ignored notices are "unmaintained" dependencies of the upstream pprof release
+# only; neither crate is in the workspace lockfile.
+PINS="tools/vendor-pins"
+if [ -f "$PINS/Cargo.lock" ]; then
+  {
+    echo
+    echo "## RustSec for the vendored releases ($PINS/Cargo.lock, warnings denied)"
+    echo
+  } >>"$report"
+  if cargo audit --deny warnings --ignore RUSTSEC-2025-0057 --ignore RUSTSEC-2026-0441 \
+    --file "$PINS/Cargo.lock" >"$report.pins" 2>&1; then
+    echo "No advisories." >>"$report"
+  else
+    findings=1
+    { echo '```'; grep -vE '^\s*(Fetching|Loaded|Updating|Scanning)' "$report.pins"; echo '```'; } >>"$report"
+  fi
+  for fork in vendor/*/Cargo.toml; do
+    [ -f "$fork" ] || continue
+    name="$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^name[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' "$fork")"
+    version="$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' "$fork")"
+    if ! grep -qE "^$name = \"=$version\"$" "$PINS/Cargo.toml" ||
+      ! awk -v n="$name" -v v="$version" \
+        '$0 == "name = \"" n "\"" { seen = 1; next } seen && $0 == "version = \"" v "\"" { ok = 1; exit } /^\[\[package\]\]/ { seen = 0 } END { exit !ok }' \
+        "$PINS/Cargo.lock"; then
+      findings=1
+      echo "- \`$fork\` is $name $version, which \`$PINS\` does not pin and lock." >>"$report"
+    fi
+  done
+else
+  { echo; echo "## Vendored releases: no $PINS/Cargo.lock to scan." ; echo; } >>"$report"
+fi
+
+for manifest in Cargo.toml fuzz/Cargo.toml "$PINS/Cargo.toml"; do
   [ -f "$manifest" ] || continue
   { echo; echo "## Newer compatible transport-critical releases (${manifest%Cargo.toml}Cargo.lock)"; echo; } >>"$report"
   if ! cargo update --dry-run --manifest-path "$manifest" >"$report.update" 2>&1; then

@@ -305,6 +305,7 @@ impl<'a> RewriteInput<'a> {
         self
     }
     /// Builder: install precomputed file tests.
+    #[cfg(test)]
     pub fn file_tests(mut self, t: FileTests) -> Self {
         self.stat = StatSource::Precomputed(t);
         self

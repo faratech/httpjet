@@ -118,7 +118,7 @@ async fn non_empty_body_without_content_length_is_forwarded() {
 
     // A non-empty body, NO Content-Length header (the h2/h3 DATA-frame shape).
     let body: IncomingBody = Full::new(Bytes::from_static(b"hello-world"))
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed();
     let req = http::Request::builder()
         .method(http::Method::POST)
@@ -152,7 +152,7 @@ async fn empty_get_has_no_body() {
     let target = ProxyTarget::parse_url(&format!("http://{addr}/")).unwrap();
 
     let body: IncomingBody = Empty::<Bytes>::new()
-        .map_err(|e| Box::new(e) as BoxError)
+        .map_err(|e| -> BoxError { match e {} })
         .boxed();
     let req = http::Request::builder()
         .uri("/")

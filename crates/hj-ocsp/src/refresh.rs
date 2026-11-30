@@ -90,11 +90,22 @@ impl Slot {
         }
         match result {
             Ok(Verdict::Good(staple)) if staple.bytes().is_some() => {
+                // An older answer that is still valid (a replay on the path to the
+                // responder) must not roll the staple back and hide a later status.
+                let staple = match state.staple.take() {
+                    Some(current)
+                        if current.bytes().is_some()
+                            && current.expires_unix() > staple.expires_unix() =>
+                    {
+                        current
+                    }
+                    _ => Arc::new(staple),
+                };
                 let remaining = staple.deadline.saturating_duration_since(now).as_secs();
                 let wait = (remaining * 2 / 3)
                     .saturating_sub(self.jitter)
                     .clamp(1, 3600);
-                state.staple = Some(Arc::new(staple));
+                state.staple = Some(staple);
                 state.failures = 0;
                 state.next_attempt = now + Duration::from_secs(wait);
             }
@@ -181,6 +192,19 @@ mod tests {
                 + seconds,
             deadline: Instant::now() + Duration::from_secs(seconds),
         }
+    }
+    #[test]
+    fn an_older_good_response_does_not_replace_a_newer_staple() {
+        let slot = slot(true);
+        slot.apply(Ok(Verdict::Good(staple(600))), Instant::now());
+        let newer = slot.state.lock().staple.as_ref().unwrap().expires_unix();
+        slot.apply(Ok(Verdict::Good(staple(60))), Instant::now());
+        assert_eq!(
+            slot.state.lock().staple.as_ref().unwrap().expires_unix(),
+            newer
+        );
+        slot.apply(Ok(Verdict::Good(staple(1200))), Instant::now());
+        assert!(slot.state.lock().staple.as_ref().unwrap().expires_unix() > newer);
     }
     #[test]
     fn optional_required_expiry_and_verified_revocation_are_distinct() {

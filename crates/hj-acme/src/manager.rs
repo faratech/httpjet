@@ -490,6 +490,10 @@ impl AcmeManager {
             .transpose()
     }
 
+    pub fn has_installed(&self) -> bool {
+        self.state.installed.is_some()
+    }
+
     pub fn next_attempt_unix(&self) -> u64 {
         self.state.next_attempt
     }

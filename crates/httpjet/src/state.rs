@@ -195,7 +195,7 @@ impl Default for RewriteTuning {
 /// State shared across all workers and connections. Cheap to clone (`Arc`).
 pub struct ServerState {
     #[cfg(feature = "acme")]
-    pub acme: Option<Arc<crate::acme_runtime::Routing>>,
+    pub acme: Option<Arc<crate::acme_sites::Routes>>,
     pub generation: u64,
     /// Reused only by application-compatible reloads. Resource replacement must
     /// publish a fresh epoch together with its matching listener trust policy.
@@ -296,6 +296,8 @@ pub struct ServerState {
     /// cheap clone instead of a `HeaderValue::from_str` parse + alloc on every TLS
     /// response (Alt-Svc is emitted on every h1/h2 response over HTTPS).
     pub alt_svc: Option<http::HeaderValue>,
+    pub(crate) listener_mode: Option<crate::listener_plan::ListenerMode>,
+    pub(crate) alt_svc_ports: std::collections::HashMap<u16, http::HeaderValue>,
     /// (#2 mTLS trust-boundary) Vhost names that are served by a secure listener
     /// mandating client-cert verification (`clientVerify == 2`, i.e. Cloudflare
     /// authenticated origin pull). A request for such a vhost arriving on a plain
@@ -349,10 +351,9 @@ pub struct ServerState {
     /// XenForo hot-capsule tier. Reuses the page cache store but keys public-equivalent
     /// capsule shells separately so cookie-bearing read requests can avoid PHP.
     pub xf_capsule: XfCapsuleConfig,
-    /// (OPS3) Cross-node page-cache purge coherence: forwards acted-on purges to
-    /// the peer node(s) and authenticates inbound peer purges. `None` unless
-    /// `--page-cache` + a secret + a peer are configured; then every hook is inert.
-    pub peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+    /// Loopback page-cache purge and readiness endpoints (`/__hj_cache_purge`,
+    /// `/__hj_cache_ready`). `None` unless `--page-cache` is on; then every hook is inert.
+    pub purge: Option<crate::purge::PurgeEndpoint>,
     /// OPS counters, grouped (see [`Metrics`]). Each inner `Arc<AtomicU64>` is SHARED
     /// across config generations: a SIGHUP reload clones `metrics` (one Arc), so a
     /// `ConnGuard`/`RequestGuard` created under any generation, and the drain loop, all
@@ -1149,6 +1150,15 @@ fn static_store_config(server: &ServerConfig) -> hj_pagecache::StoreConfig {
 }
 
 impl ServerState {
+    #[inline]
+    pub(crate) fn alt_svc_for(&self, local: std::net::SocketAddr) -> Option<&http::HeaderValue> {
+        if self.alt_svc_ports.is_empty() {
+            self.alt_svc.as_ref()
+        } else {
+            self.alt_svc_ports.get(&local.port())
+        }
+    }
+
     pub(crate) fn fastcgi_handler(
         &self,
         vhost_name: &str,
@@ -1191,7 +1201,7 @@ impl ServerState {
         page_cache_dicts: Arc<hj_compress::PageDictRegistry>,
         page_cache_admit_base: u8,
         xf_capsule: XfCapsuleConfig,
-        peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+        purge: Option<crate::purge::PurgeEndpoint>,
         cf_send_zstd: bool,
         php_slow: Option<Arc<crate::phpslow::PhpSlowLog>>,
         request_id_header: bool,
@@ -1374,10 +1384,12 @@ impl ServerState {
             rewrite_ua_classify: rewrite_tuning.ua_classify,
             ua_classify: Arc::new(crate::pipeline::UaClassifyCache::new()),
             alt_svc,
+            alt_svc_ports: Default::default(),
+            listener_mode: None,
             mtls_required_vhosts: cd.mtls_required_vhosts,
             page_cache,
             page_cache_dicts,
-            peer_purge,
+            purge,
             metrics: Arc::new(Metrics::default()),
             telemetry,
             php_slow,
@@ -1399,13 +1411,47 @@ impl ServerState {
     /// applied here (the sockets/acceptor/pool live outside `ServerState`) — the
     /// SIGHUP handler rejects a reload that touches those.
     pub fn reload(old: &ServerState, server: Arc<ServerConfig>) -> Result<Arc<Self>, String> {
+        Self::reload_inner(
+            old,
+            server,
+            #[cfg(feature = "acme")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "acme")]
+    pub(crate) fn reload_managed(
+        old: &ServerState,
+        server: Arc<ServerConfig>,
+        routes: Option<Arc<crate::acme_sites::Routes>>,
+    ) -> Result<Arc<Self>, String> {
+        Self::reload_inner(old, server, routes)
+    }
+
+    fn reload_inner(
+        old: &ServerState,
+        server: Arc<ServerConfig>,
+        #[cfg(feature = "acme")] routes: Option<Arc<crate::acme_sites::Routes>>,
+    ) -> Result<Arc<Self>, String> {
         let generation = old
             .generation
             .checked_add(1)
             .ok_or("generation exhausted")?;
         #[cfg(feature = "acme")]
-        if let Some(acme) = &old.acme {
+        if let Some(acme) = routes.as_ref().or(old.acme.as_ref()) {
             acme.validate_reload(server.clone())?;
+        }
+        // The startup check, again for a reloaded vhost set.
+        if old
+            .page_cache
+            .as_ref()
+            .is_some_and(|store| store.config().isolate_vhost_purges)
+            && let Some((first, second)) =
+                crate::lscache::purge_scope_collision(server.vhosts.keys())
+        {
+            return Err(format!(
+                "vhosts '{first}' and '{second}' share a purge scope id under --page-cache-isolate-vhost-purges; rename one"
+            ));
         }
         // CF_SEND_ZSTD is a process-lifetime CLI flag; carry it across SIGHUP by
         // reading it back off the old generation's Compress (its single home).
@@ -1482,7 +1528,7 @@ impl ServerState {
             trust_epoch: old.trust_epoch.clone(),
             response_cache_epoch: old.response_cache_epoch.clone(),
             #[cfg(feature = "acme")]
-            acme: old.acme.clone(),
+            acme: routes.or_else(|| old.acme.clone()),
             config_fingerprint: crate::admin::fingerprint(&server),
             server,
             router: cd.router,
@@ -1543,8 +1589,10 @@ impl ServerState {
             page_cache_admission: old.page_cache_admission.clone(),
             page_cache_admit_base: old.page_cache_admit_base,
             xf_capsule: old.xf_capsule.clone(),
-            peer_purge: old.peer_purge.clone(),
+            purge: old.purge.clone(),
             alt_svc: old.alt_svc.clone(),
+            alt_svc_ports: old.alt_svc_ports.clone(),
+            listener_mode: old.listener_mode,
             // One Arc clone carries ALL counters across the generation (shared atomics).
             metrics: old.metrics.clone(),
             telemetry: old.telemetry.clone(),
@@ -2154,6 +2202,7 @@ mod tests {
             Coordinator::new(holder.clone())
                 .unwrap()
                 .with_tcp_launch_policy(TcpLaunchPolicy {
+                    mode: crate::listener_plan::ListenerMode::Legacy,
                     http: address,
                     https: None,
                 })

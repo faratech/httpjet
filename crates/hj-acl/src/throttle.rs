@@ -148,7 +148,7 @@ impl ClientThrottle {
         if self.rate == 0 {
             return true;
         }
-        let ip = ip.to_canonical();
+        let ip = throttle_key(ip);
         let now = Instant::now();
         let shard = self.shards[shard_of_canonical(ip)].0.lock();
         shard
@@ -164,7 +164,7 @@ impl ClientThrottle {
         // The shard hash already canonicalizes IPv4-mapped IPv6 addresses;
         // canonicalize the map key too so one client cannot obtain two windows
         // through equivalent address representations.
-        let ip = ip.to_canonical();
+        let ip = throttle_key(ip);
         let now = now.unwrap_or_else(Instant::now);
         let mut shard = self.shards[shard_of_canonical(ip)].0.lock();
         let shard = &mut *shard;
@@ -227,6 +227,22 @@ impl ClientThrottle {
 /// Select a shard for an address already normalized by [`IpAddr::to_canonical`].
 /// Keeping normalization at the `allow` boundary makes the hash key and map key
 /// identical without repeating the IPv4-mapped-IPv6 check on every request.
+/// The address a client is counted under. IPv4-mapped IPv6 is folded to IPv4 so one
+/// client has one window; a native IPv6 client is counted by its /64, the unit a
+/// single subscriber is routed, so cycling through its own addresses buys nothing.
+fn throttle_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            if let Some(host) = octets.get_mut(8..) {
+                host.fill(0);
+            }
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+        v4 => v4,
+    }
+}
+
 fn shard_of_canonical(ip: IpAddr) -> usize {
     let mut h = 0x9e37_79b9_7f4a_7c15u64;
     match ip {
@@ -390,5 +406,29 @@ mod tests {
         assert!(t.allow(ip(1)));
         assert!(!t.would_allow(ip(1)));
         assert_eq!((t.allowed_total(), t.rejected_total()), (1, 0));
+    }
+
+    #[test]
+    fn an_ipv6_client_is_counted_by_its_64() {
+        let mut throttle = ClientThrottle::disabled();
+        throttle.rate = 2;
+        throttle.window = Duration::from_secs(60);
+        let from = |host: u16| -> IpAddr { format!("2001:db8:1:2::{host:x}").parse().unwrap() };
+        assert!(throttle.allow(from(1)));
+        assert!(throttle.allow(from(2)));
+        assert!(
+            !throttle.allow(from(3)),
+            "a third address of the same /64 is the same client"
+        );
+        assert!(
+            throttle.allow("2001:db8:1:3::1".parse().unwrap()),
+            "another /64 is another client"
+        );
+        assert!(throttle.allow("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(throttle.allow("192.0.2.1".parse().unwrap()));
+        assert!(
+            !throttle.allow("192.0.2.1".parse().unwrap()),
+            "mapped and plain IPv4 share a window"
+        );
     }
 }

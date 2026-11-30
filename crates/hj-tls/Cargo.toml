@@ -6,8 +6,11 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [features]
+managed-certificates = []
 ocsp = ["dep:hj-ocsp", "dep:tokio"]
 
 [dependencies]
@@ -27,3 +30,6 @@ x509-parser = "0.18.1"
 # (not via the optional dep) so the test build has `rcgen` in scope regardless of
 # whether the `test-util` feature is enabled.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+
+[lints]
+workspace = true

@@ -8,6 +8,8 @@
 
 #[cfg(feature = "acme")]
 mod acme_runtime;
+#[cfg(feature = "acme")]
+mod acme_sites;
 mod admin;
 mod admin_auth;
 mod admin_protocol;
@@ -27,11 +29,12 @@ mod metrics;
 mod ocsp_runtime;
 #[cfg(feature = "otel")]
 mod otel;
-mod peer_purge;
 mod phpslow;
 mod pipeline;
+mod purge;
 mod readiness;
 mod resource_generation;
+mod script_memo;
 mod secret_file;
 mod server;
 mod serving_generation;
@@ -101,6 +104,13 @@ enum Command {
         /// check output over time; split-DNS nodes are not expected to match.
         #[arg(long)]
         strict: bool,
+        /// Recursively inspect reachable per-directory access files.
+        #[arg(long)]
+        scan_access_files: bool,
+        #[arg(long, value_enum, default_value = "text")]
+        format: migration::CheckFormat,
+        #[arg(long, value_enum, default_value = "xml")]
+        listener_mode: listener_plan::ListenerMode,
     },
     /// Serve the configured vhosts.
     Serve(ServeArgs),
@@ -212,14 +222,28 @@ struct ServeArgs {
     #[command(flatten)]
     acme: acme_runtime::AcmeArgs,
     /// Address for the plain-HTTP listener.
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    http_addr: SocketAddr,
+    #[arg(long)]
+    http_addr: Option<SocketAddr>,
     /// Address for the TLS listener. Empty to disable.
-    #[arg(long, default_value = "127.0.0.1:4443")]
-    https_addr: String,
+    #[arg(long)]
+    https_addr: Option<String>,
+    /// XML addresses are used by default; explicit legacy address flags retain the first-pair launch.
+    #[arg(long, value_enum)]
+    listener_mode: Option<listener_plan::ListenerMode>,
     /// Number of accept-loop workers (SO_REUSEPORT sockets). Defaults to CPUs.
     #[arg(long)]
     workers: Option<usize>,
+    /// Threads of the runtime that runs bridged requests (the pipeline, LSAPI, proxy).
+    /// Defaults to `--workers`. Fewer threads than serving cores means fewer idle threads
+    /// for a bridged request to wake: on a host whose cores are mostly waiting on PHP, every
+    /// spare worker is a futex wake-up and a context switch per request.
+    #[arg(long)]
+    bridge_workers: Option<usize>,
+    /// HTTP/2 SETTINGS_HEADER_TABLE_SIZE this server advertises: the HPACK dynamic table
+    /// the client (Cloudflare) may fill with request headers it repeats, so they arrive as
+    /// one-byte indexes instead of literals. Default 4096 (the RFC default); at most 65536.
+    #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(0..=65536))]
+    h2_header_table_size: u32,
     /// HTTP/3 request engine (default: auto). Auto and accelerated use the
     /// shared on-core cache path with bridge fallback. Legacy always bridges.
     #[arg(long, value_enum)]
@@ -341,6 +365,22 @@ struct ServeArgs {
     /// --lsphp-external, startup fails if the 16-byte mapping cannot be opened.
     #[arg(long)]
     lsphp_generation_file: Option<PathBuf>,
+    /// Small PHP POSTs whose response the client never reads (beacons), answered
+    /// `204` as soon as the whole request is on the wire to PHP; the script's own
+    /// response is read afterwards and discarded, except that purge headers the script
+    /// itself sends are executed. Discarded: its body, its cookies (so a listed script
+    /// must never start or end a session) and `.htaccess` header rules (the 204 carries
+    /// none). A shutdown waits for listed requests still in flight within the connection
+    /// drain's bound (15 s). Comma-separated matchers: `PATH?PARAM`
+    /// (exact path whose query carries a non-empty `PARAM=`) or `PATH` (path prefix at
+    /// a segment boundary); `/` is refused. Only POSTs of the on-core class qualify
+    /// (buffered body up to 16 KiB). Empty = off.
+    #[arg(long, default_value = "")]
+    ack_first_paths: String,
+    /// Listed requests in flight (waiting for a worker, being resent, or with the
+    /// script running), at most; a listed request over the cap is served normally.
+    #[arg(long, default_value_t = 32)]
+    ack_first_max_inflight: usize,
     #[command(flatten)]
     page_cache: PageCacheArgs,
     #[command(flatten)]
@@ -511,9 +551,6 @@ struct PageCacheArgs {
     /// fast-memo budget).
     #[arg(long = "no-page-cache-response-memo")]
     no_response_memo: bool,
-    /// Accepted for existing units; the response memo is on by default.
-    #[arg(long = "page-cache-response-memo", hide = true)]
-    _response_memo: bool,
     /// RAM budget (bytes) for the in-process index: entry metadata + precompressed
     /// variants + any in-RAM body. With --page-cache-store-path, persisted (tmpfs)
     /// bodies do NOT count here — they are bounded by --page-cache-disk-mem instead —
@@ -670,6 +707,15 @@ struct PageCacheArgs {
     /// member never flickers between tiers. 100 = all matching requests.
     #[arg(long = "page-cache-shared-paths-canary-percent", default_value_t = 100)]
     shared_paths_canary_percent: u8,
+    /// Scope the purges a response asks for (`X-LiteSpeed-Purge`, from a backend or an
+    /// `.htaccess` `Header set`) to the vhost that sent it: a tag names that vhost's
+    /// entries only and `*` clears that vhost only. OFF by default: tags are then one
+    /// namespace for the whole server, so any vhost can purge every vhost's cache, which
+    /// is right when all vhosts have one owner. Turn it on when they do not. The loopback
+    /// `/__hj_cache_purge` endpoint speaks for the server either way. With a file tier,
+    /// changing this flag clears the cache once at the next start.
+    #[arg(long = "page-cache-isolate-vhost-purges")]
+    isolate_vhost_purges: bool,
     /// Comma-separated vhost names put into "standards mode": they honor a standard
     /// `Cache-Control: public, max-age=N` as a cache opt-in (OpenLiteSpeed's `checkPublicCache`
     /// equivalent), get a default public cache policy when they declare no `<cache>` block, and
@@ -834,48 +880,30 @@ fn xf_capsule_config(args: &XfCapsuleArgs, page_cache_enabled: bool) -> state::X
 }
 
 fn main() -> anyhow::Result<()> {
-    // Dev smoke / validation hooks for the pure-io_uring substrate (env-gated; never affect
-    // the normal serve path). Each boots a minimal monoio server and blocks.
-    if let Ok(addr) = std::env::var("HJ_URING_SMOKE") {
-        tracing_subscriber::fmt()
-            .with_env_filter(default_env_filter())
-            .init();
-        let addr: std::net::SocketAddr = addr.parse()?;
-        uring::serve_smoke(addr, 2)?;
-        return Ok(());
-    }
-    // H1 over io_uring serving the REAL pipeline (bridge → pipeline::handle).
-    if let Ok(addr) = std::env::var("HJ_URING_SERVE") {
-        tracing_subscriber::fmt()
-            .with_env_filter(default_env_filter())
-            .init();
-        let addr: std::net::SocketAddr = addr.parse()?;
-        let root = std::env::var("HJ_ROOT").unwrap_or_else(|_| "/usr/local/lsws".to_string());
-        uring::serve_uring(std::path::Path::new(&root), addr, 2)?;
-        return Ok(());
-    }
-    // H2 (h2c) over monoio io_uring via hj-h2's serve_local.
-    if let Ok(addr) = std::env::var("HJ_URING_H2_SMOKE") {
-        tracing_subscriber::fmt()
-            .with_env_filter(default_env_filter())
-            .init();
-        let addr: std::net::SocketAddr = addr.parse()?;
-        uring::serve_h2_smoke(addr, 2)?;
-        return Ok(());
-    }
     let cli = Cli::parse();
     let root = config_root::resolve(
         cli.root,
         std::env::var_os("HTTPJET_ROOT"),
         std::path::Path::new("/etc/httpjet"),
     )?;
-    match cli.command.unwrap_or(Command::Check { strict: false }) {
-        Command::Check { strict } => {
+    match cli.command.unwrap_or(Command::Check {
+        strict: false,
+        scan_access_files: false,
+        format: migration::CheckFormat::Text,
+        listener_mode: listener_plan::ListenerMode::Xml,
+    }) {
+        Command::Check {
+            strict,
+            scan_access_files,
+            format,
+            listener_mode,
+        } => {
             // One-shot config dump: plain stdout logging is enough.
             tracing_subscriber::fmt()
                 .with_env_filter(default_env_filter())
+                .with_writer(std::io::stderr)
                 .init();
-            check(&root, strict)
+            run_check(&root, strict, scan_access_files, format, listener_mode)
         }
         // `serve` installs its own layered subscriber (stdout + persistent error
         // log) inside the runtime — see `init_logging`.
@@ -1072,6 +1100,32 @@ pub(crate) const RUNTIME_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// page cache RAM-only; `default`/`jetcache` select httpjet's own tmpfs root; any
 /// other value is taken verbatim. The LiteSpeed config's `cacheStorePath` is
 /// intentionally NOT consulted.
+/// Persisted entries carry their tags in the form the purge scope had when they were
+/// stored, and a purge in the other form would miss them. A marker inside the store
+/// root (owned by the service like the entries, and living exactly as long as they
+/// do; the scan reads only the fan-out directories) records the scoped form. Returns
+/// whether it disagrees with `isolate`, after bringing it in line.
+fn purge_scope_changed(store_root: &std::path::Path, isolate: bool) -> bool {
+    let marker = store_root.join(".vhost-scoped-tags");
+    let marked = std::fs::symlink_metadata(&marker).is_ok();
+    if marked == isolate {
+        return false;
+    }
+    let updated = if isolate {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .map(drop)
+    } else {
+        std::fs::remove_file(&marker)
+    };
+    if let Err(error) = updated {
+        tracing::warn!(%error, marker = %marker.display(), "cannot update the purge-scope marker; the page cache is cleared at every start until it can be");
+    }
+    true
+}
+
 fn resolve_page_cache_store_path(cli: &str) -> Option<std::path::PathBuf> {
     match cli.trim() {
         "" | "none" | "off" | "ram" => None,
@@ -1108,6 +1162,11 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     // (#945) Before anything can fork/exec (the in-process lsphp pool spawns long
     // before the listeners are adopted), so no child inherits the public sockets.
     server::cloexec_activation_fds();
+    pipeline::ack_first::configure(
+        pipeline::ack_first::parse(&args.ack_first_paths)
+            .map_err(|e| anyhow::anyhow!("--ack-first-paths: {e}"))?,
+        args.ack_first_max_inflight,
+    );
     let request_decompression =
         uring::request_body::RequestDecompression::parse_extra(&args.request_decompression_extra)
             .map_err(anyhow::Error::msg)?;
@@ -1143,8 +1202,10 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     if args.workers == Some(0) {
         eprintln!("--workers 0 is invalid; running with 1 worker");
     }
+    let bridge_workers = args.bridge_workers.unwrap_or(workers).max(1);
+    uring::set_h2_header_table_size(args.h2_header_table_size);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+        .worker_threads(bridge_workers)
         .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
         .on_thread_park(memtrim::collect_if_requested_on_thread)
         .on_thread_stop(memtrim::force_collect)
@@ -1253,46 +1314,53 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     }
     let server = Arc::new(cfg);
 
-    let https_addr: Option<SocketAddr> = match args.https_addr.trim() {
-        "" => None,
-        s => Some(
-            s.parse()
-                .map_err(|e| anyhow::anyhow!("invalid --https-addr {s:?}: {e}"))?,
-        ),
-    };
-
-    // Both transports bind with SO_REUSEPORT, so one address for both would not fail:
-    // the kernel would split connections between the plain and the TLS listener.
-    if https_addr == Some(args.http_addr) {
+    let explicit_addresses = args.http_addr.is_some() || args.https_addr.is_some();
+    let listener_mode = args.listener_mode.unwrap_or(if explicit_addresses {
+        listener_plan::ListenerMode::Legacy
+    } else {
+        listener_plan::ListenerMode::Xml
+    });
+    if listener_mode == listener_plan::ListenerMode::Xml && explicit_addresses {
         anyhow::bail!(
-            "--http-addr and --https-addr are both {}: plain HTTP and TLS cannot share a socket address",
-            args.http_addr
+            "--listener-mode xml conflicts with --http-addr/--https-addr; XML listener addresses are authoritative"
         );
     }
-
+    let legacy_http = args
+        .http_addr
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
+    let legacy_https = match args
+        .https_addr
+        .as_deref()
+        .unwrap_or("127.0.0.1:4443")
+        .trim()
+    {
+        "" => None,
+        value => Some(
+            value
+                .parse::<SocketAddr>()
+                .map_err(|error| anyhow::anyhow!("invalid --https-addr {value:?}: {error}"))?,
+        ),
+    };
     let tcp_launch_policy = listener_plan::TcpLaunchPolicy {
-        http: args.http_addr,
-        https: https_addr,
+        mode: listener_mode,
+        http: legacy_http,
+        https: legacy_https,
     };
-    let tcp_plan = tcp_launch_policy.plan(&server);
-    let http_bind_addr = tcp_plan.http.address;
-    let https_bind_addr = tcp_plan.https.as_ref().map(|target| target.address);
-    let http_listener_name = tcp_plan.http.identity.name.clone();
-    let http_binding = uring::ListenerBinding {
-        proxy_protocol: tcp_plan.http.listener.is_some_and(|l| l.proxy_protocol),
-    };
-    let secure_listener = tcp_plan.secure_listener.cloned();
-
-    // Build the unified rustls config up front (surfaces cert errors before bind).
+    let uds_launch_policy = args
+        .http_uds
+        .clone()
+        .map(|path| listener_plan::UdsLaunchPolicy { path });
+    let tcp_plan = tcp_launch_policy
+        .plan(&server)?
+        .with_uds(uds_launch_policy.as_ref())?;
+    #[cfg(feature = "ocsp")]
+    let http_addr = tcp_plan
+        .primary_http()
+        .map(|target| target.address)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let https_addr = tcp_plan.primary_https().map(|target| target.address);
     #[cfg(feature = "acme")]
-    let mut acme = acme_runtime::Prepared::open(
-        &args.acme,
-        server.clone(),
-        &http_listener_name,
-        secure_listener.as_ref(),
-        args.http_addr,
-        https_addr,
-    )?;
+    let mut acme = acme_sites::Prepared::open(&args.acme, server.clone(), tcp_launch_policy)?;
     // (OPS9) The `_reloadable` variants also return a CertReloadHandle: the cert
     // material lives behind an ArcSwap inside the (fixed) ServerConfig, so SIGHUP
     // can re-read renewed cert files and swap them in without a restart.
@@ -1311,64 +1379,82 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         reason = %ktls_decision.reason,
         "kTLS startup policy resolved"
     );
-    #[allow(unused_mut)]
-    let (mut tls_config, mut ktls_template, mut h3_rustls_cfg, tls_cert_handle) =
-        match (&secure_listener, https_addr) {
-            (Some(l), Some(_)) => {
-                let bundle = hj_tls::PreparedListenerTls::prepare(
-                    &server,
-                    l,
-                    acme_bootstrap,
-                    server.quic_enable,
-                    want_ktls,
-                )?;
-                (
-                    Some(bundle.tcp),
-                    bundle.ktls.map(std::sync::Arc::new),
-                    bundle.quic,
-                    Some(bundle.certificates),
-                )
-            }
-            _ => (None, None, None, None),
-        };
-    // All transports share one resolver and certificate handle. Keep that handle
-    // singular through manager attachment and SIGHUP; reloading cloned handles
-    // repeatedly would re-read files and undermine the coherent certificate swap.
+    let mut tls_configs = std::collections::HashMap::new();
+    for target in tcp_plan.targets.iter().filter(|target| target.identity.tls) {
+        let listener = target
+            .listener
+            .ok_or_else(|| anyhow::anyhow!("TLS listener configuration is missing"))?;
+        #[cfg(feature = "acme")]
+        let acme_bootstrap = acme_bootstrap
+            || acme
+                .as_ref()
+                .is_some_and(|sites| sites.bootstrap_for(&target.identity.name));
+        tls_configs.insert(
+            target.identity.name.clone(),
+            listener_plan::ListenerTlsConfig::prepare(
+                &server,
+                listener,
+                acme_bootstrap,
+                want_ktls,
+            )?,
+        );
+    }
     let alt_svc = https_addr
-        .filter(|_| h3_rustls_cfg.is_some())
-        .map(|a| format!("h3=\":{}\"; ma=86400", a.port()));
+        .filter(|_| server.quic_enable)
+        .map(|address| format!("h3=\":{}\"; ma=86400", address.port()));
+    let alt_svc_ports: std::collections::HashMap<u16, http::HeaderValue> = tcp_plan
+        .targets
+        .iter()
+        .filter(|target| target.identity.tls && server.quic_enable)
+        .map(|target| {
+            Ok((
+                target.address.port(),
+                http::HeaderValue::from_str(&format!(
+                    "h3=\":{}\"; ma=86400",
+                    target.address.port()
+                ))?,
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    #[cfg(feature = "ocsp")]
+    let mut ocsp_managers = Vec::new();
+    #[cfg(feature = "ocsp")]
+    {
+        if args.ocsp.enabled() && tls_configs.is_empty() {
+            anyhow::bail!("OCSP requires an enabled TLS listener");
+        }
+        for target in tcp_plan.targets.iter().filter(|target| target.identity.tls) {
+            let bundle = tls_configs
+                .get_mut(&target.identity.name)
+                .ok_or_else(|| anyhow::anyhow!("prepared TLS material is missing"))?;
+            if let Some(manager) = ocsp_runtime::prepare(
+                &args.ocsp,
+                http_addr,
+                Some(target.address),
+                &mut bundle.tcp,
+                &mut bundle.ktls,
+                &mut bundle.quic,
+                std::iter::once(bundle.certificates.clone()),
+            )? {
+                ocsp_managers.push(manager);
+            }
+        }
+    }
 
     #[cfg(feature = "acme")]
-    if let Some(acme) = acme.as_mut() {
-        let name: Arc<str> = secure_listener
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("ACME requires a secure listener"))?
-            .name
-            .clone()
-            .into();
-        acme.attach_handles(
-            tls_cert_handle
-                .clone()
-                .into_iter()
-                .map(|handle| (name.clone(), handle))
+    if let Some(prepared) = acme.as_mut() {
+        prepared.attach_handles(
+            tls_configs
+                .iter()
+                .map(|(name, tls)| (name.clone(), tls.certificates.clone()))
                 .collect(),
         )?;
     }
     #[cfg(feature = "acme")]
-    let acme_targets = acme
-        .as_ref()
-        .map(acme_runtime::Prepared::certificate_targets);
-
-    #[cfg(feature = "ocsp")]
-    let ocsp = ocsp_runtime::prepare(
-        &args.ocsp,
-        args.http_addr,
-        https_addr,
-        &mut tls_config,
-        &mut ktls_template,
-        &mut h3_rustls_cfg,
-        tls_cert_handle.clone().into_iter(),
-    )?;
+    let acme_targets = acme.as_ref().map(acme_sites::Prepared::certificate_targets);
+    #[cfg(feature = "acme")]
+    let acme_control = acme.as_ref().map(acme_sites::Prepared::control);
 
     let php_socket = args.php_socket.clone();
     let php_children = args.php_children;
@@ -1395,7 +1481,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         }
     };
 
+    drop(tcp_plan);
     rt.block_on(async move {
+        let tcp_plan = tcp_launch_policy.plan(&server)?.with_uds(uds_launch_policy.as_ref())?;
         // Build the per-vhost lsphp pool REGISTRY. With suEXEC off (the default)
         // it holds exactly ONE pool (the canonical "php" key) on the existing
         // separate socket, the server user/group, no chroot — byte-for-byte
@@ -1617,6 +1705,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 private_user_cookie: args.page_cache.private_user_cookie.trim().to_string(),
                 shared_public_paths: shared_public_paths.clone(),
                 shared_paths_canary_percent: args.page_cache.shared_paths_canary_percent.min(100),
+                isolate_vhost_purges: args.page_cache.isolate_vhost_purges,
             };
             if cc.enable_post_cache {
                 tracing::warn!(
@@ -1644,7 +1733,27 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     "member shared-path PUBLIC routing ENABLED (--page-cache-shared-paths)"
                 );
             }
+            if args.page_cache.isolate_vhost_purges {
+                // A vhost's purge scope is its 32-bit id: two names sharing one would
+                // share their purges.
+                if let Some((first, second)) = lscache::purge_scope_collision(server.vhosts.keys())
+                {
+                    anyhow::bail!(
+                        "--page-cache-isolate-vhost-purges: vhosts '{first}' and '{second}' share a purge scope id; rename one"
+                    );
+                }
+            }
             let page_store = Arc::new(hj_pagecache::PageStore::new(store_cfg));
+            if let Some(p) = &store_path
+                && page_store.has_disk()
+                && purge_scope_changed(p, args.page_cache.isolate_vhost_purges)
+            {
+                tracing::warn!(
+                    isolate = args.page_cache.isolate_vhost_purges,
+                    "--page-cache-isolate-vhost-purges changed: clearing the persisted page cache, whose entries carry the other tag form"
+                );
+                page_store.purge_all();
+            }
             if let Some(p) = &store_path {
                 if page_store.has_disk() {
                     tracing::info!(
@@ -1668,9 +1777,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         // (OPS3) Cross-node purge coherence — built only alongside the page cache,
         // and only when at least one peer is given. Inbound purges are authenticated
         // purely by the private/LAN source-IP gate (no shared secret).
-        let peer_purge = page_cache.is_some().then(|| {
+        let purge = page_cache.is_some().then(|| {
             tracing::info!("page-cache purge endpoint enabled (loopback-only)");
-            peer_purge::PurgeForwarder::new()
+            purge::PurgeEndpoint::new()
         });
 
         // Honor the `CF_SEND_ZSTD` env var too (clap's `env` feature isn't enabled), so
@@ -1732,7 +1841,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 "rewrite-outcome cache tuning"
             );
         }
-        let state = ServerState::new(server, php_registry.clone(), alt_svc, page_cache, page_cache_dicts, args.page_cache.admit_threshold, xf_capsule, peer_purge, cf_send_zstd, php_slow, args.request_id_header, rewrite_tuning).map_err(anyhow::Error::msg)?;
+        let state = ServerState::new(server.clone(), php_registry.clone(), alt_svc, page_cache, page_cache_dicts, args.page_cache.admit_threshold, xf_capsule, purge, cf_send_zstd, php_slow, args.request_id_header, rewrite_tuning).map_err(anyhow::Error::msg)?;
         state.buffered_work.set_threshold(args.buffered_work_min_bytes);
         let state = {
             let mut state = state;
@@ -1777,6 +1886,13 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             }
             state
         };
+        let mut state = state;
+        Arc::get_mut(&mut state).ok_or_else(|| anyhow::anyhow!("boot state was shared before listener configuration"))?
+            .listener_mode = Some(listener_mode);
+        if alt_svc_ports.len() > 1 {
+            Arc::get_mut(&mut state).ok_or_else(|| anyhow::anyhow!("boot state was shared before listener configuration"))?
+                .alt_svc_ports = alt_svc_ports;
+        }
         // (persist) Rebuild the page-cache index from the tmpfs file tier in the
         // background — the server serves from request #1, with not-yet-scanned keys
         // simply missing during the ~seconds-long walk. Each kept key pre-warms the
@@ -1852,114 +1968,51 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             None
         };
 
-        // (OPS8) Adopt systemd socket-activation fds when present so a binary
-        // deploy (`systemctl restart httpjet.service`) never closes the listen
-        // sockets → zero backlog / new-connection RST at the origin. Absent
-        // LISTEN_FDS (alt-port test instances, manual runs) we self-bind exactly
-        // as before. Inherited fds are classified by the configured addresses.
-        let https_listen = https_addr
-            .unwrap_or_else(|| SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 443));
-        // `inh_quic` is `mut` so the io_uring H3 path can `.take()` the inherited UDP
-        // fds for the quinn-proto driver.
-        let (inh_http, inh_https, mut inh_quic, inh_unix) =
-            match server::listeners_from_env(args.http_addr, https_listen, args.http_uds.as_deref())? {
-                Some(i) => (Some(i.http), Some(i.https), Some(i.quic), Some(i.unix)),
-                None => (None, None, None, None),
-            };
-
-        // The HTTP/TLS/H3 listeners are the pure-io_uring thread-per-core (monoio) transport,
-        // which shares THIS runtime's full ServerState (via `holder`) through the cross-runtime
-        // bridge, so behavior is identical at the pipeline layer. In prod systemd hands us the
-        // socket-activation fds (bound as root, passed to this `nobody` process); alt-port /
-        // manual runs self-bind one SO_REUSEPORT socket per worker inside `uring`.
-        // kTLS (staged) runs on the io_uring TLS path of a `--features ktls` build.
-        let use_ktls = want_ktls;
-        if use_ktls {
-            tracing::warn!("kTLS ENABLED (staged): serving TLS 1.3 over kernel-TLS sockets on the io_uring path (TLS 1.2 falls back to userspace). Peer KeyUpdate is handled (RX rekey + reply). Validate before production.");
-        }
-        // Convert the inherited (tokio) HTTP listeners back to std for the monoio cores' from_std.
-        let inh_http_std = inh_http
-            .map(|v| v.into_iter().map(|l| l.into_std()).collect::<std::io::Result<Vec<_>>>())
-            .transpose()?;
+        let mut inherited = server::listeners_from_plan(&tcp_plan, listener_mode, server.quic_enable)?;
         let bridge_admission = uring::pipeline_admission(holder.clone());
-        let mut transport_workers = vec![uring::spawn_uring_http(
-            holder.clone(),
-            http_listener_name.clone(),
-            http_bind_addr,
-            workers,
-            inh_http_std,
-            bridge_admission.clone(),
-            http_binding,
-        )?];
-        let mut quic_resources = None;
-        tracing::info!(%args.http_addr, listener = %http_listener_name, workers, "plain HTTP up (io_uring thread-per-core transport)");
+        let mut transport_workers = Vec::new();
+        let mut quic_resources = Vec::new();
         let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-        // (Tier 2) Optional unix-domain-socket HTTP listener: same plain path,
-        // one core, fabricated loopback peers. TLS-over-UDS is unsupported.
-        if let Some(uds) = args.http_uds.clone() {
-            let inherited = inh_unix.unwrap_or_default().into_iter().next();
-            transport_workers.push(uring::spawn_uring_uds(
-                holder.clone(),
-                http_listener_name.clone(),
-                uds.clone(),
-                inherited.map(uring::UdsListenerInput::Inherited),
-                bridge_admission.clone(),
-            )?);
-            tracing::info!(path = %uds.display(), "unix socket HTTP up");
-        }
-
-        if let (Some(addr), Some(tls_config), Some(l)) =
-            (https_bind_addr, tls_config, secure_listener.as_ref())
-        {
-            let name: Arc<str> = l.name.clone().into();
-            let mtls = if args.no_mtls { 0 } else { l.tls.as_ref().map(|t| t.client_verify).unwrap_or(0) };
-            let inh_https_std = inh_https
-                .map(|v| v.into_iter().map(|l| l.into_std()).collect::<std::io::Result<Vec<_>>>())
-                .transpose()?;
-            transport_workers.push(uring::spawn_uring_https(
-                holder.clone(),
-                name.clone(),
-                addr,
-                workers,
-                tls_config,
-                uring::ClientAuth::from_client_verify(mtls),
-                ktls_template.clone(),
-                inh_https_std,
-                bridge_admission.clone(),
-                uring::ListenerBinding {
-                    proxy_protocol: l.proxy_protocol,
-                },
-            )?);
-            tracing::info!(%addr, listener = %name, client_verify = mtls, workers, ktls = use_ktls, "TLS up (io_uring thread-per-core transport; H1/H2 over rustls-on-monoio; mTLS required for external peers when client_verify=2, loopback/private-LAN exempt)");
-        }
-
-        // HTTP/3 (QUIC) on the same address (UDP) — io_uring quinn-proto driver → real pipeline.
-        if let (Some(addr), Some(h3cfg), Some(l)) =
-            (https_bind_addr, h3_rustls_cfg.take(), secure_listener.as_ref())
-        {
-            let name: Arc<str> = l.name.clone().into();
-            let mtls = if args.no_mtls { 0 } else { l.tls.as_ref().map(|t| t.client_verify).unwrap_or(0) };
-            match uring::spawn_uring_h3(
-                holder.clone(),
-                name.clone(),
-                addr,
-                workers,
-                h3cfg,
-                uring::ClientAuth::from_client_verify(mtls),
-                inh_quic.take(),
-                bridge_admission.clone(),
-            ) {
-                Ok((group, policy)) => {
-                    quic_resources = Some(resource_generation::QuicResources::new(
-                        group,
-                        policy,
-                        &state.trust_epoch,
-                    )?);
-                    tracing::warn!(%addr, listener = %name, client_verify = mtls, "h3/QUIC up (io_uring quinn-proto driver → real pipeline; mTLS required for external peers when client_verify=2, loopback/private-LAN exempt)");
-                },
-                Err(e) => anyhow::bail!("failed to start io_uring h3 listener: {e}"),
+        for target in &tcp_plan.targets {
+            let inherited_tcp = inherited.as_mut().map(|fds| fds.tcp.remove(&target.identity)
+                .ok_or_else(|| anyhow::anyhow!("socket activation omitted listener {}", target.identity.name))).transpose()?;
+            let binding = uring::ListenerBinding {
+                proxy_protocol: target.listener.is_some_and(|listener| listener.proxy_protocol),
+            };
+            let group = if target.identity.tls {
+                let bundle = tls_configs.get_mut(&target.identity.name)
+                    .ok_or_else(|| anyhow::anyhow!("listener {} TLS material is missing", target.identity.name))?;
+                let listener = target.listener.ok_or_else(|| anyhow::anyhow!("TLS listener configuration is missing"))?;
+                uring::spawn_uring_https(holder.clone(), target.identity.name.clone(), target.address, workers,
+                    bundle.tcp.take().ok_or_else(|| anyhow::anyhow!("TLS configuration was already consumed"))?,
+                    uring::ClientAuth::for_listener(listener), bundle.ktls.clone(), inherited_tcp,
+                    bridge_admission.clone(), binding)?
+            } else {
+                uring::spawn_uring_http(holder.clone(), target.identity.name.clone(), target.address, workers,
+                    inherited_tcp, bridge_admission.clone(), binding)?
+            };
+            transport_workers.push(group);
+            tracing::info!(listener = %target.identity.name, address = %target.address, tls = target.identity.tls,
+                workers, "TCP listener prepared");
+            if target.identity.tls {
+                let bundle = tls_configs.get_mut(&target.identity.name)
+                    .ok_or_else(|| anyhow::anyhow!("TLS material is missing"))?;
+                if let Some(quic) = bundle.quic.take() {
+                    let udp = inherited.as_mut().map(|fds| fds.quic.remove(&target.identity.name)
+                        .ok_or_else(|| anyhow::anyhow!("socket activation omitted QUIC listener {}", target.identity.name))).transpose()?;
+                    let listener = target.listener.ok_or_else(|| anyhow::anyhow!("QUIC listener configuration is missing"))?;
+                    let (group, policy) = uring::spawn_uring_h3(holder.clone(), target.identity.name.clone(),
+                        target.address, workers, quic, uring::ClientAuth::for_listener(listener), udp,
+                        bridge_admission.clone())?;
+                    quic_resources.push(resource_generation::QuicResources::new(target.identity.name.clone(), group, policy, &state.trust_epoch)?);
+                }
             }
+        }
+        for target in &tcp_plan.unix {
+            let unix = inherited.as_mut().map(|fds| fds.unix.remove(&target.path)
+                .ok_or_else(|| anyhow::anyhow!("socket activation omitted Unix listener {}", target.name))).transpose()?;
+            transport_workers.push(uring::spawn_uring_uds(holder.clone(), target.name.clone(), target.path.clone(),
+                unix.map(uring::UdsListenerInput::Inherited), bridge_admission.clone())?);
         }
 
         // (OPS1) Loopback metrics endpoint (default 127.0.0.1:9090; empty = off).
@@ -2003,7 +2056,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 acme_bootstrap: args.acme.acme_bootstrap,
                 #[cfg(not(feature = "acme"))]
                 acme_bootstrap: false,
-                ktls: use_ktls,
+                ktls: want_ktls,
                 admission: bridge_admission.clone(),
             }));
             tracing::info!(address = %listener.local_addr()?, "authenticated config-write endpoint active; changes are volatile");
@@ -2066,23 +2119,22 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         let resources = resource_generation::TransportResources::new(
             state.trust_epoch.clone(), transport_workers,
         )?;
-        let resources = if let (Some(handle), Some(listener)) = (tls_cert_handle, secure_listener.as_ref()) {
-            resources.with_certificate(uring::worker_group::TcpListenerId {
-                name: listener.name.clone().into(), tls: true,
-            }, handle)?
-        } else { resources };
+        let mut resources = resources;
+        for (name, bundle) in tls_configs {
+            resources = resources.with_certificate(uring::worker_group::TcpListenerId { name, tls: true }, bundle.certificates)?;
+        }
         #[cfg(feature = "ocsp")]
-        let resources = if let Some(manager) = ocsp {
-            resources.with_ocsp(manager, &state.shutdown)?
-        } else { resources };
+        for manager in ocsp_managers { resources = resources.with_ocsp(manager, &state.shutdown)?; }
         let mut ready_file = args.ready_file.as_deref().map(readiness::ReadyFile::prepare).transpose()?;
         transactions
-            .install_initial_resources_with_quic(resources, quic_resources)
+            .install_initial_resources_with_quic_endpoints(resources, quic_resources)
             .map_err(|_| anyhow::anyhow!("resource ownership installation rejected"))?;
         if let Some(marker) = ready_file.as_mut() {
             marker.publish()?;
         }
         systemd_notify("READY=1\nSTATUS=HTTP listeners ready")?;
+        #[cfg(feature = "acme")]
+        if let Some(control) = &acme_control { control.activate(); }
         let mut resource_reaper = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut debug_on = false;
         loop {
@@ -2141,7 +2193,19 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                                 // Complete fallible application-state construction
                                 // before touching independent certificate resolvers.
                                 // Multi-resource atomic publication is tracked in #428.
-                                let next = match ServerState::reload(&cur, new_server.clone()) {
+                                #[cfg(feature = "acme")]
+                                let managed_update = match acme_control.as_ref().map(|control| control.prepare_reload(new_server.clone())).transpose() {
+                                    Ok(update) => update,
+                                    Err(error) => {
+                                        tracing::error!(%error, "SIGHUP: managed sites rejected, retaining current generation");
+                                        continue;
+                                    }
+                                };
+                                #[cfg(feature = "acme")]
+                                let candidate = ServerState::reload_managed(&cur, new_server.clone(), managed_update.as_ref().map(|update| update.routing()));
+                                #[cfg(not(feature = "acme"))]
+                                let candidate = ServerState::reload(&cur, new_server.clone());
+                                let next = match candidate {
                                     Ok(next) => next,
                                     Err(error) => {
                                         tracing::error!(%error, "SIGHUP: reload rejected, keeping the current generation");
@@ -2170,6 +2234,8 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                                         "SIGHUP: client-CA trust stores are BOOT-frozen; if an origin-pull CA changed, RESTART httpjet"
                                     );
                                 }
+                                #[cfg(feature = "acme")]
+                                let transaction = transaction.with_acme_update(managed_update);
                                 if let Err(error) = transaction.publish(&revision, next) {
                                     tracing::error!(?error, "SIGHUP: publication conflict; keeping current config");
                                     continue;
@@ -2246,11 +2312,15 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         let drain_start = std::time::Instant::now();
         loop {
             let open = state.metrics.active_conns.load(std::sync::atomic::Ordering::Relaxed);
-            if open == 0 {
+            if open == 0 && pipeline::ack_first::in_flight() == 0 {
                 break;
             }
             if drain_start.elapsed() >= drain_budget {
-                tracing::warn!(open_conns = open, "drain budget exceeded; stopping with connections still open");
+                tracing::warn!(
+                    open_conns = open,
+                    ack_first_in_flight = pipeline::ack_first::in_flight(),
+                    "drain budget exceeded; stopping with connections still open"
+                );
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2961,8 +3031,154 @@ fn pp_bind_is_public(address: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn check(root: &std::path::Path, strict: bool) -> anyhow::Result<()> {
-    let (cfg, skipped) = hj_config::load_report(root)?;
+    run_check(
+        root,
+        strict,
+        false,
+        migration::CheckFormat::Text,
+        listener_plan::ListenerMode::Legacy,
+    )
+}
+
+fn run_check(
+    root: &std::path::Path,
+    strict: bool,
+    recursive: bool,
+    format: migration::CheckFormat,
+    mode: listener_plan::ListenerMode,
+) -> anyhow::Result<()> {
+    let (cfg, skipped) = match hj_config::load_report(root) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            if matches!(format, migration::CheckFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::json!({"version": 1, "ok": false,
+                    "diagnostics": [{"severity": "error", "code": "configuration_rejected",
+                        "file": root.join("conf/httpd_config.xml"), "line": 1,
+                        "directive": "", "action": "", "explanation": error.to_string()}]})
+                );
+            }
+            return Err(error.into());
+        }
+    };
+    let mut diagnostics = migration::collect(root, &cfg, recursive);
+    if matches!(format, migration::CheckFormat::Json) {
+        let (warnings, errors, fingerprint) = topology_report(&cfg, &skipped, mode);
+        let source = root.join("conf/httpd_config.xml");
+        for explanation in warnings {
+            let mut finding =
+                migration::Diagnostic::error(&source, "topology_warning", explanation);
+            finding.severity = "warning";
+            diagnostics.push(finding);
+        }
+        for explanation in errors {
+            diagnostics.push(migration::Diagnostic::error(
+                &source,
+                "topology_error",
+                explanation,
+            ));
+        }
+        if let Err(error) = hj_acl::AccessControl::from_security(&cfg.security) {
+            diagnostics.push(migration::Diagnostic::error(
+                &source,
+                "access_control_rejected",
+                error,
+            ));
+        }
+        for explanation in lint_unsupported_features(&cfg, root) {
+            let mut finding =
+                migration::Diagnostic::error(&source, "unsupported_setting", explanation);
+            finding.severity = "warning";
+            diagnostics.push(finding);
+        }
+        if let Err(error) = state::validate_serving_config(&Arc::new(cfg.clone())) {
+            diagnostics.push(migration::Diagnostic::error(
+                &source,
+                "serving_configuration_rejected",
+                error,
+            ));
+        }
+        for (name, declaration) in &cfg.vhosts {
+            if let Some(vhost) = declaration.config.as_ref()
+                && vhost.rewrite.enable
+                && let Err(error) = hj_rewrite::RuleSet::parse_deferred(&vhost.rewrite.rules)
+            {
+                diagnostics.push(migration::Diagnostic::error(
+                    &declaration.config_file,
+                    "rewrite_configuration_rejected",
+                    format!("vhost {name}: {error}"),
+                ));
+            }
+        }
+        for (index, listener) in cfg
+            .listeners
+            .iter()
+            .filter(|listener| listener.secure)
+            .enumerate()
+        {
+            if let Err(error) = hj_tls::install_crypto_provider().and_then(|()| {
+                hj_tls::PreparedListenerTls::prepare(&cfg, listener, false, cfg.quic_enable, false)
+            }) {
+                let mut finding = migration::Diagnostic::error(
+                    &source,
+                    "listener_tls_rejected",
+                    format!("listener {}: {error:#}", listener.name),
+                );
+                if mode == listener_plan::ListenerMode::Legacy && index > 0 {
+                    finding.severity = "warning";
+                }
+                diagnostics.push(finding);
+            }
+        }
+        let ok = diagnostics
+            .iter()
+            .all(|finding| finding.severity != "error");
+        println!(
+            "{}",
+            serde_json::json!({"version": 1, "ok": ok, "root": cfg.server_root,
+            "listener_mode": mode.as_str(),
+            "access_file_coverage": if recursive { "recursive" } else { "document_roots" },
+            "vhost_map_fingerprint": format!("fnv1a64:{fingerprint:016x}"),
+            "diagnostics": diagnostics})
+        );
+        if strict && !ok {
+            anyhow::bail!("strict configuration check failed");
+        }
+        return Ok(());
+    }
+    for finding in &diagnostics {
+        println!(
+            "  lint {}: {}:{} [{}] {} {}: {}",
+            finding.severity.to_ascii_uppercase(),
+            finding.file.display(),
+            finding.line,
+            finding.code,
+            finding.directive,
+            finding.action,
+            finding.explanation
+        );
+    }
+    check_text(root, strict, cfg, skipped, mode)?;
+    if strict
+        && diagnostics
+            .iter()
+            .any(|finding| finding.severity == "error")
+    {
+        anyhow::bail!("strict compatibility check failed");
+    }
+    Ok(())
+}
+
+fn check_text(
+    root: &std::path::Path,
+    strict: bool,
+    cfg: hj_config::ServerConfig,
+    skipped: Vec<hj_config::SkippedVhost>,
+    mode: listener_plan::ListenerMode,
+) -> anyhow::Result<()> {
     let cfg = Arc::new(cfg);
     hj_acl::AccessControl::from_security(&cfg.security).map_err(anyhow::Error::msg)?;
     // Serving refuses a vhost whose inline rules do not parse (#754/#755), so the
@@ -3133,10 +3349,11 @@ fn check(root: &std::path::Path, strict: bool) -> anyhow::Result<()> {
         println!("  lint WARN : {w}");
     }
 
-    let topology = lint_topology(&cfg, &skipped, strict);
+    println!("  listener mode: {}", mode.as_str());
+    let topology = lint_topology_with_mode(&cfg, &skipped, strict, mode);
     // Serve refuses these configs at ServerState::new; the gate must too (#884).
     state::validate_serving_config(&cfg).map_err(anyhow::Error::msg)?;
-    lint_listener_tls(&cfg, strict)?;
+    lint_listener_tls_with_mode(&cfg, strict, mode)?;
     topology
 }
 
@@ -3164,7 +3381,11 @@ fn vhost_status_lines(
 /// verifier) exactly as serve does — file reads only, never a bind (#884). Serve loads
 /// the FIRST secure listener; a failure there refuses to boot, so it is an error
 /// under --strict. Later secure listeners are not served, so theirs only warn.
-fn lint_listener_tls(cfg: &hj_config::ServerConfig, strict: bool) -> anyhow::Result<()> {
+fn lint_listener_tls_with_mode(
+    cfg: &hj_config::ServerConfig,
+    strict: bool,
+    mode: listener_plan::ListenerMode,
+) -> anyhow::Result<()> {
     let mut failures = 0usize;
     for (index, listener) in cfg.listeners.iter().filter(|l| l.secure).enumerate() {
         let prepared = hj_tls::install_crypto_provider().and_then(|()| {
@@ -3173,7 +3394,7 @@ fn lint_listener_tls(cfg: &hj_config::ServerConfig, strict: bool) -> anyhow::Res
         let Err(error) = prepared else {
             continue;
         };
-        if index == 0 && strict {
+        if strict && (mode == listener_plan::ListenerMode::Xml || index == 0) {
             failures += 1;
             println!(
                 "  lint ERROR: listener '{}' TLS does not load: {error:#}",
@@ -3196,6 +3417,7 @@ fn lint_listener_tls(cfg: &hj_config::ServerConfig, strict: bool) -> anyhow::Res
 /// instructions are skipped. LiteSpeed matches element names case-insensitively
 /// (OLS `XmlNode`), so lints compare `name` with `eq_ignore_ascii_case`.
 struct XmlTag<'a> {
+    start: usize,
     name: &'a str,
     closing: bool,
     empty: bool,
@@ -3211,6 +3433,10 @@ fn xml_tags(text: &str) -> impl Iterator<Item = XmlTag<'_>> {
             let after = text.get(open + 1..)?;
             if let Some(comment) = after.strip_prefix("!--") {
                 pos = open + 4 + comment.find("-->")? + 3;
+                continue;
+            }
+            if let Some(cdata) = after.strip_prefix("![CDATA[") {
+                pos = open + 9 + cdata.find("]]>")? + 3;
                 continue;
             }
             let gt = open + 1 + after.find('>')?;
@@ -3229,6 +3455,7 @@ fn xml_tags(text: &str) -> impl Iterator<Item = XmlTag<'_>> {
                 .unwrap_or_default();
             if !name.is_empty() {
                 return Some(XmlTag {
+                    start: open,
                     name,
                     closing,
                     empty: !closing && inner.ends_with('/'),
@@ -3624,11 +3851,11 @@ async fn prewarm_access_files(state: &Arc<ServerState>) {
 /// Vhost/listener topology lints + a local topology fingerprint. Every shape
 /// here is a generalization of a real foreign-host leak; the test names use reserved domains.
 /// a missing `www.` mapping falling to the `*` catch-all.
-fn lint_topology(
+fn topology_report(
     cfg: &hj_config::ServerConfig,
     skipped: &[hj_config::SkippedVhost],
-    strict: bool,
-) -> anyhow::Result<()> {
+    mode: listener_plan::ListenerMode,
+) -> (Vec<String>, Vec<String>, u64) {
     let mut warnings: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -3695,51 +3922,62 @@ fn lint_topology(
     // role falling back to the first listener (`TcpLaunchPolicy::plan`). The lints above
     // read every listener, so a host mapped only on a later one looked routable while
     // it actually fell to the served listener's catch-all or a 404.
-    let served_plain = cfg
-        .listeners
-        .iter()
-        .position(|l| !l.secure)
-        .or((!cfg.listeners.is_empty()).then_some(0));
-    let served_secure = cfg.listeners.iter().position(|l| l.secure);
-    let pairs = |l: &hj_config::Listener| -> std::collections::BTreeSet<(String, String)> {
-        l.vhost_map
+    if mode == listener_plan::ListenerMode::Legacy {
+        let served_plain = cfg
+            .listeners
             .iter()
-            .flat_map(|m| {
-                m.domains
-                    .iter()
-                    .map(move |d| (d.to_ascii_lowercase(), m.vhost.clone()))
-            })
-            .collect()
-    };
-    for (index, l) in cfg.listeners.iter().enumerate() {
-        if Some(index) == served_plain || Some(index) == served_secure || l.uds_path.is_some() {
-            continue;
-        }
-        let served = if l.secure {
-            served_secure
-        } else {
-            served_plain
+            .position(|l| !l.secure)
+            .or((!cfg.listeners.is_empty()).then_some(0));
+        let served_secure = cfg.listeners.iter().position(|l| l.secure);
+        let pairs = |l: &hj_config::Listener| -> std::collections::BTreeSet<(String, String)> {
+            l.vhost_map
+                .iter()
+                .flat_map(|m| {
+                    m.domains
+                        .iter()
+                        .map(move |d| (d.to_ascii_lowercase(), m.vhost.clone()))
+                })
+                .collect()
         };
-        let served_pairs = served
-            .and_then(|i| cfg.listeners.get(i))
-            .map(pairs)
-            .unwrap_or_default();
-        let unserved: Vec<String> = pairs(l)
-            .difference(&served_pairs)
-            .map(|(domain, vhost)| format!("{domain} -> {vhost}"))
-            .collect();
-        if unserved.is_empty() {
-            warnings.push(format!(
+        for (index, l) in cfg.listeners.iter().enumerate() {
+            if Some(index) == served_plain || Some(index) == served_secure || l.uds_path.is_some() {
+                continue;
+            }
+            let served = if l.secure {
+                served_secure
+            } else {
+                served_plain
+            };
+            let served_pairs = served
+                .and_then(|i| cfg.listeners.get(i))
+                .map(pairs)
+                .unwrap_or_default();
+            let unserved: Vec<String> = pairs(l)
+                .difference(&served_pairs)
+                .map(|(domain, vhost)| format!("{domain} -> {vhost}"))
+                .collect();
+            if unserved.is_empty() {
+                warnings.push(format!(
                 "listener '{}' ({}) is never started: only the first plain and the first TLS listener are served",
                 l.name, l.address
             ));
-        } else {
-            errors.push(format!(
+            } else {
+                errors.push(format!(
                 "listener '{}' ({}) is never started, so its mappings are not routed as written: {}",
                 l.name,
                 l.address,
                 unserved.join(", ")
             ));
+            }
+        }
+    } else {
+        let policy = listener_plan::TcpLaunchPolicy {
+            mode,
+            http: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            https: None,
+        };
+        if let Err(error) = policy.plan(cfg).and_then(|plan| plan.with_uds(None)) {
+            errors.push(error.to_string());
         }
     }
     // The router keys routes by listener name, so a second listener of the same name
@@ -3772,7 +4010,7 @@ fn lint_topology(
                 .filter(|d| hj_config::is_unsupported_wildcard_domain(d))
             {
                 warnings.push(format!(
-                    "listener {}: vhostMap domain '{}' (vhost {}) is a wildcard pattern — unsupported (only '*' matches); stored as a literal key that never matches",
+                    "listener {}: vhostMap domain '{}' (vhost {}) uses an unsupported wildcard pattern; use '*.example.com' or '*'",
                     l.name, d, m.vhost
                 ));
             }
@@ -3878,17 +4116,32 @@ fn lint_topology(
         h ^= 0x0a;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    println!("  vhost-map-fingerprint: fnv1a64:{h:016x}");
+    (warnings, errors, h)
+}
 
-    for w in &warnings {
-        println!("  lint WARN : {w}");
+#[cfg(test)]
+fn lint_topology(
+    cfg: &hj_config::ServerConfig,
+    skipped: &[hj_config::SkippedVhost],
+    strict: bool,
+) -> anyhow::Result<()> {
+    lint_topology_with_mode(cfg, skipped, strict, listener_plan::ListenerMode::Legacy)
+}
+
+fn lint_topology_with_mode(
+    cfg: &hj_config::ServerConfig,
+    skipped: &[hj_config::SkippedVhost],
+    strict: bool,
+    mode: listener_plan::ListenerMode,
+) -> anyhow::Result<()> {
+    let (warnings, errors, fingerprint) = topology_report(cfg, skipped, mode);
+    println!("  vhost-map-fingerprint: fnv1a64:{fingerprint:016x}");
+    for warning in &warnings {
+        println!("  lint WARN : {warning}");
     }
-    for e in &errors {
-        println!("  lint ERROR: {e}");
+    for error in &errors {
+        println!("  lint ERROR: {error}");
     }
-    // Warnings are ops hygiene (the live config carries known ones and
-    // /usr/local/lsws is read-only); only ERRORS — invariant breaks like a shared
-    // docroot — fail strict, so the deploy gate can't brick on a pre-existing WARN.
     if strict && !errors.is_empty() {
         anyhow::bail!(
             "strict lint failed: {} error(s), {} warning(s)",
@@ -4075,8 +4328,7 @@ mod tests {
         let default = serve(&[]);
         assert_eq!(default.uring_ring, "coop");
         assert!(!default.page_cache.no_response_memo);
-        // Existing unit files keep parsing.
-        let legacy = serve(&["--uring-ring", "legacy", "--page-cache-response-memo"]);
+        let legacy = serve(&["--uring-ring", "legacy"]);
         assert_eq!(legacy.uring_ring, "legacy");
         assert!(!legacy.page_cache.no_response_memo);
         assert!(
@@ -4584,12 +4836,21 @@ mod tests {
             proxy_protocol: false,
             proxy_protocol_peers: vec![],
         });
-        assert!(lint_listener_tls(&cfg, true).is_err());
-        assert!(lint_listener_tls(&cfg, false).is_ok(), "non-strict warns");
+        assert!(lint_listener_tls_with_mode(&cfg, true, listener_plan::ListenerMode::Xml).is_err());
+        assert!(
+            lint_listener_tls_with_mode(&cfg, false, listener_plan::ListenerMode::Xml).is_ok(),
+            "non-strict warns"
+        );
         cfg.listeners[1].tls = None;
-        assert!(lint_listener_tls(&cfg, true).is_err(), "no TLS block");
+        assert!(
+            lint_listener_tls_with_mode(&cfg, true, listener_plan::ListenerMode::Xml).is_err(),
+            "no TLS block"
+        );
         cfg.listeners.pop();
-        assert!(lint_listener_tls(&cfg, true).is_ok(), "no secure listener");
+        assert!(
+            lint_listener_tls_with_mode(&cfg, true, listener_plan::ListenerMode::Xml).is_ok(),
+            "no secure listener"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4624,6 +4885,30 @@ mod tests {
         let received = receiver.recv(&mut message).unwrap();
         assert_eq!(&message[..received], b"READY=1\nSTATUS=test");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_changed_purge_scope_is_reported_once_and_then_remembered() {
+        let root = std::env::temp_dir().join(format!("hj-purge-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join(".vhost-scoped-tags");
+        let _ = std::fs::remove_file(&marker);
+        assert!(
+            !purge_scope_changed(&root, false),
+            "unscoped is the starting form"
+        );
+        assert!(
+            purge_scope_changed(&root, true),
+            "turning isolation on clears once"
+        );
+        assert!(!purge_scope_changed(&root, true));
+        assert!(
+            purge_scope_changed(&root, false),
+            "and turning it off clears once"
+        );
+        assert!(!purge_scope_changed(&root, false));
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -4998,3 +5283,5 @@ mod tests {
         );
     }
 }
+
+mod migration;

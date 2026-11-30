@@ -57,6 +57,7 @@ enum_no_repr_variant_discriminant_changed = "warn"
 aws-lc-rs = ["aws_lc_rs"]
 aws_lc_rs = [
     "dep:aws-lc-rs",
+    "dep:hj-gcm",
     "webpki/aws-lc-rs",
     "aws-lc-rs/aws-lc-sys",
     "aws-lc-rs/prebuilt-nasm",
@@ -115,6 +116,12 @@ required-features = ["ring"]
 version = "1.18"
 optional = true
 default-features = false
+
+# Multi-part AES-GCM for encrypting a record straight from its chunks (tls13.rs);
+# the FFI lives there so this crate stays free of `unsafe`.
+[dependencies.hj-gcm]
+path = "../../crates/hj-gcm"
+optional = true
 
 [dependencies.brotli]
 version = "8"

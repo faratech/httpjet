@@ -438,15 +438,22 @@ fn decode_tables() -> &'static DecodeTables {
         // lookup, the high bytes hold the second symbol and total bit length.
         let mask = t.root.len() - 1;
         for index in 0..t.root.len() {
-            let first = t.root[index] as u16;
+            let first = t.root.get(index).copied().unwrap_or(u32::from(SUB_TABLE)) as u16;
             if first & SUB_TABLE != 0 {
                 continue;
             }
             let len = (first >> 8) as u32;
-            let second = t.root[(index << len) & mask] as u16;
+            let second = t
+                .root
+                .get((index << len) & mask)
+                .copied()
+                .unwrap_or_default() as u16;
             let total = len + (second >> 8) as u32;
-            if second & SUB_TABLE == 0 && total <= ROOT_BITS {
-                t.root[index] |= ((total << 8) | u32::from(second as u8)) << 16;
+            if second & SUB_TABLE == 0
+                && total <= ROOT_BITS
+                && let Some(entry) = t.root.get_mut(index)
+            {
+                *entry |= ((total << 8) | u32::from(second as u8)) << 16;
             }
         }
         t

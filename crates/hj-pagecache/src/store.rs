@@ -56,11 +56,11 @@ const DICT_ATTEMPT_VARIANT_TOKEN: &str = "__hj_dict_attempted";
 const COMPACT_ZSTD_ATTEMPT: &str = "__hj_compact_zstd_attempted";
 /// Exact durable tag tombstones stay precise through ordinary restarts. Only an exceptional
 /// cardinality overflow falls back to the conservative all-tag wall floor.
-const MAX_PEER_TAG_PURGE_TOMBSTONES: usize = 262_144;
-const PEER_TAG_PURGE_RETAIN_TOMBSTONES: usize = MAX_PEER_TAG_PURGE_TOMBSTONES * 3 / 4;
-const PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS: u64 = 16_384;
-const PEER_TAG_PURGE_JOURNAL_COMPACT_BYTES: u64 =
-    PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS * TAG_PURGE_STAMP_RECORD_BYTES;
+const MAX_TAG_PURGE_TOMBSTONES: usize = 262_144;
+const TAG_PURGE_RETAIN_TOMBSTONES: usize = MAX_TAG_PURGE_TOMBSTONES * 3 / 4;
+const TAG_PURGE_JOURNAL_COMPACT_RECORDS: u64 = 16_384;
+const TAG_PURGE_JOURNAL_COMPACT_BYTES: u64 =
+    TAG_PURGE_JOURNAL_COMPACT_RECORDS * TAG_PURGE_STAMP_RECORD_BYTES;
 
 fn stable_tag_hash(tag: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -89,7 +89,7 @@ fn wall_purge_veto(
     stored_unix_ms <= floor_ms.load(Ordering::Acquire)
 }
 
-fn bound_peer_tag_purge_stamps(
+fn bound_tag_purge_stamps(
     floor_ms: &mut u64,
     stamps: &mut HashMap<u64, u64>,
     hard_cap: usize,
@@ -1289,6 +1289,9 @@ pub struct StoreConfig {
     /// member-cookie hash); the rest keep the private-tier routing. Only
     /// consulted when `shared_public_paths` is non-empty.
     pub shared_paths_canary_percent: u8,
+    /// Scope every purge a response asks for to the vhost that sent it. Off, tags are
+    /// one namespace for the whole server, which suits vhosts with one owner.
+    pub isolate_vhost_purges: bool,
 }
 
 impl Default for StoreConfig {
@@ -1325,6 +1328,7 @@ impl Default for StoreConfig {
             private_user_cookie: String::new(),
             shared_public_paths: Vec::new(),
             shared_paths_canary_percent: 100,
+            isolate_vhost_purges: false,
         }
     }
 }
@@ -1461,7 +1465,7 @@ pub struct CacheStats {
     pub tag_memberships: u64,
     /// Exact reverse tag-index allocation bytes exposed by the underlying hash tables.
     pub tag_index_bytes: u64,
-    /// Exact tag-purge wall stamps retained for peer-fill resurrection protection.
+    /// Exact tag-purge wall stamps retained so a reload cannot resurrect a purged entry.
     pub tag_purge_tombstones: u64,
     /// Coarse persisted wall floor that subsumes pruned tag tombstones.
     pub tag_purge_floor_ms: u64,
@@ -1580,6 +1584,12 @@ impl TagIndex {
         if empty {
             shard.map.remove(tag);
         }
+    }
+
+    fn members(&self, tag: &str) -> usize {
+        self.shards.get(tag_shard(tag)).map_or(0, |shard| {
+            shard.lock().map.get(tag).map_or(0, HbHashSet::len)
+        })
     }
 
     fn remove_tag(&self, tag: &str) -> Option<HbHashSet<CacheKeyId>> {
@@ -1851,6 +1861,11 @@ pub struct PageStore {
     /// Monotonic purge clock. Store callers snapshot this before rendering; a
     /// tag/global purge that advances after that snapshot can veto the later store.
     purge_seq: AtomicU64,
+    /// Advances when a purge removed a resident entry (and on every purge-all). The
+    /// per-worker response memos key on this instead of `purge_seq`: a tag purge that
+    /// finds nothing resident changes nothing a memo could replay, and a replayed page
+    /// is in any case tied to its entry by a [`SnapshotLease`].
+    memo_seq: AtomicU64,
     /// Latest purge-all epoch. Any store whose render began before this must be
     /// rejected, regardless of its tag set.
     purge_all_epoch: AtomicU64,
@@ -1865,12 +1880,12 @@ pub struct PageStore {
     tag_purge_epoch: DashMap<Arc<str>, TagPurgeStamp>,
     /// Stable tag-hash -> latest wall-clock purge time. This is the peer-adoption guard and is
     /// persisted by the file tier so a service restart cannot forget a completed tag purge.
-    peer_tag_purge_wall: DashMap<u64, u64>,
+    tag_purge_wall: DashMap<u64, u64>,
     /// Successful append records since the last canonical journal rewrite.
-    peer_tag_purge_journal_appends: AtomicU64,
+    tag_purge_journal_appends: AtomicU64,
     /// Conservative all-tag floor used only after exact-map capacity overflow or corrupt-journal
     /// recovery. Every peer entry stored at-or-before it is rejected.
-    peer_tag_purge_floor_ms: AtomicU64,
+    tag_purge_floor_ms: AtomicU64,
     /// `purge_seq` snapshot taken a full maintenance interval ago — the generational floor for the
     /// bounded `tag_purge_epoch` prune.
     tag_epoch_prune_floor: AtomicU64,
@@ -1967,7 +1982,22 @@ struct PathPresence {
     /// meanwhile is logged here and folded into the rebuilt filter, so a path stored
     /// mid-walk is never dropped.
     rebuild_log: parking_lot::Mutex<Option<Vec<u64>>>,
+    /// The store's removal count when the filter was last rebuilt.
+    rebuilt_at_removals: AtomicU64,
+    /// Maintenance ticks since the last rebuild.
+    ticks_since_rebuild: AtomicU64,
 }
+
+/// A store that was refused after marking its path (a purge veto, a full file tier)
+/// leaves a bit no removal accounts for, so a rebuild also runs at least this often
+/// (20 ticks of 30 s).
+const PATH_PRESENCE_REBUILD_MAX_TICKS: u64 = 20;
+
+/// A rebuild walks every entry under its shard lock and rewrites the whole filter, so
+/// it waits until removals since the last one reach this share of the resident entries
+/// (1/16). Until then the filter is a superset: a stale bit runs the on-core prefix for
+/// a path that is gone, it never hides one that is resident.
+const PATH_PRESENCE_REBUILD_SHARE: u64 = 16;
 
 impl PathPresence {
     fn mark(&self, path_hash: u64) {
@@ -2030,6 +2060,8 @@ impl PageStore {
             bits: crate::urlvary::BitFilter::with_log2_bits(PATH_PRESENCE_LOG2_BITS),
             gate: parking_lot::RwLock::new(()),
             rebuild_log: parking_lot::Mutex::new(None),
+            rebuilt_at_removals: AtomicU64::new(0),
+            ticks_since_rebuild: AtomicU64::new(0),
         });
         // A file tier that can't open degrades to in-RAM-only (the server must
         // come up either way); the error is loud because persistence is silently
@@ -2073,13 +2105,13 @@ impl PageStore {
         let recovered_byte_len = tag_state.byte_len;
         let recovered_corrupt = tag_state.corrupt;
         let recovered_canonical = tag_state.canonical;
-        let mut peer_tag_purge_floor_ms = recovered_floor_ms.max(purge_all_wall_ms);
+        let mut tag_purge_floor_ms = recovered_floor_ms.max(purge_all_wall_ms);
         let mut persisted_tag_stamps = tag_state.stamps;
-        let bounded = bound_peer_tag_purge_stamps(
-            &mut peer_tag_purge_floor_ms,
+        let bounded = bound_tag_purge_stamps(
+            &mut tag_purge_floor_ms,
             &mut persisted_tag_stamps,
-            MAX_PEER_TAG_PURGE_TOMBSTONES,
-            PEER_TAG_PURGE_RETAIN_TOMBSTONES,
+            MAX_TAG_PURGE_TOMBSTONES,
+            TAG_PURGE_RETAIN_TOMBSTONES,
         );
         let canonical_byte_len = TAG_PURGE_FLOOR_RECORD_BYTES.saturating_add(
             (persisted_tag_stamps.len() as u64).saturating_mul(TAG_PURGE_STAMP_RECORD_BYTES),
@@ -2093,11 +2125,11 @@ impl PageStore {
         );
         let restart_compaction = recovered_corrupt
             || bounded
-            || peer_tag_purge_floor_ms > recovered_floor_ms
+            || tag_purge_floor_ms > recovered_floor_ms
             || (!recovered_canonical
-                && recovered_record_count >= PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS)
-            || recovered_journal_appends >= PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS
-            || excess_bytes >= PEER_TAG_PURGE_JOURNAL_COMPACT_BYTES;
+                && recovered_record_count >= TAG_PURGE_JOURNAL_COMPACT_RECORDS)
+            || recovered_journal_appends >= TAG_PURGE_JOURNAL_COMPACT_RECORDS
+            || excess_bytes >= TAG_PURGE_JOURNAL_COMPACT_BYTES;
         let mut initial_journal_appends = recovered_journal_appends;
         if restart_compaction {
             if let Some(disk) = &disk {
@@ -2106,18 +2138,18 @@ impl PageStore {
                     .map(|(&tag_hash, &wall_ms)| (tag_hash, wall_ms))
                     .collect();
                 stamps.sort_unstable();
-                if let Err(error) = disk.write_tag_purge_state(peer_tag_purge_floor_ms, &stamps) {
+                if let Err(error) = disk.write_tag_purge_state(tag_purge_floor_ms, &stamps) {
                     tracing::warn!(%error, "jetcache: tag-purge restart compaction failed");
                     initial_journal_appends =
-                        initial_journal_appends.max(PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS);
+                        initial_journal_appends.max(TAG_PURGE_JOURNAL_COMPACT_RECORDS);
                 } else {
                     initial_journal_appends = 0;
                 }
             }
         }
-        let peer_tag_purge_wall = DashMap::new();
+        let tag_purge_wall = DashMap::new();
         for (&tag_hash, &wall_ms) in &persisted_tag_stamps {
-            peer_tag_purge_wall.insert(tag_hash, wall_ms);
+            tag_purge_wall.insert(tag_hash, wall_ms);
         }
         let disk_evictions = Arc::new(AtomicU64::new(0));
         let disk_evict_ages: Arc<[AtomicU64; 4]> = Arc::new(Default::default());
@@ -2152,12 +2184,13 @@ impl PageStore {
             disk_max_bytes,
             tag_index,
             purge_seq: AtomicU64::new(0),
+            memo_seq: AtomicU64::new(0),
             purge_all_epoch: AtomicU64::new(0),
             purge_all_wall_ms: AtomicU64::new(purge_all_wall_ms),
             tag_purge_epoch: DashMap::new(),
-            peer_tag_purge_wall,
-            peer_tag_purge_journal_appends: AtomicU64::new(initial_journal_appends),
-            peer_tag_purge_floor_ms: AtomicU64::new(peer_tag_purge_floor_ms),
+            tag_purge_wall,
+            tag_purge_journal_appends: AtomicU64::new(initial_journal_appends),
+            tag_purge_floor_ms: AtomicU64::new(tag_purge_floor_ms),
             tag_epoch_prune_floor: AtomicU64::new(0),
             active_render_epochs: Arc::new(Mutex::new(BTreeMap::new())),
             page_commit: Mutex::new(()),
@@ -2243,6 +2276,16 @@ impl PageStore {
         let Some(p) = &self.path_presence else {
             return;
         };
+        let removals = self.evictions.load(Ordering::Relaxed);
+        let since = removals.wrapping_sub(p.rebuilt_at_removals.load(Ordering::Relaxed));
+        let ticks = p.ticks_since_rebuild.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks < PATH_PRESENCE_REBUILD_MAX_TICKS
+            && since.saturating_mul(PATH_PRESENCE_REBUILD_SHARE) < self.inner.entry_count().max(1)
+        {
+            return;
+        }
+        p.ticks_since_rebuild.store(0, Ordering::Relaxed);
+        p.rebuilt_at_removals.store(removals, Ordering::Relaxed);
         {
             let _page_commit = self.page_commit.lock();
             let _gate = p.gate.write();
@@ -2291,6 +2334,12 @@ impl PageStore {
         self.purge_seq.load(Ordering::Acquire)
     }
 
+    /// Epoch the finished-response memos are keyed on: it advances when a purge removed
+    /// a resident entry, and on every purge-all.
+    pub fn memo_epoch(&self) -> u64 {
+        self.memo_seq.load(Ordering::Acquire)
+    }
+
     /// Mark a backend render as active at `epoch`. The returned guard must live
     /// until the request has either attempted its store or definitively bypassed
     /// the cache.
@@ -2321,9 +2370,9 @@ impl PageStore {
     /// dominant XenForo purge case (a member reply purging `tag=T<id>`) (#134). Mirrors the
     /// purge-all `purge_all_wall_ms` veto but per tag.
     fn tag_purged_since_wall(&self, tags: &[Arc<str>], stored_unix_ms: u64) -> bool {
-        wall_purge_veto(stored_unix_ms, &self.peer_tag_purge_floor_ms, || {
+        wall_purge_veto(stored_unix_ms, &self.tag_purge_floor_ms, || {
             tags.iter().any(|tag| {
-                self.peer_tag_purge_wall
+                self.tag_purge_wall
                     .get(&stable_tag_hash(tag))
                     .is_some_and(|wall_ms| *wall_ms >= stored_unix_ms)
             })
@@ -2914,9 +2963,8 @@ impl PageStore {
     }
 
     /// Serialize a FRESH/STALE PUBLIC entry to its on-disk HJPC bytes, or `None`
-    /// if absent / not file-backed / private. Test-only since the cross-node
-    /// peer-fill removal — kept (with [`Self::adopt_entry`]) as the tests'
-    /// entry-injection vehicle for the live tombstone/warm-scan machinery.
+    /// if absent / not file-backed / private. Test-only: with [`Self::adopt_entry`] it is
+    /// the tests' entry-injection vehicle for the live tombstone/warm-scan machinery.
     #[cfg(test)]
     pub fn serialize_entry(&self, key: &PageCacheKey, identity: &str) -> Option<Vec<u8>> {
         let now = Instant::now();
@@ -2939,8 +2987,7 @@ impl PageStore {
     /// true if installed. `fetch_epoch` is the purge epoch captured before the
     /// blob was obtained; a relevant purge landing after that point vetoes the
     /// adoption (same contract as [`Self::store_if_not_purged_since`]).
-    /// Test-only since the cross-node peer-fill removal — the tests' injection
-    /// vehicle into the live warm-scan/tombstone paths.
+    /// Test-only: the tests' injection vehicle into the live warm-scan/tombstone paths.
     #[cfg(test)]
     pub fn adopt_entry(&self, key_hash: u64, bytes: &[u8], fetch_epoch: u64) -> bool {
         let Some(disk) = self.disk.clone() else {
@@ -3792,7 +3839,7 @@ impl PageStore {
     ) -> bool {
         let id = CacheKeyId::new(&key);
         // Capture the file to unlink BEFORE any veto. The early `return false` paths below
-        // (boot-scan buffer, runtime epoch, metadata-decode error) reject a peer-fill adopt
+        // (boot-scan buffer, runtime epoch, metadata-decode error) reject an adopt
         // whose file `adopt_entry` already wrote to tmpfs; without unlinking here that file
         // strands outside both cache budgets and the next boot scan resurrects the
         // (tag-)purged entry (tag purges leave no durable disk stamp) (#137). `DiskStore::remove`
@@ -4173,6 +4220,7 @@ impl PageStore {
         let mut sweeps: Vec<(PageCacheKey, u64)> = Vec::new();
         let wall_ms = wall_now_ms();
         let epoch = self.purge_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut removed_any = false;
         let mut scan_pending = false;
         if self.disk.is_some() {
             let mut buf = self.scan_purge.lock();
@@ -4189,16 +4237,16 @@ impl PageStore {
                 .insert(ta.clone(), TagPurgeStamp { epoch });
             if let Some(disk) = &self.disk {
                 let tag_hash = stable_tag_hash(t);
-                self.peer_tag_purge_wall
+                self.tag_purge_wall
                     .entry(tag_hash)
                     .and_modify(|old| *old = (*old).max(wall_ms))
                     .or_insert(wall_ms);
                 if let Err(error) = disk.append_tag_purge_stamp(tag_hash, wall_ms) {
                     tracing::warn!(%error, "jetcache: tag-purge stamp append failed");
-                    self.peer_tag_purge_journal_appends
-                        .store(PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS, Ordering::Relaxed);
+                    self.tag_purge_journal_appends
+                        .store(TAG_PURGE_JOURNAL_COMPACT_RECORDS, Ordering::Relaxed);
                 } else {
-                    self.peer_tag_purge_journal_appends
+                    self.tag_purge_journal_appends
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -4210,6 +4258,7 @@ impl PageStore {
                 self.inner.with_shard_groups(&mut ids, |acc, group| {
                     for id in group {
                         if let Some(sweep) = self.purge_tagged_id_locked(&ta, *id, epoch, acc) {
+                            removed_any = true;
                             // Still under the shard lock that tore the entry down, so a
                             // boot-scan install of this key either ran before the teardown
                             // or sees this record. Lock order: shard, then `scan_purge`.
@@ -4233,16 +4282,19 @@ impl PageStore {
                 });
             }
         }
-        if self.disk.is_some() && self.peer_tag_purge_wall.len() > MAX_PEER_TAG_PURGE_TOMBSTONES {
-            self.compact_peer_tag_purge_state_locked(
-                MAX_PEER_TAG_PURGE_TOMBSTONES,
-                PEER_TAG_PURGE_RETAIN_TOMBSTONES,
+        if self.disk.is_some() && self.tag_purge_wall.len() > MAX_TAG_PURGE_TOMBSTONES {
+            self.compact_tag_purge_state_locked(
+                MAX_TAG_PURGE_TOMBSTONES,
+                TAG_PURGE_RETAIN_TOMBSTONES,
             );
         } else if self.disk.is_some()
-            && self.peer_tag_purge_journal_appends.load(Ordering::Relaxed)
-                >= PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS
+            && self.tag_purge_journal_appends.load(Ordering::Relaxed)
+                >= TAG_PURGE_JOURNAL_COMPACT_RECORDS
         {
-            self.persist_peer_tag_purge_state_locked();
+            self.persist_tag_purge_state_locked();
+        }
+        if removed_any {
+            self.memo_seq.fetch_add(1, Ordering::AcqRel);
         }
         self.purges.fetch_add(1, Ordering::Relaxed);
         sweeps
@@ -4255,13 +4307,14 @@ impl PageStore {
         self.purge_all_wall_ms.fetch_max(stamp, Ordering::AcqRel);
         let epoch = self.purge_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.purge_all_epoch.store(epoch, Ordering::Release);
+        self.memo_seq.fetch_add(1, Ordering::AcqRel);
         self.tag_purge_epoch.clear();
         let tag_floor = if self.disk.is_some() {
             let floor = self
-                .peer_tag_purge_floor_ms
+                .tag_purge_floor_ms
                 .fetch_max(stamp, Ordering::AcqRel)
                 .max(stamp);
-            self.peer_tag_purge_wall.clear();
+            self.tag_purge_wall.clear();
             floor
         } else {
             0
@@ -4294,8 +4347,7 @@ impl PageStore {
             if let Err(e) = disk.write_tag_purge_state(tag_floor, &[]) {
                 tracing::warn!(error = %e, "jetcache: tag-purge state write failed");
             } else {
-                self.peer_tag_purge_journal_appends
-                    .store(0, Ordering::Relaxed);
+                self.tag_purge_journal_appends.store(0, Ordering::Relaxed);
             }
         }
         #[cfg(test)]
@@ -4332,6 +4384,11 @@ impl PageStore {
     /// Entries reclaimed by the proactive expiry sweep so far.
     pub fn swept_expired(&self) -> u64 {
         self.swept_expired.load(Ordering::Relaxed)
+    }
+
+    /// How many live entries carry `tag`.
+    pub fn tag_entry_count(&self, tag: &str) -> usize {
+        self.tag_index.members(tag)
     }
 
     /// Exact live entry count (Σ over shards under each lock).
@@ -4426,8 +4483,8 @@ impl PageStore {
             tag_keys: tag_index.keys,
             tag_memberships: tag_index.memberships,
             tag_index_bytes: tag_index.bytes,
-            tag_purge_tombstones: self.peer_tag_purge_wall.len() as u64,
-            tag_purge_floor_ms: self.peer_tag_purge_floor_ms.load(Ordering::Relaxed),
+            tag_purge_tombstones: self.tag_purge_wall.len() as u64,
+            tag_purge_floor_ms: self.tag_purge_floor_ms.load(Ordering::Relaxed),
             meta_decode_errors: self.meta_decode_errors.load(Ordering::Relaxed),
             key_id_collisions: self.key_id_collisions.load(Ordering::Relaxed),
         }
@@ -4629,50 +4686,48 @@ impl PageStore {
                     || active_floor.is_some_and(|render_epoch| stamp.epoch > render_epoch)
             });
         }
-        if self.disk.is_some() && self.peer_tag_purge_wall.len() > MAX_PEER_TAG_PURGE_TOMBSTONES {
-            self.compact_peer_tag_purge_state_locked(
-                MAX_PEER_TAG_PURGE_TOMBSTONES,
-                PEER_TAG_PURGE_RETAIN_TOMBSTONES,
+        if self.disk.is_some() && self.tag_purge_wall.len() > MAX_TAG_PURGE_TOMBSTONES {
+            self.compact_tag_purge_state_locked(
+                MAX_TAG_PURGE_TOMBSTONES,
+                TAG_PURGE_RETAIN_TOMBSTONES,
             );
         }
         self.tag_epoch_prune_floor
             .store(self.purge_seq.load(Ordering::Acquire), Ordering::Release);
     }
 
-    fn compact_peer_tag_purge_state_locked(&self, hard_cap: usize, retain: usize) {
-        let mut floor_ms = self.peer_tag_purge_floor_ms.load(Ordering::Acquire);
+    fn compact_tag_purge_state_locked(&self, hard_cap: usize, retain: usize) {
+        let mut floor_ms = self.tag_purge_floor_ms.load(Ordering::Acquire);
         let mut stamps: HashMap<u64, u64> = self
-            .peer_tag_purge_wall
+            .tag_purge_wall
             .iter()
             .map(|entry| (*entry.key(), *entry.value()))
             .collect();
-        bound_peer_tag_purge_stamps(&mut floor_ms, &mut stamps, hard_cap, retain);
+        bound_tag_purge_stamps(&mut floor_ms, &mut stamps, hard_cap, retain);
 
         let floor_ms = self
-            .peer_tag_purge_floor_ms
+            .tag_purge_floor_ms
             .fetch_max(floor_ms, Ordering::AcqRel)
             .max(floor_ms);
-        self.peer_tag_purge_wall
-            .retain(|_, wall_ms| *wall_ms > floor_ms);
+        self.tag_purge_wall.retain(|_, wall_ms| *wall_ms > floor_ms);
 
-        self.persist_peer_tag_purge_state_locked();
+        self.persist_tag_purge_state_locked();
     }
 
-    fn persist_peer_tag_purge_state_locked(&self) {
+    fn persist_tag_purge_state_locked(&self) {
         let Some(disk) = &self.disk else {
             return;
         };
-        let floor_ms = self.peer_tag_purge_floor_ms.load(Ordering::Acquire);
+        let floor_ms = self.tag_purge_floor_ms.load(Ordering::Acquire);
         let stamps: Vec<(u64, u64)> = self
-            .peer_tag_purge_wall
+            .tag_purge_wall
             .iter()
             .map(|entry| (*entry.key(), *entry.value()))
             .collect();
         if let Err(error) = disk.write_tag_purge_state(floor_ms, &stamps) {
             tracing::warn!(%error, "jetcache: tag-purge state compaction failed");
         } else {
-            self.peer_tag_purge_journal_appends
-                .store(0, Ordering::Relaxed);
+            self.tag_purge_journal_appends.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -4890,12 +4945,9 @@ mod tests {
             store.purge_tags(&[tag.as_str()]);
         }
 
-        assert!(store.peer_tag_purge_wall.is_empty());
-        assert_eq!(store.peer_tag_purge_floor_ms.load(Ordering::Acquire), 0);
-        assert_eq!(
-            store.peer_tag_purge_journal_appends.load(Ordering::Relaxed),
-            0
-        );
+        assert!(store.tag_purge_wall.is_empty());
+        assert_eq!(store.tag_purge_floor_ms.load(Ordering::Acquire), 0);
+        assert_eq!(store.tag_purge_journal_appends.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -5937,6 +5989,99 @@ mod tests {
         assert!(s.path_presence_fill_ratio().is_some_and(|r| r == 0.0));
     }
 
+    /// The memo epoch moves only when a purge takes something away; the purge clock that
+    /// orders renders against purges moves every time.
+    #[test]
+    fn memo_epoch_moves_only_when_a_purge_removes_an_entry() {
+        let s = PageStore::new(cfg());
+        let k = PageCacheKey::public(7, true, "forum.example", "/t/1/", "");
+        assert!(s.store(k, entry(b"page", &["T1"], Duration::from_secs(60))));
+        let (memo, purge) = (s.memo_epoch(), s.purge_epoch());
+        s.purge_tags(&["nobody-has-this-tag"]);
+        assert_eq!(s.memo_epoch(), memo, "nothing was removed");
+        assert!(
+            s.purge_epoch() > purge,
+            "a later store is still ordered after it"
+        );
+        s.purge_tags(&["T1"]);
+        assert!(s.memo_epoch() > memo, "an entry was removed");
+        let memo = s.memo_epoch();
+        s.purge_tags(&["T1"]);
+        assert_eq!(s.memo_epoch(), memo, "the tag has no entries left");
+        s.purge_all();
+        assert!(s.memo_epoch() > memo);
+    }
+
+    /// A rebuild is skipped while few entries have gone, and runs once removals reach
+    /// 1/16 of what is resident. Skipping never hides a resident path.
+    #[test]
+    fn path_presence_rebuild_waits_for_enough_removals() {
+        let mut c = cfg();
+        c.path_presence = true;
+        c.max_mem_bytes = 1 << 20;
+        let s = PageStore::new(c);
+        let key =
+            |i: usize| PageCacheKey::public(7, true, "forum.example", &format!("/t/{i}/"), "");
+        for i in 0..64 {
+            assert!(s.store(key(i), entry(b"page", &[], Duration::from_secs(60))));
+        }
+        // 3 of 64 gone: below the share, the walk is skipped and the stale bits stay.
+        for i in 0..3 {
+            s.invalidate_key(&key(i));
+        }
+        s.maintenance(Duration::ZERO);
+        assert!(s.may_hold_path(7, "/t/0/"), "no rebuild yet");
+        assert!(s.may_hold_path(7, "/t/40/"));
+        // A fourth removal reaches 1/16 of the 60 resident: the rebuild drops all four.
+        s.invalidate_key(&key(3));
+        s.maintenance(Duration::ZERO);
+        for i in 0..4 {
+            assert!(!s.may_hold_path(7, &format!("/t/{i}/")), "path {i}");
+        }
+        for i in 4..64 {
+            assert!(s.may_hold_path(7, &format!("/t/{i}/")), "path {i}");
+        }
+        // Nothing removed since: the next tick does no work and changes nothing.
+        s.maintenance(Duration::ZERO);
+        assert!(s.may_hold_path(7, "/t/63/"));
+        // One removal stays below the share, but the tick bound still clears its bit.
+        s.invalidate_key(&key(4));
+        for _ in 0..PATH_PRESENCE_REBUILD_MAX_TICKS {
+            s.maintenance(Duration::ZERO);
+        }
+        assert!(!s.may_hold_path(7, "/t/4/"));
+        assert!(s.may_hold_path(7, "/t/63/"));
+    }
+
+    /// Measurement, not a gate: the cost of one maintenance tick over 100,000 entries
+    /// when the filter is rebuilt and when the rebuild is skipped.
+    /// `cargo test -p hj-pagecache --release -- --ignored path_presence_tick_cost --nocapture`
+    #[test]
+    #[ignore]
+    fn path_presence_tick_cost() {
+        let mut c = cfg();
+        c.path_presence = true;
+        c.max_mem_bytes = 1 << 30;
+        let s = PageStore::new(c);
+        let key =
+            |i: usize| PageCacheKey::public(7, true, "forum.example", &format!("/t/{i}/"), "");
+        for i in 0..100_000 {
+            assert!(s.store(key(i), entry(b"page", &[], Duration::from_secs(3600))));
+        }
+        let tick = |s: &PageStore| {
+            let started = Instant::now();
+            s.maintenance(Duration::ZERO);
+            started.elapsed()
+        };
+        // Enough removals to force a rebuild on the next tick.
+        for i in 0..7_000 {
+            s.invalidate_key(&key(i));
+        }
+        let rebuilt = tick(&s);
+        let skipped: Duration = (0..5).map(|_| tick(&s)).sum::<Duration>() / 5;
+        eprintln!("tick with rebuild: {rebuilt:?}; tick with the rebuild skipped: {skipped:?}");
+    }
+
     /// A rebuild walks the index without the commit lock, so a store can land mid-walk;
     /// the path it marked survives the rebuild.
     #[test]
@@ -5946,6 +6091,10 @@ mod tests {
         let s = PageStore::new(c);
         let old = PageCacheKey::public(7, true, "forum.example", "/old/", "");
         assert!(s.store(old, entry(b"old", &[], Duration::from_secs(60))));
+        // One removal, so the tick has a reason to rebuild.
+        let gone = PageCacheKey::public(7, true, "forum.example", "/gone/", "");
+        assert!(s.store(gone.clone(), entry(b"gone", &[], Duration::from_secs(60))));
+        s.invalidate_key(&gone);
         *s.presence_walk_probe.lock() = Some(Box::new(|s: &PageStore| {
             let mid = PageCacheKey::public(7, true, "forum.example", "/mid-walk/", "");
             assert!(s.store(mid, entry(b"mid", &[], Duration::from_secs(60))));
@@ -6295,19 +6444,16 @@ mod tests {
         b.maintenance(Duration::ZERO);
         b.maintenance(Duration::ZERO);
         assert!(b.tag_purge_epoch.is_empty());
-        assert_eq!(b.peer_tag_purge_floor_ms.load(Ordering::Acquire), 0);
-        assert!(
-            b.peer_tag_purge_wall
-                .contains_key(&stable_tag_hash("T-pruned"))
-        );
+        assert_eq!(b.tag_purge_floor_ms.load(Ordering::Acquire), 0);
+        assert!(b.tag_purge_wall.contains_key(&stable_tag_hash("T-pruned")));
         assert!(!b.adopt_entry(CacheKeyId::new(&key).0, &bytes, b.purge_epoch()));
         drop(b);
 
         let restarted = PageStore::new(disk_cfg(dir_b.path(), 64 * 1024 * 1024));
-        assert_eq!(restarted.peer_tag_purge_floor_ms.load(Ordering::Acquire), 0);
+        assert_eq!(restarted.tag_purge_floor_ms.load(Ordering::Acquire), 0);
         assert!(
             restarted
-                .peer_tag_purge_wall
+                .tag_purge_wall
                 .contains_key(&stable_tag_hash("T-pruned"))
         );
         assert!(!restarted.adopt_entry(CacheKeyId::new(&key).0, &bytes, restarted.purge_epoch()));
@@ -6318,22 +6464,12 @@ mod tests {
     fn peer_tombstones_coarsen_oldest_only_after_hard_capacity_is_exceeded() {
         let mut floor_ms = 0;
         let mut stamps = HashMap::from([(1, 10), (2, 20), (3, 30), (4, 40)]);
-        assert!(!bound_peer_tag_purge_stamps(
-            &mut floor_ms,
-            &mut stamps,
-            4,
-            2
-        ));
+        assert!(!bound_tag_purge_stamps(&mut floor_ms, &mut stamps, 4, 2));
         assert_eq!(floor_ms, 0);
         assert_eq!(stamps.len(), 4);
 
         stamps.insert(5, 50);
-        assert!(bound_peer_tag_purge_stamps(
-            &mut floor_ms,
-            &mut stamps,
-            4,
-            2
-        ));
+        assert!(bound_tag_purge_stamps(&mut floor_ms, &mut stamps, 4, 2));
         assert_eq!(floor_ms, 30);
         assert_eq!(stamps, HashMap::from([(4, 40), (5, 50)]));
 
@@ -6350,25 +6486,25 @@ mod tests {
         b.purge_tags(&["T0", "T1", "T2", "T3"]);
         {
             let _page_commit = b.page_commit.lock();
-            b.compact_peer_tag_purge_state_locked(4, 2);
+            b.compact_tag_purge_state_locked(4, 2);
         }
-        assert_eq!(b.peer_tag_purge_floor_ms.load(Ordering::Acquire), 0);
-        assert_eq!(b.peer_tag_purge_wall.len(), 4);
+        assert_eq!(b.tag_purge_floor_ms.load(Ordering::Acquire), 0);
+        assert_eq!(b.tag_purge_wall.len(), 4);
 
         b.purge_tags(&["T4"]);
         {
             let _page_commit = b.page_commit.lock();
-            b.compact_peer_tag_purge_state_locked(4, 2);
+            b.compact_tag_purge_state_locked(4, 2);
         }
-        let overflow_floor = b.peer_tag_purge_floor_ms.load(Ordering::Acquire);
+        let overflow_floor = b.tag_purge_floor_ms.load(Ordering::Acquire);
         assert!(overflow_floor > 0);
-        assert!(b.peer_tag_purge_wall.len() <= 2);
+        assert!(b.tag_purge_wall.len() <= 2);
         assert!(!b.adopt_entry(CacheKeyId::new(&key).0, &bytes, b.purge_epoch()));
         drop(b);
 
         let restarted = PageStore::new(disk_cfg(dir_b.path(), 64 * 1024 * 1024));
         assert_eq!(
-            restarted.peer_tag_purge_floor_ms.load(Ordering::Acquire),
+            restarted.tag_purge_floor_ms.load(Ordering::Acquire),
             overflow_floor
         );
         assert!(!restarted.adopt_entry(CacheKeyId::new(&key).0, &bytes, restarted.purge_epoch()));
@@ -6379,19 +6515,19 @@ mod tests {
         let store = PageStore::new(cfg());
         let tag_hash = stable_tag_hash("T-race");
         let stored_unix_ms = 15;
-        store.peer_tag_purge_wall.insert(tag_hash, 20);
+        store.tag_purge_wall.insert(tag_hash, 20);
 
-        let vetoed = wall_purge_veto(stored_unix_ms, &store.peer_tag_purge_floor_ms, || {
+        let vetoed = wall_purge_veto(stored_unix_ms, &store.tag_purge_floor_ms, || {
             let _page_commit = store.page_commit.lock();
-            store.compact_peer_tag_purge_state_locked(0, 0);
+            store.compact_tag_purge_state_locked(0, 0);
             store
-                .peer_tag_purge_wall
+                .tag_purge_wall
                 .get(&tag_hash)
                 .is_some_and(|wall_ms| *wall_ms >= stored_unix_ms)
         });
 
-        assert!(store.peer_tag_purge_wall.is_empty());
-        assert_eq!(store.peer_tag_purge_floor_ms.load(Ordering::Acquire), 20);
+        assert!(store.tag_purge_wall.is_empty());
+        assert_eq!(store.tag_purge_floor_ms.load(Ordering::Acquire), 20);
         assert!(vetoed, "the post-lookup floor re-read must close the race");
     }
 
@@ -6462,9 +6598,7 @@ mod tests {
         assert_eq!(state.stamp_record_count, 100);
         assert_eq!(state.byte_len, 100 * TAG_PURGE_STAMP_RECORD_BYTES);
         assert_eq!(
-            recovered
-                .peer_tag_purge_journal_appends
-                .load(Ordering::Relaxed),
+            recovered.tag_purge_journal_appends.load(Ordering::Relaxed),
             99,
             "restart must recover pre-existing duplicate append pressure"
         );
@@ -6472,7 +6606,7 @@ mod tests {
 
         std::fs::write(
             &journal,
-            record.repeat((PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS + 2) as usize),
+            record.repeat((TAG_PURGE_JOURNAL_COMPACT_RECORDS + 2) as usize),
         )
         .unwrap();
         let compacted = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
@@ -6485,9 +6619,7 @@ mod tests {
         assert_eq!(state.stamps, HashMap::from([(tag_hash, wall_ms)]));
         assert!(!state.corrupt);
         assert_eq!(
-            compacted
-                .peer_tag_purge_journal_appends
-                .load(Ordering::Relaxed),
+            compacted.tag_purge_journal_appends.load(Ordering::Relaxed),
             0
         );
     }
@@ -6496,7 +6628,7 @@ mod tests {
     fn restart_does_not_rewrite_a_large_canonical_tag_journal() {
         let dir = tempfile::tempdir().unwrap();
         let disk = DiskStore::open(dir.path()).unwrap();
-        let stamps: Vec<(u64, u64)> = (0..PEER_TAG_PURGE_JOURNAL_COMPACT_RECORDS)
+        let stamps: Vec<(u64, u64)> = (0..TAG_PURGE_JOURNAL_COMPACT_RECORDS)
             .rev()
             .map(|tag_hash| (tag_hash, tag_hash + 1))
             .collect();
@@ -6512,9 +6644,7 @@ mod tests {
             "a canonical exact map is already compact regardless of record count"
         );
         assert_eq!(
-            restarted
-                .peer_tag_purge_journal_appends
-                .load(Ordering::Relaxed),
+            restarted.tag_purge_journal_appends.load(Ordering::Relaxed),
             0
         );
         assert!(
@@ -6536,14 +6666,14 @@ mod tests {
         )
         .unwrap();
         let first = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
-        let first_floor = first.peer_tag_purge_floor_ms.load(Ordering::Acquire);
+        let first_floor = first.tag_purge_floor_ms.load(Ordering::Acquire);
         assert!(first_floor > 0);
         drop(first);
 
         std::thread::sleep(Duration::from_millis(5));
         let second = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
         assert_eq!(
-            second.peer_tag_purge_floor_ms.load(Ordering::Acquire),
+            second.tag_purge_floor_ms.load(Ordering::Acquire),
             first_floor,
             "the first recovery must compact corruption instead of advancing the floor every restart"
         );
@@ -6561,10 +6691,10 @@ mod tests {
         .unwrap();
 
         let first = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
-        let first_floor = first.peer_tag_purge_floor_ms.load(Ordering::Acquire);
+        let first_floor = first.tag_purge_floor_ms.load(Ordering::Acquire);
         assert!(first_floor > 0);
         assert_eq!(
-            first.peer_tag_purge_wall.get(&tag_hash).map(|v| *v),
+            first.tag_purge_wall.get(&tag_hash).map(|v| *v),
             Some(future_wall)
         );
         let state = first.disk.as_ref().unwrap().read_tag_purge_state();
@@ -6576,12 +6706,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let second = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
         assert_eq!(
-            second.peer_tag_purge_floor_ms.load(Ordering::Acquire),
+            second.tag_purge_floor_ms.load(Ordering::Acquire),
             first_floor,
             "canonical recovery must not advance the floor again"
         );
         assert_eq!(
-            second.peer_tag_purge_wall.get(&tag_hash).map(|v| *v),
+            second.tag_purge_wall.get(&tag_hash).map(|v| *v),
             Some(future_wall)
         );
     }

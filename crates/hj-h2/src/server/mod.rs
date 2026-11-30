@@ -26,6 +26,7 @@
 mod recv;
 mod send;
 mod state;
+mod streaming;
 
 pub use send::{is_early_hint_link, set_io_handle};
 
@@ -45,7 +46,7 @@ use crate::frame::{self, FrameHeader, error_code, flags, kind, settings};
 use recv::{FrameOutcome, process_frame_with_ready};
 use send::{
     Pulls, SendSchedule, apply_pull, begin_ready_response, begin_response, cancel_outstream,
-    pump_streams, reset_drain_idle_streams, reset_stalled_streams,
+    pump_streams_merged, reset_drain_idle_streams, reset_stalled_streams,
 };
 use state::{OutStream, PeerSettings, Recv, StreamState};
 
@@ -281,6 +282,27 @@ pub(super) fn record_peer_settings(initial_window: u64, header_table: u64, max_f
     }
 }
 
+static HEADER_BLOCKS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Count one decoded request header block: its HPACK bytes and the name and value bytes
+/// it decoded to. Their ratio is how well the peer compresses, which is what a larger
+/// advertised table (`ServerConfig::header_table_size`) would change.
+pub(super) fn record_header_block(wire: usize, decoded: usize) {
+    HEADER_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
+    HEADER_BLOCKS[1].fetch_add(wire as u64, Ordering::Relaxed);
+    HEADER_BLOCKS[2].fetch_add(decoded as u64, Ordering::Relaxed);
+}
+
+/// `(blocks, hpack_bytes, decoded_bytes)` over all request header blocks decoded so far.
+pub fn header_block_counts() -> (u64, u64, u64) {
+    (
+        HEADER_BLOCKS[0].load(Ordering::Relaxed),
+        HEADER_BLOCKS[1].load(Ordering::Relaxed),
+        HEADER_BLOCKS[2].load(Ordering::Relaxed),
+    )
+}
+
 /// `(param, bucket, connections)` for every bucket, zeros included: `bucket` is `<=N` for an
 /// inclusive upper bound or `>N` for the overflow above the last bound. Non-cumulative.
 pub fn peer_settings_counts() -> Vec<(&'static str, String, u64)> {
@@ -312,6 +334,41 @@ const SHUTDOWN_IDLE_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::f
 
 const H2_READ_CHUNK: usize = 8 * 1024;
 const H2_INBUF_SHRINK_TRIGGER: usize = 64 * 1024;
+
+/// Warm input buffers of connections that went idle, per thread. An idle connection
+/// keeps only the buffer its posted read owns; the frame-assembly buffer goes back here
+/// and the next request takes one, so the memory follows active connections instead of
+/// open ones. A pool rather than free/alloc: with eager purging a freed 8 KiB block is
+/// returned to the OS and faulted back in on the next request.
+#[cfg(feature = "monoio")]
+const INBUF_POOL_CAP: usize = 16;
+
+#[cfg(feature = "monoio")]
+thread_local! {
+    static INBUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "monoio")]
+fn inbuf_pool_put(mut buf: Vec<u8>) {
+    if buf.capacity() < H2_READ_CHUNK || buf.capacity() > H2_INBUF_SHRINK_TRIGGER {
+        return;
+    }
+    buf.clear();
+    INBUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < INBUF_POOL_CAP {
+            pool.push(buf);
+        }
+    });
+}
+
+#[cfg(feature = "monoio")]
+fn inbuf_pool_take() -> Vec<u8> {
+    INBUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(H2_READ_CHUNK))
+}
 
 /// The tokio runtime's worker-thread count, cached on first use (it never changes at runtime).
 fn worker_count() -> usize {
@@ -561,7 +618,10 @@ fn advance_body_deadlines(
     for (&sid, st) in streams.iter_mut() {
         if st.headers_done && !st.end_stream && st.body_deadline.is_none() {
             st.body_deadline = Some(now + timeout);
-            progress.insert(sid, BodyProgress::new(now, ceiling, st.body.len() as u64));
+            progress.insert(
+                sid,
+                BodyProgress::new(now, ceiling, st.received_body_len() as u64),
+            );
         }
     }
     if progress.is_empty() {
@@ -571,8 +631,14 @@ fn advance_body_deadlines(
         let Some(st) = streams.get_mut(sid) else {
             return false;
         };
+        let received = st.received_body_len() as u64;
+        let flow_blocked = st.streaming.is_some() && st.recv_window <= 0;
         if let Some(deadline) = st.body_deadline.as_mut() {
-            progress.extend(deadline, st.body.len() as u64, timeout, || now);
+            if flow_blocked {
+                progress.pause(deadline, timeout, || now);
+            } else {
+                progress.extend(deadline, received, timeout, || now);
+            }
         }
         true
     });
@@ -804,6 +870,7 @@ where
     let mut enc = Encoder::new();
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
+        streaming: None,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -956,6 +1023,7 @@ where
                         TaggedInner::Inline(fut)
                     }
                 },
+                Some(&outstreams),
             );
             if !ready_responses.is_empty() {
                 for (sid, is_head, resp) in ready_responses.drain(..) {
@@ -1172,6 +1240,16 @@ where
             draining = false;
         }
 
+        let rpc_deadline = maintain_rpc(
+            &mut recv,
+            &mut streams,
+            &mut outstreams,
+            &mut inflight_sids,
+            &mut cancelled,
+            &mut pending_window,
+            &mut out,
+        );
+
         // Start body deadlines only after the initial header block is fully
         // decoded. END_STREAM requests are dispatched synchronously above.
         if let Some(d) = request_body_timeout {
@@ -1188,9 +1266,17 @@ where
             .collect();
         for sid in expired {
             pending_window.remove(&sid);
-            if recv.expire_receiving(&mut streams, sid) {
-                out.frames(|b| frame::write_rst_stream(b, sid, error_code::CANCEL));
-            }
+            reset_request(
+                sid,
+                error_code::CANCEL,
+                &mut recv,
+                &mut streams,
+                &mut outstreams,
+                &mut inflight_sids,
+                &mut cancelled,
+                &mut pending_window,
+                &mut out,
+            );
         }
         // Release a read buffer that a large body / frame burst grew, once it has fully
         // drained between frames; idle CF keep-alives should not pin their peak capacity.
@@ -1245,16 +1331,20 @@ where
                 &mut outstreams,
                 &mut out,
                 &mut send_schedule,
+                &mut enc,
+                &peer,
             );
         }
         // Write as much body as the send windows allow (and queue further chunk pulls).
-        pump_streams(
+        pump_streams_merged(
             &mut outstreams,
             &mut send_schedule,
             &mut out,
             &mut send_conn,
             &mut pulls,
+            &mut drain_idle,
             &peer,
+            &mut enc,
         );
         // Checked on every pass (not only by the timer arm below) so a peer that keeps
         // the biased, first-polled read arm ready cannot starve the deadline.
@@ -1285,11 +1375,14 @@ where
         let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(86_400);
         let read_deadline = earliest(partial_frame_deadline, header_block_deadline);
         let frame_deadline = read_deadline.unwrap_or(far_future);
-        let body_deadline = streams
-            .values()
-            .filter_map(|st| st.body_deadline)
-            .min()
-            .unwrap_or(far_future);
+        let body_deadline = earliest(
+            streams
+                .values()
+                .filter_map(|state| state.body_deadline)
+                .min(),
+            rpc_deadline.map(tokio::time::Instant::from_std),
+        )
+        .unwrap_or(far_future);
         let frame_timer = tokio::time::sleep_until(frame_deadline);
         let body_timer = tokio::time::sleep_until(body_deadline);
         let stall_timer = tokio::time::sleep_until(
@@ -1303,6 +1396,10 @@ where
         tokio::pin!(stall_timer);
         tokio::pin!(drain_idle_timer);
 
+        let stream_notify = recv
+            .streaming
+            .as_ref()
+            .map(|connection| connection.shared.clone());
         tokio::select! {
             biased;
             // A handler completed: begin its response (the rest batch at the next loop top),
@@ -1320,7 +1417,7 @@ where
                 if !drain_idle.is_empty() {
                 drain_idle.remove(&sid);
             }
-            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule);
+            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule, &mut enc, &peer);
             }
             // (OPS2) Graceful drain: on the shutdown signal, send GOAWAY and stop accepting
             // new streams. Keep reading frames so existing response bodies can receive flow
@@ -1361,13 +1458,19 @@ where
             }
             // Wake the loop so its centralized expiry pass releases body
             // accounting and resets every stream whose deadline has elapsed.
-            _ = &mut body_timer, if reading && streams.values().any(|st| st.body_deadline.is_some()) => {}
+            _ = &mut body_timer, if rpc_deadline.is_some() || reading && streams.values().any(|st| st.body_deadline.is_some()) => {}
+            _ = async { if let Some(shared) = &stream_notify { shared.changed.notified().await; } }, if stream_notify.is_some() => {}
             // (HTTP/2-Bomb hardening) The connection went idle — no frame for `conn_idle_timeout`.
             // GOAWAY gracefully and stop reading; the loop then drains any in-flight work and
             // closes, freeing streams a silent peer held open. Lowest-priority (biased) so real
             // work always preempts it; gated on a configured timeout and `if reading` so it fires
             // at most once.
             _ = &mut idle, if reading && idle_timeout.is_some() => {
+                // A request the server is still answering is not an idle connection: the
+                // peer has nothing to send while it waits. The loop top re-arms the timer.
+                if !inflight.is_empty() || !pulls.is_empty() {
+                    continue;
+                }
                 let last = recv.goaway_last_stream_id();
                 out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
                 reading = false;
@@ -1433,6 +1536,106 @@ async fn shutdown_signal(shutdown: Option<&tokio_util::sync::CancellationToken>)
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_request(
+    sid: u32,
+    code: u32,
+    recv: &mut Recv,
+    streams: &mut FxHashMap<u32, StreamState>,
+    outgoing: &mut FxHashMap<u32, OutStream>,
+    handlers: &mut FxHashMap<u32, AbortHandle>,
+    cancelled: &mut FxHashSet<u32>,
+    pending_window: &mut FxHashMap<u32, i64>,
+    out: &mut OutQueue,
+) {
+    if let Some(abort) = handlers.remove(&sid) {
+        abort.abort();
+        if cancelled.len() < recv.max_concurrent.saturating_mul(2) {
+            cancelled.insert(sid);
+        }
+    }
+    cancel_outstream(outgoing, sid);
+    pending_window.remove(&sid);
+    if recv.expire_receiving(streams, sid) {
+        out.frames(|bytes| frame::write_rst_stream(bytes, sid, code));
+    } else {
+        // Finish decoding an already-open trailer block before emitting its reset.
+        recv.discard_rst_code = code;
+    }
+}
+
+/// Only connections that have admitted an RPC pay for credit/deadline bookkeeping.
+#[allow(clippy::too_many_arguments)]
+fn maintain_rpc(
+    recv: &mut Recv,
+    streams: &mut FxHashMap<u32, StreamState>,
+    outgoing: &mut FxHashMap<u32, OutStream>,
+    handlers: &mut FxHashMap<u32, AbortHandle>,
+    cancelled: &mut FxHashSet<u32>,
+    pending_window: &mut FxHashMap<u32, i64>,
+    out: &mut OutQueue,
+) -> Option<std::time::Instant> {
+    let connection = recv.streaming.as_ref()?;
+    if connection.active.is_empty() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let finished: Vec<_> = connection
+        .active
+        .iter()
+        .filter_map(|(&sid, deadline)| {
+            let answering = handlers.contains_key(&sid) || outgoing.contains_key(&sid);
+            if !answering {
+                Some((sid, error_code::NO_ERROR))
+            } else if deadline.is_some_and(|deadline| deadline <= now) {
+                Some((sid, error_code::CANCEL))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (sid, code) in finished {
+        if streams.contains_key(&sid) || code == error_code::CANCEL {
+            reset_request(
+                sid,
+                code,
+                recv,
+                streams,
+                outgoing,
+                handlers,
+                cancelled,
+                pending_window,
+                out,
+            );
+        }
+        if let Some(connection) = recv.streaming.as_mut() {
+            connection.active.remove(&sid);
+        }
+    }
+    for (&sid, state) in streams.iter_mut() {
+        let Some(input) = state.streaming.as_mut() else {
+            continue;
+        };
+        input.pending_credit = input.pending_credit.saturating_add(input.credits.take());
+        if state.recv_window <= recv.our_initial_window / 2 && !input.stopped() {
+            let room = recv
+                .our_initial_window
+                .saturating_sub(state.recv_window)
+                .max(0) as u64;
+            let credit = input.pending_credit.min(room).min(i32::MAX as u64);
+            if credit != 0 {
+                input.pending_credit -= credit;
+                state.recv_window += credit as i64;
+                out.frames(|bytes| frame::write_window_update(bytes, sid, credit as u32));
+            }
+        }
+    }
+    recv.streaming
+        .as_ref()
+        .and_then(|connection| connection.deadline())
+        .map(|deadline| deadline.into_std())
 }
 
 fn earliest<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -1525,6 +1728,8 @@ pub(super) struct OutQueue {
     body_backings: Vec<Bytes>,
     flush_gen: u64,
     completions: Vec<hj_core::ResponseCompletion>,
+    // Trailer metadata stays budgeted until its encoded field section is flushed.
+    trailer_bodies: Vec<hj_core::StreamBody>,
     data_remaining: Option<usize>,
     #[cfg(any(target_arch = "aarch64", test))]
     reserve_headroom_on_bulk: bool,
@@ -1554,6 +1759,7 @@ mod send_timing;
 impl OutQueue {
     #[inline]
     fn finish_responses(&mut self, success: bool) {
+        self.trailer_bodies.clear();
         if self.completions.is_empty() {
             return;
         }
@@ -1823,6 +2029,22 @@ async fn flush_inner<W: AsyncWrite + Unpin>(w: &mut W, q: &mut OutQueue) -> std:
     w.flush().await?;
     q.clear();
     Ok(())
+}
+
+/// Kill switch for folding the initial SETTINGS into the first flush: env `HJ_H2_SETTINGS_FOLD=0`
+/// (read once).
+#[cfg(feature = "monoio")]
+fn settings_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("HJ_H2_SETTINGS_FOLD").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// True when `inbuf` already holds at least one whole frame past the preface.
+#[cfg(feature = "monoio")]
+fn first_frame_buffered(inbuf: &[u8]) -> bool {
+    FrameHeader::parse(inbuf).is_some_and(|h| FrameHeader::LEN + h.length as usize <= inbuf.len())
 }
 
 /// Flush an [`OutQueue`] over a monoio stream. The normal path retains the inline frame
@@ -2312,7 +2534,12 @@ where
             frame::write_window_update(b, 0, delta);
         }
     });
-    paced_flush(&mut wh, &mut out, ktls_fd, &mut pacer).await?;
+    // The client's first frames usually arrive with its preface. The loop below parses what is
+    // buffered before it flushes, so our SETTINGS then leave in the same write as the ACK of
+    // theirs (and any response ready by then) instead of in a write of their own.
+    if !settings_fold_enabled() || !first_frame_buffered(&inbuf) {
+        paced_flush(&mut wh, &mut out, ktls_fd, &mut pacer).await?;
+    }
 
     let mut dec = Decoder::new(
         config.header_table_size as usize,
@@ -2321,6 +2548,7 @@ where
     let mut enc = Encoder::new();
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
+        streaming: None,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -2626,6 +2854,7 @@ where
                     batch_seed: seed_opt,
                 }),
                 TaggedInner::Inline,
+                None,
             );
             if let Some(seed) = batch_seed.take() {
                 active_batch = Some(ActiveMemoBatch {
@@ -2823,6 +3052,17 @@ where
         if inbuf.is_empty() && inbuf.capacity() > H2_INBUF_SHRINK_TRIGGER {
             inbuf.shrink_to(H2_INBUF_IDLE);
         }
+        // Nothing open and nothing buffered: the connection is between requests, which
+        // behind a pooling proxy is where it spends nearly all of its life.
+        if inbuf.capacity() != 0
+            && inbuf.is_empty()
+            && streams.is_empty()
+            && inflight.is_empty()
+            && pulls.is_empty()
+            && outstreams.is_empty()
+        {
+            inbuf_pool_put(std::mem::take(&mut inbuf));
+        }
 
         // Deadline bookkeeping mirroring the tokio `serve` loop. A deadline begins
         // with the first bytes of an incomplete frame and is retained across partial
@@ -2843,6 +3083,16 @@ where
             accepting = false;
         }
 
+        let rpc_deadline = maintain_rpc(
+            &mut recv,
+            &mut streams,
+            &mut outstreams,
+            &mut inflight_sids,
+            &mut cancelled,
+            &mut pending_window,
+            &mut out,
+        );
+
         // Start body deadlines only after the initial header block is fully decoded
         // (END_STREAM requests dispatch synchronously) and extend those that progressed,
         // then expire any stream whose body stalled: release its body accounting and RST it.
@@ -2861,9 +3111,17 @@ where
                 .collect();
             for sid in expired {
                 pending_window.remove(&sid);
-                if recv.expire_receiving(&mut streams, sid) {
-                    out.frames(|b| frame::write_rst_stream(b, sid, error_code::CANCEL));
-                }
+                reset_request(
+                    sid,
+                    error_code::CANCEL,
+                    &mut recv,
+                    &mut streams,
+                    &mut outstreams,
+                    &mut inflight_sids,
+                    &mut cancelled,
+                    &mut pending_window,
+                    &mut out,
+                );
             }
         }
 
@@ -2906,18 +3164,22 @@ where
                 &mut outstreams,
                 &mut out,
                 &mut send_schedule,
+                &mut enc,
+                &peer,
             );
         }
         let (send_again, stall_deadline) = if outstreams.is_empty() {
             (false, None)
         } else {
-            let send_again = pump_streams(
+            let send_again = pump_streams_merged(
                 &mut outstreams,
                 &mut send_schedule,
                 &mut out,
                 &mut send_conn,
                 &mut pulls,
+                &mut drain_idle,
                 &peer,
+                &mut enc,
             );
             // Checked on every pass (not only by the timer arm below) so a peer that keeps
             // the biased, first-polled read arm ready cannot starve the deadline.
@@ -2980,6 +3242,15 @@ where
                 .min()
                 .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
         };
+        let body_wait = earliest(
+            body_wait,
+            rpc_deadline
+                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        let stream_notify = recv
+            .streaming
+            .as_ref()
+            .map(|connection| connection.shared.clone());
         let stall_wait =
             stall_deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
         let peer_goaway_wait =
@@ -3001,7 +3272,8 @@ where
             }
             // Wake the loop when the nearest request-body deadline elapses; the
             // centralized expiry pass at the loop top releases the accounting.
-            _ = async { match body_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if reading && body_wait.is_some() => {}
+            _ = async { match body_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if (reading || rpc_deadline.is_some()) && body_wait.is_some() => {}
+            _ = async { if let Some(shared) = &stream_notify { shared.changed.notified().await; } }, if stream_notify.is_some() => {}
             _ = async { match stall_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if stall_wait.is_some() => {}
             _ = async { match drain_idle_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if drain_idle_wait.is_some() => {}
             _ = async { match peer_goaway_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if reading && peer_goaway_wait.is_some() => {
@@ -3021,7 +3293,7 @@ where
                 if !drain_idle.is_empty() {
                 drain_idle.remove(&sid);
             }
-            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule);
+            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule, &mut enc, &peer);
             }
             _ = shutdown_fut.as_mut(), if !shutdown_drain => {
                 end.note(ConnEnd::Shutdown);
@@ -3049,6 +3321,13 @@ where
                     if elapsed < d {
                         if let Some(sleep) = idle_sleep.as_mut() {
                             sleep.as_mut().set(monoio::time::sleep(d - elapsed));
+                        }
+                    } else if !inflight.is_empty() || !pulls.is_empty() {
+                        // A request the server is still answering is not an idle
+                        // connection: the peer has nothing to send while it waits.
+                        last_activity = std::time::Instant::now();
+                        if let Some(sleep) = idle_sleep.as_mut() {
+                            sleep.as_mut().set(monoio::time::sleep(d));
                         }
                     } else if accepting {
                         IDLE_CLOSES.fetch_add(1, Ordering::Relaxed);
@@ -3086,6 +3365,9 @@ where
                     if inbuf.is_empty() && cursor == 0 {
                         b.truncate(n);
                         std::mem::swap(&mut inbuf, &mut b);
+                        if b.capacity() == 0 {
+                            b = inbuf_pool_take();
+                        }
                         b.reserve(H2_READ_CHUNK);
                     } else {
                         inbuf.extend_from_slice(&b[..n]);
@@ -4315,6 +4597,7 @@ mod tests {
 
     fn recv_for_header_test(last_client_stream: u32) -> Recv {
         Recv {
+            streaming: None,
             seen_settings: true,
             last_client_stream,
             goaway_last: None,
@@ -4413,6 +4696,7 @@ mod tests {
                 Some(&probe),
                 None,
                 TaggedInner::Inline,
+                None,
             );
             assert!(matches!(result, FrameOutcome::Continue));
             assert_eq!(ready.len(), 1);
@@ -4467,6 +4751,7 @@ mod tests {
                 Some(&probe),
                 None,
                 TaggedInner::Inline,
+                None,
             );
             if sid == 9 {
                 assert!(matches!(ready[0].2, ReadyResponse::Ordinary(_)));
@@ -4508,6 +4793,7 @@ mod tests {
             Some(&probe),
             None,
             TaggedInner::Inline,
+            None,
         );
         assert!(matches!(result, FrameOutcome::StopReading));
         let mut wire = out.inline.as_slice();
@@ -5031,6 +5317,7 @@ mod tests {
         let mut out = OutQueue::default();
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
+            streaming: None,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5125,6 +5412,7 @@ mod tests {
         let mut out = OutQueue::default();
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
+            streaming: None,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5241,6 +5529,7 @@ mod tests {
         let mut out = OutQueue::default();
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
+            streaming: None,
             seen_settings: true,
             last_client_stream: 2 * RESETS - 1,
             goaway_last: None,
@@ -5364,6 +5653,7 @@ mod tests {
         let mut out = OutQueue::default();
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
+            streaming: None,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5756,7 +6046,6 @@ mod tests {
         frames
     }
 
-    #[cfg(feature = "monoio")]
     fn get_headers(encoder: &mut Encoder, sid: u32, path: &str, out: &mut Vec<u8>) {
         let mut block = Vec::new();
         for (name, value) in [
@@ -5978,6 +6267,306 @@ mod tests {
             },
         );
         assert_trailer_continuation_survived(&client.join().unwrap());
+    }
+
+    /// A request that outlasts the idle window is not an idle connection: no GOAWAY
+    /// may precede its response.
+    #[tokio::test]
+    async fn idle_timer_waits_for_a_slow_handler() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            serve(
+                server,
+                |_req| async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Response::new(hj_core::Body::Full(Bytes::from_static(b"late")))
+                },
+                Config {
+                    conn_idle_timeout: Some(Duration::from_millis(100)),
+                    ..Config::default()
+                },
+                None,
+            )
+            .await
+        });
+        let mut wire = crate::conn::PREFACE.to_vec();
+        frame::write_settings(&mut wire, &[]);
+        get_headers(&mut Encoder::new(), 1, "/slow", &mut wire);
+        client.write_all(&wire).await.unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        let kinds = loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
+                .await
+                .expect("a response within the deadline")
+                .unwrap();
+            assert!(n > 0, "connection closed before the response");
+            seen.extend_from_slice(&buf[..n]);
+            let kinds: Vec<u8> = parse_frames(&seen).iter().map(|f| f.0).collect();
+            if kinds.contains(&frame::kind::DATA) {
+                break kinds;
+            }
+        };
+        let goaway = kinds.iter().position(|&k| k == frame::kind::GOAWAY);
+        let data = kinds.iter().position(|&k| k == frame::kind::DATA).unwrap();
+        assert!(
+            goaway.is_none_or(|g| g > data),
+            "GOAWAY preceded the response of a request in flight: {kinds:?}"
+        );
+        drop(client);
+        let _ = task.await;
+    }
+
+    #[cfg(feature = "monoio")]
+    use std::pin::Pin;
+    #[cfg(feature = "monoio")]
+    use std::task::{Context, Poll};
+
+    #[cfg(feature = "monoio")]
+    struct Recording {
+        inner: tokio::io::DuplexStream,
+        writes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    #[cfg(feature = "monoio")]
+    impl AsyncRead for Recording {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    #[cfg(feature = "monoio")]
+    impl AsyncWrite for Recording {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &polled {
+                self.writes.lock().unwrap().push(buf[..*n].to_vec());
+            }
+            polled
+        }
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let polled = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+            if let Poll::Ready(Ok(n)) = &polled {
+                let mut all: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+                all.truncate(*n);
+                self.writes.lock().unwrap().push(all);
+            }
+            polled
+        }
+        fn is_write_vectored(&self) -> bool {
+            self.inner.is_write_vectored()
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Serve one GET whose response body is `chunks` (all ready at once) and return the body the
+    /// client read and every write the server made, in order.
+    #[cfg(feature = "monoio")]
+    async fn streamed_response_writes(chunks: Vec<&'static [u8]>) -> (Vec<u8>, Vec<Vec<u8>>) {
+        use http_body_util::BodyExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(1024 * 1024);
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = Recording {
+            inner: server,
+            writes: writes.clone(),
+        };
+        let task = tokio::spawn(async move {
+            serve(
+                io,
+                move |_req| {
+                    let frames: Vec<Result<http_body::Frame<Bytes>, hj_core::BoxError>> = chunks
+                        .iter()
+                        .map(|c| Ok(http_body::Frame::data(Bytes::from_static(c))))
+                        .collect();
+                    async move {
+                        let body =
+                            http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+                        Response::new(hj_core::Body::Stream(BodyExt::boxed(body)))
+                    }
+                },
+                Config::default(),
+                None,
+            )
+            .await
+        });
+        let mut wire = crate::conn::PREFACE.to_vec();
+        frame::write_settings(&mut wire, &[]);
+        get_headers(&mut Encoder::new(), 1, "/", &mut wire);
+        client.write_all(&wire).await.unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut body = Vec::new();
+        'read: loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
+                .await
+                .expect("the response arrives")
+                .unwrap();
+            assert!(n > 0, "the server closed before the response ended");
+            seen.extend_from_slice(&buf[..n]);
+            body.clear();
+            for (kind, flags, sid, payload) in parse_frames(&seen[..]) {
+                if kind == frame::kind::DATA && sid == 1 {
+                    body.extend_from_slice(&payload);
+                    if flags & frame::flags::END_STREAM != 0 {
+                        break 'read;
+                    }
+                }
+            }
+        }
+        drop(client);
+        let _ = task.await;
+        let recorded = writes.lock().unwrap().clone();
+        (body, recorded)
+    }
+
+    /// Number of non-empty DATA frames for stream 1 in `write` when it also carries the HEADERS of
+    /// stream 1, else 0.
+    #[cfg(feature = "monoio")]
+    fn data_frames_with_headers(write: &[u8]) -> usize {
+        let frames = parse_frames(write);
+        if !frames
+            .iter()
+            .any(|f| f.0 == frame::kind::HEADERS && f.2 == 1)
+        {
+            return 0;
+        }
+        frames
+            .iter()
+            .filter(|f| f.0 == frame::kind::DATA && f.2 == 1 && !f.3.is_empty())
+            .count()
+    }
+
+    /// A streamed response whose first chunk is already queued leaves in the same write as its
+    /// HEADERS (one TLS record and one segment on the wire), not in a write of its own.
+    #[cfg(feature = "monoio")]
+    #[tokio::test]
+    async fn streamed_headers_share_a_write_with_a_ready_first_chunk() {
+        let (body, writes) = streamed_response_writes(vec![b"first chunk ", b"second chunk"]).await;
+        assert_eq!(body, b"first chunk second chunk");
+        assert!(
+            writes.iter().any(|w| data_frames_with_headers(w) >= 1),
+            "the response HEADERS left alone; writes: {:?}",
+            writes
+                .iter()
+                .map(|w| parse_frames(w)
+                    .iter()
+                    .map(|f| (f.0, f.2))
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Chunks that are all ready leave together with the HEADERS, not one flush cycle each.
+    #[cfg(feature = "monoio")]
+    #[tokio::test]
+    async fn streamed_ready_chunks_leave_in_one_write() {
+        let (body, writes) =
+            streamed_response_writes(vec![b"aaaa", b"bbbb", b"cccc", b"dddd", b"eeee"]).await;
+        assert_eq!(body, b"aaaabbbbccccddddeeee");
+        let best = writes.iter().map(|w| data_frames_with_headers(w)).max();
+        assert!(
+            best >= Some(4),
+            "ready chunks were spread over several writes; most DATA frames sharing the HEADERS write: {best:?}"
+        );
+    }
+
+    /// The initial SETTINGS wait for the first loop flush only when a whole client frame is
+    /// already buffered; anything less (empty, partial header, partial payload) is flushed at once.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn first_frame_buffered_needs_a_whole_frame() {
+        let mut settings = Vec::new();
+        frame::write_settings(&mut settings, &[(frame::settings::MAX_FRAME_SIZE, 16384)]);
+        assert!(!first_frame_buffered(&[]));
+        assert!(!first_frame_buffered(&settings[..FrameHeader::LEN - 1]));
+        assert!(!first_frame_buffered(&settings[..settings.len() - 1]));
+        assert!(first_frame_buffered(&settings));
+        let mut more = settings.clone();
+        more.extend_from_slice(&[0, 0]);
+        assert!(first_frame_buffered(&more));
+        let mut empty_settings = Vec::new();
+        frame::write_settings(&mut empty_settings, &[]);
+        assert!(first_frame_buffered(&empty_settings));
+    }
+
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn monoio_idle_timer_waits_for_a_slow_handler() {
+        use std::io::Write;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = std_listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            get_headers(&mut Encoder::new(), 1, "/slow", &mut wire);
+            stream.write_all(&wire).unwrap();
+            let mut seen = Vec::new();
+            read_frames_until(&mut stream, &mut seen, Duration::from_secs(3), |f| {
+                f.iter().any(|&(kind, _, _, _)| kind == frame::kind::DATA)
+            })
+        });
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(async move {
+            let (stream, _) = std_listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let stream = monoio::net::TcpStream::from_std(stream).unwrap();
+            serve_local(
+                stream,
+                |_req: Request| async {
+                    // Finished from another thread, as the production bridge does.
+                    let (done, wait) = tokio::sync::oneshot::channel::<()>();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        let _ = done.send(());
+                    });
+                    let _ = wait.await;
+                    Response::new(hj_core::Body::Full(Bytes::from_static(b"late")))
+                },
+                Config {
+                    conn_idle_timeout: Some(Duration::from_millis(100)),
+                    ..Config::default()
+                },
+            )
+            .await
+        });
+        let frames = client.join().unwrap();
+        let kinds: Vec<u8> = frames.iter().map(|f| f.0).collect();
+        let goaway = kinds.iter().position(|&k| k == frame::kind::GOAWAY);
+        let data = kinds
+            .iter()
+            .position(|&k| k == frame::kind::DATA)
+            .unwrap_or_else(|| panic!("no response arrived: {kinds:?}"));
+        assert!(
+            goaway.is_none_or(|g| g > data),
+            "GOAWAY preceded the response of a request in flight: {kinds:?}"
+        );
     }
 
     /// Regression: the monoio loop closed with the peer's in-flight WINDOW_UPDATEs

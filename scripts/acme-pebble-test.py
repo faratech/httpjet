@@ -78,7 +78,10 @@ def main():
     parser.add_argument("--pebble-source", type=Path, required=True)
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--dns01", action="store_true")
+    parser.add_argument("--multi-site", action="store_true", help="Independent HTTP-01 accounts and SIGHUP add/remove")
     args = parser.parse_args()
+    if args.multi_site and args.dns01:
+        parser.error("--multi-site currently uses the HTTP-01 fixture")
     for field in ("binary", "pebble", "dns", "pebble_source"):
         setattr(args, field, getattr(args, field).resolve(strict=True))
     repo = Path(__file__).resolve().parent.parent
@@ -88,6 +91,8 @@ def main():
         root = Path(directory)
         try:
             shutil.copytree(repo / "examples/litespeed", root, dirs_exist_ok=True)
+            (root / "logs").mkdir(exist_ok=True)
+            os.environ["HTTPJET_LOG_DIR"] = str(root / "logs")
             store = root / "acme"
             store.mkdir(mode=0o700)
             # Existing synthetic TLS configuration remains in force until issuance.
@@ -117,6 +122,10 @@ def main():
             ET.SubElement(mapping, "domain").text = "example.test"
             if args.dns01:
                 mapping.find("domain").text = "example.test,*.example.test"
+            if args.multi_site:
+                for configured in listeners.findall("listener"):
+                    for mapped in configured.findall("vhostMapList/vhostMap"):
+                        mapped.find("domain").text = "example.test,second.test,third.test"
             tree.write(xml, encoding="utf-8", xml_declaration=True)
             ca_config = {"pebble": {
                 "listenAddress": f"127.0.0.1:{ca_port}",
@@ -225,6 +234,22 @@ def main():
             if args.dns01:
                 command[command.index("--acme-domains") + 1] = "example.test,*.example.test"
                 command += ["--acme-dns-webhook", f"http://127.0.0.1:{webhook.server_port}/dns", "--acme-dns-zones", "example.test", "--acme-dns-token-file", str(token_file)]
+            if args.multi_site:
+                registry = root / "registry"
+                registry.mkdir(mode=0o700)
+                manifest_path = root / "managed-sites.json"
+                def managed_site(name):
+                    account_store = store if name == "example.test" else root / (name + "-account")
+                    account_store.mkdir(mode=0o700, exist_ok=True)
+                    return {"id": name, "directory": f"https://127.0.0.1:{ca_port}/dir", "domains": [name],
+                        "store": str(account_store), "accept_terms": True, "tls_listeners": ["https"],
+                        "http_listener": listeners.find("listener/name").text,
+                        "bootstrap": True, "test_mode": True,
+                        "test_ca_root": str(ca_root), "test_issuer_root": str(issuer_path)}
+                manifest = {"version": 1, "state_store": str(registry),
+                    "sites": [managed_site("example.test"), managed_site("second.test")]}
+                manifest_path.write_text(json.dumps(manifest))
+                command = command[:command.index("--acme-directory")] + ["--acme-sites", str(manifest_path)]
             server = spawn(command, "server.log")
             first = wait_for(lambda: certificate(tls_port, context), [server, ca, dns], 140)
             print(f"PASS: real {'DNS-01' if args.dns01 else 'HTTP-01'} -> validated TLS activation")
@@ -282,6 +307,39 @@ def main():
             time.sleep(0.5)
             assert certificate(tls_port, context) == first
             print("PASS: SIGHUP preserves managed certificate overlay")
+            if args.multi_site:
+                second = wait_for(lambda: certificate(tls_port, context, "second.test"), [server, ca, dns], 140)
+                assert first != second, "independent sites reused the same leaf"
+                second_account = json.loads((root / "second.test-account/state.snapshot").read_text())["account_id"]
+                assert json.loads((store / "state.snapshot").read_text())["account_id"] != second_account
+                manifest["sites"].append(managed_site("third.test"))
+                manifest_path.write_text(json.dumps(manifest))
+                server.send_signal(signal.SIGHUP)
+                wait_for(lambda: certificate(tls_port, context, "third.test"), [server, ca, dns], 140)
+                assert certificate(tls_port, context) == first
+                assert certificate(tls_port, context, "second.test") == second
+                # A rejected candidate must leave both certificate ownership and workers intact.
+                valid = json.dumps(manifest)
+                manifest["sites"][0]["domains"] = ["unmapped.test"]
+                manifest_path.write_text(json.dumps(manifest))
+                server.send_signal(signal.SIGHUP)
+                time.sleep(0.5)
+                assert certificate(tls_port, context) == first
+                manifest = json.loads(valid)
+                manifest["sites"] = [site for site in manifest["sites"] if site["id"] != "second.test"]
+                manifest_path.write_text(json.dumps(manifest))
+                server.send_signal(signal.SIGHUP)
+                def removed():
+                    try:
+                        certificate(tls_port, context, "second.test")
+                        return False
+                    except ssl.SSLError:
+                        return True
+                wait_for(removed, [server, ca, dns])
+                assert certificate(tls_port, context) == first
+                assert certificate(tls_port, context, "third.test")
+                print("PASS: independent accounts, add/remove, and failed reload isolation")
+
             stop(server)
             processes.remove(server)
             if args.dns01:

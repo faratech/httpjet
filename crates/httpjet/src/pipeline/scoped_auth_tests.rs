@@ -480,6 +480,122 @@ async fn static_context_location_resolves_its_own_auth_chain() {
     assert_eq!(status(&state, "/assets/secret.txt", Some(ADMIN)).await, 200);
 }
 
+/// A rewrite into a protected directory answers that directory's realm before its
+/// `Redirect`: an unauthenticated client must not learn the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_realm_is_checked_before_its_redirect() {
+    let root = fixture("auth_dest_redirect", "");
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("dst")).unwrap();
+    std::fs::write(root.join("dst/x.txt"), b"x").unwrap();
+    std::fs::write(
+        root.join("src/.htaccess"),
+        "RewriteEngine On\nRewriteRule ^(.*)$ /dst/$1 [L]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("dst/.htaccess"),
+        "AuthType Basic\nAuthUserFile users\nRequire valid-user\n\
+         Redirect 302 /dst/x.txt https://internal.example/secret-location\n",
+    )
+    .unwrap();
+    let state = build_state_htaccess(root);
+    for _ in 0..2 {
+        let anonymous = run(&state, request("/src/x.txt", None)).await;
+        assert_eq!(anonymous.status().as_u16(), 401);
+        assert!(anonymous.headers().get("location").is_none());
+        let member = run(&state, request("/src/x.txt", Some(ADMIN))).await;
+        assert_eq!(member.status().as_u16(), 302);
+    }
+}
+
+/// A page-cache hit must not answer for a file its `<Files>` realm protects: the
+/// realm is enforced before the lookup, whoever primed the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_files_scoped_realm_is_enforced_ahead_of_a_cache_hit() {
+    let root = fixture(
+        "auth_files_cache",
+        "<Files \"secret.txt\">\nAuthType Basic\nAuthUserFile users\nRequire valid-user\n\
+         Header set X-LiteSpeed-Cache-Control \"public,max-age=60\"\n</Files>\n",
+    );
+    std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+    let store = Arc::new(hj_pagecache::PageStore::new(Default::default()));
+    let state = build_state_inner(
+        root,
+        vec![],
+        vec![],
+        true,
+        Some(store.clone()),
+        None,
+        |_| {},
+    );
+    // An authorised reader primes whatever the cache will take.
+    for _ in 0..4 {
+        assert_eq!(status(&state, "/secret.txt", Some(ADMIN)).await, 200);
+    }
+    assert!(
+        store.entry_count() > 0,
+        "the file was cached, so a hit is possible"
+    );
+    for _ in 0..3 {
+        assert_eq!(status(&state, "/secret.txt", None).await, 401);
+        if let Some(fast) = fast_serve_req(&state, &request("/secret.txt", None)).await {
+            assert_eq!(fast.status().as_u16(), 401);
+        }
+    }
+}
+
+/// A static context onto a directory outside the docroot is governed by the access
+/// files of that directory, as an Apache `Alias` target is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_context_outside_the_docroot_applies_its_own_access_files() {
+    let root = fixture("context_outside_root", "");
+    let outside = temp_root("context_outside_dir");
+    std::fs::create_dir_all(outside.join("internal")).unwrap();
+    std::fs::write(
+        outside.join(".htaccess"),
+        "<Files \"secret.txt\">\nRequire all denied\n</Files>\nRedirectMatch 403 ^/assets/byurl\n",
+    )
+    .unwrap();
+    std::fs::write(outside.join("byurl.txt"), b"by url").unwrap();
+    std::fs::write(outside.join("internal/.htaccess"), "Require all denied\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    std::fs::write(outside.join("open.txt"), b"open").unwrap();
+    std::fs::write(outside.join("internal/notes.txt"), b"notes").unwrap();
+    let context = Context {
+        cache_policy: None,
+        bandwidth_limit: 0,
+        max_body_override: None,
+        timeout_override: None,
+        sub_filter: None,
+        kind: ContextKind::Static,
+        uri: "/assets".into(),
+        location: Some(outside.clone()),
+        handler: None,
+        enabled: true,
+        allow_browse: true,
+        extra_headers: vec![],
+        inherit_extra_headers: true,
+        add_default_charset: None,
+        charset: None,
+    };
+    let state = build_state_inner(root, vec![context], vec![], true, None, None, |_| {});
+    for _ in 0..2 {
+        assert_eq!(status(&state, "/assets/open.txt", None).await, 200);
+        assert_eq!(status(&state, "/assets/secret.txt", None).await, 403);
+        // A rule written against the URL is judged against the URL.
+        assert_eq!(status(&state, "/assets/byurl.txt", None).await, 403);
+        assert_eq!(
+            status(&state, "/assets/internal/notes.txt", None).await,
+            403
+        );
+        if let Some(fast) = fast_serve_req(&state, &request("/assets/secret.txt", None)).await {
+            assert_eq!(fast.status().as_u16(), 403);
+        }
+    }
+    std::fs::remove_dir_all(outside).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_user_file_outside_docroot_is_a_500_not_an_oracle() {
     let outside = temp_root("auth_outside_file");

@@ -235,7 +235,12 @@ fn rule_cache_class(
         // as constant-empty (or a name only known at eval time) would break that
         // assumption for every reader, so the writer itself is uncacheable.
         let name = k.strip_prefix('!').unwrap_or(k);
-        if name.contains(['%', '$']) || env_var_assumed_empty(&format!("ENV:{name}")).is_some() {
+        // A cookie is set per request, outside what an outcome cache or a response
+        // memo replays.
+        if name.contains(['%', '$'])
+            || name == super::REWRITE_COOKIE_KEY_PREFIX
+            || env_var_assumed_empty(&format!("ENV:{name}")).is_some()
+        {
             ok = false;
         }
     }
@@ -333,7 +338,11 @@ fn rules_page_cache_unkeyed(rules: &[Rule]) -> Option<Box<str>> {
         // ([F]/[G]/[R]: rendered before the lookup, never stored) and, when it does
         // not, changes nothing, cannot make a cached response depend on what it
         // reads (#865). [C]/[N]/[S] and chain members steer later rules on a miss.
-        let terminal_uncached = (rule.flags.forbidden || rule.flags.gone || rule.flags.redirect.is_some())
+        // An `[R]` without `[L]`/`[END]` only records the redirect: a later `[P]` can
+        // still answer through the cache, so its reads count like any other rule's.
+        let ends_redirect =
+            rule.flags.redirect.is_some() && (rule.flags.last || rule.flags.end || rule.flags.next);
+        let terminal_uncached = (rule.flags.forbidden || rule.flags.gone || ends_redirect)
                 // [P,R] proxies (proxy wins in apply_rule), through the page cache (#874).
                 && !rule.flags.proxy
                 && !rule.flags.chain
@@ -1185,8 +1194,20 @@ fn parse_rule_flags(field: &str, line: usize) -> Result<RuleFlags, RewriteError>
             flags.backref_escape.get_or_insert_with(Default::default);
         } else if upper == "UNSAFEALLOW3F" {
             flags.allow_3f = true;
+        } else if let Some(spec) = ["CO=", "COOKIE="]
+            .iter()
+            .find(|p| upper.starts_with(**p))
+            .and_then(|p| tok.get(p.len()..))
+        {
+            // A spec with no value separator names no cookie; skipped, as before.
+            if spec.contains(':') || spec.starts_with(';') {
+                flags.env_sets.push((
+                    super::REWRITE_COOKIE_KEY_PREFIX.to_string(),
+                    spec.to_string(),
+                ));
+            }
         }
-        // Other unknown flags ([DPI], [CO=...], etc.) are silently ignored.
+        // Other unknown flags ([DPI], etc.) are silently ignored.
     }
     Ok(flags)
 }

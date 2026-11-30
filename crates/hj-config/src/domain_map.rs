@@ -45,6 +45,37 @@ fn strip_port(domain: &str) -> Option<&str> {
     Some(domain)
 }
 
+/// Whether a configured pattern is a leading wildcard over a valid DNS suffix.
+pub fn is_suffix_wildcard(pattern: &str) -> bool {
+    let Some(suffix) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    suffix.contains('.')
+        && suffix.len() <= 251
+        && suffix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Match one or more complete DNS labels, excluding the apex.
+/// Callers normalize case first.
+pub fn wildcard_domain_matches(pattern: &str, host: &str) -> bool {
+    if !is_suffix_wildcard(pattern) {
+        return false;
+    }
+    let suffix = &pattern[2..];
+    let Some(prefix) = host.strip_suffix(suffix).and_then(|v| v.strip_suffix('.')) else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.split('.').all(|label| !label.is_empty())
+}
+
 impl Listener {
     /// See the [module docs](self).
     pub fn domain_routes(&self) -> DomainRoutes {
@@ -198,5 +229,35 @@ mod tests {
         let r = l.domain_routes();
         assert!(r.routes.is_empty());
         assert_eq!(r.warnings.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::{is_suffix_wildcard, wildcard_domain_matches};
+
+    #[test]
+    fn wildcard_excludes_apex_empty_labels_and_suffix_collisions() {
+        for host in [
+            "example.test",
+            "badexample.test",
+            ".example.test",
+            "a..example.test",
+        ] {
+            assert!(!wildcard_domain_matches("*.example.test", host));
+        }
+        for host in ["a.example.test", "a.b.example.test"] {
+            assert!(wildcard_domain_matches("*.example.test", host));
+        }
+        for pattern in [
+            "*",
+            "foo*.example.test",
+            "*.*.test",
+            "*.test",
+            "*..example.test",
+            "*.-bad.test",
+        ] {
+            assert!(!is_suffix_wildcard(pattern));
+        }
     }
 }

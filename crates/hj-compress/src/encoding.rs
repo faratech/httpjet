@@ -84,10 +84,12 @@ impl Default for Levels {
 /// `priority` that the client accepts (effective q>0), honoring q-values per
 /// RFC 9110 §12.5.3.
 ///
-/// A coding is acceptable when its explicit q (if listed) — or otherwise the
-/// `*` wildcard q — is greater than zero. An explicit listing always overrides
-/// the wildcard, so `gzip;q=0, *` refuses gzip but still admits other codings
-/// via the wildcard. A missing/empty header yields `None` (send identity).
+/// zstd and brotli are acceptable only when the client names them with q > 0.
+/// gzip is acceptable when named with q > 0, or, when it is not named, through a
+/// `*` wildcard with q > 0: a wildcard stands for gzip alone, as on LiteSpeed and
+/// Apache, because a client that sends `*` has not said it can decode a newer
+/// coding. An explicit listing always overrides the wildcard, so `gzip;q=0, *`
+/// yields `None`. A missing/empty header yields `None` (send identity).
 ///
 /// Selection is by **server priority**, not client q ordering: among all
 /// codings the client accepts, the highest-priority one wins (mirrors
@@ -214,14 +216,15 @@ impl AcceptEncoding {
             }
         }
 
-        // A coding is acceptable iff its effective q (explicit, else wildcard) > 0.
-        let acceptable =
-            |explicit: Option<f32>| -> bool { matches!(explicit.or(star_q), Some(q) if q > 0.0) };
+        // zstd and brotli need the client to name them. A wildcard stands for gzip
+        // only (LiteSpeed and Apache never infer a newer coding from `*`): a client
+        // that sends `*` is not promising it can decode zstd.
+        let named = |explicit: Option<f32>| -> bool { matches!(explicit, Some(q) if q > 0.0) };
 
         AcceptEncoding {
-            zstd: acceptable(zstd_q),
-            brotli: acceptable(br_q),
-            gzip: acceptable(gzip_q),
+            zstd: named(zstd_q),
+            brotli: named(br_q),
+            gzip: matches!(gzip_q.or(star_q), Some(q) if q > 0.0),
             empty: false,
         }
     }
@@ -255,9 +258,8 @@ fn parse_coding(part: &str) -> (&str, f32) {
     let mut q = 1.0_f32;
     for param in iter {
         let param = param.trim();
-        if let Some(rest) = param
-            .strip_prefix("q=")
-            .or_else(|| param.strip_prefix("Q="))
+        if let Some((name, rest)) = param.split_once('=')
+            && name.trim().eq_ignore_ascii_case("q")
         {
             q = match rest.trim().parse::<f32>() {
                 Ok(v) if v.is_finite() => v.clamp(0.0, 1.0),
@@ -789,6 +791,21 @@ mod tests {
     /// the page cache's variant selection, so a divergence is a wrong-encoding
     /// serve, not just a perf bug.
     #[test]
+    fn a_wildcard_stands_for_gzip_only() {
+        let all = [Encoding::Zstd, Encoding::Brotli, Encoding::Gzip];
+        assert_eq!(negotiate_with("*", &all), Some(Encoding::Gzip));
+        assert_eq!(negotiate_with("gzip, *;q=0.1", &all), Some(Encoding::Gzip));
+        assert_eq!(
+            negotiate_with("*", &[Encoding::Zstd, Encoding::Brotli]),
+            None
+        );
+        assert_eq!(negotiate_with("gzip;q=0, *", &all), None);
+        assert_eq!(negotiate_with("zstd, *", &all), Some(Encoding::Zstd));
+        // Whitespace around `=` still reads as a refusal.
+        assert_eq!(negotiate_with("gzip;q = 0", &all), None);
+    }
+
+    #[test]
     fn accept_encoding_parse_matches_reference() {
         fn reference(accept_encoding: &str, priority: &[Encoding]) -> Option<Encoding> {
             let mut zstd_q: Option<f32> = None;
@@ -818,14 +835,12 @@ mod tests {
                     star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
                 }
             }
-            let acceptable = |explicit: Option<f32>| -> bool {
-                matches!(explicit.or(star_q), Some(q) if q > 0.0)
-            };
+            let named = |explicit: Option<f32>| -> bool { matches!(explicit, Some(q) if q > 0.0) };
             for &enc in priority {
                 let ok = match enc {
-                    Encoding::Zstd => acceptable(zstd_q),
-                    Encoding::Brotli => acceptable(br_q),
-                    Encoding::Gzip => acceptable(gzip_q),
+                    Encoding::Zstd => named(zstd_q),
+                    Encoding::Brotli => named(br_q),
+                    Encoding::Gzip => matches!(gzip_q.or(star_q), Some(q) if q > 0.0),
                 };
                 if ok {
                     return Some(enc);
@@ -856,6 +871,9 @@ mod tests {
             ";,;",
             "br;Q=0",
             "gzip ; q=0.5",
+            "gzip;q = 0",
+            "zstd, *;q=0",
+            "br, *",
             "*;q=1, gzip;q=0",
             "gzip, gzip;q=0",
             "zstd;q=0, br;q=0, gzip;q=0, *;q=1",

@@ -61,10 +61,13 @@ pub(crate) enum FastBridge {
     EarlyCacheAbsent,
     /// A public response memo lost freshness/revocation before rate admission.
     MemoChanged,
+    /// A script request the on-core LSAPI path already sent: the pipeline finishes that
+    /// response instead of dispatching the request again.
+    ScriptExecuted,
 }
 
 impl FastBridge {
-    pub(crate) const ALL: [FastBridge; 33] = [
+    pub(crate) const ALL: [FastBridge; 34] = [
         FastBridge::PreHandler,
         FastBridge::Acme,
         FastBridge::Method,
@@ -98,6 +101,7 @@ impl FastBridge {
         FastBridge::EarlyNoCache,
         FastBridge::EarlyCacheAbsent,
         FastBridge::MemoChanged,
+        FastBridge::ScriptExecuted,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -135,6 +139,7 @@ impl FastBridge {
             FastBridge::EarlyNoCache => "early_no_cache",
             FastBridge::EarlyCacheAbsent => "early_cache_absent",
             FastBridge::MemoChanged => "memo_changed",
+            FastBridge::ScriptExecuted => "script_executed",
         }
     }
 }
@@ -192,7 +197,10 @@ mod tests {
         for (i, r) in FastBridge::ALL.iter().enumerate() {
             assert_eq!(*r as usize, i, "{r:?} out of order");
         }
-        assert_eq!(FastBridge::MemoChanged as usize + 1, FastBridge::ALL.len());
+        assert_eq!(
+            FastBridge::ScriptExecuted as usize + 1,
+            FastBridge::ALL.len()
+        );
     }
 
     #[test]

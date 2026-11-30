@@ -1,6 +1,6 @@
 //! Virtual-host routing: resolve a (listener, SNI/Host) to a vhost.
 //!
-//! Mirrors LiteSpeed's `<vhostMapList>` semantics: exact domain match within
+//! Mirrors LiteSpeed's `<vhostMapList>` semantics: exact and suffix-wildcard domain matches within
 //! the listener, falling back to the `*` wildcard map (the default vhost).
 
 use std::sync::Arc;
@@ -18,11 +18,27 @@ pub struct ResolvedVhost {
     pub config: Arc<VHostConfig>,
 }
 
+/// How a request hostname selected its virtual host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteMatch {
+    Exact,
+    Wildcard,
+    Parent,
+    Default,
+}
+
+impl RouteMatch {
+    pub fn is_configured(self) -> bool {
+        matches!(self, Self::Exact | Self::Wildcard)
+    }
+}
+
 type RouteTarget = (String, Option<Arc<VHostConfig>>);
 
 struct ListenerRoutes {
     /// lowercased exact domain -> (vhost name, pre-resolved VHostConfig)
     exact: FxHashMap<String, RouteTarget>,
+    wildcard: Vec<(String, RouteTarget)>,
     /// the `*` wildcard vhost name (catch-all default)
     default: Option<RouteTarget>,
 }
@@ -42,6 +58,7 @@ impl Router {
         for l in &server.listeners {
             let mut exact = FxHashMap::default();
             let mut default = None;
+            let mut wildcard = Vec::new();
             for m in &l.vhost_map {
                 if m.domains.iter().any(|d| d.trim() == "*") {
                     default.get_or_insert_with(|| target_for(m.vhost.clone()));
@@ -52,10 +69,24 @@ impl Router {
             // unconfigured `www.` only reaches the apex via the parent fallback (foreign).
             for r in l.domain_routes().routes {
                 let target = target_for(r.vhost);
+                if hj_config::domain_map::is_suffix_wildcard(&r.literal) {
+                    if !wildcard.iter().any(|(pattern, _)| pattern == &r.literal) {
+                        wildcard.push((r.literal, target));
+                    }
+                    continue;
+                }
                 exact.entry(r.key).or_insert_with(|| target.clone());
                 exact.entry(r.literal).or_insert(target);
             }
-            listeners.insert(l.name.clone(), ListenerRoutes { exact, default });
+            wildcard.sort_by_key(|(pattern, _)| std::cmp::Reverse(pattern.len()));
+            listeners.insert(
+                l.name.clone(),
+                ListenerRoutes {
+                    exact,
+                    wildcard,
+                    default,
+                },
+            );
         }
         Router { server, listeners }
     }
@@ -67,7 +98,7 @@ impl Router {
     /// Resolve the vhost for a request. `key_host` is the SNI (TLS) or Host
     /// header; the port is stripped and matching is case-insensitive.
     ///
-    /// Resolution order: exact `<vhostMap>` domain → **iterative parent-domain
+    /// Resolution order: exact domain → longest suffix wildcard → **iterative parent-domain
     /// fallback** → `*` wildcard default. The fallback strips the leftmost label
     /// repeatedly (`www.a.publisher.example` → `a.publisher.example` → `publisher.example`),
     /// matching the exact map at each step, so an unconfigured subdomain is served by
@@ -82,59 +113,65 @@ impl Router {
         Some(resolved)
     }
 
-    /// Like [`resolve`](Self::resolve), also returning `true` when `key_host` matched
-    /// an exact `<vhostMap>` domain on `listener` (rather than a parent domain or the
-    /// `*` wildcard fallback), avoiding a duplicate `host_is_exact` lookup downstream.
+    /// Return a resolved vhost and whether its mapping was literal and exact.
     pub fn resolve_with_exact(
         &self,
         listener: &str,
         key_host: Option<&str>,
     ) -> Option<(ResolvedVhost, bool)> {
-        let (name, config, exact) = self.resolve_ref_with_exact(listener, key_host)?;
+        let (resolved, kind) = self.resolve_with_match(listener, key_host)?;
+        Some((resolved, kind == RouteMatch::Exact))
+    }
+
+    pub fn resolve_with_match(
+        &self,
+        listener: &str,
+        key_host: Option<&str>,
+    ) -> Option<(ResolvedVhost, RouteMatch)> {
+        let (name, config, kind) = self.resolve_ref_with_match(listener, key_host)?;
         Some((
             ResolvedVhost {
                 name: name.to_owned(),
                 config: config.clone(),
             },
-            exact,
+            kind,
         ))
     }
 
-    /// Zero-allocation / zero-refcount-bump vhost resolution for the on-core fast path:
-    /// borrows both the canonical vhost name and its `Arc<VHostConfig>` directly from the
-    /// router table.
-    #[inline]
-    pub fn resolve_ref<'a>(
-        &'a self,
-        listener: &str,
-        key_host: Option<&str>,
-    ) -> Option<(&'a str, &'a Arc<VHostConfig>)> {
-        let (name, cfg, _) = self.resolve_ref_with_exact(listener, key_host)?;
-        Some((name, cfg))
-    }
-
-    /// Like [`resolve_ref`](Self::resolve_ref), also returning whether `key_host`
-    /// matched an exact `<vhostMap>` entry on `listener` from the same hash probe.
-    #[inline]
     pub fn resolve_ref_with_exact<'a>(
         &'a self,
         listener: &str,
         key_host: Option<&str>,
     ) -> Option<(&'a str, &'a Arc<VHostConfig>, bool)> {
+        let (name, config, kind) = self.resolve_ref_with_match(listener, key_host)?;
+        Some((name, config, kind == RouteMatch::Exact))
+    }
+
+    /// Resolve `key_host` on `listener` to its vhost, also returning whether `key_host`
+    /// matched an exact `<vhostMap>` entry from the same hash probe.
+    #[inline]
+    pub fn resolve_ref_with_match<'a>(
+        &'a self,
+        listener: &str,
+        key_host: Option<&str>,
+    ) -> Option<(&'a str, &'a Arc<VHostConfig>, RouteMatch)> {
         let routes = self.listeners.get(listener)?;
         // Use the shared IPv6-aware helper; plain split(':').next() mangles
         // bracketed literals like [::1]:443 down to '[', missing every vhost match.
         let key = key_host.map(host_without_port_cow);
         if let Some(k) = key.as_deref() {
             if let Some((name, config)) = routes.exact.get(k) {
-                return Some((name.as_str(), config.as_ref()?, true));
+                return Some((name.as_str(), config.as_ref()?, RouteMatch::Exact));
+            }
+            if let Some((name, config)) = Self::match_wildcard(routes, k) {
+                return Some((name.as_str(), config.as_ref()?, RouteMatch::Wildcard));
             }
             if let Some((name, config)) = Self::match_parent(routes, k) {
-                return Some((name.as_str(), config.as_ref()?, false));
+                return Some((name.as_str(), config.as_ref()?, RouteMatch::Parent));
             }
         }
         let (name, config) = routes.default.as_ref()?;
-        Some((name.as_str(), config.as_ref()?, false))
+        Some((name.as_str(), config.as_ref()?, RouteMatch::Default))
     }
 
     /// When [`resolve`](Self::resolve) returns `None`, distinguish "the host is genuinely unknown"
@@ -171,7 +208,13 @@ impl Router {
         if let Some(v) = routes.exact.get(host) {
             return Some(v);
         }
-        Self::match_parent(routes, host)
+        Self::match_wildcard(routes, host).or_else(|| Self::match_parent(routes, host))
+    }
+
+    fn match_wildcard<'a>(routes: &'a ListenerRoutes, host: &str) -> Option<&'a RouteTarget> {
+        routes.wildcard.iter().find_map(|(pattern, target)| {
+            hj_config::domain_map::wildcard_domain_matches(pattern, host).then_some(target)
+        })
     }
 
     fn match_parent<'a>(routes: &'a ListenerRoutes, host: &str) -> Option<&'a RouteTarget> {
@@ -188,27 +231,24 @@ impl Router {
         None
     }
 
-    /// The default (wildcard) vhost name for a listener, if any.
-    pub fn default_vhost(&self, listener: &str) -> Option<&str> {
-        self.listeners
-            .get(listener)?
-            .default
-            .as_ref()
-            .map(|(n, _)| n.as_str())
-    }
-
     /// True when `host` is an exact `<vhostMap>` domain routed to `vhost` on any
-    /// listener: an explicitly configured alias, never a wildcard-routed foreign host.
+    /// listener, including a configured suffix wildcard.
     pub fn host_maps_to_vhost(&self, host: &str, vhost: &str) -> bool {
         if host.bytes().any(|b| b.is_ascii_uppercase()) {
             let host = host.to_ascii_lowercase();
-            self.listeners
-                .values()
-                .any(|r| r.exact.get(&host).is_some_and(|(v, _)| v == vhost))
+            self.listeners.values().any(|r| {
+                r.exact
+                    .get(&host)
+                    .or_else(|| Self::match_wildcard(r, &host))
+                    .is_some_and(|(v, _)| v == vhost)
+            })
         } else {
-            self.listeners
-                .values()
-                .any(|r| r.exact.get(host).is_some_and(|(v, _)| v == vhost))
+            self.listeners.values().any(|r| {
+                r.exact
+                    .get(host)
+                    .or_else(|| Self::match_wildcard(r, host))
+                    .is_some_and(|(v, _)| v == vhost)
+            })
         }
     }
 

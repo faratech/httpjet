@@ -111,7 +111,12 @@ pub(super) fn needs_bridged_decompression(
     req: &hj_core::Request,
     policy: RequestDecompression,
 ) -> bool {
-    req.extensions().get::<DecodeTried>().is_none()
+    // Streaming RPC messages retain their transport coding for the upstream;
+    // collecting here would prevent a bidirectional request from progressing.
+    req.extensions()
+        .get::<hj_core::body::StreamingRequest>()
+        .is_none()
+        && req.extensions().get::<DecodeTried>().is_none()
         && enabled_content_coding(req.headers(), policy).is_some()
 }
 
@@ -205,11 +210,24 @@ pub(super) async fn finish_bridged_request(
         return Ok(req);
     };
     let (mut parts, body) = req.into_parts();
-    let encoded = body
-        .collect()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .to_bytes();
+    let collected = body.collect().await.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let trailers = collected.trailers().cloned();
+    let mut trailer_lease = None;
+    if let Some(fields) = &trailers {
+        let bytes: usize = fields
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+            .sum();
+        let mut lease = BodyBufferLease::new(budget.clone());
+        if !lease.reserve(bytes as u64) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        trailer_lease = Some(lease);
+        parts.extensions.insert(hj_core::body::RequestTrailers(
+            fields.keys().cloned().collect(),
+        ));
+    }
+    let encoded = collected.to_bytes();
     let decoded = if encoded.is_empty() {
         encoded
     } else {
@@ -221,6 +239,10 @@ pub(super) async fn finish_bridged_request(
         http_body_util::Full::new(decoded)
             .map_err(|never| match never {})
             .boxed()
+    };
+    let body = match trailers {
+        Some(fields) => hj_core::body::with_leased_incoming_trailers(body, fields, trailer_lease),
+        None => body,
     };
     Ok(http::Request::from_parts(parts, body))
 }

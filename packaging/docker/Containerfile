@@ -17,4 +17,4 @@ VOLUME ["/var/lib/httpjet"]
 EXPOSE 8080/tcp 8443/tcp
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
 ENTRYPOINT ["/usr/local/bin/httpjet-entrypoint"]
-CMD ["--root", "/etc/httpjet", "serve", "--http-addr", "0.0.0.0:8080", "--https-addr", "0.0.0.0:8443", "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", "/run/httpjet/ready"]
+CMD ["--root", "/etc/httpjet", "serve", "--listener-mode", "legacy", "--http-addr", "0.0.0.0:8080", "--https-addr", "0.0.0.0:8443", "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", "/run/httpjet/ready"]

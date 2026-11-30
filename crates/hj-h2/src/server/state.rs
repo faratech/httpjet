@@ -14,6 +14,7 @@ use rustc_hash::FxHashSet;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PeerSettings {
     pub(super) max_frame_size: u32,
+    pub(super) max_header_list_size: usize,
     /// Per-stream send window the peer grants us initially (SETTINGS_INITIAL_WINDOW_SIZE).
     pub(super) initial_window: i64,
     /// The peer's first SETTINGS frame has been recorded in the process-wide
@@ -25,6 +26,7 @@ impl Default for PeerSettings {
     fn default() -> Self {
         PeerSettings {
             max_frame_size: 16384,
+            max_header_list_size: usize::MAX,
             initial_window: 65535,
             first_settings_recorded: false,
         }
@@ -35,6 +37,7 @@ impl Default for PeerSettings {
 /// ordering/parity, the open header-block (CONTINUATION continuity), and the concurrent
 /// stream cap we advertise.
 pub(super) struct Recv {
+    pub(super) streaming: Option<Box<super::streaming::Connection>>,
     /// RFC 9113 §3.4: the client preface is magic + a (non-ACK) SETTINGS frame;
     /// anything else first is a PROTOCOL_ERROR connection error (#625).
     pub(super) seen_settings: bool,
@@ -271,6 +274,8 @@ pub(super) struct StreamState {
     /// budget through `body_lease`) while its decoded headers wait for the body.
     pub(super) header_charge: u32,
     pub(super) body: Vec<u8>,
+    pub(super) streaming: Option<Box<super::streaming::Input>>,
+    pub(super) trailers: Option<Box<http::HeaderMap>>,
     /// Own the global reservation while buffering; move it into the body Bytes at
     /// dispatch so every clone/slice keeps the allocation charged until final drop.
     pub(super) body_lease: Option<hj_core::budget::BodyBufferLease>,
@@ -286,6 +291,14 @@ pub(super) struct StreamState {
     /// stream. Initialized to our SETTINGS_INITIAL_WINDOW_SIZE when the stream opens (default 0
     /// from `Default` is overwritten at creation), decremented on DATA, replenished as we buffer.
     pub(super) recv_window: i64,
+}
+
+impl StreamState {
+    pub(super) fn received_body_len(&self) -> usize {
+        self.streaming
+            .as_ref()
+            .map_or(self.body.len(), |input| input.received)
+    }
 }
 
 /// A response body being written out incrementally under HTTP/2 send flow control.

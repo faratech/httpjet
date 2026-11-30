@@ -499,7 +499,7 @@ pub async fn request_with_completion(
         context,
         started: trace.started,
     });
-    response.extensions_mut().insert(trace.completion());
+    trace.completion().attach(response.extensions_mut());
     response
 }
 

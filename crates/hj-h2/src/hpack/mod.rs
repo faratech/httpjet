@@ -367,6 +367,8 @@ pub(crate) struct TablePosition {
 struct SharedHeaderBlock {
     headers: Weak<http::HeaderMap>,
     position: TablePosition,
+    /// The 103 Early Hints block sent before `wire`; empty when the response has none.
+    hints: Vec<u8>,
     wire: Vec<u8>,
 }
 
@@ -413,6 +415,17 @@ impl Encoder {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn replay_shared_response(&self, headers: &Arc<http::HeaderMap>) -> Option<&[u8]> {
+        self.replay_shared_response_with_hints(headers)
+            .and_then(|(hints, wire)| hints.is_empty().then_some(wire))
+    }
+
+    /// The remembered 103 Early Hints block (empty when there is none) and final header
+    /// block for `headers`, when the dynamic table is where it was when they were encoded.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn replay_shared_response_with_hints(
+        &self,
+        headers: &Arc<http::HeaderMap>,
+    ) -> Option<(&[u8], &[u8])> {
         let pos = self.table_position()?;
         let ptr = Arc::as_ptr(headers);
         // Fast-path slot 0 before scanning the remaining slots.
@@ -420,7 +433,7 @@ impl Encoder {
             && cached.position == pos
             && std::ptr::eq(cached.headers.as_ptr(), ptr)
         {
-            return Some(&cached.wire);
+            return Some((&cached.hints, &cached.wire));
         }
         for slot in &self.shared_responses[1..] {
             if let Some(cached) = slot.as_ref()
@@ -429,7 +442,7 @@ impl Encoder {
             {
                 // Holding a Weak prevents pointer reuse and forces Arc::make_mut to
                 // dissociate the old allocation before changing that header map.
-                return Some(&cached.wire);
+                return Some((&cached.hints, &cached.wire));
             }
         }
         None
@@ -440,16 +453,18 @@ impl Encoder {
         &mut self,
         headers: &Arc<http::HeaderMap>,
         before: Option<TablePosition>,
+        hints: &[u8],
         wire: &[u8],
     ) {
         let Some(position) = before else { return };
-        if self.table_position() != Some(position) || wire.len() > 2048 {
+        if self.table_position() != Some(position) || hints.len() + wire.len() > 2048 {
             return;
         }
         let ptr = Arc::as_ptr(headers);
         let entry = SharedHeaderBlock {
             headers: Arc::downgrade(headers),
             position,
+            hints: hints.to_vec(),
             wire: wire.to_vec(),
         };
         for slot in &mut self.shared_responses {
@@ -621,19 +636,9 @@ impl Encoder {
         self.encode_header_inner(out, name, value.as_ref());
     }
 
-    /// The non-generic body, so the `impl AsRef<[u8]>` convenience above never
-    /// duplicates this (large) function per value type.
-    fn encode_header_inner(&mut self, out: &mut Vec<u8>, name: &str, value: &[u8]) {
-        // 0. §4.2/§6.3: a pending dynamic-table size update MUST lead the first header
-        //    block after the change. `encode_header` is always the first call when building
-        //    a block, so emit it here, adopt the new size, and evict to fit BEFORE the
-        //    indexing logic below runs under the new limit.
-        //
-        //    RFC 7541 §4.2 intermediate-minimum rule: if the peer's SETTINGS lowered the
-        //    limit at any point between blocks and then raised it to a different final value,
-        //    we MUST first signal the minimum (so the peer's decoder evicts entries we already
-        //    dropped) and then the final value. Only emit the intermediate when it is strictly
-        //    less than the final target — if they are equal, one update suffices.
+    /// Start a field section even when it contains no fields.
+    #[inline]
+    pub fn begin_block(&mut self, out: &mut Vec<u8>) {
         if let Some(new_max) = self.pending_size_update.take() {
             let min_size = self.pending_min_size.take().unwrap_or(new_max);
             if min_size < new_max {
@@ -659,6 +664,22 @@ impl Encoder {
         } else {
             self.pending_min_size = None; // no pending change, discard any stale min
         }
+    }
+
+    /// The non-generic body, so the `impl AsRef<[u8]>` convenience above never
+    /// duplicates this (large) function per value type.
+    fn encode_header_inner(&mut self, out: &mut Vec<u8>, name: &str, value: &[u8]) {
+        // 0. §4.2/§6.3: a pending dynamic-table size update MUST lead the first header
+        //    block after the change. `encode_header` is always the first call when building
+        //    a block, so emit it here, adopt the new size, and evict to fit BEFORE the
+        //    indexing logic below runs under the new limit.
+        //
+        //    RFC 7541 §4.2 intermediate-minimum rule: if the peer's SETTINGS lowered the
+        //    limit at any point between blocks and then raised it to a different final value,
+        //    we MUST first signal the minimum (so the peer's decoder evicts entries we already
+        //    dropped) and then the final value. Only emit the intermediate when it is strictly
+        //    less than the final target — if they are equal, one update suffices.
+        self.begin_block(out);
         // 1. Single-pass static lookup + at most one dynamic lookup.
         //    Only an indexable pair can ever have been inserted, so when `!indexable`
         //    and the static table already gave us a name index, we skip `name_index`
@@ -1076,14 +1097,14 @@ mod tests {
         encoder.encode_header(&mut bytes, ":status", "200");
         encoder.encode_header(&mut bytes, "x-fixture", "one");
         decoder.decode(&bytes, |_, _| {}).unwrap();
-        encoder.remember_shared_response(&fields, start, &bytes);
+        encoder.remember_shared_response(&fields, start, &[], &bytes);
         assert!(encoder.replay_shared_response(&fields).is_none());
 
         bytes.clear();
         let steady = encoder.table_position();
         encoder.encode_header(&mut bytes, ":status", "200");
         encoder.encode_header(&mut bytes, "x-fixture", "one");
-        encoder.remember_shared_response(&fields, steady, &bytes);
+        encoder.remember_shared_response(&fields, steady, &[], &bytes);
         let mut decoded = Vec::new();
         decoder
             .decode(encoder.replay_shared_response(&fields).unwrap(), |n, v| {
@@ -1939,5 +1960,34 @@ mod tests {
             0,
             "max_size=0 must emit literal without indexing"
         );
+    }
+}
+
+#[cfg(test)]
+mod empty_section_tests {
+    use super::*;
+    #[test]
+    fn an_empty_trailing_section_emits_pending_size_updates() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new(4096, 65536);
+        let mut first = Vec::new();
+        encoder.encode_header(&mut first, "x-before", "value");
+        decoder.decode_octets(&first, |_, _| {}).unwrap();
+        encoder.set_peer_max_size(0);
+        let mut empty = Vec::new();
+        encoder.begin_block(&mut empty);
+        assert!(!empty.is_empty());
+        decoder
+            .decode_octets(&empty, |_, _| panic!("size update is not a field"))
+            .unwrap();
+        let mut next = Vec::new();
+        encoder.encode_header(&mut next, "x-after", "correct");
+        let mut fields = Vec::new();
+        decoder
+            .decode_octets(&next, |name, value| {
+                fields.push((name.to_vec(), value.to_vec()))
+            })
+            .unwrap();
+        assert_eq!(fields, vec![(b"x-after".to_vec(), b"correct".to_vec())]);
     }
 }

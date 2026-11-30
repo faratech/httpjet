@@ -159,6 +159,7 @@ impl RuleSet {
     }
 
     /// Number of UA-reading conds covered by the signature (bitmap width).
+    #[cfg(test)]
     pub fn ua_cond_count(&self) -> usize {
         self.ua_conds.len()
     }
@@ -471,7 +472,9 @@ pub(crate) struct RuleFlags {
     pub(crate) next: bool,
     /// `[S=n]` / `[skip=n]` — on a successful match, skip the next `n` rules.
     pub(crate) skip: usize,
-    /// `[E=var:val]` sets (in order).
+    /// `[E=var:val]` sets (in order). A `[CO=spec]` cookie is kept here too, under the
+    /// key [`REWRITE_COOKIE_KEY_PREFIX`] with the spec as its value, so every analysis
+    /// of a rule's expandable strings covers it.
     pub(crate) env_sets: Vec<(String, String)>,
     /// `[B]`-family backreference escaping of the substitution.
     pub(crate) backref_escape: Option<BackrefEscape>,
@@ -491,6 +494,11 @@ pub(crate) struct BackrefEscape {
     /// `[B=chars]`: only these characters are escaped.
     pub(crate) only: Option<String>,
 }
+
+/// Key prefix of a `[CO=]` cookie in an outcome's `env` list: the rest of the key is
+/// the cookie name and the value is a complete `Set-Cookie` value. The pipeline turns
+/// such an entry into a response header; it is never a request env variable.
+pub const REWRITE_COOKIE_KEY_PREFIX: &str = "\u{1}CO:";
 
 /// The outcome of evaluating a [`RuleSet`] against a [`RewriteInput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,13 +975,11 @@ impl PrefilterJumps {
     fn candidates<'a>(&self, hits: &PatternSet, buf: &'a mut [usize]) -> Option<&'a [usize]> {
         let count = self.always.len().checked_add(hits.len())?;
         let candidates = buf.get_mut(..count)?;
-        candidates[..self.always.len()].copy_from_slice(&self.always);
+        let (always, matched) = candidates.split_at_mut_checked(self.always.len())?;
+        always.copy_from_slice(&self.always);
         // PatternSet's iterator scans by capacity. Stop after the last hit,
         // including the common case where no patterns matched.
-        for (out, id) in candidates[self.always.len()..]
-            .iter_mut()
-            .zip(hits.iter().take(hits.len()))
-        {
+        for (out, id) in matched.iter_mut().zip(hits.iter().take(hits.len())) {
             *out = *self.pattern_rules.get(id.as_usize())?;
         }
         candidates.sort_unstable();
@@ -1298,6 +1304,7 @@ pub fn evaluate_with_engine(rs: &RuleSet, input: &RewriteInput, engine_on: bool)
         last_cond_caps: std::array::from_fn(|_| None),
         prefilter_valid: true,
         pending_absolute: false,
+        pending_redirect: None,
         uri_escaped: false,
         last_cond_escaped: None,
         next_loops: 0,
@@ -1334,6 +1341,18 @@ pub fn evaluate_with_engine(rs: &RuleSet, input: &RewriteInput, engine_on: bool)
         }
     };
 
+    if let Some(code) = state.pending_redirect {
+        let mut location = std::mem::take(&mut state.uri);
+        if !state.query.is_empty() {
+            location.push('?');
+            location.push_str(&state.query);
+        }
+        return RewriteOutcome::Redirect {
+            code,
+            location: eval::fully_qualify_redirect(&location, input),
+            env: state.env_vec(),
+        };
+    }
     if state.pending_absolute && eval::is_absolute_uri(&state.uri) {
         let mut location = std::mem::take(&mut state.uri);
         if !state.query.is_empty() {

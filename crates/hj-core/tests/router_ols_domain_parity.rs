@@ -108,3 +108,38 @@ fn duplicate_exact_domain_keeps_the_first_mapping() {
     assert_eq!(resolved(&r, "www.dup.test"), "first");
     assert!(!r.host_maps_to_vhost("www.dup.test", "third"));
 }
+
+#[test]
+fn suffix_wildcards_follow_exact_and_precede_parent_fallback() {
+    let r = router(&[
+        ("apex", &["example.test"]),
+        ("wild", &["*.example.test"]),
+        ("nested", &["*.nested.example.test"]),
+        ("exact", &["a.nested.example.test"]),
+        ("default", &["*"]),
+    ]);
+    assert_eq!(resolved(&r, "example.test"), "apex");
+    assert_eq!(resolved(&r, "a.example.test"), "wild");
+    assert_eq!(resolved(&r, "a.b.example.test"), "wild");
+    assert_eq!(resolved(&r, "b.nested.example.test"), "nested");
+    assert_eq!(resolved(&r, "a.nested.example.test"), "exact");
+    assert_eq!(resolved(&r, "otherexample.test"), "default");
+    assert!(
+        r.resolve_with_match("l", Some("A.EXAMPLE.TEST:443"))
+            .unwrap()
+            .1
+            .is_configured()
+    );
+    assert!(r.host_maps_to_vhost("a.example.test", "wild"));
+    assert!(!r.host_maps_to_vhost("a.nested.example.test", "wild"));
+}
+
+#[test]
+fn suffix_wildcard_duplicate_keeps_first_mapping() {
+    let r = router(&[
+        ("first", &["*.example.test"]),
+        ("second", &["*.example.test"]),
+    ]);
+    assert_eq!(resolved(&r, "a.example.test"), "first");
+    assert!(r.resolve("missing", Some("a.example.test")).is_none());
+}

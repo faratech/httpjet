@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 # Custom HTTP/2 framing + connection state machine for httpjet (plan Phase 4),
 # built on the io_uring reactor with pooled stream state and zero-copy DATA frames

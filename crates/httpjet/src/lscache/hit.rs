@@ -435,7 +435,14 @@ pub(super) fn not_modified(
             if k == CACHE_CONTROL
                 || k == VARY
                 || k == ETAG
-                || k.as_str() == "cloudflare-cdn-cache-control"
+                || matches!(
+                    k.as_str(),
+                    "cloudflare-cdn-cache-control"
+                        | "cdn-cache-control"
+                        | "cache-tag"
+                        | "last-modified"
+                        | "expires"
+                )
             {
                 h.append(k.clone(), v.clone());
             }
@@ -1643,6 +1650,18 @@ mod tests {
                 HeaderValue::from_static("public, s-maxage=600"),
             ),
             (CONTENT_TYPE, HeaderValue::from_static("text/html")),
+            (
+                http::HeaderName::from_static("cache-tag"),
+                HeaderValue::from_static("thread-123"),
+            ),
+            (
+                http::HeaderName::from_static("cdn-cache-control"),
+                HeaderValue::from_static("public, max-age=600"),
+            ),
+            (
+                http::header::LAST_MODIFIED,
+                HeaderValue::from_static("Sun, 29 Nov 2026 10:00:00 GMT"),
+            ),
         ];
         let r = not_modified(
             &e,
@@ -1655,6 +1674,9 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
         assert!(matches!(r.body(), Body::Empty)); // 304 has no body
         assert_eq!(r.headers().get(ETAG).unwrap(), "W/\"pcabc\"");
+        assert_eq!(r.headers()["cache-tag"], "thread-123");
+        assert!(r.headers().contains_key("cdn-cache-control"));
+        assert!(r.headers().contains_key(http::header::LAST_MODIFIED));
         assert!(r.headers().contains_key(CACHE_CONTROL)); // freshness directive retained
         assert!(!r.headers().contains_key(CONTENT_TYPE)); // entity headers omitted (RFC 7232 §4.1)
         // Identity client: the 200 would not be encoded, so no Vary.

@@ -20,13 +20,11 @@ pub use parse::{load, load_report, parse_bundle};
 #[error("invalid configuration submission")]
 pub struct BundleError;
 
-/// Whether a vhostMap `<domain>` token is a wildcard PATTERN httpjet does not support: it contains
-/// a glob char (`*`/`?`) but is not the bare `*` catch-all (the only supported wildcard). Such a
-/// pattern is stored as a literal exact key the router never matches, so those hosts fall to the
-/// `*` default vhost — callers warn so it isn't a silent misconfiguration (OLS has a glob matcher;
-/// httpjet deliberately does not — see hj_core's router).
+/// Whether a domain uses a wildcard form outside the supported suffix and catch-all forms.
 pub fn is_unsupported_wildcard_domain(domain: &str) -> bool {
-    domain != "*" && domain.bytes().any(|b| b == b'*' || b == b'?')
+    domain != "*"
+        && !domain_map::is_suffix_wildcard(domain)
+        && domain.bytes().any(|b| b == b'*' || b == b'?')
 }
 
 #[cfg(test)]
@@ -37,7 +35,7 @@ mod wildcard_domain_tests {
         assert!(!is_unsupported_wildcard_domain("*")); // the supported catch-all
         assert!(!is_unsupported_wildcard_domain("example.com")); // plain exact domain
         assert!(!is_unsupported_wildcard_domain("news.forum.example"));
-        assert!(is_unsupported_wildcard_domain("*.example.com")); // subdomain wildcard — unsupported
+        assert!(!is_unsupported_wildcard_domain("*.example.com"));
         assert!(is_unsupported_wildcard_domain("a?b.example.com")); // single-char glob — unsupported
         assert!(is_unsupported_wildcard_domain("foo*.example.com"));
     }

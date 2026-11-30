@@ -809,7 +809,7 @@ fn temp_root(tag: &str) -> PathBuf {
 
 fn empty_body() -> hj_core::IncomingBody {
     use http_body_util::{BodyExt, Empty, combinators::BoxBody};
-    BoxBody::new(Empty::<bytes::Bytes>::new().map_err(|e| -> hj_core::BoxError { Box::new(e) }))
+    BoxBody::new(Empty::<bytes::Bytes>::new().map_err(|e| -> hj_core::BoxError { match e {} }))
 }
 
 fn req(method: Method, uri: &str) -> http::Request<hj_core::IncomingBody> {
@@ -2288,7 +2288,8 @@ async fn precompressed_negotiation_honors_tokens_qvalues_and_wildcards() {
         Some("gzip")
     );
     assert_eq!(selected(&mut ctx, "BR").await.as_deref(), Some("br"));
-    assert_eq!(selected(&mut ctx, "*").await.as_deref(), Some("br"));
+    // A wildcard stands for gzip only: it does not promise the client decodes brotli.
+    assert_eq!(selected(&mut ctx, "*").await.as_deref(), Some("gzip"));
     assert_eq!(selected(&mut ctx, "xbr").await, None);
 
     fs::remove_file(root.join("style.css.br")).unwrap();

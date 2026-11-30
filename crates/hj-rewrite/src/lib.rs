@@ -72,10 +72,11 @@ pub use directives::{
 pub use error::RewriteError;
 pub use htaccess::{
     AccessMatcher, AccessOrder, AccessRule, AccessSubject, CacheDirectives, CacheKeyModifier,
-    ExpiresDecision, ExpiresRuleKind, HostAccess, HostEntry, Htaccess, LimitedAccess, MemoClass,
-    ResolvedPhp, Scope, ScopeIndex, ScopeKind, cache_directives, chain_cacheable_for_default,
-    content_type_override, default_charset, expires_decision, php_directives, php_handler_forced,
-    php_handler_forced_iter, set_env_assignments,
+    ExpiresDecision, ExpiresRuleKind, HeaderCompatibilityDiagnostic, HostAccess, HostEntry,
+    Htaccess, LimitedAccess, MemoClass, ResolvedPhp, Scope, ScopeIndex, ScopeKind,
+    cache_directives, chain_cacheable_for_default, content_type_override, default_charset,
+    expires_decision, php_directives, php_handler_forced, php_handler_forced_iter,
+    set_env_assignments,
 };
 pub use htaccess::{
     AuthPolicy, InvalidAuth, resolve_auth, resolve_auth_for_request, resolve_auth_for_request_paths,
@@ -84,9 +85,14 @@ pub use input::{
     FileTests, HeaderFn, HeaderLookup, HeaderLookupFn, RewriteInput, StatSource, header_fn,
 };
 pub use rules::{
-    CacheKeyVar, RewriteOutcome, RuleSet, evaluate, evaluate_with_engine,
-    proxy_authority_substituted,
+    CacheKeyVar, REWRITE_COOKIE_KEY_PREFIX, RewriteOutcome, RuleSet, evaluate,
+    evaluate_with_engine, proxy_authority_substituted,
 };
 
 #[cfg(test)]
 mod tests;
+
+pub mod header_edit;
+pub use header_edit::{HeaderEdit, HeaderMutationError};
+
+pub use directives::apply_request_headers;

@@ -818,15 +818,10 @@ fn convert_listeners(r: Option<RawListenerList>, ctx: &SubstCtx) -> Vec<Listener
                                 .into_iter()
                                 .map(|d| d.to_ascii_lowercase())
                                 .inspect(|d| {
-                                    // Only the bare "*" catch-all is a real wildcard here. A pattern
-                                    // like "*.example.com" is stored as a LITERAL exact key the
-                                    // router can never match (httpjet has no glob matcher, unlike
-                                    // OLS), so those hosts silently fall to the "*" default vhost.
-                                    // Warn at parse time so it isn't a silent misconfiguration.
                                     if crate::is_unsupported_wildcard_domain(d) {
                                         tracing::warn!(
                                             vhost = %vhost, domain = %d,
-                                            "vhostMap wildcard pattern is unsupported (only the bare '*' catch-all matches) — stored as a literal key that never matches; those hosts fall to the '*' default vhost"
+                                            "vhostMap wildcard pattern is unsupported; use a leading DNS suffix wildcard or the bare catch-all"
                                         );
                                     }
                                 })

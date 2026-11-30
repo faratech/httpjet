@@ -169,6 +169,22 @@ impl BodyBufferLease {
         self.held
     }
 
+    pub fn budget(&self) -> &Arc<BodyBufferBudget> {
+        &self.budget
+    }
+
+    /// Transfer reservation ownership without releasing and reacquiring global capacity.
+    pub fn split_off(&mut self, bytes: u64) -> Option<Self> {
+        if bytes > self.held {
+            return None;
+        }
+        self.held -= bytes;
+        Some(Self {
+            budget: self.budget.clone(),
+            held: bytes,
+        })
+    }
+
     /// Give back `n` bytes reserved on this lease (a transient raw copy that
     /// was drained, so the ledger tracks only the copy that lives on). Clamped
     /// to what is held so a bookkeeping bug cannot underflow the server-wide
@@ -700,5 +716,24 @@ mod bandwidth_tests {
         // configured 2x burst, rather than wrapping into excess credit.
         assert_eq!(t.acquire_after(2, u128::MAX), 0);
         assert_eq!(t.available, 0);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    #[test]
+    fn splitting_transfers_ownership_without_reacquiring_capacity() {
+        let budget = Arc::new(BodyBufferBudget::new(100));
+        let mut original = BodyBufferLease::new(budget.clone());
+        assert!(original.reserve(100));
+        let metadata = original.split_off(40).unwrap();
+        assert_eq!(budget.in_flight(), 100);
+        assert_eq!(original.held(), 60);
+        assert!(original.split_off(61).is_none());
+        drop(original);
+        assert_eq!(budget.in_flight(), 40);
+        drop(metadata);
+        assert_eq!(budget.in_flight(), 0);
     }
 }

@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [dependencies]
 hj-core = { workspace = true }
@@ -35,7 +37,6 @@ sha1 = "0.11"
 # Test-only upstream stubs (hyper::server::conn::http1) — prod never serves via hyper.
 hyper = { workspace = true, features = ["server"] }
 tokio = { workspace = true, features = ["test-util"] }
-http-body-util = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 
 [lints]

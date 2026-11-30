@@ -12,12 +12,12 @@ pub(crate) const BEGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 struct Publication {
     closed: bool,
     resources: ResourceSlots,
-    quic: Option<QuicResources>,
+    quic: Vec<QuicResources>,
 }
 
 pub(crate) struct Coordinator {
     #[cfg(feature = "acme")]
-    acme_targets: Option<crate::acme_runtime::CertificateTargets>,
+    acme_targets: Option<crate::acme_sites::CertificateTargets>,
     #[cfg(feature = "ocsp")]
     ocsp_policy: Option<crate::ocsp_runtime::OcspArgs>,
     tcp_launch_policy: Option<crate::listener_plan::TcpLaunchPolicy>,
@@ -41,7 +41,7 @@ impl Coordinator {
     #[cfg(feature = "acme")]
     pub(crate) fn with_acme_targets(
         mut self,
-        targets: Option<crate::acme_runtime::CertificateTargets>,
+        targets: Option<crate::acme_sites::CertificateTargets>,
     ) -> Self {
         self.acme_targets = targets;
         self
@@ -69,7 +69,7 @@ impl Coordinator {
         let mut publication = self.publication.lock().expect("publication mutex poisoned");
         publication.closed = true;
         publication.resources.stop();
-        if let Some(quic) = &publication.quic {
+        for quic in &publication.quic {
             quic.stop();
         }
     }
@@ -82,27 +82,55 @@ impl Coordinator {
         self.install_initial_resources_with_quic(resources, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn install_initial_resources_with_quic(
         &self,
         resources: TransportResources,
         quic: Option<QuicResources>,
     ) -> Result<(), PublishError> {
+        self.install_initial_resources_with_quic_endpoints(resources, quic.into_iter().collect())
+    }
+
+    pub(crate) fn install_initial_resources_with_quic_endpoints(
+        &self,
+        resources: TransportResources,
+        mut quic: Vec<QuicResources>,
+    ) -> Result<(), PublishError> {
         let mut publication = self.publication.lock().expect("publication mutex poisoned");
         if publication.closed {
             return Err(PublishError::Closed);
         }
-        // QUIC is effective only when the operator actually launched HTTPS.
-        // XML may keep `quicEnable=1` while `--https-addr ""` intentionally
-        // runs an HTTP-only test instance; that topology owns no UDP resource.
-        let expects_quic = self.tcp_launch_policy.map_or_else(
-            || self.holder.load().server.quic_enable,
-            |policy| policy.https.is_some() && self.holder.load().server.quic_enable,
-        );
+        let current = self.holder.load_full();
+        let expected: std::collections::HashSet<std::sync::Arc<str>> = if current.server.quic_enable
+        {
+            match self.tcp_launch_policy {
+                Some(policy) => policy
+                    .plan(&current.server)
+                    .map_err(|_| PublishError::ResourceRequired)?
+                    .targets
+                    .into_iter()
+                    .filter(|target| target.identity.tls)
+                    .map(|target| target.identity.name)
+                    .collect(),
+                None => current
+                    .server
+                    .listeners
+                    .iter()
+                    .filter(|listener| listener.secure && listener.uds_path.is_none())
+                    .map(|listener| std::sync::Arc::from(listener.name.as_str()))
+                    .collect(),
+            }
+        } else {
+            Default::default()
+        };
+        let actual: std::collections::HashSet<_> =
+            quic.iter().map(|endpoint| endpoint.name.clone()).collect();
         if publication.resources.active.is_some()
-            || publication.quic.is_some()
-            || !resources.is_prepared_for(&self.holder.load().trust_epoch)
+            || !publication.quic.is_empty()
+            || !resources.is_prepared_for(&current.trust_epoch)
             || resources.has_quic_policy()
-            || quic.is_some() != expects_quic
+            || expected != actual
+            || actual.len() != quic.len()
             || cfg!(feature = "acme")
                 && self.acme_enabled()
                 && resources.certificate_handles().is_empty()
@@ -115,10 +143,11 @@ impl Coordinator {
                 .replace(resources.certificate_handles())
                 .map_err(|_| PublishError::ResourceRequired)?;
         }
+        quic.sort_by(|a, b| a.name.cmp(&b.name));
         publication.quic = quic;
         publication.resources.replace(resources);
-        if let Some(quic) = &publication.quic {
-            quic.activate();
+        for endpoint in &publication.quic {
+            endpoint.activate();
         }
         Ok(())
     }
@@ -140,12 +169,12 @@ impl Coordinator {
             let mut publication = self.publication.lock().expect("publication mutex poisoned");
             publication.closed = true;
             publication.resources.stop();
-            if let Some(quic) = &publication.quic {
+            for quic in &publication.quic {
                 quic.stop();
             }
             (
                 std::mem::take(&mut publication.resources),
-                publication.quic.take(),
+                std::mem::take(&mut publication.quic),
             )
         };
         drop(resources);
@@ -178,7 +207,9 @@ impl Coordinator {
     fn acme_enabled(&self) -> bool {
         #[cfg(feature = "acme")]
         {
-            self.acme_targets.is_some()
+            self.acme_targets
+                .as_ref()
+                .is_some_and(|targets| targets.requires_tls())
         }
         #[cfg(not(feature = "acme"))]
         {
@@ -195,6 +226,8 @@ impl Coordinator {
             owner: self,
             current: self.holder.load_full(),
             _lock: lock,
+            #[cfg(feature = "acme")]
+            managed_update: None,
         }
     }
 }
@@ -203,9 +236,17 @@ pub(crate) struct Transaction<'a> {
     owner: &'a Coordinator,
     pub(crate) current: Arc<ServerState>,
     _lock: MutexGuard<'a, ()>,
+    #[cfg(feature = "acme")]
+    managed_update: Option<crate::acme_sites::Update>,
 }
 
 impl Transaction<'_> {
+    #[cfg(feature = "acme")]
+    pub(crate) fn with_acme_update(mut self, update: Option<crate::acme_sites::Update>) -> Self {
+        self.managed_update = update;
+        self
+    }
+
     /// Resolve current-generation handles under publication ownership, then do
     /// certificate I/O outside that mutex while retaining the writer guard.
     /// This is SIGHUP's certificate-only reload, not an atomic multi-cert commit.
@@ -252,54 +293,78 @@ impl Transaction<'_> {
         }
         Ok(())
     }
-    #[allow(dead_code)]
     pub(crate) fn prepare_tcp_tls(
         &self,
         next: Arc<ServerState>,
         bootstrap: bool,
         ktls: bool,
-    ) -> anyhow::Result<Option<crate::tcp_candidate::TcpTlsPolicy>> {
+    ) -> anyhow::Result<Vec<crate::tcp_candidate::TcpTlsPolicy>> {
         self.candidate_view(next.clone())
-            .map_err(|e| anyhow::anyhow!("candidate admission: {e:?}"))?;
+            .map_err(|error| anyhow::anyhow!("candidate admission: {error:?}"))?;
         let plan = self
             .tcp_plan(&next.server)
-            .map_err(|e| anyhow::anyhow!("candidate plan: {e:?}"))?;
+            .map_err(|error| anyhow::anyhow!("candidate plan: {error:?}"))?;
         #[cfg(feature = "ocsp")]
-        if self.owner.ocsp_policy.as_ref().is_some_and(|p| p.enabled()) && plan.https.is_none() {
+        if self
+            .owner
+            .ocsp_policy
+            .as_ref()
+            .is_some_and(|policy| policy.enabled())
+            && plan.primary_https().is_none()
+        {
             anyhow::bail!("OCSP launch policy requires candidate HTTPS");
         }
-        plan.https
+        #[cfg(feature = "ocsp")]
+        let http = plan
+            .primary_http()
+            .map(|target| target.address)
+            .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        plan.targets
+            .iter()
+            .filter(|target| target.identity.tls)
             .map(|target| {
+                #[cfg(feature = "acme")]
+                let bootstrap = bootstrap
+                    || self
+                        .owner
+                        .acme_targets
+                        .as_ref()
+                        .is_some_and(|targets| targets.bootstrap_for(&target.identity.name));
                 let tls = crate::tcp_candidate::TcpTlsPolicy::prepare(
                     next.clone(),
-                    target.identity,
+                    target.identity.clone(),
                     bootstrap,
                     ktls,
                 )?;
                 #[cfg(feature = "ocsp")]
                 let tls = if let Some(policy) = &self.owner.ocsp_policy {
-                    tls.with_ocsp(policy, plan.http.address, target.address)?
+                    tls.with_ocsp(policy, http, target.address)?
                 } else {
                     tls
                 };
                 Ok(tls)
             })
-            .transpose()
+            .collect()
     }
     /// Prepare the TCP portion against one unpublished candidate snapshot.
     /// This does not publish or replace non-TCP resources.
-    #[allow(dead_code)]
     pub(crate) fn prepare_tcp_workers(
         &self,
         next: Arc<ServerState>,
-        tls: Option<crate::tcp_candidate::TcpTlsPolicy>,
+        tls: Vec<crate::tcp_candidate::TcpTlsPolicy>,
         admission: crate::uring::bridge::BridgeAdmission,
     ) -> anyhow::Result<TransportResources> {
         #[cfg(feature = "ocsp")]
-        if !tls.as_ref().map_or_else(
-            || !self.owner.ocsp_policy.as_ref().is_some_and(|p| p.enabled()),
-            |p| p.matches_ocsp(self.owner.ocsp_policy.as_ref()),
-        ) {
+        if tls
+            .iter()
+            .any(|policy| !policy.matches_ocsp(self.owner.ocsp_policy.as_ref()))
+            || tls.is_empty()
+                && self
+                    .owner
+                    .ocsp_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.enabled())
+        {
             anyhow::bail!("candidate OCSP attachment differs from launch policy");
         }
         let view = self
@@ -312,59 +377,64 @@ impl Transaction<'_> {
             .acquire_tcp_plan(&next.server)
             .map_err(|e| anyhow::anyhow!("candidate sockets: {e:?}"))?;
         let uds = self
-            .acquire_uds()
+            .acquire_uds(&next.server)
             .map_err(|e| anyhow::anyhow!("candidate UDS socket: {e:?}"))?;
         crate::tcp_candidate::prepare(acquired, plan, uds, view, tls, admission)
     }
 
     fn acquire_uds(
         &self,
-    ) -> Result<
-        Option<(
-            crate::listener_plan::UdsLaunchPolicy,
-            crate::uring::worker_group::PreparedUdsHandoff,
-        )>,
-        PublishError,
-    > {
-        let Some(policy) = self.owner.uds_launch_policy.clone() else {
-            return Ok(None);
-        };
-        let source = {
-            let publication = self
-                .owner
-                .publication
-                .lock()
-                .expect("publication mutex poisoned");
-            if publication.closed {
-                return Err(PublishError::Closed);
-            }
-            if !Arc::ptr_eq(&self.current, &self.owner.holder.load_full()) {
-                return Err(PublishError::Conflict);
-            }
-            if !publication.resources.has_capacity() {
-                return Err(PublishError::RetirementBusy);
-            }
-            let active = publication
-                .resources
-                .active
-                .as_ref()
-                .ok_or(PublishError::ResourceRequired)?;
-            if !Arc::ptr_eq(&active.trust_epoch, &self.current.trust_epoch) {
-                return Err(PublishError::ResourceRequired);
-            }
-            active
-                .uds_handoff_source(&policy.path)
-                .map_err(|_| PublishError::ResourceRequired)?
-        };
-        let prepared = source
-            .prepare(&policy.path)
-            .map_err(|_| PublishError::ResourceRequired)?;
-        Ok(Some((policy, prepared)))
+        candidate: &hj_core::config::ServerConfig,
+    ) -> Result<Vec<crate::listener_plan::AcquiredUdsTarget>, PublishError> {
+        let next = self.tcp_plan(candidate)?;
+        let previous = self.tcp_plan(&self.current.server)?;
+        if next.unix.len() != previous.unix.len()
+            || next
+                .unix
+                .iter()
+                .any(|target| !previous.unix.iter().any(|old| old.path == target.path))
+        {
+            return Err(PublishError::ResourceRequired);
+        }
+        let mut acquired = Vec::new();
+        for target in next.unix {
+            let source = {
+                let publication = self
+                    .owner
+                    .publication
+                    .lock()
+                    .expect("publication mutex poisoned");
+                if publication.closed {
+                    return Err(PublishError::Closed);
+                }
+                if !Arc::ptr_eq(&self.current, &self.owner.holder.load_full()) {
+                    return Err(PublishError::Conflict);
+                }
+                if !publication.resources.has_capacity() {
+                    return Err(PublishError::RetirementBusy);
+                }
+                let active = publication
+                    .resources
+                    .active
+                    .as_ref()
+                    .ok_or(PublishError::ResourceRequired)?;
+                if !Arc::ptr_eq(&active.trust_epoch, &self.current.trust_epoch) {
+                    return Err(PublishError::ResourceRequired);
+                }
+                active
+                    .uds_handoff_source(&target.path)
+                    .map_err(|_| PublishError::ResourceRequired)?
+            };
+            let handoff = source
+                .prepare(&target.path)
+                .map_err(|_| PublishError::ResourceRequired)?;
+            acquired.push(crate::listener_plan::AcquiredUdsTarget { target, handoff });
+        }
+        Ok(acquired)
     }
     /// Reconcile all planned TCP endpoints with the current owner. This only
     /// supports handoffs, including renamed listeners. Add/remove transitions
     /// reject before acquisition; lookup failure never falls back to a bind.
-    #[allow(dead_code)]
     pub(crate) fn acquire_tcp_plan(
         &self,
         candidate: &hj_core::config::ServerConfig,
@@ -379,8 +449,7 @@ impl Transaction<'_> {
         {
             return Err(PublishError::ResourceRequired);
         }
-        let mut http = None;
-        let mut https = None;
+        let mut targets = std::collections::HashMap::new();
         for change in changes {
             let TcpTransition::Handoff {
                 source,
@@ -388,36 +457,33 @@ impl Transaction<'_> {
                 address,
             } = change
             else {
-                unreachable!()
+                return Err(PublishError::ResourceRequired);
             };
-            let acquired = self.tcp_handoff(&source, address)?;
-            if target.tls {
-                https = Some(acquired);
-            } else {
-                http = Some(acquired);
+            if self.current.server.quic_enable && source.tls && source.name != target.name {
+                // Existing QUIC connection IDs retain the bound worker's listener identity.
+                return Err(PublishError::ResourceRequired);
             }
+            let acquired = self.tcp_handoff(&source, address)?;
+            targets.insert(target, acquired);
         }
-        Ok(crate::listener_plan::AcquiredTcpPlan {
-            http: http.ok_or(PublishError::ResourceRequired)?,
-            https,
-        })
+        Ok(crate::listener_plan::AcquiredTcpPlan { targets })
     }
     /// Pure planning only. Binding/handoff and full resource admission remain
     /// separate, and the network API still rejects resource-changing requests.
-    #[allow(dead_code)]
     pub(crate) fn tcp_plan<'a>(
         &self,
         candidate: &'a hj_core::config::ServerConfig,
     ) -> Result<crate::listener_plan::TcpPlan<'a>, PublishError> {
         self.owner
             .tcp_launch_policy
-            .map(|p| p.plan(candidate))
-            .ok_or(PublishError::ResourceRequired)
+            .ok_or(PublishError::ResourceRequired)?
+            .plan(candidate)
+            .and_then(|plan| plan.with_uds(self.owner.uds_launch_policy.as_ref()))
+            .map_err(|_| PublishError::ResourceRequired)
     }
     /// Acquire duplicates from the current owner, not from a fresh bind on the
     /// same address. Selection uses the listener name and TCP/TLS transport kind,
     /// never an incidental position in the startup resource vector.
-    #[allow(dead_code)] // Submitted topology mapping is not exposed yet.
     pub(crate) fn tcp_handoff(
         &self,
         identity: &crate::uring::worker_group::TcpListenerId,
@@ -456,7 +522,6 @@ impl Transaction<'_> {
     }
     /// Check resource admission before acquisition. Publication rechecks these
     /// conditions; shutdown may race a candidate's blocking setup work.
-    #[allow(dead_code)]
     pub(crate) fn candidate_view(
         &self,
         next: Arc<ServerState>,
@@ -513,7 +578,6 @@ impl Transaction<'_> {
 
     /// Internal resource publication path. Network configuration still rejects
     /// resource changes until candidate acquisition and per-resource gates exist.
-    #[allow(dead_code)]
     pub(crate) fn publish_resources(
         self,
         expected: &str,
@@ -558,7 +622,13 @@ impl Transaction<'_> {
             {
                 return Err(PublishError::ResourceRequired);
             }
-            if resources.has_quic_policy() != publication.quic.is_some() {
+            let policy_names: Vec<_> = resources.quic_policy_names().collect();
+            if policy_names.len() != publication.quic.len()
+                || policy_names
+                    .iter()
+                    .zip(&publication.quic)
+                    .any(|(name, endpoint)| *name != &endpoint.name)
+            {
                 return Err(PublishError::ResourceRequired);
             }
             if !publication.resources.has_capacity() {
@@ -568,28 +638,60 @@ impl Transaction<'_> {
             return Err(PublishError::ResourceRequired);
         }
         #[cfg(feature = "acme")]
-        if let (Some(targets), Some(resources)) = (&self.owner.acme_targets, &resources) {
-            // Apply the latest managed certificate while the candidate remains
-            // unreachable. After this succeeds no fallible operation remains.
-            targets
-                .replace(resources.certificate_handles())
-                .map_err(|_| PublishError::ResourceRequired)?;
+        let mut managed_commit = if let Some(update) = &self.managed_update {
+            if self
+                .owner
+                .acme_targets
+                .as_ref()
+                .is_none_or(|targets| !update.belongs_to(targets))
+            {
+                return Err(PublishError::ResourceRequired);
+            }
+            Some(
+                update
+                    .prepare_commit(
+                        &next.server,
+                        resources
+                            .as_ref()
+                            .map(|resources| resources.certificate_handles()),
+                    )
+                    .map_err(|error| {
+                        tracing::error!(%error, "managed site publication rejected");
+                        PublishError::ResourceRequired
+                    })?,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "acme")]
+        if managed_commit.is_none() {
+            if let (Some(targets), Some(resources)) = (&self.owner.acme_targets, &resources) {
+                targets
+                    .replace(resources.certificate_handles())
+                    .map_err(|_| PublishError::ResourceRequired)?;
+            }
+        }
+        // All fallible preparation has completed before any publication.
+        #[cfg(feature = "acme")]
+        if let Some(commit) = managed_commit.as_mut() {
+            commit.publish_catalog();
         }
         self.owner.holder.store(next.clone());
-        if let Some(policy) = resources
-            .as_mut()
-            .and_then(TransportResources::take_quic_policy)
-        {
-            publication
-                .quic
-                .as_ref()
-                .expect("QUIC policy presence validated before publication")
-                .publish(policy);
+        if let Some(resources) = resources.as_mut() {
+            for (endpoint, (_, policy)) in
+                publication.quic.iter().zip(resources.take_quic_policies())
+            {
+                endpoint.publish(policy);
+            }
         }
         self.current.proxy.pool().stop_health_checks();
         next.proxy.pool().activate_health_checks();
         if let Some(resources) = resources {
             publication.resources.replace(resources);
+        }
+        #[cfg(feature = "acme")]
+        if let Some(commit) = managed_commit {
+            commit.finish();
         }
         Ok(())
     }

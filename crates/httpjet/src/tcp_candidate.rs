@@ -1,6 +1,6 @@
 //! Candidate TCP worker acquisition. Publication belongs to the coordinator.
 use crate::{
-    listener_plan::{AcquiredTcpPlan, TcpPlan},
+    listener_plan::{AcquiredTcpPlan, AcquiredUdsTarget, TcpPlan},
     serving_generation::ServingView,
     uring,
 };
@@ -95,7 +95,6 @@ impl TcpTlsPolicy {
         }
     }
 
-    #[allow(dead_code)] // Resource-owned certificate-manager attachment follows.
     pub(crate) fn certificate_handle(&self) -> hj_tls::CertReloadHandle {
         self.certificates.clone()
     }
@@ -104,114 +103,139 @@ impl TcpTlsPolicy {
 /// Returns only the TCP portion of the candidate. Callers must still acquire
 /// all non-TCP resources and validate the complete generation before publishing.
 pub(crate) fn prepare(
-    acquired: AcquiredTcpPlan,
+    mut acquired: AcquiredTcpPlan,
     plan: TcpPlan<'_>,
-    uds: Option<(
-        crate::listener_plan::UdsLaunchPolicy,
-        crate::uring::worker_group::PreparedUdsHandoff,
-    )>,
+    uds: Vec<AcquiredUdsTarget>,
     view: ServingView,
-    tls: Option<TcpTlsPolicy>,
+    tls: Vec<TcpTlsPolicy>,
     admission: uring::bridge::BridgeAdmission,
 ) -> anyhow::Result<crate::resource_generation::TransportResources> {
     let epoch = view.trust_epoch();
-    let certificates = tls
-        .as_ref()
-        .map(|policy| (policy.listener.clone(), policy.certificate_handle()));
-    #[cfg(feature = "ocsp")]
-    let shutdown = view.load_full().shutdown.clone();
-    #[cfg(feature = "ocsp")]
-    let ocsp = tls.as_ref().and_then(|policy| policy.ocsp.clone());
-    if plan.https.is_some() != acquired.https.is_some() || plan.https.is_some() != tls.is_some() {
-        anyhow::bail!("candidate TCP/TLS resources do not match the plan");
-    }
-    if let (Some(target), Some(policy)) = (&plan.https, &tls) {
-        if !Arc::ptr_eq(&policy.candidate, &view.load_full()) || target.identity != policy.listener
+    let mut policies = std::collections::HashMap::new();
+    for policy in tls {
+        if !Arc::ptr_eq(&policy.candidate, &view.load_full())
+            || policies.insert(policy.listener.clone(), policy).is_some()
         {
-            anyhow::bail!("TLS policy belongs to a different candidate or listener");
+            anyhow::bail!("TLS policy belongs to a different candidate or duplicates a listener");
         }
     }
-    let quic_policy = match tls.as_ref() {
-        Some(policy) => policy
+    if acquired.targets.len() != plan.targets.len()
+        || policies.len()
+            != plan
+                .targets
+                .iter()
+                .filter(|target| target.identity.tls)
+                .count()
+        || uds.len() != plan.unix.len()
+    {
+        anyhow::bail!("candidate listener resources do not match the plan");
+    }
+    for target in &plan.targets {
+        if acquired
+            .targets
+            .get(&target.identity)
+            .is_none_or(|handoff| handoff.listeners.is_empty())
+            || target.identity.tls && !policies.contains_key(&target.identity)
+        {
+            anyhow::bail!(
+                "candidate listener {} has no owned descriptors or TLS policy",
+                target.identity.name
+            );
+        }
+    }
+    for unix in &uds {
+        if !plan
+            .unix
+            .iter()
+            .any(|target| target.path == unix.target.path && target.name == unix.target.name)
+        {
+            anyhow::bail!("candidate Unix listener differs from the plan");
+        }
+    }
+    let mut quic_policies = Vec::new();
+    for policy in policies.values() {
+        let quic = policy
             .quic
             .clone()
             .map(|config| {
                 uring::h3::PreparedQuicPolicy::prepare(view.clone(), config, policy.client_auth)
             })
-            .transpose()?,
-        None => None,
-    };
-    let expects_quic = plan.https.is_some() && view.load_full().server.quic_enable;
-    if quic_policy.is_some() != expects_quic {
-        anyhow::bail!("candidate QUIC policy does not match configured topology");
+            .transpose()?;
+        if quic.is_some() != view.load_full().server.quic_enable {
+            anyhow::bail!("candidate QUIC policy does not match configured topology");
+        }
+        if let Some(quic) = quic {
+            quic_policies.push((policy.listener.name.clone(), quic));
+        }
     }
-    if acquired.http.listeners.is_empty()
-        || acquired
-            .https
-            .as_ref()
-            .is_some_and(|h| h.listeners.is_empty())
-    {
-        // An empty inherited list would trigger the factory's self-bind path.
-        anyhow::bail!("candidate TCP handoff has no owned descriptors");
+    let mut groups = Vec::with_capacity(plan.targets.len() + uds.len());
+    let mut certificates = Vec::new();
+    #[cfg(feature = "ocsp")]
+    let mut ocsp = Vec::new();
+    for target in plan.targets {
+        let handoff = acquired
+            .targets
+            .remove(&target.identity)
+            .ok_or_else(|| anyhow::anyhow!("candidate listener descriptor ownership is missing"))?;
+        let binding = uring::ListenerBinding {
+            proxy_protocol: target
+                .listener
+                .is_some_and(|listener| listener.proxy_protocol),
+        };
+        let group = if target.identity.tls {
+            let policy = policies
+                .remove(&target.identity)
+                .ok_or_else(|| anyhow::anyhow!("candidate TLS policy is missing"))?;
+            certificates.push((policy.listener.clone(), policy.certificate_handle()));
+            #[cfg(feature = "ocsp")]
+            if let Some(manager) = policy.ocsp.clone() {
+                ocsp.push(manager);
+            }
+            uring::spawn_uring_https(
+                view.clone(),
+                target.identity.name,
+                target.address,
+                handoff.listeners.len(),
+                policy.config,
+                policy.client_auth,
+                policy.ktls,
+                Some(handoff.listeners),
+                admission.clone(),
+                binding,
+            )?
+        } else {
+            uring::spawn_uring_http(
+                view.clone(),
+                target.identity.name,
+                target.address,
+                handoff.listeners.len(),
+                Some(handoff.listeners),
+                admission.clone(),
+                binding,
+            )?
+        };
+        group.follow_acceptors(handoff.predecessor)?;
+        groups.push(group);
     }
-    let mut groups = Vec::with_capacity(2 + usize::from(uds.is_some()));
-    let uds_listener_name = plan.http.identity.name.clone();
-    let http = uring::spawn_uring_http(
-        view.clone(),
-        plan.http.identity.name,
-        plan.http.address,
-        acquired.http.listeners.len(),
-        Some(acquired.http.listeners),
-        admission.clone(),
-        uring::ListenerBinding {
-            proxy_protocol: plan.http.listener.is_some_and(|l| l.proxy_protocol),
-        },
-    )?;
-    http.follow_acceptors(acquired.http.predecessor)?;
-    groups.push(http);
-    if let (Some(target), Some(acquired), Some(tls)) = (plan.https, acquired.https, tls) {
-        let https = uring::spawn_uring_https(
-            view.clone(),
-            target.identity.name,
-            target.address,
-            acquired.listeners.len(),
-            tls.config,
-            tls.client_auth,
-            tls.ktls,
-            Some(acquired.listeners),
-            admission.clone(),
-            uring::ListenerBinding {
-                proxy_protocol: target.listener.is_some_and(|l| l.proxy_protocol),
-            },
-        )?;
-        https.follow_acceptors(acquired.predecessor)?;
-        groups.push(https);
-    }
-    if let Some((policy, prepared)) = uds {
+    for unix in uds {
         groups.push(uring::spawn_uring_uds(
-            view,
-            uds_listener_name,
-            policy.path,
-            Some(uring::UdsListenerInput::Handoff(prepared)),
-            admission,
+            view.clone(),
+            unix.target.name,
+            unix.target.path,
+            Some(uring::UdsListenerInput::Handoff(unix.handoff)),
+            admission.clone(),
         )?);
     }
-    let resources = crate::resource_generation::TransportResources::new(epoch, groups)?;
-    let resources = if let Some(policy) = quic_policy {
-        resources.with_quic_policy(policy)?
-    } else {
-        resources
-    };
-    let resources = if let Some((identity, handle)) = certificates {
-        resources.with_certificate(identity, handle)?
-    } else {
-        resources
-    };
+    let mut resources = crate::resource_generation::TransportResources::new(epoch, groups)?;
+    for (identity, handle) in certificates {
+        resources = resources.with_certificate(identity, handle)?;
+    }
+    for (name, policy) in quic_policies {
+        resources = resources.with_quic_policy(name, policy)?;
+    }
     #[cfg(feature = "ocsp")]
-    let resources = if let Some(manager) = ocsp {
-        resources.with_ocsp(manager, &shutdown)?
-    } else {
-        resources
-    };
+    for manager in ocsp {
+        resources = resources.with_ocsp(manager, &view.load_full().shutdown)?;
+    }
     Ok(resources)
 }

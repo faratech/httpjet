@@ -232,6 +232,11 @@ async fn render_path_error_document(
             return None;
         }
         let target = super::allowed_script_target(&state.acl, &script_abs)?;
+        if super::symlinks_withdrawn(target_chain())
+            && super::reached_through_symlink(ctx, &script_abs, &target)
+        {
+            return None;
+        }
         // The lexical target chain was already authorized above. Reload target
         // policy only for a genuinely different opened resource (PATH_INFO,
         // DirectoryIndex, symlink/alias target); those cases remain fail-closed.
@@ -289,7 +294,17 @@ async fn render_path_error_document(
         super::apply_content_type_override(&chain, rel, &mut subreq);
     }
     let mut served = run_handler(&state.static_handler, ctx, subreq).await;
-    if !served.status().is_success() || super::resolved_static_target_denied(&state.acl, &served) {
+    let withdrawn_chain: Vec<Arc<Htaccess>> = if super::symlinks_withdrawn(target_chain()) {
+        target_chain_with_dirs
+            .iter()
+            .map(|(_, ht)| ht.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !served.status().is_success()
+        || super::resolved_static_target_denied(ctx, &state.acl, &withdrawn_chain, &served)
+    {
         return None;
     }
     if let Some(target) = super::scoped_auth::served_target(&served) {

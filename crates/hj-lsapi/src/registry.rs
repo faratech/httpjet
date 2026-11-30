@@ -192,7 +192,10 @@ struct Supervised {
     ticker: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-const EXTERNAL_GENERATION_WATCH_INTERVAL: Duration = Duration::from_millis(50);
+/// How often an external pool looks at the shared generation with no traffic to do it for the
+/// acquire path. A stale idle socket is refused at acquire either way, so this only bounds how
+/// long an idle one lingers after a reload; each tick is a timer wake of the web process.
+const EXTERNAL_GENERATION_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 const EXTERNAL_GENERATION_WATCH_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ExternalGenerationWatcher {
@@ -441,23 +444,6 @@ impl LsapiRegistry {
                 false
             }
         }
-    }
-
-    /// Attach an already-open generation mapping. Call before
-    /// [`Self::start_default`].
-    pub fn set_external_generation(&self, source: Arc<ExternalGeneration>) -> bool {
-        if !self.external {
-            tracing::warn!("ignoring lsphp generation mapping on a supervised registry");
-            return false;
-        }
-        if self.default_pool_started() {
-            tracing::warn!(
-                "cannot replace lsphp generation mapping after the external client pool has started"
-            );
-            return false;
-        }
-        *self.external_generation.write() = Some(source);
-        true
     }
 
     fn default_pool_started(&self) -> bool {

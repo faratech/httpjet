@@ -401,6 +401,17 @@ impl IoUringDriver {
         // Process CQ
         inner.tick()?;
 
+        // A foreign waker that arrived while this thread was blocked is queued, with the eventfd
+        // completion that woke us. Draining it now runs its task in this pass; left for the next
+        // park it costs an `io_uring_enter` with nothing to submit before the task can run.
+        // `HJ_MONOIO_WAKE_DRAIN=0` restores the old behaviour.
+        #[cfg(feature = "sync")]
+        if need_wait && wake_drain_enabled() {
+            while let Ok(w) = inner.waker_receiver.try_recv() {
+                w.wake();
+            }
+        }
+
         Ok(())
     }
 
@@ -759,4 +770,10 @@ fn resultify(cqe: &cqueue::Entry) -> io::Result<u32> {
     } else {
         Err(io::Error::from_raw_os_error(-res))
     }
+}
+
+#[cfg(feature = "sync")]
+fn wake_drain_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HJ_MONOIO_WAKE_DRAIN").as_deref() != Some(std::ffi::OsStr::new("0")))
 }

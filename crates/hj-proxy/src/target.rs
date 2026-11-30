@@ -322,7 +322,7 @@ impl ProxyTarget {
     pub fn from_websocket_map(ws: &WebSocketMap) -> ProxyTarget {
         let addr = ws.address.trim();
         // Allow an explicit ws://… address too.
-        if addr.contains("://") {
+        if addr.contains("://") || addr.starts_with("unix:") || addr.starts_with("uds:") {
             if let Ok(mut t) = Self::parse_url(addr) {
                 if t.scheme == "http" {
                     t.scheme = "ws".into();

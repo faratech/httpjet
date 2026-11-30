@@ -453,7 +453,7 @@ impl AccessControl {
     ) -> IpAddr {
         // Canonicalize a v4-mapped v6 peer up front so the trust gate (`is_trusted(peer)`) and the
         // returned client IP are consistent with the family-strict CIDR matching (dual-stack
-        // listener) — mirrors peer_purge.rs.
+        // listener) — mirrors purge.rs.
         let peer = peer.to_canonical();
         // Mode 4 is distinct from the honor/CF-priority path: it unconditionally trusts
         // `X-Forwarded-For` and takes the LAST valid entry, ignoring `CF-Connecting-IP`.
@@ -591,14 +591,6 @@ impl AccessControl {
     /// descendant. See [`build_deny_globs`].
     pub fn deny_dir_match(&self, resolved_path: &Path) -> bool {
         self.deny_globs.is_match(resolved_path)
-    }
-
-    /// True when any `accessDenyDir` rule is configured. Callers use this to decide
-    /// whether the canonical (fd-verified) target path must be computed at all: with no
-    /// rules the deny check can never fire, so hj-static can skip the per-resolve
-    /// `/proc/self/fd` readlink entirely.
-    pub fn has_deny_dirs(&self) -> bool {
-        !self.deny_globs.is_empty()
     }
 }
 

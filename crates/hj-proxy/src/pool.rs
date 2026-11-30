@@ -140,6 +140,29 @@ pub(crate) type OutBody = hj_core::StreamBody;
 /// (Tier 2) Protocol-agnostic pooled sender. hyper 1.x types the http1 and
 /// http2 client senders as DISTINCT types, so the pool (and `forward`) erase
 /// the arm behind this enum and delegate the three calls they need.
+struct OwnedDriver(tokio::task::AbortHandle);
+
+impl Drop for OwnedDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One call owns this connection so cancellation can stop a flow-blocked upload.
+pub(crate) struct DedicatedConnection {
+    sender: Mutex<AnySender>,
+    _driver: OwnedDriver,
+}
+
+impl DedicatedConnection {
+    pub(crate) async fn send_request(
+        &mut self,
+        request: http::Request<OutBody>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper::Error> {
+        self.sender.get_mut().send_request(request).await
+    }
+}
+
 pub(crate) enum AnySender {
     H1(SendRequest<OutBody>),
     H2(hyper::client::conn::http2::SendRequest<OutBody>),
@@ -202,6 +225,8 @@ pub struct Upstream {
     /// flight to this upstream at once. A permit is held for the whole request+response
     /// lifetime, so this bounds active concurrency — not just idle-pool retention.
     sem: Arc<Semaphore>,
+    /// Slots for long-lived relays (WebSocket), half of `max_conns` and at least one.
+    relay_sem: Arc<Semaphore>,
     /// Idle keep-alive lifetime; connections idle longer than this are dropped.
     keep_alive: Duration,
     /// Dial / handshake timeout.
@@ -269,6 +294,7 @@ impl Upstream {
             requires_h2,
             tls_server_name,
             sem: Arc::new(Semaphore::new(max_conns as usize)),
+            relay_sem: Arc::new(Semaphore::new((max_conns as usize / 2).max(1))),
             max_conns,
             keep_alive,
             connect_timeout: if connect_timeout.is_zero() {
@@ -317,6 +343,18 @@ impl Upstream {
             Ok(Ok(permit)) => Some(permit),
             _ => None,
         }
+    }
+
+    /// [`Self::acquire`] for a relay that keeps its permit as long as the client likes
+    /// (a WebSocket): the `maxConns` permit plus one of the relay slots, of which there
+    /// are half as many. Relays are counted on their own, so idle sockets opened by one
+    /// client cannot take every slot from ordinary requests, and ordinary load cannot
+    /// refuse every upgrade. A full relay budget answers at once: `None` = `503`.
+    pub(crate) async fn acquire_relay(
+        &self,
+    ) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let relay = self.relay_sem.clone().try_acquire_owned().ok()?;
+        Some((self.acquire().await?, relay))
     }
 
     /// The configured response-head timeout (see [`Proxy::forward`]).
@@ -470,7 +508,15 @@ impl Upstream {
     /// Dial, feeding the breaker so a run of connect failures opens it (and a success
     /// closes it).
     async fn dial_tracked(&self) -> Result<AnySender, ProxyError> {
-        let _permit = dial_permit()?;
+        self.dial_admitted(dial_permit()?).await
+    }
+
+    /// Dial with an already acquired process-wide permit. WebSocket upgrades use
+    /// the same transport, TLS verification, deadlines, and breaker accounting.
+    pub(crate) async fn dial_admitted(
+        &self,
+        _permit: OwnedSemaphorePermit,
+    ) -> Result<AnySender, ProxyError> {
         match self.dial().await {
             Ok(sender) => {
                 self.note_dial_success();
@@ -487,6 +533,42 @@ impl Upstream {
     /// return the request sender. The driver task differs per transport (its
     /// `Connection` type is IO-specific), so each arm spawns its own.
     async fn dial(&self) -> Result<AnySender, ProxyError> {
+        self.dial_inner(None).await
+    }
+
+    pub(crate) async fn checkout_dedicated(&self) -> Result<DedicatedConnection, ProxyError> {
+        if !self.requires_h2 {
+            return Err(ProxyError::Other(
+                "dedicated RPC connection requires HTTP/2".into(),
+            ));
+        }
+        if matches!(self.breaker_gate(), BreakerGate::Open) {
+            return Err(ProxyError::CircuitOpen);
+        }
+        let _permit = dial_permit()?;
+        let (owner, driver) = tokio::sync::oneshot::channel();
+        match self.dial_inner(Some(owner)).await {
+            Ok(sender) => {
+                let driver = driver.await.map_err(|_| {
+                    ProxyError::Other("RPC connection driver ownership is missing".into())
+                })?;
+                self.note_dial_success();
+                Ok(DedicatedConnection {
+                    sender: Mutex::new(sender),
+                    _driver: driver,
+                })
+            }
+            Err(error) => {
+                self.note_dial_failure();
+                Err(error)
+            }
+        }
+    }
+
+    async fn dial_inner(
+        &self,
+        owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
+    ) -> Result<AnySender, ProxyError> {
         match &self.transport {
             TargetTransport::Tcp(hostport) => {
                 // Resolve configured TLS credentials before opening a socket. A
@@ -528,9 +610,9 @@ impl Upstream {
                         // speak the wrong protocol.
                         require_h2_alpn(&self.authority, tls.get_ref().1.alpn_protocol())?;
                     }
-                    self.http_handshake(tls).await
+                    self.http_handshake(tls, owner).await
                 } else {
-                    self.http_handshake(stream).await
+                    self.http_handshake(stream, owner).await
                 }
             }
             #[cfg(unix)]
@@ -540,7 +622,7 @@ impl Upstream {
                     .await
                     .map_err(|_| ProxyError::ConnectTimeout)?
                     .map_err(ProxyError::Connect)?;
-                self.http_handshake(stream).await
+                self.http_handshake(stream, owner).await
             }
             #[cfg(not(unix))]
             TargetTransport::Uds(_) => Err(ProxyError::Other(
@@ -571,12 +653,16 @@ impl Upstream {
     /// HTTP/1.1, or HTTP/2 prior knowledge for `h2`/`h2s` targets — over an
     /// already-connected (optionally TLS-wrapped) stream. Both return the same
     /// hyper `SendRequest`, so checkout/release/forward are protocol-agnostic.
-    async fn http_handshake<IO>(&self, io: IO) -> Result<AnySender, ProxyError>
+    async fn http_handshake<IO>(
+        &self,
+        io: IO,
+        owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
+    ) -> Result<AnySender, ProxyError>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         if self.requires_h2 {
-            self.h2_handshake(io).await
+            self.h2_handshake_owned(io, owner).await
         } else {
             self.h1_handshake(io).await
         }
@@ -586,7 +672,19 @@ impl Upstream {
     /// WITHOUT upgrade relay (h2 has none); one multiplexed connection carries
     /// every concurrent stream, so an `!is_ready()` sender is not unhealthy —
     /// `release` simply lets it drop and the next checkout dials a fresh one.
+    #[cfg(test)]
     async fn h2_handshake<IO>(&self, io: IO) -> Result<AnySender, ProxyError>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.h2_handshake_owned(io, None).await
+    }
+
+    async fn h2_handshake_owned<IO>(
+        &self,
+        io: IO,
+        owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
+    ) -> Result<AnySender, ProxyError>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -596,12 +694,16 @@ impl Upstream {
         // forever. Capped at MAX_QUEUE_WAIT for the same reason as
         // checkout_fresh — prod connect_timeout can be 600 s.
         let budget = self.dial_timeout();
-        tokio::time::timeout(budget, self.h2_handshake_inner(io))
+        tokio::time::timeout(budget, self.h2_handshake_inner(io, owner))
             .await
             .map_err(|_| ProxyError::ConnectTimeout)?
     }
 
-    async fn h2_handshake_inner<IO>(&self, io: IO) -> Result<AnySender, ProxyError>
+    async fn h2_handshake_inner<IO>(
+        &self,
+        io: IO,
+        owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
+    ) -> Result<AnySender, ProxyError>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -611,11 +713,15 @@ impl Upstream {
                 .handshake(io)
                 .await
                 .map_err(|e| ProxyError::Handshake(e.to_string()))?;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) = conn.await {
                 tracing::debug!(error = %e, "upstream h2 connection closed");
             }
         });
+        if let Some(owner) = owner {
+            // A cancelled handshake drops the receiver and its guard, aborting this task.
+            let _ = owner.send(OwnedDriver(task.abort_handle()));
+        }
         // Unlike h1, an h2 sender rejects send_request until the preface +
         // SETTINGS exchange completes — await it under the dial, not per request
         // (a send on a not-yet-ready h2 sender fails with hyper's Canceled).
@@ -1575,6 +1681,40 @@ mod tests {
     /// handshake/ready resolve optimistically against a merely SETTINGS-silent
     /// peer, so the stall has to be at the IO layer to reproduce the pin.
     #[tokio::test]
+    async fn relays_and_ordinary_requests_do_not_starve_each_other() {
+        let t = ProxyTarget::parse_url("http://192.0.2.9:1").unwrap();
+        let u = Upstream::new(&t, 4, Duration::from_secs(30), Duration::from_millis(100));
+        let first = u.acquire_relay().await;
+        let second = u.acquire_relay().await;
+        assert!(first.is_some() && second.is_some());
+        assert!(
+            u.acquire_relay().await.is_none(),
+            "relays hold at most half"
+        );
+        // The other half still serves ordinary requests.
+        let a = u.acquire().await;
+        let b = u.acquire().await;
+        assert!(a.is_some() && b.is_some());
+        drop(first);
+        drop((a, b));
+        assert!(
+            u.acquire_relay().await.is_some(),
+            "a closed relay frees its place"
+        );
+        drop(second);
+
+        // Ordinary load alone does not refuse an upgrade while a slot is free.
+        let u = Upstream::new(&t, 4, Duration::from_secs(30), Duration::from_millis(100));
+        let busy = (u.acquire().await, u.acquire().await, u.acquire().await);
+        assert!(u.acquire_relay().await.is_some());
+        drop(busy);
+
+        // A single-slot upstream can still relay.
+        let one = Upstream::new(&t, 1, Duration::from_secs(30), Duration::from_millis(100));
+        assert!(one.acquire_relay().await.is_some());
+    }
+
+    #[tokio::test]
     async fn h2_handshake_times_out_on_stalled_peer() {
         let t = ProxyTarget::parse_url("h2://127.0.0.1:8002/").unwrap();
         let u = Upstream::new(&t, 4, Duration::from_secs(30), Duration::from_millis(200));
@@ -2113,3 +2253,7 @@ mod tests {
         assert!(u.response_timeout() >= Duration::from_secs(1));
     }
 }
+
+#[cfg(test)]
+#[path = "websocket_transport_tests.rs"]
+mod websocket_transport_tests;

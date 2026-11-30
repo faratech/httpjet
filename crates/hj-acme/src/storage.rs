@@ -46,10 +46,23 @@ impl PrivateStore {
     /// The operator must provision the final directory first. Walk every parent
     /// using openat + NOFOLLOW, never resolving a symlink in the configured path.
     pub fn open(config: &AcmeConfig) -> io::Result<Self> {
+        Self::open_directory(config.storage())
+    }
+
+    /// Open the same private single-writer storage for a registry-owned schema.
+    pub fn open_directory(path: &std::path::Path) -> io::Result<Self> {
+        if !path.is_absolute()
+            || path == std::path::Path::new("/")
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(invalid());
+        }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut directory = File::from(fs::open("/", flags, Mode::empty())?);
         let uid = rustix::process::geteuid().as_raw();
-        for component in config.storage().components() {
+        for component in path.components() {
             let Component::Normal(name) = component else {
                 continue;
             };

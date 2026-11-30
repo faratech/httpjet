@@ -633,6 +633,9 @@ fn reuseport_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
     sock.set_nonblocking(true)?;
@@ -1169,6 +1172,12 @@ enum CompletionKind {
         data: Bytes,
         fin: bool,
         ack: Option<flume::Sender<()>>,
+        lease: Option<H3EgressLease>,
+    },
+    /// An encoded trailing HEADERS section, emitted without DATA framing.
+    Trailers {
+        data: Bytes,
+        ack: flume::Sender<()>,
         lease: Option<H3EgressLease>,
     },
     /// Reset the send stream with this RFC 9114 code: a mid-stream upstream abort, or a
@@ -2803,6 +2812,11 @@ fn pump_stream(conn: &mut quinn_proto::Connection, st: &mut H3State, id: StreamI
             }
         }
     };
+    if sent > 0
+        && let Some(completion) = entry.completion.as_ref()
+    {
+        completion.add_sent(sent);
+    }
     if cancelled {
         cancel_dispatched_request(st, id);
     } else if done {
@@ -2856,6 +2870,7 @@ fn write_direct_or_queue(
             first.acknowledge();
         }
         Ok(false) | Err(WriteError::Blocked) => {
+            count_sent(&completion, sent);
             let mut parts =
                 std::collections::VecDeque::with_capacity(if second.is_some() { 2 } else { 1 });
             parts.push_back(first);
@@ -2873,8 +2888,12 @@ fn write_direct_or_queue(
             );
             return;
         }
-        Err(WriteError::Stopped(_)) => return,
+        Err(WriteError::Stopped(_)) => {
+            count_sent(&completion, sent);
+            return;
+        }
         Err(_) => {
+            count_sent(&completion, sent);
             cancel_dispatched_request(st, stream);
             return;
         }
@@ -2885,6 +2904,7 @@ fn write_direct_or_queue(
                 p2.acknowledge();
             }
             Ok(false) | Err(WriteError::Blocked) => {
+                count_sent(&completion, sent);
                 let mut parts = std::collections::VecDeque::with_capacity(1);
                 parts.push_back(p2);
                 st.pending.insert(
@@ -2898,8 +2918,12 @@ fn write_direct_or_queue(
                 );
                 return;
             }
-            Err(WriteError::Stopped(_)) => return,
+            Err(WriteError::Stopped(_)) => {
+                count_sent(&completion, sent);
+                return;
+            }
             Err(_) => {
+                count_sent(&completion, sent);
                 cancel_dispatched_request(st, stream);
                 return;
             }
@@ -2915,6 +2939,15 @@ fn write_direct_or_queue(
     }
     if fin_accepted && stream.dir() == Dir::Bi && stream.initiator() == quinn_proto::Side::Client {
         st.response_fins.insert(stream);
+    }
+}
+
+/// Report bytes written for a response whose owner asked for the count.
+fn count_sent(completion: &Option<hj_core::ResponseCompletion>, sent: u64) {
+    if sent > 0
+        && let Some(completion) = completion
+    {
+        completion.add_sent(sent);
     }
 }
 
@@ -3004,6 +3037,16 @@ fn write_completion(
                     stall: None,
                 },
             );
+        }
+        CompletionKind::Trailers { data, ack, lease } => {
+            if let Some(entry) = st.pending.get_mut(&stream) {
+                entry.parts.push_back(PendingPart::Contiguous {
+                    data: leased_h3_bytes(data, lease),
+                    ack: Some(ack),
+                });
+                entry.fin = true;
+                st.request_cancellations.remove(&stream);
+            }
         }
         // Append a DATA chunk to the open stream; `fin` marks the body complete. No live
         // pending entry ⇒ the stream was cancelled / its conn went away → drop the chunk.
@@ -3348,6 +3391,97 @@ async fn drive_one_conn(
                         })
                         .await
                         .map_err(|_| ())?;
+                    }
+                    H3Body::Frames {
+                        head,
+                        head_lease,
+                        mut rx,
+                        max_fields,
+                    } => {
+                        send(CompletionKind::Head(head, completion, head_lease))
+                            .await
+                            .map_err(|_| ())?;
+                        let mut stopping = false;
+                        loop {
+                            let next = match &shutdown {
+                                Some(shutdown) => {
+                                    super::next_stream_chunk(&mut rx, shutdown, &mut stopping).await
+                                }
+                                None => Ok(rx.recv().await),
+                            };
+                            let envelope = match next {
+                                Ok(Some(Ok(envelope))) => envelope,
+                                Ok(None) => {
+                                    send(CompletionKind::Chunk {
+                                        data: Bytes::new(),
+                                        fin: true,
+                                        ack: None,
+                                        lease: None,
+                                    })
+                                    .await
+                                    .map_err(|_| ())?;
+                                    break;
+                                }
+                                _ => {
+                                    send(CompletionKind::Abort(H3_INTERNAL_ERROR))
+                                        .await
+                                        .map_err(|_| ())?;
+                                    break;
+                                }
+                            };
+                            let (ack, acknowledged) = flume::bounded(1);
+                            let terminal = envelope.frame.is_trailers();
+                            let (data, trailers) = match envelope.frame.into_data() {
+                                Ok(data) => (data, false),
+                                Err(frame) => {
+                                    let fields = frame.into_trailers().map_err(|_| ())?;
+                                    if hj_core::trailers::validate_trailers(&fields, max_fields)
+                                        .is_err()
+                                    {
+                                        send(CompletionKind::Abort(H3_INTERNAL_ERROR))
+                                            .await
+                                            .map_err(|_| ())?;
+                                        break;
+                                    }
+                                    let encoded = Bytes::from(encode_h3_trailers_frame(&fields));
+                                    let data = match envelope.trailer_lease {
+                                        Some(lease) => {
+                                            crate::uring::bridge::leased_bytes(encoded, lease)
+                                        }
+                                        None => encoded,
+                                    };
+                                    (data, true)
+                                }
+                            };
+                            let lease = match egress_budget.as_ref() {
+                                Some(budget) => match budget.reserve(data.len().saturating_add(16))
+                                {
+                                    Some(lease) => Some(lease),
+                                    None => {
+                                        send(CompletionKind::Abort(H3_INTERNAL_ERROR))
+                                            .await
+                                            .map_err(|_| ())?;
+                                        break;
+                                    }
+                                },
+                                None => None,
+                            };
+                            let item = if trailers {
+                                CompletionKind::Trailers { data, ack, lease }
+                            } else {
+                                CompletionKind::Chunk {
+                                    data,
+                                    fin: false,
+                                    ack: Some(ack),
+                                    lease,
+                                }
+                            };
+                            send(item).await.map_err(|_| ())?;
+                            acknowledged.recv_async().await.map_err(|_| ())?;
+                            if terminal {
+                                break;
+                            }
+                        }
                     }
                     H3Body::Stream {
                         head,
@@ -4273,6 +4407,33 @@ fn encode_h3_headers_frame_with_extra(
     }
     out
 }
+fn encode_h3_trailers_frame(headers: &http::HeaderMap) -> Vec<u8> {
+    let cap = 3 + 2 + 16 + headers.len() * 24;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]); // 3-byte frame hdr placeholder + RIC=0, Base=0
+    for (name, value) in headers {
+        qpack_field(&mut out, name.as_str(), value.as_bytes());
+    }
+    let field_len = out.len() - 3;
+    if (64..16384).contains(&field_len) {
+        if let Some([h1, h2]) = out.get_mut(1..3) {
+            *h1 = 0x40 | ((field_len >> 8) as u8);
+            *h2 = (field_len & 0xff) as u8;
+        }
+    } else if field_len < 64 {
+        if let Some(slot) = out.get_mut(1) {
+            *slot = field_len as u8;
+        }
+        out.copy_within(3.., 2);
+        out.pop();
+    } else {
+        let mut hdr = Vec::with_capacity(9);
+        write_varint(&mut hdr, 0x01);
+        write_varint(&mut hdr, field_len as u64);
+        out.splice(0..3, hdr);
+    }
+    out
+}
 /// Frame one DATA chunk (`0x00` type + length + payload). Concatenated DATA frames
 /// reassemble byte-identically to one big DATA frame, so the streaming path is wire-equal
 /// to the buffered path for the same body.
@@ -4357,6 +4518,12 @@ enum H3Body {
         head_lease: Option<H3EgressLease>,
         rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
     },
+    Frames {
+        head: Vec<u8>,
+        head_lease: Option<H3EgressLease>,
+        rx: tokio::sync::mpsc::Receiver<Result<crate::uring::bridge::StreamFrame, ()>>,
+        max_fields: usize,
+    },
 }
 
 struct H3RequestHeaders {
@@ -4410,7 +4577,8 @@ fn split_h3_request_headers(headers: Vec<(Vec<u8>, Vec<u8>)>) -> Option<H3Reques
     })
 }
 
-fn valid_h3_trailers(field: &[u8], max_field_section_size: usize) -> bool {
+fn decode_h3_trailers(field: &[u8], max_field_section_size: usize) -> Option<http::HeaderMap> {
+    let mut fields = http::HeaderMap::new();
     qpack_decode_into(field, max_field_section_size, |name, value| {
         if name.first() == Some(&b':') || name.iter().any(|b| b.is_ascii_uppercase()) {
             return false;
@@ -4421,12 +4589,16 @@ fn valid_h3_trailers(field: &[u8], max_field_section_size: usize) -> bool {
         ) else {
             return false;
         };
-        !hj_core::is_connection_specific_request_header(name.as_str())
-            && !(name == http::header::TE && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
-            && !matches!(value.as_bytes().first(), Some(b' ' | b'\t'))
-            && !matches!(value.as_bytes().last(), Some(b' ' | b'\t'))
-    })
-    .is_some()
+        fields.append(name, value);
+        true
+    })?;
+    hj_core::trailers::validate_trailers(&fields, max_field_section_size).ok()?;
+    Some(fields)
+}
+
+#[cfg(test)]
+fn valid_h3_trailers(field: &[u8], max_field_section_size: usize) -> bool {
+    decode_h3_trailers(field, max_field_section_size).is_some()
 }
 
 /// Single-pass zero-intermediate-Vec QPACK request head decoder and validator for the
@@ -4491,6 +4663,7 @@ fn decode_h3_request_direct(
                     if value.contains(&b'#')
                         || !(value.starts_with(b"/") || value == b"*")
                         || value.starts_with(b"//")
+                        || value.starts_with(b"/\\")
                     {
                         return false;
                     }
@@ -4620,7 +4793,7 @@ fn build_h3_request_head(head: H3RequestHeaders) -> Option<http::request::Builde
     }
     // Network-path reference (//authority/...): http::Uri would parse the
     // authority out of :path, diverging from the routed :authority (#587).
-    if path.starts_with(b"//") {
+    if path.starts_with(b"//") || path.starts_with(b"/\\") {
         return None;
     }
     if path.as_slice() == b"*" && method != http::Method::OPTIONS {
@@ -4707,6 +4880,11 @@ async fn handle_h3_request(
     if client_auth.required() && !has_client_cert && !hj_core::is_trusted_internal_peer(peer.ip()) {
         return H3Outcome::full(h3_error(http::StatusCode::FORBIDDEN));
     }
+    let trailer_budget = if req_frames.trailers.is_some() {
+        body_lease.as_ref().map(|lease| lease.budget().clone())
+    } else {
+        None
+    };
     let Some((parsed, decoded_head)) = req_frames.finish(req_body, body_lease) else {
         return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
     };
@@ -4723,7 +4901,7 @@ async fn handle_h3_request(
             .map_err(|n| match n {})
             .boxed()
     };
-    let (req, initial_field_size) = if let Some((headers, initial_field_size)) = decoded_head {
+    let (mut req, initial_field_size) = if let Some((headers, initial_field_size)) = decoded_head {
         let head = match split_h3_request_headers(headers) {
             Some(h) => h,
             None => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
@@ -4763,15 +4941,31 @@ async fn handle_h3_request(
             None => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
         }
     };
-    if parsed.trailers.as_deref().is_some_and(|field| {
-        !valid_h3_trailers(
+    if let Some(field) = parsed.trailers.as_deref() {
+        let Some(fields) = decode_h3_trailers(
             field,
             request_limits
                 .max_header_bytes
                 .saturating_sub(initial_field_size),
-        )
-    }) {
-        return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
+        ) else {
+            return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
+        };
+        let bytes: usize = fields
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+            .sum();
+        let mut lease = trailer_budget.map(hj_core::budget::BodyBufferLease::new);
+        if lease
+            .as_mut()
+            .is_some_and(|lease| !lease.reserve(bytes as u64))
+        {
+            return H3Outcome::full(h3_error(http::StatusCode::SERVICE_UNAVAILABLE));
+        }
+        req.extensions_mut().insert(hj_core::body::RequestTrailers(
+            fields.keys().cloned().collect(),
+        ));
+        let body = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
+        *req.body_mut() = hj_core::body::with_leased_incoming_trailers(body, fields, lease);
     }
     let ctx = BridgeCtx {
         peer,
@@ -4809,7 +5003,8 @@ async fn handle_h3_request(
                     headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(*n));
                     false
                 }
-                crate::uring::bridge::BridgeBody::Stream { len: None, .. } => true,
+                crate::uring::bridge::BridgeBody::Stream { len: None, .. }
+                | crate::uring::bridge::BridgeBody::Frames { .. } => true,
                 _ => false,
             };
             // Fast-memo hits carry pre-sanitized status-200 GET headers in `shared_headers`
@@ -4938,6 +5133,39 @@ async fn handle_h3_request(
                 }
                 crate::uring::bridge::BridgeBody::File(_) => {
                     unreachable!("direct file bridge bodies are plaintext H1-only")
+                }
+                crate::uring::bridge::BridgeBody::Frames { mut rx, .. } => {
+                    let head = encode_h3_headers_frame(status, headers_ref);
+                    let lease = match reserve_h3_egress(egress_budget.as_ref(), head.len()) {
+                        Ok(lease) => lease,
+                        Err(()) => {
+                            rx.close();
+                            return H3Outcome::full(h3_error(
+                                http::StatusCode::SERVICE_UNAVAILABLE,
+                            ));
+                        }
+                    };
+                    if body_forbidden {
+                        rx.close();
+                        H3Outcome {
+                            body: H3Body::Full { data: head, lease },
+                            completion,
+                        }
+                    } else {
+                        H3Outcome {
+                            body: H3Body::Frames {
+                                head,
+                                head_lease: lease,
+                                rx,
+                                max_fields: max_field_section_size
+                                    .get()
+                                    .unwrap_or(64 * 1024)
+                                    .min(64 * 1024)
+                                    as usize,
+                            },
+                            completion,
+                        }
+                    }
                 }
                 // Large / SSE / proxy bodies: stream the HEADERS now and forward DATA chunks as the
                 // backend produces them, instead of buffering the whole body first.
@@ -7872,6 +8100,8 @@ mod h3_codec_tests {
         // (#587) Network-path :path must not smuggle its own authority.
         assert!(
             request_from_raw_qpack(&request(b"GET", b"//evil.example/x", b"example.com")).is_none()
+                && request_from_raw_qpack(&request(b"GET", b"/\\evil.example/x", b"example.com"))
+                    .is_none()
         );
         assert!(request_from_raw_qpack(&request(b"GET", b"*", b"example.com")).is_none());
         for authority in [

@@ -1,0 +1,259 @@
+//! Bounded Apache header substitutions, compiled when an access file is loaded.
+
+use fancy_regex::{Regex, RegexBuilder};
+use http::{HeaderMap, HeaderName, HeaderValue};
+
+use crate::RewriteError;
+
+pub const HEADER_MUTATION_MAX_BYTES: usize = 64 * 1024;
+const MAX_REPLACEMENTS: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct HeaderEdit {
+    regex: Regex,
+}
+
+impl PartialEq for HeaderEdit {
+    fn eq(&self, other: &Self) -> bool {
+        self.regex.as_str() == other.regex.as_str()
+    }
+}
+
+impl Eq for HeaderEdit {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HeaderMutationError {
+    #[error("header substitution exceeds its resource limit")]
+    Limit,
+    #[error("header substitution could not evaluate its pattern")]
+    Regex,
+    #[error("header substitution produces an invalid field value")]
+    InvalidValue,
+}
+
+/// Apply a parsed mutation. Names, static values, and regexes are prepared at load time.
+pub fn apply_header_mutation(
+    headers: &mut HeaderMap,
+    kind: crate::HeaderOpKind,
+    name: &HeaderName,
+    value: &str,
+    field_value: Option<&HeaderValue>,
+    edit: Option<&HeaderEdit>,
+) -> Result<(), HeaderMutationError> {
+    use crate::HeaderOpKind;
+    let built = || match field_value {
+        Some(value) => Ok(value.clone()),
+        None => HeaderValue::from_str(value).map_err(|_| HeaderMutationError::InvalidValue),
+    };
+    match kind {
+        HeaderOpKind::Unset => {
+            headers.remove(name);
+        }
+        HeaderOpKind::SetIfEmpty if headers.contains_key(name) => {}
+        HeaderOpKind::Set | HeaderOpKind::SetIfEmpty => {
+            let value = built()?;
+            headers.remove(name);
+            headers.insert(name, value);
+        }
+        HeaderOpKind::Add => {
+            headers.append(name, built()?);
+        }
+        HeaderOpKind::Edit | HeaderOpKind::EditAll => {
+            let edit = edit.ok_or(HeaderMutationError::Regex)?;
+            edit.apply(headers, name, value, kind == HeaderOpKind::EditAll)?;
+        }
+        HeaderOpKind::Append | HeaderOpKind::Merge => {
+            if kind == HeaderOpKind::Merge
+                && headers.get_all(name).iter().any(|field| {
+                    field
+                        .as_bytes()
+                        .split(|&byte| byte == b',')
+                        .any(|part| part.trim_ascii() == value.trim().as_bytes())
+                })
+            {
+                return Ok(());
+            }
+            if *name == http::header::SET_COOKIE {
+                headers.append(name, built()?);
+                return Ok(());
+            }
+            let fields: Vec<&[u8]> = headers
+                .get_all(name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            let mut merged = fields.join(&b", "[..]);
+            if !merged.is_empty() {
+                merged.extend_from_slice(b", ");
+            }
+            merged.extend_from_slice(value.as_bytes());
+            let merged =
+                HeaderValue::from_bytes(&merged).map_err(|_| HeaderMutationError::InvalidValue)?;
+            headers.remove(name);
+            headers.insert(name, merged);
+        }
+    }
+    Ok(())
+}
+
+impl HeaderEdit {
+    pub fn compile(pattern: &str, line: usize) -> Result<Self, RewriteError> {
+        if pattern.len() > 8192 {
+            return Err(RewriteError::Malformed {
+                line,
+                msg: "Header edit pattern exceeds 8192 bytes".into(),
+            });
+        }
+        let pattern = crate::rules::pcre_literal_escapes(pattern);
+        let regex = RegexBuilder::new(pattern.as_ref())
+            .backtrack_limit(10_000)
+            .build()
+            .map_err(|source| RewriteError::BadRegex {
+                line,
+                pattern: pattern.to_string(),
+                source: Box::new(source),
+            })?;
+        Ok(Self { regex })
+    }
+
+    pub fn pattern(&self) -> &str {
+        self.regex.as_str()
+    }
+
+    /// Build every replacement before modifying any of this field's lines.
+    pub fn apply(
+        &self,
+        headers: &mut HeaderMap,
+        name: &HeaderName,
+        replacement: &str,
+        all: bool,
+    ) -> Result<(), HeaderMutationError> {
+        if !headers.contains_key(name) {
+            return Ok(());
+        }
+        let mut values = Vec::new();
+        let mut total = 0usize;
+        for value in headers.get_all(name) {
+            let input = value
+                .to_str()
+                .map_err(|_| HeaderMutationError::InvalidValue)?;
+            let edited = self.replace(input, replacement, all)?;
+            total = total.saturating_add(edited.len());
+            if total > HEADER_MUTATION_MAX_BYTES {
+                return Err(HeaderMutationError::Limit);
+            }
+            values.push(
+                HeaderValue::from_str(&edited).map_err(|_| HeaderMutationError::InvalidValue)?,
+            );
+        }
+        headers.remove(name);
+        for value in values {
+            headers.append(name, value);
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        input: &str,
+        replacement: &str,
+        all: bool,
+    ) -> Result<String, HeaderMutationError> {
+        if input.len() > HEADER_MUTATION_MAX_BYTES || replacement.len() > HEADER_MUTATION_MAX_BYTES
+        {
+            return Err(HeaderMutationError::Limit);
+        }
+        let mut output = String::with_capacity(input.len());
+        let mut offset = 0;
+        for (index, captures) in self.regex.captures_iter(input).enumerate() {
+            if index >= MAX_REPLACEMENTS {
+                return Err(HeaderMutationError::Limit);
+            }
+            let captures = captures.map_err(|_| HeaderMutationError::Regex)?;
+            let matched = captures.get(0).ok_or(HeaderMutationError::Regex)?;
+            append_bounded(&mut output, &input[offset..matched.start()])?;
+            let mut chars = replacement.char_indices().peekable();
+            let mut literal_start = 0;
+            while let Some((position, character)) = chars.next() {
+                if character != '$' && character != '\\' {
+                    continue;
+                }
+                let Some(&(next_position, next)) = chars.peek() else {
+                    continue;
+                };
+                if !next.is_ascii_digit() {
+                    continue;
+                }
+                append_bounded(&mut output, &replacement[literal_start..position])?;
+                chars.next();
+                if let Some(group) = captures.get((next as u8 - b'0') as usize) {
+                    append_bounded(&mut output, group.as_str())?;
+                }
+                literal_start = next_position + next.len_utf8();
+            }
+            append_bounded(&mut output, &replacement[literal_start..])?;
+            offset = matched.end();
+            if !all {
+                break;
+            }
+        }
+        append_bounded(&mut output, &input[offset..])?;
+        Ok(output)
+    }
+}
+
+fn append_bounded(output: &mut String, value: &str) -> Result<(), HeaderMutationError> {
+    if value.len() > HEADER_MUTATION_MAX_BYTES.saturating_sub(output.len()) {
+        return Err(HeaderMutationError::Limit);
+    }
+    output.push_str(value);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_preserve_lines_and_expand_backreferences() {
+        let name = HeaderName::from_static("set-cookie");
+        let mut headers = HeaderMap::new();
+        headers.append(&name, HeaderValue::from_static("a=1; insecure; insecure"));
+        headers.append(&name, HeaderValue::from_static("b=2; insecure"));
+        let edit = HeaderEdit::compile("(in)secure", 1).unwrap();
+        edit.apply(&mut headers, &name, "$1valid", false).unwrap();
+        let values: Vec<_> = headers
+            .get_all(&name)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, ["a=1; invalid; insecure", "b=2; invalid"]);
+        edit.apply(&mut headers, &name, "secure", true).unwrap();
+        assert_eq!(headers[&name], "a=1; invalid; secure");
+    }
+
+    #[test]
+    fn invalid_or_excessive_edits_are_atomic() {
+        let name = HeaderName::from_static("x-example");
+        let mut headers = HeaderMap::new();
+        headers.append(&name, HeaderValue::from_static("first"));
+        headers.append(&name, HeaderValue::from_static("second"));
+        let original = headers.clone();
+        let edit = HeaderEdit::compile(".*", 1).unwrap();
+        assert_eq!(
+            edit.apply(&mut headers, &name, "bad\r\nvalue", false),
+            Err(HeaderMutationError::InvalidValue)
+        );
+        assert_eq!(headers, original);
+        assert_eq!(
+            edit.apply(
+                &mut headers,
+                &name,
+                &"x".repeat(HEADER_MUTATION_MAX_BYTES + 1),
+                true
+            ),
+            Err(HeaderMutationError::Limit)
+        );
+        assert_eq!(headers, original);
+    }
+}

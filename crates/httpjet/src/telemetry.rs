@@ -359,7 +359,7 @@ impl TelemetryShard {
         [
             (
                 "httpjet_request_duration_seconds",
-                "Total handle() wall time per request.",
+                "Total handle() wall time per request. A request answered from the per-worker response memo is not timed: it is counted in the lowest bucket and adds nothing to the sum.",
                 "request_duration",
                 &self.request_duration,
             ),

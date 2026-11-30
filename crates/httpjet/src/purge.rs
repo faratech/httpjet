@@ -52,9 +52,9 @@ const PURGE_HEADER: &str = "x-litespeed-purge";
 /// POST fell through to the backend as a normal request. `Clone` is trivial and
 /// lets a SIGHUP reload carry it into the next config generation.
 #[derive(Clone)]
-pub struct PurgeForwarder {}
+pub struct PurgeEndpoint {}
 
-impl PurgeForwarder {
+impl PurgeEndpoint {
     pub(crate) fn new() -> Self {
         Self {}
     }
@@ -99,12 +99,24 @@ impl PurgeForwarder {
             Verdict::Passthrough => None,
             Verdict::MethodNotAllowed => Some(Inbound::Respond(method_not_allowed("POST"))),
             Verdict::BadRequest => Some(Inbound::Respond(ack(StatusCode::BAD_REQUEST))),
+            // Under vhost purge isolation there is no server-wide purge to offer here:
+            // the only credential is "a local process", which every tenant's PHP is,
+            // and a Host header is the caller's to choose. The endpoint does not exist
+            // then; each vhost purges through its own responses.
+            Verdict::Apply(_)
+                if state
+                    .page_cache
+                    .as_ref()
+                    .is_some_and(|store| store.config().isolate_vhost_purges) =>
+            {
+                None
+            }
             Verdict::Apply(purge) => Some(Inbound::Purge(purge)),
         }
     }
 }
 
-/// What [`PurgeForwarder::handle_inbound`] decided for a reserved-path request.
+/// What [`PurgeEndpoint::handle_inbound`] decided for a reserved-path request.
 pub enum Inbound {
     /// Answer with this response.
     Respond(Response),
@@ -117,12 +129,10 @@ pub enum Inbound {
 /// blocking pool: never on a serving core, whose other connections would stall with it.
 pub async fn apply(purge: Purge, state: &Arc<ServerState>) -> Response {
     if let Some(store) = state.page_cache.clone() {
-        let _ = tokio::task::spawn_blocking(move || match purge {
-            Purge::All => store.purge_all(),
-            Purge::Tags(tags) => {
-                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-                store.purge_tags(&refs);
-            }
+        // Only reached without isolation, where the vhost name is not read: tags are
+        // server-wide.
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::lscache::execute_vhost_purge(&store, "", purge);
         })
         .await;
         state
@@ -425,7 +435,7 @@ mod tests {
         // Regression (kept from the peer era): the loopback ops purge must exist on a
         // single-node setup — gating the endpoint's construction on having a peer once
         // made the documented loopback purge fall through to the backend.
-        let _pf = PurgeForwarder::new();
+        let _pf = PurgeEndpoint::new();
         assert_eq!(
             classify(
                 &http::Method::POST,

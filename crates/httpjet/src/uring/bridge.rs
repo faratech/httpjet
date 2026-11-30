@@ -118,6 +118,16 @@ pub(crate) enum BridgeBody {
         rx: mpsc::Receiver<Result<Bytes, ()>>,
         len: Option<u64>,
     },
+    /// HTTP proxy frames preserve the terminal trailer section.
+    Frames {
+        rx: mpsc::Receiver<Result<StreamFrame, ()>>,
+        len: Option<u64>,
+    },
+}
+
+pub(crate) struct StreamFrame {
+    pub(super) frame: http_body::Frame<Bytes>,
+    pub(super) trailer_lease: Option<ResponseLease>,
 }
 
 /// A response handed back across the runtime boundary.
@@ -493,6 +503,30 @@ pub(crate) fn bridge_resp_to_response(r: BridgeResp) -> Response {
     let body = match r.body {
         BridgeBody::Full(b) => Body::Full(b),
         BridgeBody::File(f) => Body::File(f),
+        BridgeBody::Frames { rx, len } => {
+            let mut headers = r.headers;
+            if let Some(length) = len {
+                headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    http::HeaderValue::from(length),
+                );
+            }
+            let body = Body::Stream(
+                FrameChannelBody {
+                    rx,
+                    remaining: len,
+                    trailer_lease: None,
+                }
+                .boxed(),
+            );
+            let mut response = http::Response::new(body);
+            *response.status_mut() = r.status;
+            *response.headers_mut() = headers;
+            if let Some(completion) = r.completion {
+                response.extensions_mut().insert(completion);
+            }
+            return response;
+        }
         BridgeBody::Stream { rx, len } => {
             let mut headers = r.headers;
             // A known-length stream (an uncached file) keeps its Content-Length:
@@ -559,6 +593,48 @@ impl http_body::Body for ChannelBody {
             Some(n) => http_body::SizeHint::with_exact(n),
             None => http_body::SizeHint::default(),
         }
+    }
+}
+
+struct FrameChannelBody {
+    rx: mpsc::Receiver<Result<StreamFrame, ()>>,
+    remaining: Option<u64>,
+    trailer_lease: Option<ResponseLease>,
+}
+
+impl http_body::Body for FrameChannelBody {
+    type Data = Bytes;
+    type Error = hj_core::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        use std::task::Poll;
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(envelope))) => {
+                if let Some(data) = envelope.frame.data_ref()
+                    && let Some(remaining) = self.remaining.as_mut()
+                {
+                    *remaining = remaining.saturating_sub(data.len() as u64);
+                }
+                if envelope.trailer_lease.is_some() {
+                    self.trailer_lease = envelope.trailer_lease;
+                }
+                Poll::Ready(Some(Ok(envelope.frame)))
+            }
+            Poll::Ready(Some(Err(()))) => {
+                Poll::Ready(Some(Err("bridged upstream frame error".into())))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.remaining
+            .map(http_body::SizeHint::with_exact)
+            .unwrap_or_default()
     }
 }
 
@@ -843,7 +919,7 @@ impl ResponseBudget {
 }
 
 /// Bytes held on both budgets of a [`ResponseBudget`]; dropping it releases both.
-struct ResponseLease {
+pub(super) struct ResponseLease {
     connection: hj_core::budget::BodyBufferLease,
     global: hj_core::budget::BodyBufferLease,
 }
@@ -855,7 +931,7 @@ impl ResponseLease {
     }
 }
 
-fn leased_bytes(data: Bytes, lease: ResponseLease) -> Bytes {
+pub(super) fn leased_bytes(data: Bytes, lease: ResponseLease) -> Bytes {
     struct Owned {
         data: Bytes,
         _lease: ResponseLease,
@@ -1124,6 +1200,27 @@ async fn forward_stream(
     body_budget: &ResponseBudget,
 ) {
     use http_body_util::BodyExt;
+    if parts
+        .extensions
+        .get::<hj_core::trailers::ForwardTrailers>()
+        .is_some()
+    {
+        let length = declared_stream_len(&parts.headers);
+        let status = parts.status;
+        observe_response_head(&mut parts, status);
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+        let headers = strip_framing(parts.headers);
+        let _ = resp.send(BridgeResp {
+            completion: take_response_completion(&mut parts.extensions),
+            status,
+            headers,
+            shared_headers: None,
+            body: BridgeBody::Frames { rx, len: length },
+            bw_rate,
+        });
+        pump_frames(s, tx, body_budget, length).await;
+        return;
+    }
     if is_event_stream(&parts.headers) || is_unbuffered_proxy_body(&parts) {
         let status = parts.status;
         observe_response_head(&mut parts, status);
@@ -1184,6 +1281,13 @@ async fn forward_stream(
                     if acc.len().saturating_add(d.len()) > threshold {
                         let status = parts.status;
                         observe_response_head(&mut parts, status);
+                        // A backend that declared its length keeps it: a large download
+                        // then shows its size and progress, and a HEAD agrees with the GET.
+                        // What is already in hand must fit inside it; the pump holds the
+                        // rest of the body to exactly the remainder.
+                        let in_hand = (acc.len() + d.len()) as u64;
+                        let len = declared_stream_len(&parts.headers)
+                            .filter(|declared| *declared >= in_hand && threshold != 0);
                         let headers = strip_framing(parts.headers);
                         let (tx, rrx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
                         let _ = resp.send(BridgeResp {
@@ -1191,7 +1295,7 @@ async fn forward_stream(
                             status: parts.status,
                             headers,
                             shared_headers: None,
-                            body: BridgeBody::Stream { rx: rrx, len: None },
+                            body: BridgeBody::Stream { rx: rrx, len },
                             bw_rate,
                         });
                         if send_leased_chunk(&tx, body_budget, freeze(acc))
@@ -1201,7 +1305,7 @@ async fn forward_stream(
                         {
                             return;
                         }
-                        pump_body(s, tx, body_budget).await;
+                        pump_body_bounded(s, tx, body_budget, len.map(|n| n - in_hand)).await;
                         return;
                     }
                     acc.extend_from_slice(&d);
@@ -1220,12 +1324,43 @@ async fn forward_stream(
     }
 }
 
+/// The length a streamed response declares, when it can be passed on as the response's
+/// own `Content-Length`: stated once, as a number, with no transfer coding beside it.
+fn declared_stream_len(headers: &http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let digits = first.as_bytes();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 /// Pump the remaining frames of a stream body into the chunk channel until EOF, an error
 /// (→ `Err(())` abort), or the drainer drops the receiver (client gone).
 async fn pump_body(
+    s: hj_core::StreamBody,
+    tx: mpsc::Sender<Result<Bytes, ()>>,
+    body_budget: &ResponseBudget,
+) {
+    pump_body_bounded(s, tx, body_budget, None).await;
+}
+
+/// [`pump_body`] for a response sent with a `Content-Length`: exactly `remaining` more
+/// bytes go out. Anything the body yields beyond that is dropped, and a body that ends
+/// short is an abort (`Err(())`), so the client never takes a truncated download for a
+/// complete one.
+async fn pump_body_bounded(
     mut s: hj_core::StreamBody,
     tx: mpsc::Sender<Result<Bytes, ()>>,
     body_budget: &ResponseBudget,
+    mut remaining: Option<u64>,
 ) {
     use http_body_util::BodyExt;
     let claim = body_budget.connection_share(FRAME_CLAIM);
@@ -1263,13 +1398,117 @@ async fn pump_body(
                     permit.send(Err(()));
                     return;
                 }
-                None => return,
+                None => {
+                    if remaining.is_some_and(|left| left > 0) {
+                        permit.send(Err(()));
+                    }
+                    return;
+                }
             }
         };
+        let mut data = data;
+        let mut last = false;
+        if let Some(left) = remaining.as_mut() {
+            if data.len() as u64 >= *left {
+                data.truncate(*left as usize);
+                last = true;
+            }
+            *left -= data.len() as u64;
+        }
+        if data.is_empty() {
+            return;
+        }
         if send_leased(permit, &tx, body_budget, lease, data)
             .await
             .is_err()
+            || last
         {
+            return;
+        }
+    }
+}
+
+async fn pump_frames(
+    mut body: hj_core::StreamBody,
+    tx: mpsc::Sender<Result<StreamFrame, ()>>,
+    budget: &ResponseBudget,
+    mut remaining: Option<u64>,
+) {
+    use http_body_util::BodyExt;
+    let mut skipped = 0;
+    loop {
+        let Ok(permit) = tx.reserve().await else {
+            return;
+        };
+        let next = tokio::select! { value = body.frame() => value, _ = tx.closed() => return };
+        let frame = match next {
+            Some(Ok(frame)) => frame,
+            Some(Err(_)) => {
+                permit.send(Err(()));
+                return;
+            }
+            None => {
+                if remaining.is_some_and(|bytes| bytes != 0) {
+                    permit.send(Err(()));
+                }
+                return;
+            }
+        };
+        let terminal = frame.is_trailers();
+        let bytes = if let Some(data) = frame.data_ref() {
+            if data.is_empty() {
+                yield_after_skipped_frame(&mut skipped).await;
+                continue;
+            }
+            if let Some(left) = remaining.as_mut() {
+                if data.len() as u64 > *left {
+                    permit.send(Err(()));
+                    return;
+                }
+                *left -= data.len() as u64;
+            }
+            data.len()
+        } else if let Some(trailers) = frame.trailers_ref() {
+            if remaining.is_some_and(|bytes| bytes != 0)
+                || hj_core::trailers::validate_trailers(trailers, 64 * 1024).is_err()
+            {
+                permit.send(Err(()));
+                return;
+            }
+            trailers
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+                .sum::<usize>()
+                .saturating_mul(2)
+        } else {
+            permit.send(Err(()));
+            return;
+        };
+        let mut lease = budget.lease();
+        if !lease.global.reserve(bytes as u64) {
+            permit.send(Err(()));
+            return;
+        }
+        let claimed = tokio::select! {
+            result = lease.connection.reserve_wait(budget.connection_share(bytes as u64)) => result,
+            _ = tx.closed() => false,
+        };
+        if !claimed {
+            return;
+        }
+        let envelope = match frame.into_data() {
+            Ok(data) => StreamFrame {
+                frame: http_body::Frame::data(leased_bytes(data, lease)),
+                trailer_lease: None,
+            },
+            Err(frame) => StreamFrame {
+                frame,
+                trailer_lease: Some(lease),
+            },
+        };
+        permit.send(Ok(envelope));
+        skipped = 0;
+        if terminal {
             return;
         }
     }
@@ -1807,7 +2046,9 @@ mod tests {
             match resp.body {
                 BridgeBody::Full(b) => assert_eq!(&b[..], b"bridged /hello"),
                 BridgeBody::Stream { .. } => panic!("small response must stay Full"),
-                BridgeBody::File(_) => panic!("small response must not become File"),
+                BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                    panic!("small response must not become File")
+                }
             }
         });
     }
@@ -2953,6 +3194,66 @@ mod tests {
         rx.await.unwrap()
     }
 
+    /// Forward a streamed response of `chunks` x 64 KiB that declares `declared` bytes,
+    /// and collect what the transport would be given: (length, bytes received, aborted).
+    async fn forward_declared(chunks: usize, declared: Option<u64>) -> (Option<u64>, u64, bool) {
+        let frames = vec![Bytes::from(vec![b'x'; 64 * 1024]); chunks];
+        let mut builder = http::Response::builder();
+        if let Some(declared) = declared {
+            builder = builder.header(http::header::CONTENT_LENGTH, declared);
+        }
+        let response = builder.body(Body::Stream(frames_stream(frames))).unwrap();
+        let (tx, rx) = oneshot::channel();
+        let forward = tokio::spawn(async move { forward_response(response, tx, false).await });
+        let resp = rx.await.unwrap();
+        assert!(
+            !resp.headers.contains_key(http::header::CONTENT_LENGTH),
+            "the transport frames the response from `len`, not from a copied header"
+        );
+        let BridgeBody::Stream { mut rx, len } = resp.body else {
+            panic!("a body over the threshold is streamed");
+        };
+        let (mut received, mut aborted) = (0u64, false);
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(chunk) => received += chunk.len() as u64,
+                Err(()) => aborted = true,
+            }
+        }
+        forward.await.unwrap();
+        (len, received, aborted)
+    }
+
+    /// A large streamed body keeps the length its backend declared, and the bytes sent
+    /// are held to exactly that length.
+    #[tokio::test]
+    async fn a_large_stream_keeps_its_declared_length() {
+        const CHUNK: u64 = 64 * 1024;
+        // Exactly as declared.
+        assert_eq!(
+            forward_declared(8, Some(8 * CHUNK)).await,
+            (Some(8 * CHUNK), 8 * CHUNK, false)
+        );
+        // The body ends short of what it declared: the response is aborted, never
+        // finished as if complete.
+        let (len, received, aborted) = forward_declared(8, Some(10 * CHUNK)).await;
+        assert_eq!((len, received), (Some(10 * CHUNK), 8 * CHUNK));
+        assert!(aborted, "a short body must abort the response");
+        // The body runs past what it declared: nothing beyond the length is sent.
+        assert_eq!(
+            forward_declared(8, Some(6 * CHUNK + 100)).await,
+            (Some(6 * CHUNK + 100), 6 * CHUNK + 100, false)
+        );
+        // No declared length: chunked, as before.
+        assert_eq!(forward_declared(8, None).await, (None, 8 * CHUNK, false));
+        // A length smaller than what was buffered before streaming began cannot be
+        // honoured any more: chunked.
+        assert_eq!(
+            forward_declared(8, Some(CHUNK)).await,
+            (None, 8 * CHUNK, false)
+        );
+    }
+
     async fn run_forward_direct(r: Response) -> BridgeResp {
         let (tx, rx) = oneshot::channel();
         forward_response(r, tx, true).await;
@@ -3076,7 +3377,9 @@ mod tests {
         match run_forward(r).await.body {
             BridgeBody::Full(b) => assert_eq!(&b[..], b"hello world"),
             BridgeBody::Stream { .. } => panic!("sub-threshold stream must buffer to Full"),
-            BridgeBody::File(_) => panic!("stream must not become File"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("stream must not become File")
+            }
         }
     }
 
@@ -3126,7 +3429,9 @@ mod tests {
                 assert_eq!(&got[big.len()..], &tail[..]);
             }
             BridgeBody::Full(_) => panic!("over-threshold stream must switch to Stream"),
-            BridgeBody::File(_) => panic!("stream must not become File"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("stream must not become File")
+            }
         }
         // Framing headers are stripped on the streamed path.
         assert!(resp.headers.get(http::header::CONTENT_LENGTH).is_none());
@@ -3187,7 +3492,7 @@ mod tests {
                 assert_eq!(drain(rx).await.unwrap(), b"data: 1\n\n");
             }
             BridgeBody::Full(_) => panic!("SSE must stream immediately, not buffer"),
-            BridgeBody::File(_) => panic!("SSE must not become File"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => panic!("SSE must not become File"),
         }
     }
 
@@ -3363,7 +3668,9 @@ mod tests {
         match resp.body {
             BridgeBody::Full(b) => assert_eq!(&b[..], b"upstream body truncated\n"),
             BridgeBody::Stream { .. } => panic!("pre-header error must be a buffered 502"),
-            BridgeBody::File(_) => panic!("stream error must not become File"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("stream error must not become File")
+            }
         }
     }
 
@@ -3379,7 +3686,9 @@ mod tests {
                 );
             }
             BridgeBody::Full(_) => panic!("over-threshold stream must switch to Stream"),
-            BridgeBody::File(_) => panic!("stream must not become File"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("stream must not become File")
+            }
         }
     }
 
@@ -3416,7 +3725,9 @@ mod tests {
                 );
             }
             BridgeBody::Full(_) => panic!("an uncached Body::File must stream via forward_file"),
-            BridgeBody::File(_) => panic!("non-direct forwarding must stream files"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("non-direct forwarding must stream files")
+            }
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -3474,7 +3785,9 @@ mod tests {
                 assert_eq!(drain(rx).await.expect("clean stream"), data);
             }
             BridgeBody::Full(_) => panic!("an uncached Body::File must stream via forward_file"),
-            BridgeBody::File(_) => panic!("non-direct forwarding must stream files"),
+            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                panic!("non-direct forwarding must stream files")
+            }
         }
         let _ = std::fs::remove_file(&path);
     }

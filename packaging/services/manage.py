@@ -718,7 +718,7 @@ class Manager:
             os.initgroups("httpjet", state["gid"])
             os.setgid(state["gid"])
             os.setuid(state["uid"])
-        run([binary, "--root", self.path("/etc/httpjet"), "check", "--strict"], preexec_fn=demote, timeout=30)
+        run([binary, "--root", self.path("/etc/httpjet"), "check", "--strict", "--listener-mode", "legacy"], preexec_fn=demote, timeout=30)
 
     def initialize_defaults(self, payload, state):
         """Resume only initial seeding; existing administrator bytes always win."""
@@ -910,7 +910,7 @@ def launch():
         for line in settings.read_text().splitlines():
             if line.startswith("HTTPJET_HTTPS_ADDR="):
                 https = line.partition("=")[2].strip()
-    arguments = ["/usr/local/bin/httpjet", "--root", "/etc/httpjet", "serve", "--http-addr", "0.0.0.0:80",
+    arguments = ["/usr/local/bin/httpjet", "--root", "/etc/httpjet", "serve", "--listener-mode", "legacy", "--http-addr", "0.0.0.0:80",
                  "--https-addr=" + https, "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", str(ready)]
     # This redirection is evaluated only after the identity/capability drop.
     arguments = ["/bin/sh", "-c", 'exec "$@" >> /var/log/httpjet/service.log 2>&1', "httpjet-log", *arguments]

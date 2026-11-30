@@ -90,11 +90,11 @@
                               (string-append "--reuid=" (number->string (passwd:uid account)))
                               (string-append "--regid=" (number->string (passwd:gid account)))
                               (string-append "--groups=" (string-join (map number->string groups) ","))
-                              "--" #$(file-append package "/bin/httpjet") "--root" #$root "check" "--strict"))
+                              "--" #$(file-append package "/bin/httpjet") "--root" #$root "check" "--strict" "--listener-mode" "legacy"))
               (error "httpjet configuration check failed as the service account"))
              ((make-forkexec-constructor
                (append (list "/run/privileged/bin/httpjet" "--root" #$root "serve"
-                             "--http-addr" #$http (string-append "--https-addr=" #$https)
+                             "--listener-mode" "legacy" "--http-addr" #$http (string-append "--https-addr=" #$https)
                              "--metrics-addr=" "--no-php" "--ready-file" marker)
                        (if #$no-multishot? '("--no-multishot-accept") '()) '#$extra)
                #:user "httpjet" #:group "httpjet" #:supplementary-groups groups

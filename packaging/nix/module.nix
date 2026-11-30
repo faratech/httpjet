@@ -2,7 +2,7 @@
 let
   cfg = config.services.httpjet;
   args = [ "${cfg.package}/bin/httpjet" "--root" cfg.configRoot "serve"
-    "--http-addr" cfg.httpAddress "--https-addr=${cfg.httpsAddress}"
+    "--listener-mode" "legacy" "--http-addr" cfg.httpAddress "--https-addr=${cfg.httpsAddress}"
     "--metrics-addr=" "--no-php" ] ++ lib.optional cfg.noMultishotAccept "--no-multishot-accept" ++ cfg.extraArgs;
 in {
   options.services.httpjet = {
@@ -47,7 +47,7 @@ in {
       serviceConfig = {
         Type = "notify"; NotifyAccess = "main";
         User = "httpjet"; Group = "httpjet";
-        ExecStartPre = lib.escapeShellArgs [ "${cfg.package}/bin/httpjet" "--root" cfg.configRoot "check" "--strict" ];
+        ExecStartPre = lib.escapeShellArgs [ "${cfg.package}/bin/httpjet" "--root" cfg.configRoot "check" "--strict" "--listener-mode" "legacy" ];
         ExecStart = lib.escapeShellArgs args;
         WorkingDirectory = "/var/lib/httpjet";
         RuntimeDirectory = "httpjet"; RuntimeDirectoryMode = "0750";

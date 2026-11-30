@@ -37,7 +37,7 @@ use memmap2::{MmapOptions, MmapRaw};
 use parking_lot::Mutex;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Errors acquiring or using a pooled connection.
 #[derive(Debug, thiserror::Error)]
@@ -1178,10 +1178,6 @@ impl LsapiPool {
         self.max_conns
     }
 
-    pub fn idle_ttl_duration(&self) -> Duration {
-        self.idle_ttl
-    }
-
     /// Acquire one borrowed permit from this pool's `max_conns` semaphore for
     /// on-core monoio LSAPI dispatch. Fast-paths uncontended `try_acquire()`
     /// without cloning `Arc<Semaphore>` on every PHP request.
@@ -1192,6 +1188,51 @@ impl LsapiPool {
             return Ok(permit);
         }
         self.sem.acquire().await.map_err(|_| PoolError::Closed)
+    }
+
+    /// Owned form of [`Self::acquire_monoio_permit`].
+    pub async fn acquire_monoio_owned_permit(&self) -> Result<PoolPermit, PoolError> {
+        self.sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map(PoolPermit::owned)
+            .map_err(|_| PoolError::Closed)
+    }
+
+    /// Turn the borrowed slot of a sent request into one that outlives the borrow (a
+    /// response handed from the on-core path to the Tokio handler). The slot is never
+    /// released in between: under a full pool a released slot goes to a queued request,
+    /// and the response of a script that already ran would wait behind it.
+    pub fn keep_monoio_permit(&self, borrowed: tokio::sync::SemaphorePermit<'_>) -> PoolPermit {
+        borrowed.forget();
+        PoolPermit(PermitKind::Kept(KeptPermit(self.sem.clone())))
+    }
+
+    /// Take over a socket the on-core monoio path already sent a request on. `permit` is
+    /// the pool slot held since that request started and `acquire_gen` the generation
+    /// snapshotted then, so the socket re-pools under the same rules as a Tokio one.
+    pub fn adopt_monoio(
+        &self,
+        stream: std::os::unix::net::UnixStream,
+        permit: PoolPermit,
+        acquire_gen: u64,
+    ) -> Result<PooledConn, PoolError> {
+        stream.set_nonblocking(true).map_err(PoolError::Connect)?;
+        let stream = tokio::net::UnixStream::from_std(stream).map_err(PoolError::Connect)?;
+        Ok(PooledConn {
+            stream: Some(stream),
+            worker: None,
+            worker_pid_hint: None,
+            idle: self.idle.clone(),
+            generation: self.generation.clone(),
+            external_generation: self.external_generation.clone(),
+            counters: self.counters.clone(),
+            acquire_gen,
+            _permit: Some(permit),
+            reusable: false,
+            reused: true,
+        })
     }
 
     /// Pop the newest live idle UDS socket for `generation` (LIFO), discarding
@@ -1224,6 +1265,35 @@ impl LsapiPool {
             }
         }
         None
+    }
+
+    /// [`Self::push_monoio_idle`] for a socket a request body was written on: it is
+    /// re-pooled only once the kernel shows lsphp dequeued every byte (#596/#833), the
+    /// same test the Tokio path makes for a pre-read body, and closed otherwise. Like
+    /// that test it cannot see a body lsphp has already started reading as its next
+    /// request: a php.ini that turns post reading off must not be deployed with either
+    /// path (see `php_prereads_post`). Returns whether the socket was kept.
+    pub fn push_monoio_idle_after_body(
+        &self,
+        stream: std::os::unix::net::UnixStream,
+        generation: u64,
+        now: Instant,
+    ) -> bool {
+        if unix_unsent_bytes_std(&stream) != Some(0) {
+            self.counters
+                .unread_body_drops
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .body_conn_closes
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                target: "hj_lsapi",
+                "lsphp left part of the request body unread"
+            );
+            return false;
+        }
+        self.push_monoio_idle(stream, generation, now);
+        true
     }
 
     /// Return a clean UDS socket to the shared monoio idle pool for `generation`.
@@ -1566,7 +1636,7 @@ impl LsapiPool {
                     external_generation: self.external_generation.clone(),
                     counters: self.counters.clone(),
                     acquire_gen,
-                    _permit: Some(permit),
+                    _permit: Some(PoolPermit::owned(permit)),
                     reusable: true,
                     reused: true,
                 });
@@ -1640,7 +1710,7 @@ impl LsapiPool {
             external_generation: self.external_generation.clone(),
             counters: self.counters.clone(),
             acquire_gen: dial_gen,
-            _permit: Some(permit),
+            _permit: Some(PoolPermit::owned(permit)),
             reusable: true,
             reused: false,
         })
@@ -1717,8 +1787,19 @@ enum Reuse {
 /// the socket stays registered with the reactor for the handler's later async
 /// reads); the only read that consumes a byte is on a socket we are discarding.
 fn is_socket_healthy(stream: &UnixStream) -> bool {
+    // A peek straight on the fd, not `try_read`: that skips the syscall whenever tokio's
+    // read readiness is clear, which says nothing about whether the worker closed its end.
     let mut probe = [0u8; 1];
-    matches!(stream.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    // SAFETY: `recv` writes at most one byte into `probe`, a local buffer.
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            probe.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
 fn refresh_generation(
@@ -1862,13 +1943,36 @@ pub struct PooledConn {
     acquire_gen: u64,
     // `Option` so [`PooledConn::into_split`] can move the permit into the
     // [`ReturnGuard`]; it is otherwise released when this `PooledConn` drops.
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<PoolPermit>,
     reusable: bool,
     /// True if this socket came from idle reuse (lsphp PC keep-alive), false if it
     /// was freshly dialed. The handler uses this to decide whether a pre-response
     /// reset is the stale-keep-alive race (safe to retry on a fresh dial) vs a
     /// fresh connection that failed (a real backend problem, not retried).
     reused: bool,
+}
+
+/// One `max_conns` slot, released when dropped.
+pub struct PoolPermit(#[allow(dead_code)] PermitKind);
+
+enum PermitKind {
+    Owned(#[allow(dead_code)] OwnedSemaphorePermit),
+    Kept(#[allow(dead_code)] KeptPermit),
+}
+
+/// A slot whose borrowed permit was forgotten; dropping it gives the slot back.
+struct KeptPermit(Arc<Semaphore>);
+
+impl Drop for KeptPermit {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
+}
+
+impl PoolPermit {
+    fn owned(permit: OwnedSemaphorePermit) -> Self {
+        Self(PermitKind::Owned(permit))
+    }
 }
 
 impl PooledConn {
@@ -1882,12 +1986,6 @@ impl PooledConn {
         self.stream.as_mut().expect("stream present until drop")
     }
 
-    /// Take ownership of the stream (it will NOT be returned to the pool).
-    pub fn into_stream(mut self) -> UnixStream {
-        self.reusable = false;
-        self.stream.take().expect("stream present until drop")
-    }
-
     /// Record the lsphp worker PID hint advertised in the initial STDERR packet.
     pub fn record_worker_pid(&mut self, pid: u32) {
         self.worker_pid_hint = Some(pid);
@@ -1896,6 +1994,18 @@ impl PooledConn {
     /// Mark this connection unusable; it will be dropped, not pooled, on release.
     pub fn poison(&mut self) {
         self.reusable = false;
+    }
+
+    /// Call before the first request byte. A request in flight owns the socket: if the
+    /// dispatch future is dropped (client reset) while lsphp still runs the script, a
+    /// re-pooled socket would hand that script's response to the next request.
+    pub fn begin_request(&mut self) {
+        self.reusable = false;
+    }
+
+    /// The response ended cleanly with nothing left to read; the socket may be pooled.
+    pub fn request_complete(&mut self) {
+        self.reusable = true;
     }
 
     /// Split this connection into owned read/write halves for full-duplex use,
@@ -1997,7 +2107,7 @@ pub struct ReturnGuard {
     /// BEGIN_REQUEST; the response side then fails the request.
     embedded_begin: AtomicBool,
     // `Option` so we can move the permit out in Drop (it is released by drop).
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<PoolPermit>,
 }
 
 impl ReturnGuard {
@@ -2088,11 +2198,19 @@ fn note_embedded_begin(counters: &PoolCounters) {
 /// Bytes this end wrote that the peer has not dequeued yet, or `None` when the
 /// kernel cannot say (treated as "not drained").
 fn unix_unsent_bytes(stream: &UnixStream) -> Option<usize> {
+    unsent_bytes_fd(stream.as_raw_fd())
+}
+
+fn unix_unsent_bytes_std(stream: &std::os::unix::net::UnixStream) -> Option<usize> {
+    unsent_bytes_fd(stream.as_raw_fd())
+}
+
+fn unsent_bytes_fd(fd: std::os::fd::RawFd) -> Option<usize> {
     let mut queued: libc::c_int = 0;
-    // SAFETY: `stream` owns an open AF_UNIX stream socket for the duration of the
-    // call, and TIOCOUTQ (== SIOCOUTQ on Linux, `unix_outq_len`) writes exactly one
-    // `c_int` through the pointer, which refers to a live, aligned local.
-    let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+    // SAFETY: the caller's stream owns `fd`, an open AF_UNIX stream socket, for the
+    // duration of the call, and TIOCOUTQ (== SIOCOUTQ on Linux, `unix_outq_len`) writes
+    // exactly one `c_int` through the pointer, which refers to a live, aligned local.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut queued) };
     if rc == 0 {
         usize::try_from(queued).ok()
     } else {
@@ -3226,6 +3344,33 @@ mod tests {
         assert_eq!(&back, b"ping"); // reused socket is fully usable after the probe
         let _ = server.await;
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_kept_permit_never_frees_the_slot_for_a_queued_request() {
+        let pool = Arc::new(LsapiPool::new(
+            "/nonexistent/kept.sock",
+            1,
+            Duration::from_secs(5),
+        ));
+        let borrowed = pool.acquire_monoio_permit().await.unwrap();
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire_monoio_owned_permit().await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let kept = pool.keep_monoio_permit(borrowed);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the slot stayed taken across the handover"
+        );
+        drop(kept);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the queued request gets the slot once the response is done")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

@@ -1195,17 +1195,6 @@ impl ErrorLogger {
         send_or_warn(&self.tx, &self.state, Msg::Line(line), "error-log");
     }
 
-    /// Append a captured backend `stderr` line verbatim at `INFO` level. Embedded
-    /// newlines are turned into separate records so each line is timestamped.
-    pub fn capture_stderr(&self, raw: impl AsRef<str>) {
-        for chunk in raw.as_ref().split('\n') {
-            let chunk = chunk.trim_end_matches('\r');
-            if !chunk.is_empty() {
-                self.log(LogLevel::Info, chunk);
-            }
-        }
-    }
-
     /// Re-open the underlying file (logrotate / SIGUSR1). Non-blocking.
     pub fn reopen(&self) {
         let _ = self.tx.send(Msg::Reopen);
@@ -1573,6 +1562,28 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(rolled).unwrap(), expected_rolled);
         assert_eq!(std::fs::read_to_string(live).unwrap(), expected_live);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spaced_records_reach_the_file_within_the_coalesce_window() {
+        let dir = std::env::temp_dir().join(format!("hj-log-window-{}", std::process::id()));
+        let live = dir.join("access.log");
+        let logger = AccessLogger::spawn_coalesced(&live, LogFormat::Combined, 0, 0, false, None);
+        let line = format!("{}\n", sample().render(LogFormat::Combined));
+        for _ in 0..3 {
+            logger.log(sample());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::fs::read_to_string(&live).unwrap_or_default().len() < 3 * line.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all three records are on disk without a shutdown");
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), line.repeat(3));
+        logger.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

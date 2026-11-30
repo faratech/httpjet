@@ -342,7 +342,16 @@ async fn uncached_file_retains_completion_until_eof_and_flush() {
                     .await
                     .unwrap()
                     .unwrap();
-            send::apply_pull(sid, body, chunk, &mut streams, &mut out, &mut schedule);
+            send::apply_pull(
+                sid,
+                body,
+                chunk,
+                &mut streams,
+                &mut out,
+                &mut schedule,
+                &mut crate::hpack::Encoder::new(),
+                &PeerSettings::default(),
+            );
         }
     }
     flush(&mut tokio::io::sink(), &mut out).await.unwrap();
@@ -365,6 +374,8 @@ fn body_error_reports_error_once() {
         &mut streams,
         &mut out,
         &mut schedule,
+        &mut crate::hpack::Encoder::new(),
+        &PeerSettings::default(),
     );
     drop(streams);
     drop(out);

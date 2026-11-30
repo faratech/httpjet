@@ -35,7 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-#[cfg(test)]
 use hj_core::Request;
 
 /// 1-in-N population sample rate. Power of two — the decision is a mask, and the
@@ -66,7 +65,6 @@ impl PreCapture {
     /// `host` is the already-resolved request host (the caller has it on hand
     /// for the page-cache key; don't recompute). `request_id` is the `ReqCtx`
     /// correlation id so a slow render is joinable with the access/error logs.
-    #[cfg(test)]
     pub fn from_request(req: &Request, host: String, request_id: String) -> Self {
         Self::from_head(req.method(), req.uri(), req.headers(), host, request_id)
     }

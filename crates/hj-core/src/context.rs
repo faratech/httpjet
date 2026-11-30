@@ -25,6 +25,13 @@ pub enum Proto {
 #[derive(Debug, Clone, Copy)]
 pub struct ProxiedBody;
 
+/// Response extension the proxy handler sets on an HTTP/1 upstream response that
+/// has neither a `Content-Length` nor chunked framing: its body ends when the
+/// upstream closes, so a body cut short looks complete. Such a response is relayed
+/// but never stored.
+#[derive(Debug, Clone, Copy)]
+pub struct CloseDelimitedBody;
+
 /// Request extension the H1 transport sets on an HTTP/1.0 request, so the pipeline
 /// can report [`Proto::Http10`] while the request itself stays normalized to 1.1.
 #[derive(Debug, Clone, Copy)]

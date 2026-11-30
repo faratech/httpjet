@@ -398,6 +398,42 @@ thread_local! {
     static MEMO: RefCell<Memo> = RefCell::new(Memo::default());
 }
 
+/// Slots of the per-thread record of recent page-hit keys (direct-mapped).
+const SIGHTING_SLOTS: usize = 512;
+/// A page hit is worth a memo entry only when the same key was hit on this thread
+/// within this window: an entry lives at most 30 s, so an older sighting says nothing
+/// about a replay arriving in time.
+const SIGHTING_WINDOW: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static SIGHTINGS: RefCell<Vec<(u64, Option<Instant>)>> =
+        RefCell::new(vec![(0, None); SIGHTING_SLOTS]);
+}
+
+/// Record a page-cache hit for `parts` and report whether the same key was seen on this
+/// thread within [`SIGHTING_WINDOW`]. Most cached pages are hit once per worker between
+/// purges; building a memo entry for those copies the whole body for nothing.
+pub(super) fn page_hit_seen_recently(parts: &[&[u8]], now: Instant) -> bool {
+    let mut h = FxHasher::default();
+    for part in parts {
+        part.hash(&mut h);
+    }
+    // Never 0, the value of an empty slot.
+    let hash = h.finish() | 1;
+    SIGHTINGS.with(|table| {
+        let mut table = table.borrow_mut();
+        let Some(slot) = table.get_mut((hash >> 1) as usize % SIGHTING_SLOTS) else {
+            return true;
+        };
+        let seen = slot.0 == hash
+            && slot
+                .1
+                .is_some_and(|at| now.saturating_duration_since(at) <= SIGHTING_WINDOW);
+        *slot = (hash, Some(now));
+        seen
+    })
+}
+
 fn key_hash(k: &MemoKey) -> u64 {
     let mut h = FxHasher::default();
     k.generation.hash(&mut h);

@@ -161,6 +161,9 @@ pub(crate) struct RewriteOutcomeCache {
     last_sync_prune: std::sync::atomic::AtomicU64,
 }
 
+/// Entry count from which `insert_hashed` starts sweeping expired outcomes (see there).
+const OUTCOME_SWEEP_FLOOR: usize = 4096;
+
 impl RewriteOutcomeCache {
     pub(crate) fn empty_generation(&self) -> Self {
         Self::new(self.ttl)
@@ -267,6 +270,13 @@ impl RewriteOutcomeCache {
     fn insert_hashed(self: &Arc<Self>, hash: u64, key: OutcomeKey, outcome: RwResult) {
         if self.ttl.is_zero() {
             return;
+        }
+        // An entry is only good for the TTL (1 s by default) but used to stay until the cap was
+        // reached, so a site with unique URLs held up to `cap` dead entries (~50 MB at 15 req/s)
+        // and freed them in one burst. Sweeping once the map passes a floor, at most once per TTL
+        // on a detached thread, bounds it by the request rate instead.
+        if self.count.load(Ordering::Relaxed) >= OUTCOME_SWEEP_FLOOR {
+            self.maybe_prune_expired();
         }
         if self.count.load(Ordering::Relaxed) >= self.cap && !self.map.contains_key(&hash) {
             self.maybe_prune_expired();
@@ -495,44 +505,6 @@ impl UaClassifyCache {
     }
 }
 
-/// Run the inline rewrite rules then the `.htaccess` chain (`chain`, already
-/// loaded + gated by the caller); return the first non-`Unchanged` outcome (env
-/// from skipped `Unchanged` rulesets is merged).
-///
-/// Per-ruleset behavior:
-/// * `RewriteInput::per_directory_prefix` (#6) is set to each `.htaccess`'s
-///   directory path relative to docroot so `-f`/`-d`/`%{REQUEST_FILENAME}`
-///   resolve against the right file for nested directories. The inline ruleset
-///   has no prefix.
-/// * `is_end()` (A): an `[END]` outcome stops processing every later ruleset and
-///   the rewritten URI is NOT re-dispatched through the engine.
-///
-/// Wraps [`run_rewrite_inner`] with the outcome cache: when every ruleset in the
-/// effective chain (inline + `.htaccess`) is `path_cacheable`, the result is
-/// memoized by [`OutcomeKey`] for the configured TTL (`--rewrite-outcome-ttl-ms`,
-/// default [`DEFAULT_REWRITE_OUTCOME_TTL`]; 0 disables the cache). Uncacheable
-/// chains (e.g. any rule reading `%{HTTP_COOKIE}`) bypass the cache with no
-/// added work beyond the per-ruleset boolean check.
-#[cfg(test)]
-pub(super) fn run_rewrite(
-    state: &ServerState,
-    ctx: &ReqCtx,
-    req: &Request,
-    chain: &[(PathBuf, Arc<Htaccess>)],
-    path: &str,
-    query: &str,
-) -> RwResult {
-    run_rewrite_traced(
-        state,
-        ctx,
-        req,
-        chain,
-        path,
-        query,
-        &mut RewriteTrace::default(),
-    )
-}
-
 /// One internal redirect of a rewrite: the URI a rewrite moved the request to and
 /// the `.htaccess` chain (differing from the one evaluated before it) whose rules
 /// then ran for that URI. Apache/OLS run the access phase of every such hop before
@@ -622,6 +594,55 @@ pub(super) fn run_rewrite_traced(
 /// accepting those pieces directly avoids cloning the entire HeaderMap merely
 /// to feed the engine's already-lazy header lookup.
 pub(super) fn run_rewrite_with_headers(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    method: &str,
+    headers: &http::HeaderMap,
+    raw_request_target: &str,
+    chain: &[(PathBuf, Arc<Htaccess>)],
+    path: &str,
+    query: &str,
+    trace: &mut RewriteTrace,
+) -> RwResult {
+    let result = run_rewrite_rules(
+        state,
+        ctx,
+        method,
+        headers,
+        raw_request_target,
+        chain,
+        path,
+        query,
+        trace,
+    );
+    // mod_alias judges the URL the client asked for, in the same pass as the
+    // per-directory rewrite: an internal rewrite (a front controller's catch-all) does
+    // not hide a `Redirect`, while a rewrite that already answers stands.
+    let env = match &result {
+        RwResult::Unchanged { env } | RwResult::Rewritten { env, .. } => env,
+        _ => return result,
+    };
+    let Some((code, mut location)) = chain
+        .iter()
+        .rev()
+        .filter(|(_, ht)| ht.has_alias_redirects())
+        .find_map(|(_, ht)| ht.alias_redirect(path, method, percent_encode_path))
+    else {
+        return result;
+    };
+    if !query.is_empty() && !location.contains('?') {
+        location.push('?');
+        location.push_str(query);
+    }
+    RwResult::Redirect {
+        code,
+        location,
+        env: env.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rewrite_rules(
     state: &ServerState,
     ctx: &ReqCtx,
     method: &str,
@@ -1549,7 +1570,10 @@ fn carry_env_forward(
     for (key, value) in env {
         let assignment = hj_rewrite::EnvAssignment::classify(key, value);
         let name = assignment.name();
-        if name.is_empty() || !super::htaccess_apply::env_key_allowed(name) {
+        if name.is_empty()
+            || name.starts_with(hj_rewrite::REWRITE_COOKIE_KEY_PREFIX)
+            || !super::htaccess_apply::env_key_allowed(name)
+        {
             continue;
         }
         let value = match assignment {
@@ -2006,6 +2030,29 @@ mod tests {
         }
         assert!(c.get(&okey("/a")).is_none());
         assert!(c.get(&okey("/b")).is_none());
+    }
+
+    #[test]
+    fn outcome_cache_sweeps_expired_entries_long_before_the_cap() {
+        let c = Arc::new(RewriteOutcomeCache::new(Duration::from_millis(20)));
+        for i in 0..OUTCOME_SWEEP_FLOOR + 100 {
+            c.insert(okey(&format!("/u{i}")), RwResult::Gone { env: Vec::new() });
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        // Past the floor, the next insert starts a sweep on a detached thread.
+        c.insert(okey("/fresh"), RwResult::Gone { env: Vec::new() });
+        for _ in 0..400 {
+            if c.count.load(Ordering::Relaxed) < 100 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = c.count.load(Ordering::Relaxed);
+        assert!(left < 100, "expired outcomes stayed resident: {left}");
+        assert!(
+            matches!(c.get(&okey("/fresh")), Some(RwResult::Gone { .. })),
+            "a live entry survives the sweep"
+        );
     }
 
     #[test]

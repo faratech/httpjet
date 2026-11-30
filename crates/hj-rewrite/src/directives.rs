@@ -100,8 +100,11 @@ impl Htaccess {
             return AccessDecision::NoOpinion;
         }
         let basename = basename(rel_path);
-        let mut decision = AccessDecision::NoOpinion;
-        let mut winner_phase = 0;
+        // `Require` (mod_authz_core) and `Order`/`Allow`/`Deny` (mod_access_compat) are
+        // two separate checks in Apache and a request must pass both, so each family
+        // keeps its own later-wins verdict: index 0 = `Require`, 1 = legacy, 2 = a
+        // mod_alias error-status `Redirect`.
+        let mut verdicts: [Option<(u8, bool)>; 3] = [None, None, None];
         // The `access_rules` model is authoritative: it carries directory-wide
         // rules (top-level `Deny from all`, #4), `<If>`-scoped rules (#5), and
         // fail-closed unrecognized `Require` predicates (#2) — none of which the
@@ -133,13 +136,15 @@ impl Htaccess {
             if phase == 0 {
                 directory_deny = denies && rule.is_directory_scoped();
             }
-            if phase >= winner_phase {
-                winner_phase = phase;
-                decision = if denies {
-                    AccessDecision::Denied
-                } else {
-                    AccessDecision::Granted
-                };
+            let family = if rule.alias {
+                2
+            } else {
+                usize::from(rule.host_access.is_some())
+            };
+            if let Some(slot) = verdicts.get_mut(family)
+                && slot.is_none_or(|(winner, _)| phase >= winner)
+            {
+                *slot = Some((phase, denies));
             }
         };
         // Which rules MATCH is a pure function of the paths and method, memoized per
@@ -160,10 +165,20 @@ impl Htaccess {
         // A `<Files>`/`<If>` grant must not open a sensitive directory denied by a
         // `<Directory*>` matcher (no Apache .htaccess analogue; the live forum file
         // relies on it, e.g. `<Files auth.md>` grant vs a later backups/ deny).
-        if directory_deny && decision == AccessDecision::Granted && winner_phase > 0 {
+        let mut decided = verdicts.iter().flatten();
+        let Some(&(first_phase, first_denies)) = decided.next() else {
+            return AccessDecision::NoOpinion;
+        };
+        let (winner_phase, denied) = decided.fold(
+            (first_phase, first_denies),
+            |(phase, denied), &(other_phase, other_denies)| {
+                (phase.max(other_phase), denied || other_denies)
+            },
+        );
+        if denied || (directory_deny && winner_phase > 0) {
             return AccessDecision::Denied;
         }
-        decision
+        AccessDecision::Granted
     }
 }
 
@@ -192,12 +207,39 @@ impl Htaccess {
 /// `echo`/`note` forms are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderOp {
-    Set { name: String, value: String },
-    Add { name: String, value: String },
-    Append { name: String, value: String },
-    Merge { name: String, value: String },
-    Unset { name: String },
-    Edit { name: String, value: String },
+    Set {
+        name: String,
+        value: String,
+    },
+    SetIfEmpty {
+        name: String,
+        value: String,
+    },
+    Add {
+        name: String,
+        value: String,
+    },
+    Append {
+        name: String,
+        value: String,
+    },
+    Merge {
+        name: String,
+        value: String,
+    },
+    Unset {
+        name: String,
+    },
+    Edit {
+        name: String,
+        value: String,
+    },
+    RegexEdit {
+        name: String,
+        value: String,
+        edit: crate::HeaderEdit,
+        all: bool,
+    },
 }
 
 impl HeaderOp {
@@ -205,11 +247,13 @@ impl HeaderOp {
     pub fn name(&self) -> &str {
         match self {
             HeaderOp::Set { name, .. }
+            | HeaderOp::SetIfEmpty { name, .. }
             | HeaderOp::Add { name, .. }
             | HeaderOp::Append { name, .. }
             | HeaderOp::Merge { name, .. }
             | HeaderOp::Unset { name }
-            | HeaderOp::Edit { name, .. } => name,
+            | HeaderOp::Edit { name, .. }
+            | HeaderOp::RegexEdit { name, .. } => name,
         }
     }
 }
@@ -218,6 +262,9 @@ impl HeaderOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderOpKind {
     Set,
+    SetIfEmpty,
+    Edit,
+    EditAll,
     Add,
     Append,
     Merge,
@@ -235,12 +282,16 @@ pub struct PreparedHeaderOp<'a> {
     pub value: Cow<'a, str>,
     /// `value` as a field value, when it is static and valid.
     pub field_value: Option<&'a http::HeaderValue>,
+    pub edit: Option<&'a crate::HeaderEdit>,
 }
 
 impl HeaderAction {
     fn op_kind(self) -> Option<HeaderOpKind> {
         match self {
             HeaderAction::Set => Some(HeaderOpKind::Set),
+            HeaderAction::SetIfEmpty => Some(HeaderOpKind::SetIfEmpty),
+            HeaderAction::Edit => Some(HeaderOpKind::Edit),
+            HeaderAction::EditAll => Some(HeaderOpKind::EditAll),
             HeaderAction::Add => Some(HeaderOpKind::Add),
             HeaderAction::Append => Some(HeaderOpKind::Append),
             HeaderAction::Merge => Some(HeaderOpKind::Merge),
@@ -318,37 +369,29 @@ impl Htaccess {
         let ext = ext_lower(basename);
         let success = (200..400).contains(&status);
         let env_lens = EnvLengths::of(env);
-
-        // `header_index` narrows the scan to directives whose scope could match
-        // (superset filter); `scopes_match` below remains the arbiter, and
-        // candidates arrive in ascending source order.
-        for i in self.header_index.candidates(basename, &ext) {
+        // The checks that depend only on the paths and the status class: these are what
+        // the per-file memo remembers.
+        let matches_request = |i: usize| -> bool {
             let h = &self.headers[i];
-            // always vs onsuccess.
-            if !h.always && !success {
-                continue;
+            (h.always || success)
+                && (h.expr.is_empty() || uri_tests_match(&h.expr, request_path, false))
+                // FilesMatch / DirectoryMatch / If scoping (conjunction of all
+                // enclosing blocks). `<If>` tests `rel_path` too: Apache evaluates
+                // it for the internally redirected request, so a front controller's
+                // `<If>` sees the rewritten URI, not the original `request_path`.
+                && scopes_match(&h.scopes, rel_path, rel_path, basename)
+                && h.action.op_kind().is_some()
+        };
+        let mut emit = |i: usize| {
+            let h = &self.headers[i];
+            // env=[!]NAME guard: depends on this response's environment, never memoized.
+            if let Some(g) = &h.env
+                && !env_guard_passes(g, env, env_lens)
+            {
+                return;
             }
-            // env=[!]NAME guard.
-            if let Some(g) = &h.env {
-                if !env_guard_passes(g, env, env_lens) {
-                    continue;
-                }
-            }
-            if !h.expr.is_empty() && !uri_tests_match(&h.expr, request_path, false) {
-                continue;
-            }
-            // FilesMatch / DirectoryMatch / If scoping (conjunction of all
-            // enclosing blocks). `<If>` tests `rel_path` too: Apache evaluates
-            // it for the internally redirected request, so a front controller's
-            // `<If>` sees the rewritten URI, not the original `request_path`.
-            if !scopes_match(&h.scopes, rel_path, rel_path, basename) {
-                continue;
-            }
-
-            // (Apache `Header edit name re repl` is not emitted by the parser today;
-            // [`HeaderOp::Edit`] exists for API completeness.)
             let Some(kind) = h.action.op_kind() else {
-                continue;
+                return;
             };
             let value = match kind {
                 HeaderOpKind::Unset => Cow::Borrowed(""),
@@ -361,6 +404,31 @@ impl Htaccess {
                 h,
                 value,
             ));
+        };
+        // `header_index` narrows the scan to directives whose scope could match
+        // (superset filter); candidates arrive in ascending source order, and the memo
+        // keeps that order.
+        if self.header_memo_useful
+            && self.header_memo[usize::from(success)].visit_matched(
+                rel_path,
+                request_path,
+                basename,
+                self.headers.len(),
+                || {
+                    self.header_index
+                        .candidates(basename, &ext)
+                        .filter(|&i| matches_request(i))
+                        .collect()
+                },
+                &mut emit,
+            )
+        {
+            return;
+        }
+        for i in self.header_index.candidates(basename, &ext) {
+            if matches_request(i) {
+                emit(i);
+            }
         }
     }
 }
@@ -423,18 +491,109 @@ pub fn chain_response_headers<'a>(
 ) -> Vec<HeaderOp> {
     stage_chain_headers(chain, rel_path, target_basename, request_path, status, env)
         .into_iter()
-        .map(|(_, kind, h, value)| {
+        .filter_map(|(_, kind, h, value)| {
             let name = h.name.clone();
             let value = value.into_owned();
-            match kind {
+            Some(match kind {
                 HeaderOpKind::Set => HeaderOp::Set { name, value },
+                HeaderOpKind::SetIfEmpty => HeaderOp::SetIfEmpty { name, value },
                 HeaderOpKind::Add => HeaderOp::Add { name, value },
                 HeaderOpKind::Append => HeaderOp::Append { name, value },
                 HeaderOpKind::Merge => HeaderOp::Merge { name, value },
                 HeaderOpKind::Unset => HeaderOp::Unset { name },
-            }
+                HeaderOpKind::Edit | HeaderOpKind::EditAll => HeaderOp::RegexEdit {
+                    name,
+                    value,
+                    edit: h.edit.as_ref()?.clone(),
+                    all: kind == HeaderOpKind::EditAll,
+                },
+            })
         })
         .collect()
+}
+
+/// Apply late request operations atomically after access and authentication checks.
+/// Returns whether an Authorization or Cookie operation was selected.
+pub fn apply_request_headers<'a>(
+    chain: impl IntoIterator<Item = &'a Htaccess>,
+    rel_path: &str,
+    target_basename: Option<&str>,
+    request_path: &str,
+    env: &[(String, String)],
+    headers: &mut http::HeaderMap,
+    max_bytes: usize,
+) -> Result<bool, crate::HeaderMutationError> {
+    let basename = target_basename.unwrap_or_else(|| basename(rel_path));
+    let env_lens = EnvLengths::of(env);
+    let mut staged = Vec::new();
+    for ht in chain {
+        for directive in &ht.request_headers {
+            if !scopes_match(&directive.scopes, rel_path, rel_path, basename)
+                || !uri_tests_match(&directive.expr, request_path, false)
+                || directive
+                    .env
+                    .as_ref()
+                    .is_some_and(|guard| !env_guard_passes(guard, env, env_lens))
+            {
+                continue;
+            }
+            staged.push((
+                crate::htaccess::scope_merge_phase(&directive.scopes),
+                directive,
+            ));
+        }
+    }
+    if staged.is_empty() {
+        return Ok(false);
+    }
+    staged.sort_by_key(|(phase, _)| *phase);
+    let mut candidate = headers.clone();
+    let mut sensitive = false;
+    for (_, directive) in staged {
+        let Some(kind) = directive.action.op_kind() else {
+            continue;
+        };
+        let Some(name) = directive.field_name.as_ref() else {
+            continue;
+        };
+        sensitive |= *name == http::header::AUTHORIZATION || *name == http::header::COOKIE;
+        let value = if directive.interpolated {
+            Cow::Owned(interpolate_env(&directive.value, env))
+        } else {
+            Cow::Borrowed(directive.value.as_str())
+        };
+        if value.len() > max_bytes {
+            return Err(crate::HeaderMutationError::Limit);
+        }
+        crate::header_edit::apply_header_mutation(
+            &mut candidate,
+            kind,
+            name,
+            &value,
+            directive.static_value.as_ref(),
+            directive.edit.as_ref(),
+        )?;
+        let bytes = candidate
+            .iter()
+            .try_fold(0usize, |total, (name, value)| {
+                total
+                    .checked_add(name.as_str().len())?
+                    .checked_add(value.as_bytes().len())?
+                    .checked_add(4)
+            })
+            .ok_or(crate::HeaderMutationError::Limit)?;
+        if bytes > max_bytes {
+            return Err(crate::HeaderMutationError::Limit);
+        }
+    }
+    *headers = candidate;
+    Ok(sensitive)
+}
+
+impl Htaccess {
+    pub fn has_request_headers(&self) -> bool {
+        !self.request_headers.is_empty()
+    }
 }
 
 /// Visitor form of [`chain_prepared_headers`] that invokes `visit` for each valid
@@ -458,6 +617,7 @@ pub fn for_each_prepared_header<'a>(
             name,
             value,
             field_value: h.static_value.as_ref(),
+            edit: h.edit.as_ref(),
         });
     }
 }
@@ -481,6 +641,7 @@ pub fn chain_prepared_headers<'a>(
             name: h.field_name.as_ref()?,
             value,
             field_value: h.static_value.as_ref(),
+            edit: h.edit.as_ref(),
         })
     }));
     prepared

@@ -37,6 +37,9 @@ mod private_miss_egress_tests;
 #[path = "php_env_tests.rs"]
 mod php_env_tests;
 
+#[path = "header_mutation_tests.rs"]
+mod header_mutation_tests;
+
 const LISTENER: &str = "http";
 const VHOST: &str = "testvh";
 const CANON_HOST: &str = "canon.test";
@@ -245,7 +248,7 @@ pub(crate) fn build_state_full(
     contexts: Vec<Context>,
     access_deny_dir: Vec<String>,
     page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+    purge: Option<crate::purge::PurgeEndpoint>,
 ) -> Arc<ServerState> {
     let htaccess = page_cache.is_some();
     build_state_inner(
@@ -254,7 +257,7 @@ pub(crate) fn build_state_full(
         access_deny_dir,
         htaccess,
         page_cache,
-        peer_purge,
+        purge,
         |_| {},
     )
 }
@@ -271,7 +274,7 @@ fn build_state_inner(
     access_deny_dir: Vec<String>,
     htaccess: bool,
     page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+    purge: Option<crate::purge::PurgeEndpoint>,
     config_tweak: impl FnOnce(&mut ServerConfig),
 ) -> Arc<ServerState> {
     build_state_tuned(
@@ -280,7 +283,7 @@ fn build_state_inner(
         access_deny_dir,
         htaccess,
         page_cache,
-        peer_purge,
+        purge,
         config_tweak,
         crate::state::RewriteTuning::default(),
     )
@@ -293,7 +296,7 @@ fn build_state_tuned(
     access_deny_dir: Vec<String>,
     htaccess: bool,
     page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+    purge: Option<crate::purge::PurgeEndpoint>,
     config_tweak: impl FnOnce(&mut ServerConfig),
     rewrite_tuning: crate::state::RewriteTuning,
 ) -> Arc<ServerState> {
@@ -303,7 +306,7 @@ fn build_state_tuned(
         access_deny_dir,
         htaccess,
         page_cache,
-        peer_purge,
+        purge,
         config_tweak,
         rewrite_tuning,
         None,
@@ -317,7 +320,7 @@ fn build_state_with_lsapi(
     access_deny_dir: Vec<String>,
     htaccess: bool,
     page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    peer_purge: Option<crate::peer_purge::PurgeForwarder>,
+    purge: Option<crate::purge::PurgeEndpoint>,
     config_tweak: impl FnOnce(&mut ServerConfig),
     rewrite_tuning: crate::state::RewriteTuning,
     lsapi: Option<Arc<hj_lsapi::LsapiRegistry>>,
@@ -408,7 +411,7 @@ fn build_state_with_lsapi(
         Arc::new(hj_compress::PageDictRegistry::empty()), // page_cache_dicts
         1,                                                // admit base
         crate::state::XfCapsuleConfig::disabled(),
-        peer_purge,
+        purge,
         false, // cf_send_zstd
         None,  // php_slow
         false, // request_id_header
@@ -925,6 +928,73 @@ async fn vhost_without_doc_root_is_skipped_and_its_host_answers_503() {
     let unknown = run(&state, get("other.test", "/page.txt", None)).await;
     assert_eq!(unknown.status(), http::StatusCode::NOT_FOUND);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A rewrite `[CO=]` cookie reaches the response of the request whose rule set it: on a
+/// miss, on a page-cache hit and on a rewrite redirect, and never from the stored copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewrite_cookie_flag_sets_the_cookie_per_request() {
+    let root = temp_root("rewrite-cookie");
+    std::fs::write(root.join("page.txt"), b"same body for every client").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "CacheLookup public on\n\
+         RewriteEngine On\n\
+         RewriteCond %{HTTP_USER_AGENT} Mobile\n\
+         RewriteRule ^page\\.txt$ - [CO=view:mobile:.example.com:5]\n\
+         RewriteRule ^go$ /page.txt [R=302,L,CO=from:go]\n\
+         Header set X-LiteSpeed-Cache-Control \"public,max-age=60\"\n",
+    )
+    .unwrap();
+    let mut config = hj_pagecache::StoreConfig::default();
+    config.max_static_obj_bytes = 0;
+    let store = Arc::new(hj_pagecache::PageStore::new(config));
+    let state = build_state_tuned(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |_| {},
+        crate::state::RewriteTuning::default(),
+    );
+    let as_ua = |path: &str, ua: &str| {
+        let mut req = get(CANON_HOST, path, None);
+        req.headers_mut()
+            .insert(header::USER_AGENT, ua.parse().unwrap());
+        req
+    };
+    let cookies = |resp: &Response| -> Vec<String> {
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    };
+    let mobile = "Mozilla/5.0 (iPhone) Mobile Safari";
+    let desktop = "Mozilla/5.0 (X11; Linux) Chrome/140";
+    for round in 0..3 {
+        let resp = run(&state, as_ua("/page.txt", mobile)).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            cookies(&resp),
+            ["view=mobile; Path=/; Domain=.example.com; Max-Age=300"],
+            "round {round}"
+        );
+        let resp = run(&state, as_ua("/page.txt", desktop)).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert!(
+            cookies(&resp).is_empty(),
+            "round {round}: {:?}",
+            cookies(&resp)
+        );
+    }
+    assert!(store.stats().entries >= 1, "the page was stored");
+    let resp = run(&state, as_ua("/go", desktop)).await;
+    assert_eq!(resp.status(), http::StatusCode::FOUND);
+    assert_eq!(cookies(&resp), ["from=go; Path=/"]);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Regression (#603): `.htaccess` headers set only for crawlers (KNOWN_CRAWLER via a
@@ -3114,6 +3184,201 @@ async fn cookied_request_for_a_missing_path_bridges_before_the_prefix() {
     std::fs::remove_dir_all(doc_root).unwrap();
 }
 
+/// A page hit once on a worker is not copied into the response memo; the second hit
+/// within the window stores it and the third replays it.
+#[tokio::test]
+async fn a_page_enters_the_response_memo_on_its_second_hit() {
+    let doc_root = temp_root("memo-second-sighting");
+    let mut cfg = hj_pagecache::StoreConfig::default();
+    cfg.response_memo = true;
+    cfg.standard_cc_vhosts.push(VHOST.into());
+    let store = Arc::new(hj_pagecache::PageStore::new(cfg));
+    let state = build_state_full(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(store.clone()),
+        None,
+    );
+    let load =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    for path in ["/once-a.html", "/once-b.html", "/twice.html"] {
+        seed_public_entry(&state, &store, path, b"<h1>page</h1>").await;
+    }
+    for path in ["/once-a.html", "/once-b.html", "/twice.html"] {
+        assert!(fast_serve_get(&state, path).await.is_some());
+    }
+    assert_eq!(
+        load(&state.metrics.fast_memo_stores),
+        0,
+        "single hits copy nothing"
+    );
+    assert!(fast_serve_get(&state, "/twice.html").await.is_some());
+    assert_eq!(load(&state.metrics.fast_memo_stores), 1);
+    let memo_hits = || {
+        state
+            .metrics
+            .fast_memo_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let hits = memo_hits();
+    assert!(fast_serve_get(&state, "/twice.html").await.is_some());
+    assert_eq!(memo_hits(), hits + 1);
+
+    // A purge that removes nothing leaves the memo alone.
+    store.purge_tags(&["a-tag-no-entry-carries"]);
+    assert!(fast_serve_get(&state, "/twice.html").await.is_some());
+    assert_eq!(memo_hits(), hits + 2, "an unrelated purge kept the memo");
+    // Purging everything drops the page, and with it the memo's copy.
+    store.purge_all();
+    let after = fast_serve_get(&state, "/twice.html").await;
+    assert_eq!(memo_hits(), hits + 2, "a purged page is never replayed");
+    assert!(!is_cache_hit(after.as_ref()), "the page is gone");
+    std::fs::remove_dir_all(doc_root).unwrap();
+}
+
+/// (--fast-early-bridge) With the private tier on, a request whose cookies name no member
+/// session bridges before the prefix like a cookieless one; a member's request, and a path
+/// that may be resident, keep the prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harmless_cookies_bridge_before_the_prefix_like_no_cookies() {
+    let doc_root = temp_root("fastserve-early-cookied");
+    std::fs::write(doc_root.join("index.php"), b"<?php").unwrap();
+    std::fs::write(
+        doc_root.join(".htaccess"),
+        "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^ index.php [L]\n",
+    )
+    .unwrap();
+    let mut config = hj_pagecache::StoreConfig::default();
+    config.path_presence = true;
+    config.private_enabled = true;
+    config.private_session_cookie = "xf_session".into();
+    config.private_user_cookie = "xf_user".into();
+    config.standard_cc_vhosts = vec![VHOST.to_string()];
+    let store = Arc::new(hj_pagecache::PageStore::new(config));
+    let state = build_state_inner(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |_| {},
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+    let rewrites = |state: &ServerState| {
+        let m = &state.metrics;
+        m.rewrite_outcome_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + m.rewrite_outcome_misses
+                .load(std::sync::atomic::Ordering::Relaxed)
+            + m.rewrite_outcome_uncacheable
+                .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let early = |state: &ServerState| -> u64 {
+        state
+            .metrics
+            .fast_bridge
+            .snapshot()
+            .find(|(name, _)| *name == "early_cache_absent")
+            .map_or(0, |(_, n)| n)
+    };
+    let with_cookie = |path: &str, cookie: &'static str| {
+        let mut req = get(CANON_HOST, path, None);
+        req.headers_mut()
+            .insert(header::COOKIE, http::HeaderValue::from_static(cookie));
+        req
+    };
+    let serve = |req: Request| {
+        let state = state.clone();
+        async move {
+            fast_serve(
+                &state,
+                LISTENER,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                SocketAddr::from(([127, 0, 0, 1], 80)),
+                40000,
+                false,
+                false,
+                false,
+                Proto::Http1,
+                None,
+                &req,
+            )
+            .await
+        }
+    };
+
+    let before = rewrites(&state);
+    assert!(
+        serve(with_cookie("/threads/a.1/", "xf_csrf=abc; _ga=GA1.2"))
+            .await
+            .is_none()
+    );
+    assert_eq!(rewrites(&state), before, "the prefix never ran");
+    assert_eq!(early(&state), 1);
+
+    // A member session may have private pages under the path: not pre-judged here.
+    let before = rewrites(&state);
+    assert!(
+        serve(with_cookie(
+            "/threads/a.2/",
+            "xf_user=1%2Cabc; xf_session=s1"
+        ))
+        .await
+        .is_none()
+    );
+    assert!(
+        rewrites(&state) > before,
+        "a member request runs the prefix"
+    );
+    assert_eq!(early(&state), 1);
+
+    // A path that may be resident keeps the prefix for the harmless-cookie request too.
+    let key = hj_pagecache::PageCacheKey::public(
+        crate::lscache::vhost_id_hash(VHOST),
+        false,
+        CANON_HOST,
+        "/threads/a.3/",
+        "",
+    );
+    assert!(store.store(
+        key,
+        hj_pagecache::CachedResponse {
+            status: 200,
+            identity: "unrelated".into(),
+            headers: Vec::new(),
+            prebuilt_headers: None,
+            body: hj_pagecache::PageBody::InMem(bytes::Bytes::from_static(b"x")),
+            variants: Vec::new(),
+            variants_filled: true,
+            dict_gen: 0,
+            tags: Vec::new(),
+            vary_cookie_name: String::new(),
+            vary_value: String::new(),
+            scope: hj_pagecache::PageScope::Public,
+            stored_at: std::time::Instant::now(),
+            ttl: std::time::Duration::from_secs(60),
+            swr: std::time::Duration::ZERO,
+            sie: std::time::Duration::ZERO,
+        }
+    ));
+    let before = rewrites(&state);
+    assert!(
+        serve(with_cookie("/threads/a.3/", "xf_csrf=abc"))
+            .await
+            .is_none()
+    );
+    assert!(
+        rewrites(&state) > before,
+        "a possibly cached path runs the prefix"
+    );
+    assert_eq!(early(&state), 1);
+    std::fs::remove_dir_all(doc_root).unwrap();
+}
+
 /// (--fast-early-bridge) A cookieless front-controller URL the page cache holds nothing for
 /// bridges before the prefix; the same URL with an entry resident, an extension-bearing path,
 /// and a real file all keep the on-core path. Off is exactly today's behavior.
@@ -3599,6 +3864,202 @@ mod resolved_static_rewrite_e2e {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A docroot whose own path contains a symlink is the operator's layout: files
+    /// in it are not "reached through a symlink", and a deeper `.htaccess` (here in
+    /// a symlinked directory) cannot grant the option back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawn_symlinks_ignore_the_docroot_path_and_stay_withdrawn() {
+        let real = temp_root("options-nofollow-real");
+        let alias = real.with_extension("alias");
+        let _ = std::fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::fs::create_dir_all(real.join("strict")).unwrap();
+        std::fs::create_dir_all(real.join("elsewhere")).unwrap();
+        std::fs::write(real.join("strict/.htaccess"), "Options -FollowSymLinks\n").unwrap();
+        std::fs::write(real.join("strict/plain.txt"), b"plain").unwrap();
+        std::fs::write(
+            real.join("elsewhere/.htaccess"),
+            "Options +FollowSymLinks\n",
+        )
+        .unwrap();
+        std::fs::write(real.join("elsewhere/real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(
+            real.join("elsewhere/real.txt"),
+            real.join("elsewhere/link.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(real.join("elsewhere"), real.join("strict/linkdir")).unwrap();
+        let state = fresh_state(alias.clone(), Vec::new());
+        for _ in 0..2 {
+            let plain = run(&state, request("/strict/plain.txt", None)).await;
+            assert_eq!(
+                plain.status().as_u16(),
+                200,
+                "a symlinked docroot is not a followed link"
+            );
+            let through = run(&state, request("/strict/linkdir/real.txt", None)).await;
+            assert_eq!(
+                through.status().as_u16(),
+                403,
+                "the directory link is not followed"
+            );
+            let regranted = run(&state, request("/strict/linkdir/link.txt", None)).await;
+            assert_eq!(
+                regranted.status().as_u16(),
+                403,
+                "a deeper grant does not lift it"
+            );
+            if let Some(fast) = fast_serve_req(&state, &request("/strict/plain.txt", None)).await {
+                assert_eq!(fast.status().as_u16(), 200);
+            }
+        }
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::remove_dir_all(real).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn options_minus_followsymlinks_refuses_a_file_reached_through_a_symlink() {
+        let root = temp_root("options-nofollow");
+        std::fs::create_dir(root.join("strict")).unwrap();
+        std::fs::write(root.join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("strict/link.txt")).unwrap();
+        std::fs::write(root.join("strict/plain.txt"), b"plain").unwrap();
+        std::fs::write(root.join("strict/.htaccess"), "Options -FollowSymLinks\n").unwrap();
+        std::fs::write(root.join("strict/real.php"), b"<?php echo 1;").unwrap();
+        std::os::unix::fs::symlink(root.join("strict/real.php"), root.join("strict/link.php"))
+            .unwrap();
+        let state = fresh_state(root.clone(), Vec::new());
+        for _ in 0..2 {
+            let followed = run(&state, request("/link.txt", None)).await;
+            assert_eq!(
+                followed.status().as_u16(),
+                200,
+                "the vhost follows symlinks"
+            );
+            let plain = run(&state, request("/strict/plain.txt", None)).await;
+            assert_eq!(plain.status().as_u16(), 200);
+            let refused = run(&state, request("/strict/link.txt", None)).await;
+            assert_eq!(refused.status().as_u16(), 403);
+            if let Some(fast) = fast_serve_req(&state, &request("/strict/link.txt", None)).await {
+                assert_eq!(fast.status().as_u16(), 403);
+            }
+            // A script behind a symlink is refused too; the real one reaches the
+            // (absent) PHP backend.
+            let script = run(&state, request("/strict/link.php", None)).await;
+            assert_eq!(script.status().as_u16(), 403);
+            let real = run(&state, request("/strict/real.php", None)).await;
+            assert_ne!(real.status().as_u16(), 403);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mod_alias_redirect_answers_before_the_file_is_served() {
+        let root = temp_root("alias-redirect-url");
+        std::fs::create_dir(root.join("old")).unwrap();
+        std::fs::write(root.join("old/page.txt"), b"old").unwrap();
+        std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(
+            root.join(".htaccess"),
+            "Redirect 301 /old /new\nRedirectMatch 302 ^/legacy/(.*)$ https://archive.example/$1\n",
+        )
+        .unwrap();
+        let state = fresh_state(root.clone(), Vec::new());
+        for _ in 0..2 {
+            assert!(
+                fast_serve_req(&state, &request("/old/page.txt", None))
+                    .await
+                    .is_none_or(|resp| resp.status().as_u16() == 301)
+            );
+            let moved = run(&state, request("/old/page.txt", None)).await;
+            assert_eq!(moved.status().as_u16(), 301);
+            assert_eq!(moved.headers()["location"], "/new/page.txt");
+            let archived = run(&state, request("/legacy/a%20b", None)).await;
+            assert_eq!(archived.status().as_u16(), 302);
+            assert_eq!(
+                archived.headers()["location"],
+                "https://archive.example/a%20b"
+            );
+            let kept = run(&state, request("/keep.txt", None)).await;
+            assert_eq!(kept.status().as_u16(), 200);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// mod_alias sees the URL the client asked for, so a front controller's catch-all
+    /// rewrite does not swallow the redirect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mod_alias_redirect_fires_ahead_of_a_front_controller_rewrite() {
+        let root = temp_root("alias-redirect-front-controller");
+        std::fs::write(root.join("front.txt"), b"front").unwrap();
+        std::fs::write(
+            root.join(".htaccess"),
+            "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\n\
+             RewriteRule . /front.txt [L]\nRedirect 301 /old-page /new-page\n",
+        )
+        .unwrap();
+        let state = fresh_state(root.clone(), Vec::new());
+        for _ in 0..3 {
+            let moved = run(&state, request("/old-page", None)).await;
+            assert_eq!(moved.status().as_u16(), 301);
+            assert_eq!(moved.headers()["location"], "/new-page");
+            let front = run(&state, request("/anything-else", None)).await;
+            assert_eq!(front.status().as_u16(), 200);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rewrite into another directory is judged by that directory's redirects too,
+    /// the same on a first request and on a cached rewrite outcome.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rewrite_into_another_directory_meets_that_directorys_redirect() {
+        let root = temp_root("alias-redirect-destination");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("dst/moved.txt"), b"moved").unwrap();
+        std::fs::write(root.join("dst/kept.txt"), b"kept").unwrap();
+        std::fs::write(
+            root.join("src/.htaccess"),
+            "RewriteEngine On\nRewriteRule ^(.*)$ /dst/$1 [L]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dst/.htaccess"),
+            "Redirect 301 /dst/moved.txt /elsewhere.txt\n",
+        )
+        .unwrap();
+        let state = fresh_state(root.clone(), Vec::new());
+        for _ in 0..3 {
+            let moved = run(&state, request("/src/moved.txt", None)).await;
+            assert_eq!(moved.status().as_u16(), 301);
+            assert_eq!(moved.headers()["location"], "/elsewhere.txt");
+            let kept = run(&state, request("/src/kept.txt", None)).await;
+            assert_eq!(kept.status().as_u16(), 200);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_status_redirectmatch_refuses_the_file_on_every_path() {
+        let root = temp_root("alias-redirect-deny");
+        std::fs::create_dir(root.join("backup")).unwrap();
+        std::fs::write(root.join("backup/db.sql"), b"dump").unwrap();
+        std::fs::write(root.join("open.txt"), b"open").unwrap();
+        std::fs::write(root.join(".htaccess"), "RedirectMatch 403 ^/backup/\n").unwrap();
+        let state = fresh_state(root.clone(), Vec::new());
+        for _ in 0..3 {
+            if let Some(fast) = fast_serve_req(&state, &request("/backup/db.sql", None)).await {
+                assert_eq!(fast.status().as_u16(), 403);
+            }
+            let full = run(&state, request("/backup/db.sql", None)).await;
+            assert_eq!(full.status().as_u16(), 403);
+            let open = run(&state, request("/open.txt", None)).await;
+            assert_eq!(open.status().as_u16(), 200);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolved_static_rewrite_scripts_refusals_and_new_chains_keep_full_pipeline() {
         let root = temp_root("resolved-static-fallbacks");
@@ -3940,6 +4401,9 @@ async fn fast_serve_runs_rewrite_before_serving_a_cache_hit() {
     // Baseline: an unbanned UA is served on-core from the entry.
     let ok = fast_serve_req(&state, &get_with_ua("/pages/index.html", "Mozilla/5.0")).await;
     assert!(is_cache_hit(ok.as_ref()), "baseline must be a Branch-1 hit");
+    // The memo keeps a page on its second recent hit, so the third is the first replay.
+    let second = fast_serve_req(&state, &get_with_ua("/pages/index.html", "Mozilla/5.0")).await;
+    assert!(is_cache_hit(second.as_ref()));
 
     let memo_before = state
         .metrics
@@ -4135,7 +4599,7 @@ async fn rewritten_static_target_with_unparsable_query_fails_closed() {
 async fn reserved_paths_are_intercepted_before_the_fast_path() {
     let doc_root = temp_root("reserved");
     std::fs::write(doc_root.join("__hj_cache_ready"), b"vhost imposter\n").unwrap();
-    let forwarder = crate::peer_purge::PurgeForwarder::new();
+    let forwarder = crate::purge::PurgeEndpoint::new();
     let state = build_state_full(
         doc_root.clone(),
         Vec::new(),
@@ -4172,14 +4636,14 @@ async fn reserved_paths_are_intercepted_before_the_fast_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purge_endpoint_rejects_non_post_on_both_entry_paths() {
-    use crate::peer_purge::{PURGE_PATH, READY_PATH};
+    use crate::purge::{PURGE_PATH, READY_PATH};
     let doc_root = temp_root("purge-method");
     let state = build_state_full(
         doc_root.clone(),
         Vec::new(),
         Vec::new(),
         None,
-        Some(crate::peer_purge::PurgeForwarder::new()),
+        Some(crate::purge::PurgeEndpoint::new()),
     );
     let on_core = fast_serve_get(&state, PURGE_PATH)
         .await
@@ -4202,6 +4666,42 @@ async fn purge_endpoint_rejects_non_post_on_both_entry_paths() {
     let ready = run(&state, post(READY_PATH)).await;
     assert_eq!(ready.status(), 405);
     assert_eq!(ready.headers().get(header::ALLOW).unwrap(), "GET, HEAD");
+    let _ = std::fs::remove_dir_all(doc_root);
+}
+
+/// Under vhost purge isolation the loopback endpoint does not exist: whatever Host
+/// a local caller names, the request is an ordinary 404 and nothing is purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_endpoint_does_not_exist_under_isolation() {
+    use crate::purge::PURGE_PATH;
+    let doc_root = temp_root("purge-isolated");
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        isolate_vhost_purges: true,
+        ..Default::default()
+    }));
+    let epoch = store.purge_epoch();
+    let state = build_state_full(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(store.clone()),
+        Some(crate::purge::PurgeEndpoint::new()),
+    );
+    for (host, directive) in [
+        (CANON_HOST, "tag=T1"),
+        (CANON_HOST, "*"),
+        ("127.0.0.1", "*"),
+    ] {
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(PURGE_PATH)
+            .header(header::HOST, host)
+            .header("x-litespeed-purge", directive)
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        assert_ne!(run(&state, req).await.status(), 204, "{host} {directive}");
+    }
+    assert_eq!(store.purge_epoch(), epoch, "nothing was purged");
     let _ = std::fs::remove_dir_all(doc_root);
 }
 
@@ -4261,14 +4761,14 @@ async fn non_ascii_request_headers_are_logged_escaped() {
 // log; the responses themselves are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrouted_and_reserved_endpoint_requests_are_counted_and_logged() {
-    use crate::peer_purge::READY_PATH;
+    use crate::purge::READY_PATH;
     let doc_root = temp_root("unrouted-log");
     let state = build_state_full(
         doc_root.clone(),
         Vec::new(),
         Vec::new(),
         None,
-        Some(crate::peer_purge::PurgeForwarder::new()),
+        Some(crate::purge::PurgeEndpoint::new()),
     );
     let before = state.telemetry.requests_total();
     let unrouted = handle(
@@ -4553,6 +5053,8 @@ RewriteRule ^.*$ index.php [NC,L]
         borrowed_generation(&mut state);
         seed_public_entry(&state, &store, "/cached.php", b"public render").await;
         let request = req("/cached.php", &[]);
+        // The memo keeps a page on its second recent hit.
+        assert!(fast_serve_req(&state, &request).await.is_some());
         assert!(fast_serve_req(&state, &request).await.is_some());
         assert_eq!(
             &borrowed_h2(&state, &request, false).unwrap().1[..],

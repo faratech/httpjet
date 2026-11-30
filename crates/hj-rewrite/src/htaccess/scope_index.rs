@@ -340,6 +340,7 @@ mod tests {
         };
         let h = HeaderDirective {
             action: crate::htaccess::HeaderAction::Set,
+            edit: None,
             name: "X".into(),
             value: "1".into(),
             field_name: None,
@@ -361,6 +362,7 @@ mod tests {
             matchers: vec![AccessMatcher::Basename(Regex::new(r"\.log$").unwrap())],
             denied: true,
             host_access: None,
+            alias: false,
         };
         let dir = AccessRule {
             matchers: vec![AccessMatcher::Path(
@@ -368,6 +370,7 @@ mod tests {
             )],
             denied: true,
             host_access: None,
+            alias: false,
         };
         let iff = AccessRule {
             matchers: vec![AccessMatcher::IfUri {
@@ -376,6 +379,7 @@ mod tests {
             }],
             denied: true,
             host_access: None,
+            alias: false,
         };
         let idx = build_access_index(&[files, dir, iff]);
         assert_eq!(idx.suffix.get("log"), Some(&vec![0]));

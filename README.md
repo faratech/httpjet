@@ -32,7 +32,7 @@ static files, proxying, rewrites, compression, and an opt-in page cache.
 Complete technical documentation, architecture diagrams, interactive `.htaccess` / cache-key / build-by-build benchmark explorers, and configuration references are hosted at **[httpjet.net/docs/](https://httpjet.net/docs/)**:
 
 - **[Quickstart](https://httpjet.net/docs/quickstart)** — Build from source, validate a LiteSpeed config tree with `check --strict`, and serve on loopback.
-- **[Architecture](https://httpjet.net/docs/architecture)** — The 19 `hj-*` workspace crates, the frozen `hj-core` contract, the `io_uring` transport bridge, and the request pipeline.
+- **[Architecture](https://httpjet.net/docs/architecture)** — The 20 `hj-*` workspace crates, the frozen `hj-core` contract, the `io_uring` transport bridge, and the request pipeline.
 - **[Protocol stacks](https://httpjet.net/docs/protocols)** — HTTP/1.1, native HTTP/2 (zero-allocation HPACK), HTTP/3 over QUIC, `sendfile(2)`, and `kTLS` on one `io_uring` transport.
 - **[LSAPI & PHP](https://httpjet.net/docs/lsapi)** — Native LSAPI wire codec, persistent `lsphp` external pool, generation tracking, and process jail.
 - **[Rewrite & `.htaccess`](https://httpjet.net/docs/rewrite)** — Apache `mod_rewrite` engine, dense-DFA prefilter, `fast_memo` eligibility, and interactive `.htaccess` inspector.

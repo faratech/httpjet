@@ -42,6 +42,15 @@ where
         received.saturating_sub(self.mark) >= BODY_MIN_PROGRESS
     }
 
+    /// A receiver withholding stream credit pauses the client's idle clock,
+    /// while the absolute body ceiling continues to apply.
+    pub fn pause(&self, deadline: &mut I, timeout: Duration, now: impl FnOnce() -> I) {
+        let extended = (now() + timeout).min(self.ceiling);
+        if extended > *deadline {
+            *deadline = extended;
+        }
+    }
+
     /// Once due, move `deadline` to `now() + timeout`, capped at the ceiling and never
     /// earlier than it already is; `now` is called only then. Returns whether it moved.
     pub fn extend(
@@ -132,5 +141,24 @@ mod tests {
         let now = start + Duration::from_secs(10);
         assert!(!progress.extend(&mut deadline, BODY_MIN_PROGRESS, TIMEOUT, || now));
         assert_eq!(deadline, start + TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod streaming_pause_tests {
+    use super::*;
+    #[test]
+    fn withholding_credit_pauses_idle_time_but_keeps_the_absolute_ceiling() {
+        let start = std::time::Instant::now();
+        let progress = BodyProgress::new(start, Duration::from_secs(2), 0);
+        let mut deadline = start + Duration::from_millis(100);
+        progress.pause(&mut deadline, Duration::from_millis(100), || {
+            start + Duration::from_millis(80)
+        });
+        assert_eq!(deadline, start + Duration::from_millis(180));
+        progress.pause(&mut deadline, Duration::from_secs(1), || {
+            start + Duration::from_secs(2)
+        });
+        assert_eq!(deadline, start + Duration::from_secs(2));
     }
 }

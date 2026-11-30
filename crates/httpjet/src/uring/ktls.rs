@@ -588,6 +588,12 @@ impl LocalRekeyLock {
                 let guard = std::mem::ManuallyDrop::new(self.state.borrow_mut());
                 std::task::Poll::Ready(LocalRekeyGuard { lock: self, guard })
             } else {
+                // Only one waiter is kept: sound because the read and write halves are the
+                // lock's only two holders, so at most one of them can ever be queued.
+                debug_assert!(
+                    self.waiter.borrow().is_none(),
+                    "LocalRekeyLock has a third concurrent holder"
+                );
                 *self.waiter.borrow_mut() = Some(cx.waker().clone());
                 std::task::Poll::Pending
             }

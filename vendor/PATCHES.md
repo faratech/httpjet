@@ -18,7 +18,9 @@ upgrade each pair together so the deduplicated graph cannot silently split again
 | `dashmap` | 7.0.0-rc2 | `366ce7e7872866a06de66eb95002fa6cf2c117a7` | Hashbrown 0.15 to 0.17.2; preserve `inline-more`; calculate optional `typesize` accounting directly from Hashbrown 0.17 allocations; align the declared and standalone toolchain MSRV with Hashbrown 0.17's Rust 1.85 requirement. |
 | `monoio` | 0.2.4 | `f7827ddd54e0a6c7e9d1805109df041fd101994b` | Flume 0.11 to 0.12.0 and Nix 0.26 to 0.32.0; declare the Nix `process` and `sched` features used by CPU affinity; remove a Rust 1.96-invalid `must_use` attribute from a trait implementation; suppress upstream internal dead-code warnings in feature-subset builds.; MULTISHOT op support (#334): a `MultiShot` slab lifecycle that bounds pending owned accept completions to 64 per stream (plus one terminal error without a descriptor) and immediately closes excess descriptors, preserving terminal completion and cancellation, and queues per-CQE results while `IORING_CQE_F_MORE` is set (detached streams close owned fds instead of leaking them; the terminal CQE frees the slot; drop cancels the armed SQE via AsyncCancel), a `MultiOp<T>` handle with `poll_next_completion`, an `AcceptMulti` op (no per-connection sockaddr — callers use getpeername), and `TcpListener::accept_multi()` returning an `AcceptMultiStream`; io_uring driver only, the legacy driver reports `Unsupported`; set `SOCK_CLOEXEC` atomically on regular and multishot io_uring accepts so accepted client sockets cannot leak through a concurrent process spawn; port the driver to io-uring 0.7 (generic `Builder<S, C>` defaults, 2026-09 dependency refresh) with the multishot lifecycle re-applied unchanged; make Unix `SharedFd::try_unwrap` move its valid driver state out of a `ManuallyDrop` instead of constructing an invalid uninitialized enum, and apply the same ownership-transfer pattern to `UnixListener::into_raw_fd`; disable the TCP-oriented default `SO_REUSEPORT` option in `UnixListener::bind`, since Linux rejects it for AF_UNIX; lift Socket2 0.5 to 0.6 (TCP_NODELAY accessors renamed `tcp_nodelay`/`set_tcp_nodelay`) and the legacy driver's Mio 0.8 to 1.x, and replace the unmaintained fxhash with rustc-hash 2 for the runtime's FxHashMap caches (2026-10 dependency refresh); expose `TcpStream::set_tcp_user_timeout` (Linux, via the existing Socket2 `all` dependency) so httpjet can bound unacknowledged sends, including zero-window probing (2026-10-13 audit). |
 | `monoio-rustls` | 0.4.0 | `30c43d9bcdc3a3f2ecbd193be0f262e2a9b1d922` | Lift thiserror 1 to 2 (2026-10 dependency refresh); implement owning-buffer `writev` instead of the upstream first-iovec-only stub so native HTTP/2 vectored flushes remain correct and efficient; include the upstream dual-license texts omitted from the crates.io package.; allocate the ciphertext write buffer uninitialized (#349) — the Buffer's read/write invariants never expose an unwritten byte, and the 64 KiB-per-accept (512 KiB burst-growth) zero fill was pure handshake-path cost; represent that storage as `Box<[MaybeUninit<u8>]>` and expose only its initialized prefix, preserving the no-zero-fill optimization without creating an invalid initialized slice; hold no write buffer while idle (#494): a flushed 64 KiB buffer returns to a per-thread pool (cap 32) and the next write takes a warm one, a burst-grown buffer is freed, and a buffer an io_uring write owns (`None`) is never released; send every queued record in one socket write (#971): the write buffer implements `write_vectored`, copying further records only whole and only into space it already holds, and the pooled buffer is sized for a full 64 KiB rustls batch (four records plus framing); drop the upstream `connect` example and its dev-dependencies so `cargo test -p monoio-rustls` can run the fork's tests from the workspace; drop the unused `bytes` dependency (rustc `unused_crate_dependencies`); a write future dropped mid-flight (a read that flushed alerts, cancelled by a shutdown select) leaves no buffer, and every later write/flush/do_io returns `BrokenPipe` instead of panicking on `expect` (#1050).; `writev` converts up to 64 iovecs to plaintext slices on the stack (was 8), so a native HTTP/2 flush batch builds no descriptor `Vec`, and an empty iovec becomes an empty slice instead of a slice over a possibly null base. |
+| `openssl` | 0.10.82 | `321ba6c2877ecdd475e4a43043ea8f8f0500e37a` | Implement `foreign-types` 0.5 using the existing wrapper names and pointer layout; use upstream `openssl-sys` 0.9.118; the crate source carries no upstream private-key fixtures (see the notes below to run its tests). |
 | `pprof` | 0.15.0 | `c2d6e7b9aa0abf405fcd435d949e6502771fbce0` | Nix 0.26 to 0.32.0; retain one process-lifetime `OwnedFd` validation pipe initialized before sampling, eliminating the upstream atomic close/reopen race while keeping signal-time checks allocation-free; probe candidate addresses through the raw write(2) pointer without first constructing an unvalidated Rust slice; prefer the frame-pointer backend when both alternative unwinder features are present so Cargo's all-features validation is well-defined; make elided output lifetimes explicit for Rust 1.97 lint cleanliness; drop the unused `cfg-if` and `prost-derive` dependencies (rustc `unused_crate_dependencies`; the generated protobuf types derive through `prost`). |
+| `quinn-udp` | 0.6.3 | `0f9432f7c1cab0ea1469d02a935a89dae28693b7` | Experimental H3 send batching (see the quinn-udp section below). |
 | `rustls` | 0.23.46 | `f04804fa13341a9b1dc02b5d1dd8a746f2c4b7fb` | Transfer a bounded batch of already encoded TLS records to the owning transport. The record layer still controls encryption, ordering, and keys. Keep the borrowed descriptors for a two-slice plaintext write on the stack. A single queued record uses one descriptor for the ciphertext write. |
 
 ## Current upstream bases
@@ -50,6 +52,16 @@ source contains no upstream private-key fixtures. To run its tests, copy the
 fork to scratch, restore the `test/` directory from the verified 0.10.82
 crate archive, and extract the PEM string in its original `src/pkey_ctx.rs`
 into `test/httpjet-upstream-pkey-ctx.pem` in the scratch copy.
+
+Rustls also encrypts a TLS 1.3 AES-GCM record of 2 KiB or more straight from its
+plaintext slices into the record buffer (`crypto/aws_lc_rs/tls13.rs`,
+`PrefixedPayload::with_payload_appended_by`, `OutboundChunks::for_each_slice`),
+which removes one copy of the plaintext. The multi-part AES-GCM lives in the
+workspace crate `crates/hj-gcm`, so rustls stays free of `unsafe`. The sealing key
+aws-lc builds for TLS 1.3 anchors its nonce mask on the first record it seals and
+assumes that record has sequence 0, so the gather path never takes record 0.
+`RUSTLS_HJ_GATHER_SEAL=0` turns it off; `crates/hj-tls/tests/gather_seal.rs` runs a
+real connection through it.
 
 The Rustls queue transfer and the Monoio Rustls writer are one change. Replay
 them together whenever either upstream base changes. The I/O adapter owns each
@@ -87,3 +99,22 @@ GSO fallback behavior, and reports only accepted prefixes. See
 [`quinn-udp/HTTPJET-VENDOR.md`](quinn-udp/HTTPJET-VENDOR.md). The crates.io
 `Cargo.toml.orig` is not kept: Debian's `dh_clean` deletes `*.orig` files, which
 changed the release source tree under the package build.
+
+## monoio (uring driver): foreign wakers drained after the blocking wait
+
+`vendor/monoio/src/driver/uring/mod.rs` `inner_park`: after `tick()` returns from a blocking
+wait, the foreign-waker queue is drained once more. Upstream drains it only before waiting, so a
+task woken from another thread (the bridge reply, a streamed chunk) was found on the next park,
+which entered the kernel with an empty submission queue before the task could run: one wasted
+`io_uring_enter` per cross-thread wake. The park still enters the kernel every time (the cooperative
+task-run invariant is unchanged). Kill switch: env `HJ_MONOIO_WAKE_DRAIN=0`. Carry this hunk
+through every monoio refresh.
+
+### monoio: accepted sockets are non-blocking (2026-11-29)
+
+`driver/op/accept.rs`: the single-shot and multishot io_uring accepts pass
+`SOCK_CLOEXEC | SOCK_NONBLOCK` (the legacy driver's `accept4` already did). httpjet used to
+set `O_NONBLOCK` with an `F_GETFL`/`F_SETFL` pair per TLS connection in
+`uring/directio.rs`; that pair is gone (a debug assertion checks the flag), and the raced
+std-accept path in `uring/mod.rs` sets it itself. io_uring socket ops are unaffected by
+`O_NONBLOCK`; TLS connections already ran with it. Carry this hunk through every monoio refresh.

@@ -2,76 +2,56 @@
 use hj_acme::{
     AcmeConfig, AcmeManager, CertificateValidator, ChallengeRegistry, Directory, ManagerError,
 };
-use hj_config::model::{Listener, ServerConfig};
 use std::{
-    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Debug, Default, Clone)]
 pub(crate) struct AcmeArgs {
-    #[arg(long, requires_all = ["acme_domains", "acme_store", "acme_accept_terms"])]
-    acme_directory: Option<String>,
+    #[arg(long, conflicts_with = "acme_sites", requires_all = ["acme_domains", "acme_store", "acme_accept_terms"])]
+    pub(super) acme_directory: Option<String>,
     #[arg(long, value_delimiter = ',', requires = "acme_directory")]
-    acme_domains: Vec<String>,
+    pub(super) acme_domains: Vec<String>,
     #[arg(long, requires = "acme_directory")]
-    acme_store: Option<PathBuf>,
+    pub(super) acme_store: Option<PathBuf>,
     #[arg(long, requires = "acme_directory")]
-    acme_accept_terms: bool,
+    pub(super) acme_accept_terms: bool,
     /// Start with no listener default certificate; TLS fails until ACME succeeds.
     #[arg(long, requires = "acme_directory")]
     pub acme_bootstrap: bool,
     /// Permit loopback CA HTTP and alternate loopback validation ports for tests.
     #[arg(long, requires = "acme_directory")]
-    acme_test_mode: bool,
+    pub(super) acme_test_mode: bool,
     #[arg(long, requires = "acme_test_mode")]
-    acme_test_ca_root: Option<PathBuf>,
+    pub(super) acme_test_ca_root: Option<PathBuf>,
     #[arg(long, requires = "acme_test_mode")]
-    acme_test_issuer_root: Option<PathBuf>,
+    pub(super) acme_test_issuer_root: Option<PathBuf>,
     /// Recover an uncertain newOrder URL from the same account's CA records.
     #[arg(long, requires = "acme_directory")]
-    acme_reconcile_order: Option<String>,
+    pub(super) acme_reconcile_order: Option<String>,
     /// Provider-neutral authenticated DNS controller endpoint (selects DNS-01).
     #[arg(long, requires_all = ["acme_directory", "acme_dns_zones"])]
-    acme_dns_webhook: Option<String>,
+    pub(super) acme_dns_webhook: Option<String>,
     #[arg(long, value_delimiter = ',', requires = "acme_dns_webhook")]
-    acme_dns_zones: Vec<String>,
+    pub(super) acme_dns_zones: Vec<String>,
     #[arg(long, requires = "acme_dns_webhook")]
-    acme_dns_token_file: Option<PathBuf>,
+    pub(super) acme_dns_token_file: Option<PathBuf>,
     #[arg(long, requires_all = ["acme_dns_webhook", "acme_test_mode"])]
-    acme_dns_test_root: Option<PathBuf>,
+    pub(super) acme_dns_test_root: Option<PathBuf>,
+    /// Explicit, independently managed sites from a protected JSON manifest.
+    #[arg(long, conflicts_with = "acme_directory")]
+    pub(crate) acme_sites: Option<PathBuf>,
 }
 
 pub(crate) struct Routing {
-    registry: ChallengeRegistry,
-    listener: String,
-    secure_listener: String,
-    bindings: Vec<(String, String)>,
-    dns01: bool,
+    pub(super) registry: ChallengeRegistry,
+    pub(super) listener: String,
+    pub(super) bindings: Vec<(String, String)>,
+    pub(super) dns01: bool,
 }
 impl Routing {
-    pub fn validate_reload(&self, server: Arc<ServerConfig>) -> Result<(), String> {
-        let router = hj_core::Router::build(server);
-        for (domain, vhost) in &self.bindings {
-            for listener in [&self.listener, &self.secure_listener] {
-                if self.dns01 && listener == &self.listener {
-                    continue;
-                }
-                if !router
-                    .resolve(listener, Some(domain))
-                    .is_some_and(|r| &r.name == vhost)
-                {
-                    return Err(
-                        "ACME domain/listener bindings are boot-frozen; restart to change them"
-                            .into(),
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
     pub fn response(
         &self,
         listener: &str,
@@ -113,63 +93,8 @@ impl Routing {
 pub(crate) struct Prepared {
     manager: AcmeManager,
     validator: CertificateValidator,
-    domains: Vec<String>,
-    targets: CertificateTargets,
-    pub routing: Arc<Routing>,
 }
 
-/// Active certificate resolvers selected at the resource-publication boundary.
-/// Publication and renewal serialize here so a candidate receives the latest
-/// managed certificate before it becomes reachable. Retired generations are
-/// not updated because their acceptors have already stopped.
-#[derive(Clone, Default)]
-pub(crate) struct CertificateTargets(Arc<std::sync::RwLock<CertificateTargetState>>);
-
-#[derive(Default)]
-struct CertificateTargetState {
-    handles: Vec<(Arc<str>, hj_tls::CertReloadHandle)>,
-    managed: Option<(Vec<String>, Arc<rustls::sign::CertifiedKey>)>,
-}
-
-impl CertificateTargets {
-    pub(crate) fn replace(
-        &self,
-        handles: Vec<(Arc<str>, hj_tls::CertReloadHandle)>,
-    ) -> anyhow::Result<()> {
-        let mut state = self.0.write().expect("ACME target lock poisoned");
-        if let Some((domains, key)) = &state.managed {
-            for (_, handle) in &handles {
-                handle.replace_managed(domains, key.clone())?;
-            }
-        }
-        state.handles = handles;
-        Ok(())
-    }
-
-    fn install(
-        &self,
-        domains: &[String],
-        key: Arc<rustls::sign::CertifiedKey>,
-    ) -> anyhow::Result<()> {
-        let mut state = self.0.write().expect("ACME target lock poisoned");
-        for (_, handle) in &state.handles {
-            handle.replace_managed(domains, key.clone())?;
-        }
-        state.managed = Some((domains.to_vec(), key));
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn names(&self) -> Vec<Arc<str>> {
-        self.0
-            .read()
-            .expect("ACME target lock poisoned")
-            .handles
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-}
 fn root(path: Option<&PathBuf>) -> anyhow::Result<Option<Vec<u8>>> {
     use std::io::Read;
     path.map(|path| {
@@ -211,31 +136,11 @@ fn dns_token(path: Option<&PathBuf>) -> anyhow::Result<Option<String>> {
     .transpose()
 }
 impl Prepared {
-    pub fn open(
-        args: &AcmeArgs,
-        server: Arc<ServerConfig>,
-        http_listener: &str,
-        secure: Option<&Listener>,
-        http_addr: SocketAddr,
-        https_addr: Option<SocketAddr>,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(directory) = &args.acme_directory else {
-            return Ok(None);
-        };
-        let secure =
-            secure.ok_or_else(|| anyhow::anyhow!("ACME requires a configured TLS listener"))?;
-        anyhow::ensure!(
-            https_addr.is_some(),
-            "ACME requires the TLS listener to be enabled"
-        );
-        if args.acme_test_mode {
-            anyhow::ensure!(
-                http_addr.ip().is_loopback() && https_addr.unwrap().ip().is_loopback(),
-                "ACME test mode requires loopback listeners"
-            );
-        } else if args.acme_dns_webhook.is_none() {
-            anyhow::ensure!(http_addr.port() == 80, "HTTP-01 requires public port 80");
-        }
+    pub fn open(args: &AcmeArgs) -> anyhow::Result<Self> {
+        let directory = args
+            .acme_directory
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing ACME directory"))?;
         let config_builder = if args.acme_dns_webhook.is_some() {
             AcmeConfig::new_dns01
         } else {
@@ -253,33 +158,9 @@ impl Prepared {
                 .ok_or_else(|| anyhow::anyhow!("missing ACME store"))?,
             args.acme_accept_terms,
         )?;
-        let router = hj_core::Router::build(server);
-        let mut bindings = Vec::new();
-        for domain in config.domains() {
-            let name = domain.verification_name();
-            let tls = router
-                .resolve(&secure.name, Some(&name))
-                .ok_or_else(|| anyhow::anyhow!("ACME identifier has no TLS vhost"))?;
-            if !config.is_dns01() {
-                let plain = router
-                    .resolve(http_listener, Some(&name))
-                    .ok_or_else(|| anyhow::anyhow!("ACME identifier has no HTTP vhost"))?;
-                anyhow::ensure!(
-                    plain.name == tls.name,
-                    "ACME HTTP/TLS vhost mapping differs"
-                );
-            }
-            bindings.push((name, tls.name.clone()));
-        }
         let ca_root = root(args.acme_test_ca_root.as_ref())?;
         let issuer_root = root(args.acme_test_issuer_root.as_ref())?;
         let validator = CertificateValidator::new(issuer_root.as_deref())?;
-        let domains = config
-            .domains()
-            .iter()
-            .map(|d| d.as_str().to_owned())
-            .collect();
-        let dns01 = config.is_dns01();
         let mut manager = if let Some(endpoint) = &args.acme_dns_webhook {
             let scope = hj_acme::DnsScope::new(
                 &args
@@ -302,69 +183,70 @@ impl Prepared {
         if let Some(url) = &args.acme_reconcile_order {
             manager.reconcile_order(url)?;
         }
-        let routing = Arc::new(Routing {
-            registry: manager.challenges(),
-            listener: http_listener.to_owned(),
-            secure_listener: secure.name.clone(),
-            bindings,
-            dns01,
-        });
-        Ok(Some(Self {
-            manager,
-            validator,
-            domains,
-            targets: CertificateTargets::default(),
-            routing,
-        }))
+        Ok(Self { manager, validator })
     }
-    pub fn attach_handles(
-        &mut self,
-        handles: Vec<(Arc<str>, hj_tls::CertReloadHandle)>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !handles.is_empty(),
-            "ACME requires a live certificate resolver"
-        );
-        self.targets.replace(handles)?;
-        // A stored pair that no longer validates (expired, issuer no longer trusted)
-        // must not stop the boot: the renewal loop, whose attempt is then due, and the
-        // HTTP-01 responder are what replace it (#904).
-        match self.manager.installed(&self.validator) {
-            Ok(Some(pair)) => self.targets.install(&self.domains, pair.certified_key())?,
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                %error,
-                "stored ACME certificate no longer validates; serving without it until renewal"
-            ),
+
+    pub(super) fn challenges(&self) -> ChallengeRegistry {
+        self.manager.challenges()
+    }
+    pub(super) fn installed(&self) -> anyhow::Result<Option<Arc<rustls::sign::CertifiedKey>>> {
+        Ok(self
+            .manager
+            .installed(&self.validator)?
+            .map(|certificate| certificate.certified_key()))
+    }
+    pub(super) fn has_installed(&self) -> bool {
+        self.manager.has_installed()
+    }
+
+    async fn cleanup_until_done(&mut self) -> anyhow::Result<()> {
+        loop {
+            match self.manager.cleanup_dns().await {
+                Ok(()) => return Ok(()),
+                Err(ManagerError::Dns) => {
+                    tracing::warn!("ACME DNS cleanup remains pending; durable intent retained");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(())
     }
-    pub(crate) fn certificate_targets(&self) -> CertificateTargets {
-        self.targets.clone()
+
+    pub(super) async fn cleanup_only(mut self) -> anyhow::Result<()> {
+        self.cleanup_until_done().await
     }
-    pub async fn run(
+
+    pub async fn run<F>(
         mut self,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<()> {
+        mut publish: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(Arc<rustls::sign::CertifiedKey>) -> anyhow::Result<()> + Send + 'static,
+    {
         // Replay crash-left cleanup immediately, not at the next renewal date.
         // A failed cleanup leaves its journal intact and stops new mutations.
-        self.manager.cleanup_dns().await?;
+        self.cleanup_until_done().await?;
         loop {
+            if shutdown.is_cancelled() {
+                self.cleanup_until_done().await?;
+                return Ok(());
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let wait = self.manager.next_attempt_unix().saturating_sub(now);
-            tokio::select! { _ = shutdown.cancelled() => { self.manager.cleanup_dns().await?; return Ok(()); }, _ = tokio::time::sleep(Duration::from_secs(wait.min(3600))) => {} }
+            tokio::select! { _ = shutdown.cancelled() => { self.cleanup_until_done().await?; return Ok(()); }, _ = tokio::time::sleep(Duration::from_secs(wait.min(3600))) => {} }
             if wait > 3600 {
                 continue;
             }
             let result = tokio::select! { _ = shutdown.cancelled() => None, result = self.manager.issue() => Some(result) };
             let Some(result) = result else {
-                self.manager.cleanup_dns().await?;
+                self.cleanup_until_done().await?;
                 return Ok(());
             };
             match result {
                 Ok(issued) => match self.manager.install(issued, &self.validator) {
                     Ok(pair) => {
-                        self.targets.install(&self.domains, pair.certified_key())?;
+                        publish(pair.certified_key())?;
                         tracing::info!("ACME certificate generation committed and activated");
                     }
                     Err(error) => {
@@ -436,7 +318,6 @@ mod tests {
         let routing = Routing {
             registry,
             listener: "http".into(),
-            secure_listener: "https".into(),
             bindings: vec![],
             dns01: false,
         };

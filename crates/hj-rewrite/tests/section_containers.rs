@@ -222,3 +222,13 @@ fn ifmodule_stays_transparent_for_grants() {
     let src = "Require all denied\n<IfModule mod_authz_core.c>\nRequire all granted\n</IfModule>\n";
     assert_eq!(decide(src, "/x", "GET"), AccessDecision::Granted);
 }
+
+/// fnmatch `*` and `?` cover every character, a newline included.
+#[test]
+fn files_wildcards_match_a_basename_with_a_newline() {
+    let h =
+        hj_rewrite::Htaccess::parse("<Files \"*.bak\">\nRequire all denied\n</Files>\n").unwrap();
+    assert!(h.is_forbidden("/dir/a\nb.bak", "a\nb.bak"));
+    assert!(h.is_forbidden("/dir/plain.bak", "plain.bak"));
+    assert!(!h.is_forbidden("/dir/plain.txt", "plain.txt"));
+}

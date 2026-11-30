@@ -99,7 +99,11 @@ fn snapshot(state: &ServerState) -> String {
         })
         .unwrap_or_else(|| "null".into());
     format!(
-        "{{\"schema_version\":1,\"generation\":{},\"config_fingerprint\":{},\"truncated\":{},\"listeners\":[{}],\"vhosts\":[{}],\"upstreams\":[{}],\"page_cache\":{}}}",
+        "{{\"schema_version\":1,\"listener_mode\":{},\"generation\":{},\"config_fingerprint\":{},\"truncated\":{},\"listeners\":[{}],\"vhosts\":[{}],\"upstreams\":[{}],\"page_cache\":{}}}",
+        state
+            .listener_mode
+            .map(|mode| quoted(mode.as_str()))
+            .unwrap_or_else(|| "null".into()),
         state.generation,
         quoted(&state.config_fingerprint),
         state.server.listeners.len() > ROWS

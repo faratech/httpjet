@@ -17,12 +17,24 @@ const INVALID: &str = "Header set X-Colon: value\n\
 fn parts(op: &HeaderOp) -> (HeaderOpKind, &str, &str) {
     match op {
         HeaderOp::Set { name, value } => (HeaderOpKind::Set, name, value),
+        HeaderOp::SetIfEmpty { name, value } => (HeaderOpKind::SetIfEmpty, name, value),
         HeaderOp::Add { name, value } => (HeaderOpKind::Add, name, value),
         HeaderOp::Append { name, value } | HeaderOp::Edit { name, value } => {
             (HeaderOpKind::Append, name, value)
         }
         HeaderOp::Merge { name, value } => (HeaderOpKind::Merge, name, value),
         HeaderOp::Unset { name } => (HeaderOpKind::Unset, name, ""),
+        HeaderOp::RegexEdit {
+            name, value, all, ..
+        } => (
+            if *all {
+                HeaderOpKind::EditAll
+            } else {
+                HeaderOpKind::Edit
+            },
+            name,
+            value,
+        ),
     }
 }
 
@@ -91,6 +103,7 @@ fn only_valid_static_values_are_prebuilt() {
     assert_eq!(
         by_name,
         [
+            ("x-colon", true),
             ("x-bad", false),
             ("x-dyn", false),
             ("vary", true),

@@ -45,6 +45,13 @@ const DECODED_FIELD_OVERHEAD: usize = 192;
 /// headers does not make every later stream on the connection pre-allocate for them.
 const HEADER_COUNT_HINT_MAX: usize = 64;
 
+// Keep the existing decoded-header eligibility after adding two optional stream
+// owners. Their fixed inline bookkeeping is still charged to the global budget,
+// but must not evict previously eligible ordinary request templates.
+const TEMPLATE_HEADER_CHARGE_MAX: u32 = 2048
+    + (std::mem::size_of::<Option<Box<super::streaming::Input>>>()
+        + std::mem::size_of::<Option<Box<http::HeaderMap>>>()) as u32;
+
 /// What a stream's decoded headers cost while they wait for the request body: every
 /// field plus the pseudo-headers, the stream entry and the map's minimum allocation.
 fn pending_header_charge(st: &StreamState) -> u32 {
@@ -211,6 +218,7 @@ where
                 super::TaggedInner::Inline(fut)
             }
         },
+        None,
     )
 }
 
@@ -257,6 +265,7 @@ pub(super) fn process_frame_with_ready<S, F, Sp>(
     borrowed_probe: Option<&super::BorrowedMemoProbe>,
     mut inline_send: Option<InlineSendCtx<'_>>,
     wrap_inflight: Sp,
+    outgoing: Option<&FxHashMap<u32, super::state::OutStream>>,
 ) -> FrameOutcome
 where
     S: Fn(Request) -> F,
@@ -391,13 +400,18 @@ where
     // Build the request for a completed stream and push its handler future.
     macro_rules! complete_stream {
         ($sid:expr_2021, $st:expr_2021) => {{
-            let st = $st;
+            let mut st = $st;
             recv.no_progress_frames = 0; // a dispatched request is forward progress
             recv.release_stream(&st);
-            if st.content_length.is_some_and(|cl| cl != st.body.len() as u64) {
+            if st.content_length.is_some_and(|cl| cl != st.received_body_len() as u64) {
                 // §8.1.2.6: declared content-length must equal the DATA bytes received.
                 // `rst!` also drops the stream's early WINDOW_UPDATE credit.
                 rst!($sid, error_code::PROTOCOL_ERROR);
+            } else if let Some(mut input) = st.streaming.take() {
+                let capacity = recv.per_conn_request_body.saturating_sub(recv.total_buffered);
+                if matches!(input.finish(st.trailers.take().map(|fields| *fields), capacity), Err(super::streaming::InputError::Resource)) {
+                    rst!($sid, error_code::ENHANCE_YOUR_CALM);
+                }
             } else {
                 // §8.3.1: a HEAD response carries the GET's headers but never a body — captured
                 // here so the writer sends headers-only regardless of what the handler returns.
@@ -405,7 +419,15 @@ where
                 recv.header_count_hint =
                     (st.headers.len() + usize::from(st.authority.is_some())).min(HEADER_COUNT_HINT_MAX);
                 match build_request(st) {
-                    Some(req) => {
+                    Some(mut req) => {
+                        if req.method() == http::Method::POST && hj_core::grpc::is_grpc(req.headers()) {
+                            let deadline = match hj_core::grpc::timeout(req.headers()) {
+                                Ok(timeout) => timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout)),
+                                Err(_) => reject_too_large!($sid, "400", false),
+                            };
+                            recv.streaming.get_or_insert_with(Default::default).active.insert($sid, deadline);
+                            if let Some(deadline) = deadline { req.extensions_mut().insert(hj_core::grpc::Deadline(deadline)); }
+                        }
                         let fut = service(req);
                         let sid = $sid;
                         let mut fut = hj_core::Recycled::new(fut);
@@ -441,6 +463,61 @@ where
         ($sid:expr_2021) => {{
             if let Some(st) = streams.remove(&$sid) {
                 complete_stream!($sid, st);
+            }
+        }};
+    }
+
+    macro_rules! start_streaming {
+        ($sid:expr_2021) => {{
+            let eligible = streams.get(&$sid).is_some_and(|state| {
+                state.streaming.is_none()
+                    && !state.end_stream
+                    && state.headers_done
+                    && state.method.as_ref() == Some(&http::Method::POST)
+                    && hj_core::grpc::is_grpc(&state.headers)
+            });
+            if eligible {
+                let timeout = match streams
+                    .get(&$sid)
+                    .map(|state| hj_core::grpc::timeout(&state.headers))
+                {
+                    Some(Ok(timeout)) => timeout,
+                    _ => reject_too_large!($sid, "400", true),
+                };
+                let deadline =
+                    timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+                let Some(state) = streams.get_mut(&$sid) else {
+                    rst!($sid, error_code::PROTOCOL_ERROR);
+                };
+                recv.header_count_hint = (state.headers.len()
+                    + usize::from(state.authority.is_some()))
+                .min(HEADER_COUNT_HINT_MAX);
+                recv.release_stream(state);
+                state.header_charge = 0;
+                let (input, body) = recv.streaming.get_or_insert_with(Default::default).start(
+                    $sid,
+                    deadline,
+                    state.content_length,
+                    recv.body_budget.clone(),
+                    state.body_lease.take(),
+                );
+                state.streaming = Some(input);
+                let Some(mut request) = build_request_head(state, body) else {
+                    rst!($sid, error_code::PROTOCOL_ERROR);
+                };
+                request
+                    .extensions_mut()
+                    .insert(hj_core::body::StreamingRequest);
+                if let Some(deadline) = deadline {
+                    request
+                        .extensions_mut()
+                        .insert(hj_core::grpc::Deadline(deadline));
+                }
+                let future = wrap_inflight(hj_core::Recycled::new(service(request)));
+                let (tagged, abort) = super::Tagged::cancellable($sid, false, future);
+                inflight.push(tagged);
+                inflight_sids.insert($sid, abort);
+                recv.no_progress_frames = 0;
             }
         }};
     }
@@ -541,6 +618,9 @@ where
                                         goaway!(error_code::PROTOCOL_ERROR);
                                     }
                                     peer.max_frame_size = value;
+                                }
+                                settings::MAX_HEADER_LIST_SIZE => {
+                                    peer.max_header_list_size = value as usize;
                                 }
                                 settings::INITIAL_WINDOW_SIZE => {
                                     if value > i32::MAX as u32 {
@@ -698,8 +778,24 @@ where
                 // cap → MARK for refusal but don't reset here: the header block must still be
                 // decoded (HPACK stays in sync) and CONTINUATIONs must still find the stream. The
                 // RST is emitted once the block is assembled (`refuse_if_marked` at END_HEADERS).
+                let overlap = if recv.streaming.is_some() {
+                    streams
+                        .iter()
+                        .filter(|(id, state)| {
+                            state.streaming.is_some()
+                                && (inflight_sids.contains_key(*id)
+                                    || outgoing.is_some_and(|outgoing| outgoing.contains_key(*id))
+                                    || inline_send.as_ref().is_some_and(|context| {
+                                        context.outstreams.contains_key(*id)
+                                    }))
+                        })
+                        .count()
+                } else {
+                    0
+                };
                 refuse_new_stream = !accept_new_streams
-                    || streams.len() + inflight.len() + outstreams_len >= recv.max_concurrent;
+                    || (streams.len() + inflight.len() + outstreams_len).saturating_sub(overlap)
+                        >= recv.max_concurrent;
             }
             let block = match headers_block(hdr.flags, payload) {
                 Some(b) => b,
@@ -1031,6 +1127,7 @@ where
                             admit_or_refuse!(sid, st);
                             maybe_send_100_continue(st, sid, out, enc);
                         }
+                        start_streaming!(sid);
                         if streams.get(&sid).is_some_and(|s| s.end_stream) {
                             complete!(sid);
                         }
@@ -1096,6 +1193,7 @@ where
                             admit_or_refuse!(sid, st);
                             maybe_send_100_continue(st, sid, out, enc);
                         }
+                        start_streaming!(sid);
                         if streams.get(&sid).is_some_and(|s| s.end_stream) {
                             complete!(sid);
                         }
@@ -1164,21 +1262,51 @@ where
                 recv.drop_receiving(streams, sid);
                 rst!(sid, error_code::FLOW_CONTROL_ERROR);
             }
-            let body_len = st.body.len() + data.len();
+            let body_len = st.received_body_len().saturating_add(data.len());
             if st.content_length.is_some_and(|cl| body_len as u64 > cl) {
                 // §8.1.1: DATA past the declared content-length is malformed; reset on the
                 // first overrunning frame instead of buffering the excess until END_STREAM.
                 rst!(sid, error_code::PROTOCOL_ERROR);
             }
             if body_len > recv.max_request_body {
+                if st.streaming.is_some() {
+                    rst!(sid, error_code::CANCEL);
+                }
                 // Over the per-stream cap (LiteSpeed maxReqBodySize) with no declared length
                 // to reject up front. Dispatch waits for the whole body, so no response has
                 // started and the 413 can still be sent.
                 reject_too_large!(sid, "413", hdr.flags & flags::END_STREAM == 0);
             }
+            if let Some(input) = st.streaming.as_mut() {
+                if !data.is_empty() {
+                    recv.no_progress_frames = 0;
+                }
+                let capacity = recv
+                    .per_conn_request_body
+                    .saturating_sub(recv.total_buffered);
+                if matches!(
+                    input.push(data, flow as u32, capacity),
+                    Err(super::streaming::InputError::Resource)
+                ) {
+                    rst!(sid, error_code::ENHANCE_YOUR_CALM);
+                }
+                if hdr.flags & flags::END_STREAM != 0 {
+                    complete!(sid);
+                }
+                return FrameOutcome::Continue;
+            }
             // (per-CONNECTION cap) bound the SUM of buffered bodies across streams, not just
             // per-stream — else max_concurrent x max_request_body is reachable on one conn.
-            if recv.total_buffered.saturating_add(data.len()) > recv.per_conn_request_body {
+            if recv
+                .total_buffered
+                .saturating_add(data.len())
+                .saturating_add(
+                    recv.streaming
+                        .as_ref()
+                        .map_or(0, |connection| connection.queued_bytes()),
+                )
+                > recv.per_conn_request_body
+            {
                 goaway!(error_code::ENHANCE_YOUR_CALM);
             }
             if !data.is_empty() {
@@ -1557,7 +1685,7 @@ impl StableRequestHead {
         self.table_revision = revision;
         if repeated
             && st.content_length.is_none()
-            && pending_header_charge(st) <= 2048
+            && pending_header_charge(st) <= TEMPLATE_HEADER_CHARGE_MAX
             && st.headers.get_all(http::header::COOKIE).iter().count() <= 1
             && !st.headers.contains_key(http::header::AUTHORIZATION)
             && !st.headers.contains_key(http::header::PROXY_AUTHORIZATION)
@@ -1683,7 +1811,7 @@ impl SampledRequestHead {
                 return result;
             }
             if matches
-                && pending_header_charge(stream) <= 2048
+                && pending_header_charge(stream) <= TEMPLATE_HEADER_CHARGE_MAX
                 && !stream.headers.contains_key(http::header::COOKIE)
                 && !stream.headers.contains_key(http::header::AUTHORIZATION)
                 && !stream
@@ -1730,8 +1858,10 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
     let mut scheme_is_http = false;
     let mut path_is_asterisk = false;
     let mut seen = [false; 4]; // :method, :scheme, :path, :authority
+    let mut decoded_bytes = 0usize;
     let result =
         dec.decode_octets_with_header_name(block, |name, pre_validated, value, pre_val| {
+            decoded_bytes += name.len() + value.len();
             if malformed {
                 return;
             }
@@ -1786,7 +1916,11 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                         // Check the raw value before `http::Uri` parsing: that parser accepts a
                         // fragment and silently drops `#...`, but fragments are not request-target
                         // data and are outside the HTTP/2 :path grammar.
-                        if value.contains('#') || (value != "*" && !value.starts_with('/')) {
+                        if value.contains('#')
+                            || (value != "*" && !value.starts_with('/'))
+                            || value.starts_with("//")
+                            || value.starts_with("/\\")
+                        {
                             malformed = true;
                             return;
                         }
@@ -1860,10 +1994,9 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
             match validated_v {
                 Ok(v) => {
                     if is_trailers {
-                        // Trailer fields obey the same field syntax and connection-header
-                        // rules, but valid trailers are discarded after HPACK decoding. This
-                        // keeps the dynamic table synchronized without forwarding trailers as
-                        // ordinary request headers.
+                        st.trailers
+                            .get_or_insert_with(Default::default)
+                            .append(n, v);
                         return;
                     }
                     if n == http::header::CONTENT_LENGTH {
@@ -1899,6 +2032,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                 _ => malformed = true,
             }
         });
+    super::record_header_block(block.len(), decoded_bytes);
     match result {
         Ok(()) => {}
         Err(crate::hpack::Error::HeaderListTooLarge) => return Decoded::TooLarge,
@@ -1953,6 +2087,13 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
             }
         }
         st.headers_done = true;
+    }
+    if st
+        .trailers
+        .as_ref()
+        .is_some_and(|trailers| hj_core::trailers::validate_trailers(trailers, usize::MAX).is_err())
+    {
+        return Decoded::Malformed;
     }
     Decoded::Ok
 }
@@ -2050,7 +2191,7 @@ mod pseudo_header_tests {
                 Decoded::Ok
             ));
             assert!(
-                pending_header_charge(&request) <= 2048,
+                pending_header_charge(&request) <= TEMPLATE_HEADER_CHARGE_MAX,
                 "old admission must stay intact"
             );
         }
@@ -2253,6 +2394,27 @@ mod pseudo_header_tests {
             ]),
             Decoded::Malformed
         ));
+        // #587: a network-path :path (`//authority/...`) is not origin-form.
+        for path in ["//evil.example/", "//evil.example", "/\\evil.example/"] {
+            assert!(matches!(
+                decode(&[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", path),
+                    (":authority", "good.example"),
+                ]),
+                Decoded::Malformed
+            ));
+        }
+        assert!(matches!(
+            decode(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/a//b"),
+                (":authority", "good.example"),
+            ]),
+            Decoded::Ok
+        ));
         for authority in [":443", "user@example.com"] {
             assert!(matches!(
                 decode(&[
@@ -2392,14 +2554,17 @@ mod pseudo_header_tests {
 /// Translate the captured pseudo-headers, decoded HeaderMap, and buffered body into a
 /// Request — moving the HeaderMap in without re-copying its entries.
 fn build_request(mut st: StreamState) -> Option<Request> {
-    let method = st.method.take()?;
-    let uri = st.path.take()?;
-
-    // h2 carries the host in :authority; surface it as a Host header for the pipeline.
-    if let Some(v) = st.authority.take() {
-        st.headers.insert(http::header::HOST, v);
+    let mut trailer_lease = None;
+    if let (Some(fields), Some(lease)) = (&st.trailers, st.body_lease.as_mut()) {
+        let bytes: usize = fields
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+            .sum();
+        if !lease.reserve(bytes as u64) {
+            return None;
+        }
+        trailer_lease = lease.split_off(bytes as u64);
     }
-
     let body: IncomingBody = if st.body.is_empty() {
         hj_core::empty_incoming()
     } else {
@@ -2407,14 +2572,39 @@ fn build_request(mut st: StreamState) -> Option<Request> {
             Some(mut lease) => {
                 // The decoded headers move into the request here; only the body stays charged.
                 lease.release(u64::from(st.header_charge));
-                lease.into_bytes(st.body)
+                lease.into_bytes(std::mem::take(&mut st.body))
             }
-            None => Bytes::from(st.body),
+            None => Bytes::from(std::mem::take(&mut st.body)),
         };
         http_body_util::Full::new(bytes)
-            .map_err(|e| Box::new(e) as hj_core::BoxError)
+            .map_err(|e| -> hj_core::BoxError { match e {} })
             .boxed()
     };
+    let trailer_names = st
+        .trailers
+        .as_ref()
+        .map(|fields| fields.keys().cloned().collect());
+    let body = match st.trailers.take() {
+        Some(trailers) => {
+            hj_core::body::with_leased_incoming_trailers(body, *trailers, trailer_lease)
+        }
+        None => body,
+    };
+    let mut request = build_request_head(&mut st, body)?;
+    if let Some(names) = trailer_names {
+        request
+            .extensions_mut()
+            .insert(hj_core::body::RequestTrailers(names));
+    }
+    Some(request)
+}
+
+fn build_request_head(st: &mut StreamState, body: IncomingBody) -> Option<Request> {
+    let method = st.method.take()?;
+    let uri = st.path.take()?;
+    if let Some(authority) = st.authority.take() {
+        st.headers.insert(http::header::HOST, authority);
+    }
     // Construct the Request directly so the pre-parsed Method/Uri MOVE in (no builder TryFrom
     // re-conversion, no per-request alloc); version stays the builder's HTTP/1.1 default.
     //

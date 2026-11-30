@@ -17,15 +17,16 @@ pub mod router;
 pub use body::{Body, BoxError, CountingBody, FileBody, IncomingBody, StreamBody, empty_incoming};
 pub use completion::{ResponseCompletion, ResponseEnd};
 pub use context::{
-    ClientCert, Http10Request, Proto, ProxiedBody, RedirectGuard, ReqCtx, TlsParams,
+    ClientCert, CloseDelimitedBody, Http10Request, Proto, ProxiedBody, RedirectGuard, ReqCtx,
+    TlsParams,
 };
 pub use handler::{Handler, HandlerError, Request, Response, ResponseTransform, text_response};
 pub use http_util::{
-    CONNECTION_SPECIFIC_REQUEST_HEADERS, SharedHeaders, body_forbidden_status,
-    coalesce_cookie_crumbs, header_value_lossy, http_date_now, http_date_now_with_sec,
-    http_date_sec_if_changed, if_none_match_matches, is_connection_specific_request_header,
-    matched_etag_variant, percent_decode, percent_decode_cow, response_body_forbidden,
-    sanitize_h2_h3_body_headers, stamp_date, stamp_date_at, strip_hop_by_hop_response,
+    SharedHeaders, body_forbidden_status, coalesce_cookie_crumbs, header_value_lossy,
+    http_date_now, http_date_now_with_sec, http_date_sec_if_changed, if_none_match_matches,
+    is_connection_specific_request_header, matched_etag_variant, percent_decode,
+    percent_decode_cow, response_body_forbidden, sanitize_h2_h3_body_headers, stamp_date,
+    stamp_date_at, strip_hop_by_hop_response,
 };
 pub use net::{
     FORWARDING_AUTHORITY_HEADERS, host_without_port, host_without_port_cow,
@@ -34,7 +35,7 @@ pub use net::{
 };
 pub use recycle::{BODY_BUF_CAP, BODY_BUFS, FreshBody, Recycled, TieredPool};
 pub use reqid::ReqId;
-pub use router::{ResolvedVhost, Router};
+pub use router::{ResolvedVhost, RouteMatch, Router};
 
 // Re-export the config model so downstream crates can `use hj_core::config::*`.
 pub mod config {
@@ -62,3 +63,6 @@ mod tests {
         assert!(r.headers().contains_key(http::header::CONTENT_TYPE));
     }
 }
+
+pub mod grpc;
+pub mod trailers;

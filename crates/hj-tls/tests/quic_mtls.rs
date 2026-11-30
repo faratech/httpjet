@@ -3,8 +3,8 @@
 //! The design: both TCP and QUIC use the *optional* client-cert verifier for
 //! `clientVerify=2`. The TLS handshake always completes without a client cert.
 //! After the handshake the application layer (TCP: https accept loop via
-//! `is_trusted_internal_peer`; QUIC: `hj_http::h3::serve_h3_connection`) refuses
-//! any non-loopback / non-private-LAN peer that presented none.
+//! `is_trusted_internal_peer`; QUIC: `h3_client_eligible` in `httpjet`'s `uring/h3.rs`) refuses
+//! any non-loopback peer that presented none.
 //!
 //! These tests pin the handshake-layer behaviour. If someone were to re-introduce
 //! a fail-closed verifier path (a removed dead branch), the handshake tests below
@@ -130,7 +130,7 @@ fn handshake_without_client_cert(
 
 /// QUIC `clientVerify=2` must use the optional verifier: a cert-less handshake
 /// completes, deferring enforcement to the application layer
-/// (`hj_http::h3::serve_h3_connection`). If this fails, someone re-introduced
+/// (`h3_client_eligible` in `httpjet`'s `uring/h3.rs`). If this fails, someone re-introduced
 /// the fail-closed verifier path that was removed as dead code.
 #[test]
 fn quic_clientverify2_handshake_completes_without_client_cert() {

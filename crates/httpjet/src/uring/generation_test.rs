@@ -230,6 +230,7 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     let coordinator = Coordinator::new(holder.clone())
         .unwrap()
         .with_tcp_launch_policy(crate::listener_plan::TcpLaunchPolicy {
+            mode: crate::listener_plan::ListenerMode::Legacy,
             http: http_addr,
             https: Some(https_addr),
         });
@@ -271,9 +272,26 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
         .unwrap();
     let transaction = coordinator.begin().await;
     let acquired = transaction.acquire_tcp_plan(&config).unwrap();
-    assert_eq!(acquired.http.listeners[0].local_addr().unwrap(), http_addr);
     assert_eq!(
-        acquired.https.as_ref().unwrap().listeners[0]
+        acquired
+            .targets
+            .iter()
+            .find(|(id, _)| !id.tls)
+            .unwrap()
+            .1
+            .listeners[0]
+            .local_addr()
+            .unwrap(),
+        http_addr
+    );
+    assert_eq!(
+        acquired
+            .targets
+            .iter()
+            .find(|(id, _)| id.tls)
+            .unwrap()
+            .1
+            .listeners[0]
             .local_addr()
             .unwrap(),
         https_addr
@@ -286,7 +304,6 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     let policy = || {
         transaction
             .prepare_tcp_tls(next.clone(), false, false)
-            .unwrap()
             .unwrap()
     };
     #[cfg(feature = "ocsp")]
@@ -308,7 +325,7 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
             transaction
                 .prepare_tcp_workers(
                     next.clone(),
-                    Some(bare()),
+                    vec![bare()],
                     pipeline_admission(holder.clone())
                 )
                 .is_err()
@@ -328,7 +345,7 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
             transaction
                 .prepare_tcp_workers(
                     next.clone(),
-                    Some(weaker),
+                    vec![weaker],
                     pipeline_admission(holder.clone())
                 )
                 .is_err()
@@ -358,15 +375,11 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     std::fs::write(key_path, signed.signing_key.serialize_pem()).unwrap();
     assert!(
         transaction
-            .prepare_tcp_workers(next.clone(), None, pipeline_admission(holder.clone()))
+            .prepare_tcp_workers(next.clone(), Vec::new(), pipeline_admission(holder.clone()))
             .is_err()
     );
     let prepared = transaction
-        .prepare_tcp_workers(
-            next.clone(),
-            Some(policy()),
-            pipeline_admission(holder.clone()),
-        )
+        .prepare_tcp_workers(next.clone(), policy(), pipeline_admission(holder.clone()))
         .unwrap();
     assert_eq!(prepared.group_count(), 2);
     #[cfg(feature = "ocsp")]
@@ -375,14 +388,28 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     // Inject a wrong predecessor after valid acquisition. HTTPS fails after
     // HTTP is already prepared; both candidate groups must stop and join.
     let mut wrong = transaction.acquire_tcp_plan(&config).unwrap();
-    wrong.https.as_mut().unwrap().predecessor = wrong.http.predecessor.clone();
+    let predecessor = wrong
+        .targets
+        .iter()
+        .find(|(id, _)| !id.tls)
+        .unwrap()
+        .1
+        .predecessor
+        .clone();
+    wrong
+        .targets
+        .iter_mut()
+        .find(|(id, _)| id.tls)
+        .unwrap()
+        .1
+        .predecessor = predecessor;
     assert!(
         crate::tcp_candidate::prepare(
             wrong,
             transaction.tcp_plan(&next.server).unwrap(),
-            None,
+            Vec::new(),
             transaction.candidate_view(next.clone()).unwrap(),
-            Some(policy()),
+            policy(),
             pipeline_admission(holder.clone())
         )
         .is_err()
@@ -434,7 +461,7 @@ async fn verify_certificate_owner_replacement(state: Arc<ServerState>) {
     use crate::resource_generation::TransportResources;
     let coordinator = Coordinator::new(Arc::new(arc_swap::ArcSwap::from(state.clone()))).unwrap();
     #[cfg(feature = "acme")]
-    let acme_targets = crate::acme_runtime::CertificateTargets::default();
+    let acme_targets = crate::acme_sites::CertificateTargets::default();
     #[cfg(feature = "acme")]
     let coordinator = coordinator.with_acme_targets(Some(acme_targets.clone()));
     let resources = |state: &Arc<ServerState>| {
@@ -563,6 +590,7 @@ async fn http_candidate_replacement(
     let coordinator = Coordinator::new(holder.clone())
         .unwrap()
         .with_tcp_launch_policy(crate::listener_plan::TcpLaunchPolicy {
+            mode: crate::listener_plan::ListenerMode::Legacy,
             http: old_address,
             https: Some(old_address),
         });
@@ -643,10 +671,13 @@ async fn http_candidate_replacement(
     Arc::get_mut(&mut next).unwrap().trust_epoch = Arc::new(());
     let transaction = coordinator.begin().await;
     let planned = transaction.tcp_plan(&next.server).unwrap();
-    assert_eq!(planned.http.address, old_address);
+    assert_eq!(planned.primary_http().unwrap().address, old_address);
     if !tls {
-        assert_eq!(planned.http.identity.name, candidate_name);
-        assert!(planned.https.is_none());
+        assert_eq!(
+            planned.primary_http().unwrap().identity.name,
+            candidate_name
+        );
+        assert!(planned.primary_https().is_none());
     }
     let revision = transaction.revision();
     let view = transaction.candidate_view(next.clone()).unwrap();
@@ -686,12 +717,12 @@ async fn http_candidate_replacement(
         // rollback of a fully ready but never activated candidate.
         drop(
             transaction
-                .prepare_tcp_workers(next.clone(), None, pipeline_admission(holder.clone()))
+                .prepare_tcp_workers(next.clone(), Vec::new(), pipeline_admission(holder.clone()))
                 .unwrap(),
         );
         assert!(request_over_fixture(old_address, None).ends_with(&old_body));
         let groups = transaction
-            .prepare_tcp_workers(next.clone(), None, pipeline_admission(holder.clone()))
+            .prepare_tcp_workers(next.clone(), Vec::new(), pipeline_admission(holder.clone()))
             .unwrap();
         (old_address, groups)
     } else {
@@ -701,9 +732,9 @@ async fn http_candidate_replacement(
                     .tcp_handoff(&listener_identity, old_address)
                     .unwrap()
             } else {
-                let acquired = transaction.acquire_tcp_plan(&next.server).unwrap();
-                assert!(acquired.https.is_none());
-                acquired.http
+                let mut acquired = transaction.acquire_tcp_plan(&next.server).unwrap();
+                assert_eq!(acquired.targets.len(), 1);
+                acquired.targets.remove(&listener_identity).unwrap()
             };
             assert_eq!(handoff.listeners.len(), 1);
             (handoff.listeners.remove(0), Some(handoff.predecessor))
@@ -976,6 +1007,7 @@ async fn quic_owner_survives_trust_publication_and_requires_matching_policy() {
     let base = crate::pipeline::e2e::build_state(root.clone());
     let mut config = (*base.server).clone();
     config.quic_enable = true;
+    config.listeners[0].secure = true;
     let initial = ServerState::reload(&base, Arc::new(config)).unwrap();
     let server_root = initial.server.server_root.clone();
     let holder = Arc::new(arc_swap::ArcSwap::from(initial.clone()));
@@ -1012,9 +1044,13 @@ async fn quic_owner_survives_trust_publication_and_requires_matching_policy() {
         initial.shutdown.clone(),
     )
     .unwrap();
-    let quic =
-        crate::resource_generation::QuicResources::new(group, handle.clone(), &initial.trust_epoch)
-            .unwrap();
+    let quic = crate::resource_generation::QuicResources::new(
+        "http".into(),
+        group,
+        handle.clone(),
+        &initial.trust_epoch,
+    )
+    .unwrap();
     let coordinator = crate::config_transaction::Coordinator::new(holder.clone()).unwrap();
     coordinator
         .install_initial_resources_with_quic(
@@ -1052,7 +1088,7 @@ async fn quic_owner_survives_trust_publication_and_requires_matching_policy() {
     let resources =
         crate::resource_generation::TransportResources::new(next.trust_epoch.clone(), Vec::new())
             .unwrap()
-            .with_quic_policy(policy)
+            .with_quic_policy("http".into(), policy)
             .unwrap();
     transaction
         .publish_resources(&revision, next.clone(), resources)
@@ -1084,6 +1120,7 @@ async fn http_only_launch_does_not_require_configured_quic_resource() {
     let coordinator = crate::config_transaction::Coordinator::new(holder)
         .unwrap()
         .with_tcp_launch_policy(crate::listener_plan::TcpLaunchPolicy {
+            mode: crate::listener_plan::ListenerMode::Legacy,
             http: "127.0.0.1:18080".parse().unwrap(),
             https: None,
         });
