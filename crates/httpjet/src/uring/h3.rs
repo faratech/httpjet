@@ -1159,14 +1159,14 @@ struct Completion {
 enum CompletionKind {
     /// Whole encoded response (HEADERS [+ DATA]) — finish the stream once drained.
     Full(
-        Vec<u8>,
+        Bytes,
         Option<hj_core::ResponseCompletion>,
         Option<H3EgressLease>,
     ),
     /// Buffered body retains its original shared allocation. The driver queues
     /// HEADERS and an inline DATA prefix without copying the payload into wire storage.
     Buffered {
-        head: Vec<u8>,
+        head: Bytes,
         body: Bytes,
         completion: Option<hj_core::ResponseCompletion>,
         lease: Option<H3EgressLease>,
@@ -1311,9 +1311,9 @@ enum PendingPart {
 }
 
 impl PendingPart {
-    fn contiguous(data: Vec<u8>, lease: Option<H3EgressLease>) -> Self {
+    fn contiguous(data: impl Into<Bytes>, lease: Option<H3EgressLease>) -> Self {
         Self::Contiguous {
-            data: leased_h3_bytes(Bytes::from(data), lease),
+            data: leased_h3_bytes(data.into(), lease),
             ack: None,
         }
     }
@@ -3017,11 +3017,11 @@ fn write_completion(
                     Some(lease) => {
                         let lease = Arc::new(lease);
                         (
-                            h3_bytes_with_lease(Bytes::from(head), lease.clone()),
+                            h3_bytes_with_lease(head, lease.clone()),
                             h3_bytes_with_lease(body, lease),
                         )
                     }
-                    None => (Bytes::from(head), body),
+                    None => (head, body),
                 };
                 write_direct_or_queue(
                     conn,
@@ -3403,12 +3403,13 @@ async fn drive_one_conn(
                         .await
                         .map_err(|_| ())?;
                     }
-                    H3Body::Frames {
-                        head,
-                        head_lease,
-                        mut rx,
-                        max_fields,
-                    } => {
+                    H3Body::Frames(frames) => {
+                        let H3FramesBody {
+                            head,
+                            head_lease,
+                            mut rx,
+                            max_fields,
+                        } = *frames;
                         send(CompletionKind::Head(head, completion, head_lease))
                             .await
                             .map_err(|_| ())?;
@@ -4318,7 +4319,7 @@ struct CachedQpackHeaders {
     ptr: usize,
     guard: std::sync::Weak<http::HeaderMap>,
     field_section_size: u64,
-    wire: Vec<u8>,
+    wire: Bytes,
 }
 
 thread_local! {
@@ -4331,11 +4332,16 @@ fn populate_cached_h3_shared_headers(
     ptr: usize,
     slot: usize,
     extra_cap: usize,
-) -> (u64, Option<Vec<u8>>) {
+) -> (u64, Bytes, Option<Vec<u8>>) {
     let field_section_size = h3_field_section_size(http::StatusCode::OK, shared.as_ref());
-    let wire = encode_h3_headers_frame_with_extra(http::StatusCode::OK, shared.as_ref(), 0);
+    let wire = Bytes::from(encode_h3_headers_frame_with_extra(
+        http::StatusCode::OK,
+        shared.as_ref(),
+        0,
+    ));
     let out = if extra_cap != usize::MAX {
-        let mut buf = Vec::with_capacity(wire.len() + extra_cap);
+        let need = wire.len() + extra_cap;
+        let mut buf = hj_core::recycle::BODY_BUFS.take_buf(need, need);
         buf.extend_from_slice(&wire);
         Some(buf)
     } else {
@@ -4348,11 +4354,11 @@ fn populate_cached_h3_shared_headers(
                 ptr,
                 guard: Arc::downgrade(shared),
                 field_section_size,
-                wire,
+                wire: wire.clone(),
             });
         }
     });
-    (field_section_size, out)
+    (field_section_size, wire, out)
 }
 
 /// Return the cached RFC 9114 §4.2.2 field-section size for a shared status-200
@@ -4376,6 +4382,25 @@ fn cached_h3_shared_field_section_size(shared: &Arc<http::HeaderMap>) -> u64 {
     populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).0
 }
 
+/// Zero-copy cached status-200 QPACK HEADERS frame `Bytes` (atomic refcount clone only).
+fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes {
+    let ptr = Arc::as_ptr(shared) as usize;
+    let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
+    let cached = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
+        let table = cell.borrow();
+        let entry = table.get(slot)?.as_ref()?;
+        if entry.ptr == ptr && entry.guard.strong_count() > 0 {
+            Some(entry.wire.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(wire) = cached {
+        return wire;
+    }
+    populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).1
+}
+
 /// Cache encoded status-200 QPACK HEADERS frame bytes per `Arc<HeaderMap>`
 /// identity on the current H3 core (keyed by pointer + `Weak` liveness guard,
 /// just like H2's `replay_shared_response`). When `fast_memo` refreshes `Date`
@@ -4395,7 +4420,8 @@ fn encode_cached_h3_shared_headers_with_extra(
         let table = cell.borrow();
         let entry = table.get(slot)?.as_ref()?;
         if entry.ptr == ptr && entry.guard.strong_count() > 0 {
-            let mut out = Vec::with_capacity(entry.wire.len() + extra_cap);
+            let need = entry.wire.len() + extra_cap;
+            let mut out = hj_core::recycle::BODY_BUFS.take_buf(need, need);
             out.extend_from_slice(&entry.wire);
             Some(out)
         } else {
@@ -4406,7 +4432,7 @@ fn encode_cached_h3_shared_headers_with_extra(
         return out;
     }
     populate_cached_h3_shared_headers(shared, ptr, slot, extra_cap)
-        .1
+        .2
         .unwrap_or_default()
 }
 
@@ -4537,18 +4563,27 @@ struct H3Outcome {
 impl H3Outcome {
     fn full(data: Vec<u8>) -> Self {
         Self {
-            body: H3Body::Full { data, lease: None },
+            body: H3Body::Full {
+                data: Bytes::from(data),
+                lease: None,
+            },
             completion: None,
         }
     }
 }
+struct H3FramesBody {
+    head: Vec<u8>,
+    head_lease: Option<H3EgressLease>,
+    rx: tokio::sync::mpsc::Receiver<Result<crate::uring::bridge::StreamFrame, ()>>,
+    max_fields: usize,
+}
 enum H3Body {
     Full {
-        data: Vec<u8>,
+        data: Bytes,
         lease: Option<H3EgressLease>,
     },
     Buffered {
-        head: Vec<u8>,
+        head: Bytes,
         body: Bytes,
         lease: Option<H3EgressLease>,
     },
@@ -4557,12 +4592,7 @@ enum H3Body {
         head_lease: Option<H3EgressLease>,
         rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
     },
-    Frames {
-        head: Vec<u8>,
-        head_lease: Option<H3EgressLease>,
-        rx: tokio::sync::mpsc::Receiver<Result<crate::uring::bridge::StreamFrame, ()>>,
-        max_fields: usize,
-    },
+    Frames(Box<H3FramesBody>),
 }
 
 struct H3RequestHeaders {
@@ -5121,14 +5151,18 @@ async fn handle_h3_request(
                             }
                         };
                         H3Outcome {
-                            body: H3Body::Full { data, lease },
+                            body: H3Body::Full {
+                                data: hj_core::recycle::BODY_BUFS
+                                    .freeze(data, hj_core::recycle::BODY_BUF_CAP),
+                                lease,
+                            },
                             completion,
                         }
                     } else {
                         let head = if let Some(shared) = shared_200 {
-                            encode_cached_h3_shared_headers_with_extra(shared, 0)
+                            encode_cached_h3_shared_headers_bytes(shared)
                         } else {
-                            encode_h3_headers_frame(status, headers_ref)
+                            Bytes::from(encode_h3_headers_frame(status, headers_ref))
                         };
                         let framed_body = if body.is_empty() {
                             0
@@ -5187,12 +5221,15 @@ async fn handle_h3_request(
                     if body_forbidden {
                         rx.close();
                         H3Outcome {
-                            body: H3Body::Full { data: head, lease },
+                            body: H3Body::Full {
+                                data: Bytes::from(head),
+                                lease,
+                            },
                             completion,
                         }
                     } else {
                         H3Outcome {
-                            body: H3Body::Frames {
+                            body: H3Body::Frames(Box::new(H3FramesBody {
                                 head,
                                 head_lease: lease,
                                 rx,
@@ -5201,7 +5238,7 @@ async fn handle_h3_request(
                                     .unwrap_or(64 * 1024)
                                     .min(64 * 1024)
                                     as usize,
-                            },
+                            })),
                             completion,
                         }
                     }
@@ -5226,7 +5263,7 @@ async fn handle_h3_request(
                         rx.close();
                         H3Outcome {
                             body: H3Body::Full {
-                                data: head,
+                                data: Bytes::from(head),
                                 lease: head_lease,
                             },
                             completion,
@@ -9802,7 +9839,7 @@ mod admission_tests {
             conn: e.hd,
             stream: id,
             epoch,
-            kind: CompletionKind::Full(wire.clone(), None, Some(lease)),
+            kind: CompletionKind::Full(wire.clone().into(), None, Some(lease)),
         };
         write_completion(&mut e.conns, &mut e.h3, completion);
         assert!(e.h3[&e.hd].pending.is_empty());

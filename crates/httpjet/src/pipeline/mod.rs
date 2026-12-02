@@ -1442,7 +1442,45 @@ pub(crate) async fn fast_serve(
     .await
 }
 
-/// Thread-local (`!Send`) on-core fast path for monoio H1/H2/H3 connections:
+/// Synchronous (zero-LSAPI-I/O) on-core fast path used by HTTP/3: serves
+/// static files, page-cache hits, and fast-memo hits on-core, while declining
+/// scripts immediately (`--fast-early-bridge`) so high-concurrency QUIC cores
+/// do not contend with on-core `monoio_lsapi` tasks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fast_serve_uring(
+    state: &Arc<ServerState>,
+    listener: &str,
+    peer_ip: IpAddr,
+    local_addr: std::net::SocketAddr,
+    peer_port: u16,
+    is_tls: bool,
+    client_auth_requested: bool,
+    peer_unix: bool,
+    proto: Proto,
+    tls: Option<&hj_core::TlsParams>,
+    req: &Request,
+    skip_memo_probe: bool,
+) -> Option<Response> {
+    fast_serve_inner(
+        state,
+        listener,
+        peer_ip,
+        local_addr,
+        peer_port,
+        is_tls,
+        client_auth_requested,
+        peer_unix,
+        proto,
+        tls,
+        req,
+        !state.request_id_header,
+        skip_memo_probe,
+        None,
+    )
+    .await
+}
+
+/// Thread-local (`!Send`) on-core fast path for monoio H1/H2 connections:
 /// includes direct `monoio::net::UnixStream` LSAPI dispatch for eligible
 /// PHP requests. A script request this path sent is sent once: whatever it
 /// does not finalize here leaves through `resume`, for the bridged dispatch

@@ -689,31 +689,35 @@ fn file_stream_body(
                     let want = (remaining as usize).min(chunk);
                     let reader = f.clone();
                     let buf = run_blocking(move || {
-                        // Read into uninitialized spare capacity (no per-chunk 64 KiB
-                        // pre-zeroing); `spare_capacity` sets the Vec length to exactly
-                        // the bytes pread initialized. EINTR retries instead of
-                        // resetting the stream (parity with the bridge read loop) —
-                        // it can surface on the inline-fallback arm, where a signal
-                        // delivered to the polling thread interrupts the syscall.
-                        let mut buf = Vec::with_capacity(want);
-                        loop {
-                            match rustix::io::pread(
-                                &*reader,
-                                rustix::buffer::spare_capacity(&mut buf),
-                                off,
-                            ) {
-                                Ok(_) => break,
+                        // Reuse a warm buffer from `BODY_BUFS` (avoids 16 minor page
+                        // faults + `madvise(MADV_DONTNEED)` per 64 KiB chunk under
+                        // `MIMALLOC_PURGE_DELAY=0`) and read into uninitialized spare
+                        // capacity capped to `want` bytes. EINTR retries instead of
+                        // resetting the stream (parity with the bridge read loop).
+                        let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, want);
+                        let read_len = loop {
+                            let spare = &mut buf.spare_capacity_mut()[..want];
+                            match rustix::io::pread(&*reader, spare, off) {
+                                Ok((init, _)) => break init.len(),
                                 Err(rustix::io::Errno::INTR) => continue,
-                                Err(e) => return Err(std::io::Error::from(e)),
+                                Err(e) => {
+                                    hj_core::recycle::BODY_BUFS
+                                        .give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+                                    return Err(std::io::Error::from(e));
+                                }
                             }
-                        }
-                        // Vec::with_capacity is exact, but keep the range math immune
-                        // to any allocator over-allocation.
-                        buf.truncate(want);
+                        };
+                        // SAFETY: `rustix::io::pread` initialized the first `read_len`
+                        // bytes of `buf.spare_capacity_mut()[..want]`, and `buf` was
+                        // empty (`len == 0`) with `capacity >= want >= read_len`.
+                        unsafe { buf.set_len(read_len) };
                         Ok(buf)
                     })
                     .await?;
-                    Ok::<_, std::io::Error>((f, Bytes::from(buf)))
+                    Ok::<_, std::io::Error>((
+                        f,
+                        hj_core::recycle::BODY_BUFS.freeze(buf, hj_core::recycle::BODY_BUF_CAP),
+                    ))
                 }
                 .await;
                 match read {

@@ -1243,15 +1243,19 @@ where
             draining = false;
         }
 
-        let rpc_deadline = maintain_rpc(
-            &mut recv,
-            &mut streams,
-            &mut outstreams,
-            &mut inflight_sids,
-            &mut cancelled,
-            &mut pending_window,
-            &mut out,
-        );
+        let rpc_deadline = if recv.streaming.is_some() {
+            maintain_rpc(
+                &mut recv,
+                &mut streams,
+                &mut outstreams,
+                &mut inflight_sids,
+                &mut cancelled,
+                &mut pending_window,
+                &mut out,
+            )
+        } else {
+            None
+        };
 
         // Start body deadlines only after the initial header block is fully
         // decoded. END_STREAM requests are dispatched synchronously above.
@@ -1570,6 +1574,8 @@ fn reset_request(
 }
 
 /// Only connections that have admitted an RPC pay for credit/deadline bookkeeping.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn maintain_rpc(
     recv: &mut Recv,
@@ -2626,7 +2632,7 @@ where
     // `Pin::set` replaces the future in place with the same concrete future type and hands its
     // returned Vec straight into the next read.
     // The rental uses the Vec's capacity and initializes only the bytes read.
-    let mut read_fut = Box::pin(monoio_read_once(rh, Vec::with_capacity(H2_READ_CHUNK)));
+    let mut read_fut = Box::pin(monoio_read_once(rh, inbuf_pool_take()));
     // A completed `read_fut` must never be polled again; only EOF leaves it so.
     let mut read_eof = false;
     // Lazy pinned idle timer: armed once per idle window instead of inserting
@@ -3086,15 +3092,19 @@ where
             accepting = false;
         }
 
-        let rpc_deadline = maintain_rpc(
-            &mut recv,
-            &mut streams,
-            &mut outstreams,
-            &mut inflight_sids,
-            &mut cancelled,
-            &mut pending_window,
-            &mut out,
-        );
+        let rpc_deadline = if recv.streaming.is_some() {
+            maintain_rpc(
+                &mut recv,
+                &mut streams,
+                &mut outstreams,
+                &mut inflight_sids,
+                &mut cancelled,
+                &mut pending_window,
+                &mut out,
+            )
+        } else {
+            None
+        };
 
         // Start body deadlines only after the initial header block is fully decoded
         // (END_STREAM requests dispatch synchronously) and extend those that progressed,

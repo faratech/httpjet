@@ -246,19 +246,18 @@ impl CoreHandler {
         resume.map(FastLocal::Executed)
     }
 
-    /// Thread-local (`!Send`) on-core fast path for H3 and other protocol engines
-    /// that already hold a pinned `ServerState` generation snapshot: includes direct
-    /// `monoio::net::UnixStream` LSAPI dispatch and returns `FastLocal::Executed`
-    /// when a sent script must be finished by the bridged pipeline.
-    pub(super) async fn fast_local_for_listener(
+    /// Synchronous (zero-LSAPI-I/O) on-core fast path for HTTP/3 and other
+    /// protocol engines that already hold a pinned `ServerState` generation
+    /// snapshot: serves static/cache/memo hits inline while offloading LSAPI
+    /// scripts to the bridged Tokio pool so QUIC cores stay uncontended.
+    pub(super) async fn fast_for_listener(
         listener_name: &str,
         st: &Arc<ServerState>,
         ctx: &BridgeCtx,
-        req: &mut hj_core::Request,
+        req: &hj_core::Request,
         skip_memo_probe: bool,
-    ) -> Option<FastLocal> {
-        let mut resume = None;
-        let response = crate::pipeline::fast_serve_uring_local(
+    ) -> Option<hj_core::Response> {
+        crate::pipeline::fast_serve_uring(
             st,
             listener_name,
             ctx.peer.ip(),
@@ -271,18 +270,13 @@ impl CoreHandler {
             ctx.tls.as_ref(),
             req,
             skip_memo_probe,
-            &mut resume,
         )
         .await
         .map(|response| {
             #[cfg(feature = "otel")]
             crate::otel::execution_path(true);
             hj_core::stamp_date(response)
-        });
-        if let Some(resp) = response {
-            return Some(FastLocal::Response(resp));
-        }
-        resume.map(FastLocal::Executed)
+        })
     }
 }
 
@@ -805,14 +799,30 @@ pub(crate) static RING_MODE: std::sync::atomic::AtomicU8 =
 pub(crate) fn build_core_runtime()
 -> std::io::Result<monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>> {
     let mode = RING_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if mode == RING_DEFER {
+        let mut urb = io_uring::IoUring::builder();
+        urb.setup_single_issuer()
+            .setup_coop_taskrun()
+            .setup_submit_all()
+            .setup_defer_taskrun();
+        if let Ok(rt) = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .uring_builder(urb)
+            .enable_timer()
+            .build()
+        {
+            return Ok(rt);
+        }
+    }
     if mode != RING_LEGACY {
         let mut urb = io_uring::IoUring::builder();
-        urb.setup_coop_taskrun().setup_submit_all();
-        if mode == RING_DEFER {
-            urb.setup_single_issuer().setup_defer_taskrun();
-        }
-        let builder = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().uring_builder(urb);
-        match builder.enable_timer().build() {
+        urb.setup_single_issuer()
+            .setup_coop_taskrun()
+            .setup_submit_all();
+        match monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .uring_builder(urb)
+            .enable_timer()
+            .build()
+        {
             Ok(rt) => return Ok(rt),
             Err(error) => {
                 static WARNED: std::sync::Once = std::sync::Once::new();

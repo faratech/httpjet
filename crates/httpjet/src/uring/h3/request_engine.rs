@@ -70,7 +70,7 @@ impl H3RequestEngine {
     pub(crate) async fn dispatch(
         &self,
         bridge: &Bridge,
-        mut request: hj_core::Request,
+        request: hj_core::Request,
         context: BridgeCtx,
     ) -> Option<BridgeResp> {
         if self.mode != H3EngineMode::Legacy {
@@ -112,25 +112,24 @@ impl H3RequestEngine {
                 } else {
                     false
                 };
-                match super::super::CoreHandler::fast_local_for_listener(
+                // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
+                // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
+                // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
+                // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
+                // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
+                if let Some(response) = super::super::CoreHandler::fast_for_listener(
                     &self.listener_name,
                     &snapshot.0,
                     &context,
-                    &mut request,
+                    &request,
                     skip_memo_probe,
                 )
                 .await
                 {
-                    Some(super::super::FastLocal::Response(response)) => {
-                        ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
-                        return bridge
-                            .forward_fast_response(response, context.response_budget)
-                            .await;
-                    }
-                    Some(super::super::FastLocal::Executed(resume)) => {
-                        request.extensions_mut().insert(resume);
-                    }
-                    None => {}
+                    ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                    return bridge
+                        .forward_fast_response(response, context.response_budget)
+                        .await;
                 }
             }
             // A fast-path decline leaves the driver's inline poll before acquiring

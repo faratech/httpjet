@@ -117,34 +117,32 @@ raw logs are at
 [httpjet.net/docs/performance](https://httpjet.net/docs/performance) and on
 the [benchmark page](https://httpjet.net/benchmarks/).
 
-### 0.3.0 vs 0.2.9 (dedicated lab & ARM64 verification)
+### 0.3.1-2 vs 0.2.9 (dedicated lab & ARM64 verification)
 
 Same-VM 10-round interleaved matched Unified-PGO comparison on a dedicated GCE
 `c4-highmem-8` VM (loopback, 4 server / 4 load-generator vCPUs, **340 runs,
 53,200,000 requests, 0 errors**, 2026-12-02; raw TSVs and interactive charts at
-[httpjet.net/docs/performance#release-0-3-0](https://httpjet.net/docs/performance#release-0-3-0)):
+[httpjet.net/docs/performance#release-0-3-1](https://httpjet.net/docs/performance#release-0-3-1)):
 
-| Workload (c4-highmem-8, 10-round matched) | 0.2.9 req/s | 0.3.0 req/s | Change | 0.2.9 p99 | 0.3.0 p99 |
+| Workload (c4-highmem-8, 10-round matched) | 0.2.9 req/s | 0.3.1-2 req/s | Change | 0.2.9 p99 | 0.3.1-2 p99 |
 |---|---:|---:|---:|---:|---:|
-| H2 empty body | 1,661,514 | 1,614,108 | −2.85% | 0.135 ms | 0.140 ms |
-| H2 static 1 KiB | 1,433,233 | 1,378,868 | −3.79% | 0.232 ms | 0.272 ms |
-| H2 static 64 KiB | 139,695 | 138,058 | −1.17% | 2.275 ms | **2.205 ms** |
-| H2 heavy `.htaccess` | 1,072,098 | 1,063,603 | −0.79% | 0.209 ms | **0.205 ms** |
-| H2 page-cache hit | 1,227,664 | 1,207,396 | −1.65% | 0.867 ms | **0.682 ms** |
-| H2 cookied cache | 154,698 | **158,577** | **+2.51%** | 10.610 ms | **10.545 ms** |
-| H1 static 1 KiB | 366,304 | **373,307** | **+1.91%** | 0.530 ms | **0.516 ms** |
-| H1 heavy `.htaccess` | 353,265 | 350,237 | −0.86% | 0.438 ms | 0.439 ms |
-| H1 PHP/LSAPI | 63,321 | 62,490 | −1.31% | 1.100 ms | **1.095 ms** |
-| H2 PHP/LSAPI | 57,715 | **59,388** | **+2.90%** | 6.240 ms | **6.080 ms** |
-| H3 empty body | 123,597 | **123,882** | **+0.23%** | 3.805 ms | 3.877 ms |
-| H3 static 1 KiB | 106,315 | 103,424 | −2.72% | 4.653 ms | 4.745 ms |
-| H3 heavy `.htaccess` | 90,093 | 87,444 | −2.94% | 5.080 ms | 5.170 ms |
-| H3 page-cache hit | 30,912 | 30,745 | −0.54% | 16.256 ms | **16.082 ms** |
-| H3 cookied cache | 31,484 | 30,809 | −2.14% | 15.294 ms | 15.508 ms |
-| H3 PHP/LSAPI\* | 43,498 | 27,367 | −37.08% | 11.523 ms | 16.710 ms |
-| H3 static 64 KiB | 10,428 | 10,309 | −1.14% | 42.038 ms | 43.176 ms |
-
-\*The new on-core H3 LSAPI path regressed high-concurrency `H3 PHP/LSAPI` at 96×4 QUIC streams and is tracked for `0.3.1`.
+| H2 empty body | 1,799,623 | **1,825,442** | **+1.43%** | 0.128 ms | **0.127 ms** |
+| H2 static 1 KiB | 1,592,906 | **1,601,908** | **+0.57%** | 0.197 ms | **0.189 ms** |
+| H2 static 64 KiB | 166,781 | 165,192 | −0.95% | 1.830 ms | 1.955 ms |
+| H2 heavy `.htaccess` | 1,202,390 | 1,189,837 | −1.04% | 0.186 ms | 0.196 ms |
+| H2 page-cache hit | 1,441,135 | 1,437,609 | −0.24% | 0.611 ms | 0.676 ms |
+| H2 cookied cache | 160,482 | **164,758** | **+2.66%** | 10.505 ms | **10.140 ms** |
+| H1 static 1 KiB | 418,901 | **420,895** | **+0.48%** | 0.439 ms | 0.446 ms |
+| H1 heavy `.htaccess` | 387,198 | **392,520** | **+1.37%** | 0.409 ms | 0.412 ms |
+| H1 PHP/LSAPI | 59,403 | **63,050** | **+6.14%** | 1.210 ms | **1.110 ms** |
+| H2 PHP/LSAPI | 55,513 | **58,225** | **+4.88%** | 6.945 ms | **6.480 ms** |
+| H3 empty body | 153,102 | **153,985** | **+0.58%** | 3.143 ms | **3.056 ms** |
+| H3 static 1 KiB | 128,869 | 127,999 | −0.68% | 3.787 ms | 3.815 ms |
+| H3 heavy `.htaccess` | 110,221 | 108,069 | −1.95% | 4.087 ms | 4.162 ms |
+| H3 page-cache hit | 107,100 | 106,576 | −0.49% | 4.429 ms | **4.403 ms** |
+| H3 cookied cache | 67,117 | **68,364** | **+1.86%** | 8.840 ms | 8.843 ms |
+| H3 PHP/LSAPI | 44,829 | **45,479** | **+1.45%** | 13.575 ms | **13.283 ms** |
+| H3 static 64 KiB | 13,391 | 13,156 | −1.76% | 43.785 ms | **41.740 ms** |
 
 In separate isolated matched native-PGO **ARM64** comparisons (`unshare`+`chroot`
 jail, calibrated A/A controls, alternating AB/BA pairs, two chained 17.6M-request
