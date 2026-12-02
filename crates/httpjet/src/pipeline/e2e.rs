@@ -167,6 +167,7 @@ pub(crate) fn build_state_websocket(doc_root: PathBuf, address: String) -> Arc<S
                 .push(hj_core::config::WebSocketMap {
                     uri: "/socket".into(),
                     address,
+                    upstream_ca_file: None,
                 });
         },
     )
@@ -465,6 +466,43 @@ fn run(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn htaccess_file_etag_applies_before_revalidation_on_both_static_paths() {
+    let root = temp_root("file-etag");
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join(".htaccess"), "FileETag Off\n").unwrap();
+    std::fs::write(
+        root.join("nested/.htaccess"),
+        "FileETag +Size\n<Files index.html>\nFileETag None\n</Files>\n",
+    )
+    .unwrap();
+    for path in ["plain.txt", "nested/file.txt", "nested/index.html"] {
+        std::fs::write(root.join(path), b"hello\n").unwrap();
+    }
+    let state = build_state_htaccess(root.clone());
+    let size_etag = "\"6;;;\"";
+    for (path, want, status) in [
+        ("/plain.txt", None, 200),
+        ("/nested/", None, 200),
+        ("/nested/file.txt", Some(size_etag), 304),
+    ] {
+        let original = get(CANON_HOST, path, None);
+        let full = run(&state, get(CANON_HOST, path, None)).await;
+        let fast = fast_serve_req(&state, &original).await.expect("on-core");
+        for response in [&full, &fast] {
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(header_str(response, "etag"), want, "{path}");
+            assert!(response.headers().contains_key(header::LAST_MODIFIED));
+        }
+        let request = get(CANON_HOST, path, Some(size_etag));
+        let conditional = run(&state, get(CANON_HOST, path, Some(size_etag))).await;
+        let fast = fast_serve_req(&state, &request).await.expect("on-core");
+        assert_eq!(conditional.status(), status, "{path}");
+        assert_eq!(fast.status(), status, "{path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_get_serves_litespeed_etag_and_revalidates_to_304() {
     let root = temp_root("static");
     let path = root.join("hello.txt");
@@ -738,11 +776,13 @@ async fn disabled_scripts_allow_static_children_of_dotted_directories() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_header_guard_cannot_populate_public_page_cache() {
-    for (expression, supported) in [
-        ("%{HTTP_COOKIE} == ''", false),
-        ("%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == 200", false),
-        ("%{REQUEST_URI} =~ m#^/public#", true),
+async fn only_cache_safe_header_guards_can_populate_the_public_page_cache() {
+    for (expression, supported, cacheable) in [
+        ("%{HTTP_COOKIE} == ''", false, false),
+        ("%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == invalid", false, false),
+        ("%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == 200", true, false),
+        ("%{REQUEST_URI} =~ m#^/public#", true, true),
+        ("-z %{req:Cookie}", true, false),
     ] {
         let root = temp_root("header-cache-guard");
         std::fs::write(root.join("public.txt"), b"ordinary public response").unwrap();
@@ -775,9 +815,42 @@ async fn unsupported_header_guard_cannot_populate_public_page_cache() {
                 assert!(!response.headers().contains_key("x-litespeed-cache-control"));
             }
         }
-        assert_eq!(store.stats().entries, u64::from(supported));
+        assert_eq!(store.stats().entries, u64::from(cacheable));
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_guard_applies_to_a_real_static_not_modified_response() {
+    let root = temp_root("header-304-guard");
+    std::fs::write(root.join("public.txt"), b"ordinary public response").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "CacheLookup public on\nHeader set X-LiteSpeed-Cache-Control public,max-age=60\nHeader always set X-Selected not-modified \"expr=%{REQUEST_STATUS} == 304\"\n",
+    )
+    .unwrap();
+    let mut config = hj_pagecache::StoreConfig::default();
+    config.max_static_obj_bytes = 0;
+    let store = Arc::new(hj_pagecache::PageStore::new(config));
+    let state = build_state_inner(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |_| {},
+    );
+    for _ in 0..3 {
+        let response = run(&state, get(CANON_HOST, "/public.txt", None)).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(!response.headers().contains_key("x-selected"));
+    }
+    let response = run(&state, get(CANON_HOST, "/public.txt", Some("*"))).await;
+    assert_eq!(response.status(), http::StatusCode::NOT_MODIFIED);
+    assert_eq!(response.headers()["x-selected"], "not-modified");
+    assert_eq!(store.stats().entries, 0);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Regression (#1000): a disabled/suspended vhost answers 403 to every request (OLS
@@ -2328,7 +2401,8 @@ async fn waf_runs_before_static_cache_and_can_block_a_previously_allowed_path() 
             2,
             crate::waf::FailurePolicy::Closed,
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
     ));
     let allowed = run(&state, get(CANON_HOST, "/cached.txt", None)).await;
     assert_eq!(allowed.status(), 200);
@@ -2365,7 +2439,8 @@ async fn waf_sidecar_failure_policy_is_closed_unless_explicitly_opened() {
                 1,
                 policy,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         ));
         let response = run(&state, get(CANON_HOST, "/visible.txt", None)).await;
         assert_eq!(response.status(), expected);
@@ -5110,7 +5185,8 @@ RewriteRule ^.*$ index.php [NC,L]
                 2,
                 crate::waf::FailurePolicy::Closed,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
         ));
         assert!(
             borrowed_h2(&waf, &request, false).is_none(),
@@ -5285,7 +5361,7 @@ RewriteRule ^.*$ index.php [NC,L]
             request_id: Default::default(),
             tls: None,
         };
-        crate::pipeline::dispatch(state, false, req_host, &mut ctx, r).await
+        crate::pipeline::dispatch(state, false, req_host, &mut ctx, r, &mut None).await
     }
 
     // (Tier 1.3) Basic auth end-to-end through dispatch: challenge, wrong-password
@@ -7105,6 +7181,7 @@ async fn websocket_upgrade_is_never_served_from_page_cache() {
                 .push(hj_core::config::WebSocketMap {
                     uri: "/ws".into(),
                     address: "127.0.0.1:1".into(),
+                    upstream_ca_file: None,
                 });
         },
     );
@@ -7148,6 +7225,7 @@ async fn websocket_map_selection_prefers_the_longest_uri() {
                 v.websockets.push(hj_core::config::WebSocketMap {
                     uri: uri.into(),
                     address: address.to_string(),
+                    upstream_ca_file: None,
                 });
             }
         },
@@ -8481,6 +8559,47 @@ async fn fast_serve_dir_index_hit_judges_the_opened_index_script() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn htaccess_h2_early_hints_policy_survives_fast_response_memo() {
+    use std::sync::atomic::Ordering;
+
+    let root = temp_root("h2-hints-policy");
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::fs::write(root.join("file.txt"), b"outer file").unwrap();
+    std::fs::write(root.join("nested/file.txt"), b"inner file").unwrap();
+    let link = "</site.css>; rel=preload; as=style";
+    std::fs::write(
+        root.join(".htaccess"),
+        format!("H2EarlyHints off\nHeader set Link \"{link}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("nested/.htaccess"), "H2EarlyHints on\n").unwrap();
+    let state = build_state_htaccess(root.clone());
+    for (path, suppressed) in [("/file.txt", true), ("/nested/file.txt", false)] {
+        let full = run(&state, get(CANON_HOST, path, None)).await;
+        let request = get(CANON_HOST, path, None);
+        let fast = fast_serve_req(&state, &request).await.unwrap();
+        let hits = state.metrics.fast_memo_hits.load(Ordering::Relaxed);
+        let memo = fast_serve_req(&state, &request).await.unwrap();
+        assert_eq!(
+            state.metrics.fast_memo_hits.load(Ordering::Relaxed),
+            hits + 1
+        );
+        for response in [&full, &fast, &memo] {
+            assert_eq!(response.status(), 200);
+            assert_eq!(header_str(response, "link"), Some(link));
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<hj_core::SuppressH2EarlyHints>()
+                    .is_some(),
+                suppressed,
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The served entity with any dynamic gzip undone.
 fn identity_bytes(resp: Response) -> Vec<u8> {
     let gzip = resp
@@ -8494,6 +8613,114 @@ fn identity_bytes(resp: Response) -> Vec<u8> {
     let mut out = Vec::new();
     std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out).unwrap();
     out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_deflate_applies_to_matching_static_types_on_both_paths() {
+    let root = temp_root("directory-deflate");
+    let payload = b"feed output fixture\n".repeat(128);
+    for path in ["feeds/nested", "outside"] {
+        std::fs::create_dir_all(root.join(path)).unwrap();
+    }
+    for path in [
+        "feeds/a.atom",
+        "feeds/b.jsonld",
+        "feeds/nested/a.atom",
+        "outside/a.atom",
+    ] {
+        std::fs::write(root.join(path), &payload).unwrap();
+    }
+    std::fs::write(
+        root.join(".htaccess"),
+        "AddType application/atom+xml .atom\nAddType application/ld+json .jsonld\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("feeds/.htaccess"),
+        "<IfModule mod_deflate.c>\nAddOutputFilterByType DEFLATE application/atom+xml\n\
+         AddOutputFilterByType DEFLATE application/ld+json\n</IfModule>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("feeds/nested/.htaccess"),
+        "AddOutputFilterByType DEFLATE application/ld+json\n",
+    )
+    .unwrap();
+    let state = build_state_htaccess(root.clone());
+    let gzip = [("accept-encoding", "gzip")];
+    for (path, encoded) in [
+        ("/feeds/a.atom", true),
+        ("/feeds/b.jsonld", true),
+        ("/feeds/nested/a.atom", false),
+        ("/outside/a.atom", false),
+    ] {
+        let fast_request = get_with(CANON_HOST, path, &gzip);
+        let full = run(&state, get_with(CANON_HOST, path, &gzip)).await;
+        let fast = fast_serve_req(&state, &fast_request)
+            .await
+            .expect("on-core");
+        for response in [full, fast] {
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(
+                header_str(&response, "content-encoding"),
+                encoded.then_some("gzip"),
+                "{path}"
+            );
+            assert_eq!(identity_bytes(response), payload, "{path}");
+        }
+    }
+    let range = run(
+        &state,
+        get_with(
+            CANON_HOST,
+            "/feeds/a.atom",
+            &[("accept-encoding", "gzip"), ("range", "bytes=0-15")],
+        ),
+    )
+    .await;
+    assert_eq!(range.status(), 206);
+    assert!(header_str(&range, "content-encoding").is_none());
+    let Body::File(file) = range.into_body() else {
+        panic!("expected a ranged static file");
+    };
+    assert_eq!(file.cached_ranged().unwrap().as_ref(), &payload[..16]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_deflate_keeps_proxy_cache_misses_and_hits_equivalent() {
+    let (address, upstream) = cacheable_html_upstream().await;
+    let (state, root) = page_cache_proxy_state("pc-directory-deflate", address, |_| {});
+    let access = root.join(".htaccess");
+    let original = std::fs::read_to_string(&access).unwrap();
+    std::fs::write(
+        &access,
+        format!(
+            "{original}\nHeader set Content-Type application/atom+xml\n\
+                 AddOutputFilterByType DEFLATE application/atom+xml\n"
+        ),
+    )
+    .unwrap();
+    let gzip = [("accept-encoding", "gzip")];
+    let mut saw_hit = false;
+    for _ in 0..5 {
+        let response = run(&state, get_with(CANON_HOST, "/page", &gzip)).await;
+        assert_eq!(response.status(), 200);
+        saw_hit |= header_str(&response, "x-litespeed-cache") == Some("hit");
+        assert_eq!(header_str(&response, "content-encoding"), Some("gzip"));
+        assert_eq!(
+            identity_bytes(response),
+            "<p>cacheable page body</p>"
+                .repeat(PC_BODY_REPEAT)
+                .as_bytes(),
+        );
+        if saw_hit {
+            break;
+        }
+    }
+    assert!(saw_hit);
+    upstream.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// (#941) A sibling denied by its own `<FilesMatch>` (br and gzip) falls back to the
@@ -9948,6 +10175,7 @@ async fn rewrite_into_websocket_map_forwards_the_rewritten_uri() {
                 .push(hj_core::config::WebSocketMap {
                     uri: "/ws/".into(),
                     address: address.to_string(),
+                    upstream_ca_file: None,
                 });
         },
     );

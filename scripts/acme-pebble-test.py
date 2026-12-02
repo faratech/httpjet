@@ -39,14 +39,32 @@ def stop(process):
             process.wait(timeout=5)
 
 
-def get(http_port, path, method="GET"):
+def get(http_port, path, method="GET", host="example.test"):
     connection = http.client.HTTPConnection("127.0.0.1", http_port, timeout=2)
     try:
-        connection.request(method, path, headers={"Host": "example.test"})
+        connection.request(method, path, headers={"Host": host})
         response = connection.getresponse()
         return response.status, dict(response.getheaders()), response.read()
     finally:
         connection.close()
+
+
+def cleartext_h2_headers(http_port, host, path):
+    import h2.connection
+    import h2.events
+
+    connection = h2.connection.H2Connection()
+    connection.initiate_connection()
+    connection.send_headers(1, [(":method", "GET"), (":scheme", "http"),
+        (":authority", host), (":path", path)], end_stream=True)
+    with socket.create_connection(("127.0.0.1", http_port), timeout=3) as tcp:
+        tcp.sendall(connection.data_to_send())
+        while True:
+            data = tcp.recv(65536)
+            assert data, "h2c EOF before response headers"
+            for event in connection.receive_data(data):
+                if isinstance(event, h2.events.ResponseReceived):
+                    return dict(event.headers)
 
 
 def certificate(tls_port, context, name="example.test"):
@@ -78,10 +96,15 @@ def main():
     parser.add_argument("--pebble-source", type=Path, required=True)
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--dns01", action="store_true")
+    parser.add_argument("--dns-redirect", action="store_true", help="Managed DNS-01 redirects for exact and wildcard names")
     parser.add_argument("--multi-site", action="store_true", help="Independent HTTP-01 accounts and SIGHUP add/remove")
+    parser.add_argument("--named-enrollment", action="store_true", help="Enroll named vhosts without a manifest")
     args = parser.parse_args()
-    if args.multi_site and args.dns01:
-        parser.error("--multi-site currently uses the HTTP-01 fixture")
+    args.dns01 = args.dns01 or args.dns_redirect
+    if sum((args.multi_site, args.dns01, args.named_enrollment)) > 1:
+        parser.error("choose one HTTP-01 or DNS-01 fixture mode")
+    has_manifest = args.multi_site or args.dns_redirect
+    managed = has_manifest or args.named_enrollment
     for field in ("binary", "pebble", "dns", "pebble_source"):
         setattr(args, field, getattr(args, field).resolve(strict=True))
     repo = Path(__file__).resolve().parent.parent
@@ -100,7 +123,7 @@ def main():
                             "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem"),
                             "-days", "1", "-subj", "/CN=bootstrap.invalid"], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            if args.bootstrap:
+            if args.bootstrap or args.named_enrollment:
                 (root / "cert.pem").unlink()
                 (root / "key.pem").unlink()
             ports = set()
@@ -122,10 +145,22 @@ def main():
             ET.SubElement(mapping, "domain").text = "example.test"
             if args.dns01:
                 mapping.find("domain").text = "example.test,*.example.test"
-            if args.multi_site:
+            if args.dns_redirect:
+                listeners.find("listener/vhostMapList/vhostMap/domain").text = "example.test,*.example.test"
+            if args.multi_site or args.named_enrollment:
+                vhosts = tree.getroot().find("virtualHostList")
+                template = ET.tostring(vhosts.find("virtualHost"))
+                for name in ("second.test", "third.test"):
+                    vhost = ET.fromstring(template)
+                    vhost.find("name").text = name
+                    vhosts.append(vhost)
                 for configured in listeners.findall("listener"):
-                    for mapped in configured.findall("vhostMapList/vhostMap"):
-                        mapped.find("domain").text = "example.test,second.test,third.test"
+                    maps = configured.find("vhostMapList")
+                    maps.find("vhostMap/domain").text = "example.test"
+                    for name in ("second.test", "third.test"):
+                        mapped = ET.SubElement(maps, "vhostMap")
+                        ET.SubElement(mapped, "vhost").text = name
+                        ET.SubElement(mapped, "domain").text = name
             tree.write(xml, encoding="utf-8", xml_declaration=True)
             ca_config = {"pebble": {
                 "listenAddress": f"127.0.0.1:{ca_port}",
@@ -234,27 +269,86 @@ def main():
             if args.dns01:
                 command[command.index("--acme-domains") + 1] = "example.test,*.example.test"
                 command += ["--acme-dns-webhook", f"http://127.0.0.1:{webhook.server_port}/dns", "--acme-dns-zones", "example.test", "--acme-dns-token-file", str(token_file)]
-            if args.multi_site:
+            if has_manifest:
                 registry = root / "registry"
                 registry.mkdir(mode=0o700)
                 manifest_path = root / "managed-sites.json"
                 def managed_site(name):
                     account_store = store if name == "example.test" else root / (name + "-account")
                     account_store.mkdir(mode=0o700, exist_ok=True)
-                    return {"id": name, "directory": f"https://127.0.0.1:{ca_port}/dir", "domains": [name],
+                    return {"id": name, "directory": f"https://127.0.0.1:{ca_port}/dir",
+                        **({"domains": [name]} if name == "second.test" else {"vhost": name}),
                         "store": str(account_store), "accept_terms": True, "tls_listeners": ["https"],
                         "http_listener": listeners.find("listener/name").text,
+                        **({"redirect_https_to": "https"} if name != "second.test" else {}),
                         "bootstrap": True, "test_mode": True,
                         "test_ca_root": str(ca_root), "test_issuer_root": str(issuer_path)}
-                manifest = {"version": 1, "state_store": str(registry),
-                    "sites": [managed_site("example.test"), managed_site("second.test")]}
+                primary = managed_site("example.test")
+                if args.dns_redirect:
+                    primary.pop("vhost")
+                    primary["domains"] = ["example.test", "*.example.test"]
+                    primary["dns"] = {"webhook": f"http://127.0.0.1:{webhook.server_port}/dns",
+                        "zones": ["example.test"], "token_file": str(token_file)}
+                sites = [primary, managed_site("second.test")] if args.multi_site else [primary]
+                manifest = {"version": 1, "state_store": str(registry), "sites": sites}
                 manifest_path.write_text(json.dumps(manifest))
-                command = command[:command.index("--acme-directory")] + ["--acme-sites", str(manifest_path)]
-            server = spawn(command, "server.log")
+                command = command[:command.index("--acme-directory")]
+            server_env = {**os.environ, "HTTPJET_ACME_SITES": str(manifest_path)} if has_manifest else None
+            if args.named_enrollment:
+                filtered = []
+                skip = False
+                for item in command:
+                    if skip:
+                        skip = False
+                        continue
+                    if item in ("--acme-domains", "--acme-store"):
+                        skip = True
+                    elif item not in ("--acme-bootstrap", "--acme-accept-terms"):
+                        filtered.append(item)
+                command = filtered
+                registry = root / "enrollment"
+                server_env = {**os.environ, "HTTPJET_ACME_VHOSTS": "example.test,second.test",
+                              "HTTPJET_ACME_ENROLL_STORE": str(registry)}
+                refused = subprocess.run(command, env=server_env, capture_output=True, timeout=5)
+                assert refused.returncode and b"--acme-accept-terms" in refused.stderr
+                assert not registry.exists(), "enrollment ran without terms acceptance"
+                server_env["HTTPJET_ACME_ACCEPT_TERMS"] = "true"
+            if managed:
+                ca.send_signal(signal.SIGSTOP)
+                try:
+                    server = spawn(command, "server.log", server_env)
+                    unissued = wait_for(lambda: get(http_port, "/"), [server, ca, dns])
+                    assert unissued[0] == 200, unissued
+                finally:
+                    ca.send_signal(signal.SIGCONT)
+            else:
+                server = spawn(command, "server.log", server_env)
+
+            def expect_redirect(host="example.test", method="GET"):
+                path = "/public%20path?q=1&next=%2F"
+                status, headers, _ = get(http_port, path, method, host)
+                headers = {name.lower(): value for name, value in headers.items()}
+                assert status == 308 and headers["location"] == f"https://{host.split(':')[0]}:{tls_port}{path}", (status, headers)
+                assert headers["cache-control"] == "private, no-store", headers
+
             first = wait_for(lambda: certificate(tls_port, context), [server, ca, dns], 140)
             print(f"PASS: real {'DNS-01' if args.dns01 else 'HTTP-01'} -> validated TLS activation")
+            if managed:
+                expect_redirect()
+                expect_redirect("example.test:12345", "POST")
+                h2c = cleartext_h2_headers(http_port, "example.test", "/?h2c=1")
+                assert h2c[b":status"] == b"308", h2c
+                assert h2c[b"location"] == f"https://example.test:{tls_port}/?h2c=1".encode(), h2c
+                assert get(http_port, "/", host="unmanaged.test")[0] != 308
+                if args.multi_site:
+                    assert get(http_port, "/", host="second.test")[0] == 200
+                print("PASS: HTTPS redirect starts after issuance, preserves path and method, and scopes host and port")
             if args.dns01:
                 assert certificate(tls_port, context, "child.example.test") == first
+                if args.dns_redirect:
+                    expect_redirect("child.example.test")
+                    assert get(http_port, "/", host="nested.child.example.test")[0] != 308
+                    print("PASS: DNS-01 HTTPS redirect is limited to a single wildcard label")
                 try:
                     certificate(tls_port, context, "nested.child.example.test")
                     raise AssertionError("wildcard matched multiple labels")
@@ -320,7 +414,7 @@ def main():
                 assert certificate(tls_port, context, "second.test") == second
                 # A rejected candidate must leave both certificate ownership and workers intact.
                 valid = json.dumps(manifest)
-                manifest["sites"][0]["domains"] = ["unmapped.test"]
+                manifest["sites"][0]["vhost"] = "unmapped.test"
                 manifest_path.write_text(json.dumps(manifest))
                 server.send_signal(signal.SIGHUP)
                 time.sleep(0.5)
@@ -338,7 +432,40 @@ def main():
                 wait_for(removed, [server, ca, dns])
                 assert certificate(tls_port, context) == first
                 assert certificate(tls_port, context, "third.test")
-                print("PASS: independent accounts, add/remove, and failed reload isolation")
+                expect_redirect("third.test")
+                manifest["sites"][0].pop("redirect_https_to")
+                manifest_path.write_text(json.dumps(manifest))
+                server.send_signal(signal.SIGHUP)
+                wait_for(lambda: get(http_port, "/")[0] == 200, [server, ca, dns])
+                assert certificate(tls_port, context) == first
+                manifest["sites"][0]["redirect_https_to"] = "https"
+                manifest_path.write_text(json.dumps(manifest))
+                server.send_signal(signal.SIGHUP)
+                wait_for(lambda: get(http_port, "/")[0] == 308, [server, ca, dns])
+                print("PASS: redirect policy reloads while retaining the same certificate")
+                print("PASS: named vhost enrollment, independent accounts, add/remove, and failed reload isolation")
+
+            if args.named_enrollment:
+                second = wait_for(lambda: certificate(tls_port, context, "second.test"), [server, ca, dns], 140)
+                assert first != second
+                expect_redirect("second.test")
+                assert get(http_port, "/", host="third.test")[0] == 200
+                assert registry.stat().st_mode & 0o777 == 0o700
+                accounts = [json.loads(path.read_text()) for path in registry.glob("account-*/state.snapshot")]
+                assert len(accounts) == 2 and len({account["account_id"] for account in accounts}) == 2
+                assert all(path.stat().st_mode & 0o777 == 0o700 for path in registry.glob("account-*"))
+                for configured in listeners.findall("listener"):
+                    mapping = configured.find("vhostMapList/vhostMap/domain")
+                    mapping.text = "example.test,fresh.test"
+                tree.write(xml, encoding="utf-8", xml_declaration=True)
+                server.send_signal(signal.SIGHUP)
+                first = wait_for(lambda: certificate(tls_port, context, "fresh.test"), [server, ca, dns], 140)
+                assert certificate(tls_port, context) == first
+                assert certificate(tls_port, context, "second.test") == second
+                expect_redirect("fresh.test")
+                store = next(path.parent for path in registry.glob("account-*/state.snapshot")
+                    if json.loads(path.read_text())["domains"] == ["example.test", "fresh.test"])
+                print("PASS: manifest-free enrollment provisions independent private stores and rolls the edited name set on reload")
 
             stop(server)
             processes.remove(server)
@@ -352,7 +479,7 @@ def main():
                 with values_lock:
                     values.add(interrupted)
                     sync_txt()
-            server = spawn(command, "server.log")
+            server = spawn(command, "server.log", server_env)
             assert wait_for(lambda: certificate(tls_port, context), [server, ca, dns]) == first
             if args.dns01:
                 def cleaned():
@@ -363,6 +490,8 @@ def main():
                     return provider_clean and not json.loads((store / "state.snapshot").read_text())["dns_cleanup"]
                 wait_for(cleaned, [server, ca, dns], 10)
                 print("PASS: restart replays pending exact-value DNS cleanup before renewal")
+            if managed:
+                expect_redirect()
             print("PASS: restart restores the same durable certificate pair")
             stop(server)
             processes.remove(server)
@@ -371,7 +500,7 @@ def main():
             account = snapshot["account_id"]
             snapshot["next_attempt"] = 0  # only this disposable test's renewal clock
             snapshot_path.write_text(json.dumps(snapshot))
-            server = spawn(command, "server.log")
+            server = spawn(command, "server.log", server_env)
 
             def renewed():
                 candidate = certificate(tls_port, context)

@@ -356,12 +356,20 @@ pub struct ExtProcessor {
     pub run_on_startup: i32,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum LoadBalancePolicy {
     #[default]
     PrimaryFirst,
     WeightedRoundRobin,
     WeightedLeastActive,
+    ConsistentHash(AffinityKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AffinityKey {
+    ClientIp,
+    Header(String),
+    Cookie(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -620,6 +628,8 @@ pub struct VhostLogFile {
     pub keep_days: u64,
     /// LSWS `logHeaders` bitmask (1 Referer, 2 User-Agent, 4 Host; default 3).
     pub log_headers: u8,
+    /// Explicit response notes to include in this vhost's access log.
+    pub log_notes: Vec<String>,
 }
 
 impl VHostConfig {
@@ -793,6 +803,8 @@ pub struct ScriptHandler {
 pub struct WebSocketMap {
     pub uri: String,
     pub address: String,
+    /// Private trust bundle for this WSS upstream.
+    pub upstream_ca_file: Option<PathBuf>,
 }
 
 /// Per-vhost suEXEC isolation, parsed from LiteSpeed's per-vhost

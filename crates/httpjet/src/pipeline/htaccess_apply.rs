@@ -367,9 +367,18 @@ pub(super) fn apply_response_headers_for_request(
     chain: &[Arc<Htaccess>],
     rel_path: &str,
     request_path: &str,
+    request_headers: Option<&http::HeaderMap>,
     resp: &mut Response,
 ) {
-    apply_response_headers_for_target(ctx, chain, rel_path, None, request_path, resp);
+    apply_response_headers_for_target(
+        ctx,
+        chain,
+        rel_path,
+        None,
+        request_path,
+        request_headers,
+        resp,
+    );
 }
 
 /// [`apply_response_headers_for_request`] whose `<Files*>` sections match
@@ -383,35 +392,88 @@ pub(super) fn apply_response_headers_for_target(
     rel_path: &str,
     target_basename: Option<&str>,
     request_path: &str,
+    request_headers: Option<&http::HeaderMap>,
     resp: &mut Response,
 ) {
-    let has_headers = chain.iter().any(|ht| ht.has_resp_op);
-    let has_charset = chain.iter().any(|ht| ht.has_default_charset());
-    if !has_headers && !has_charset {
-        return;
+    let mut has_headers = false;
+    let mut has_charset = false;
+    // A request-based guard can vary the response even when it does not match.
+    let mut private_headers = false;
+    let (mut has_deflate, mut has_h2_policy) = (false, false);
+    for file in chain {
+        has_headers |= file.has_resp_op;
+        has_charset |= file.has_default_charset();
+        private_headers |= file.response_headers_have_request_guards();
+        has_deflate |= file.has_deflate_filters();
+        has_h2_policy |= file.has_h2_early_hints_off();
     }
     if has_headers {
         let status = resp.status().as_u16();
-        hj_rewrite::for_each_prepared_header(
+        hj_rewrite::for_each_response_header_with_request(
             chain.iter().map(AsRef::as_ref),
             rel_path,
             target_basename,
             request_path,
             status,
             &ctx.env,
-            |op| {
-                if let Err(error) = hj_rewrite::header_edit::apply_header_mutation(
-                    resp.headers_mut(),
-                    op.kind,
-                    op.name,
-                    &op.value,
-                    op.field_value,
-                    op.edit,
-                ) {
-                    tracing::warn!(%error, header = %op.name, "response header mutation skipped");
+            request_headers,
+            |op| match op {
+                hj_rewrite::PreparedResponseOp::Mutation(op) => {
+                    let rendered;
+                    let value = if let Some(template) = op.template {
+                        let mut input = header_value_context(ctx, request_path);
+                        input.request_headers = request_headers;
+                        input.response_headers = Some(resp.headers());
+                        input.status = Some(status);
+                        input.notes = resp.extensions().get::<HeaderNotes>().map(|notes| &notes.0);
+                        private_headers |= !template.is_literal();
+                        match op.render(&input) {
+                            Ok(value) => {
+                                rendered = value;
+                                rendered.as_ref()
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, header = %op.name, "response header value skipped");
+                                return;
+                            }
+                        }
+                    } else {
+                        op.value.as_ref()
+                    };
+                    if let Err(error) = hj_rewrite::header_edit::apply_header_mutation(
+                        resp.headers_mut(),
+                        op.kind,
+                        op.name,
+                        value,
+                        op.field_value,
+                        op.edit,
+                    ) {
+                        tracing::warn!(%error, header = %op.name, "response header mutation skipped");
+                    }
+                }
+                hj_rewrite::PreparedResponseOp::Echo(pattern) => {
+                    private_headers = true;
+                    if let Some(request_headers) = request_headers {
+                        echo_headers(request_headers, resp.headers_mut(), pattern);
+                    }
+                }
+                hj_rewrite::PreparedResponseOp::Note { field, name } => {
+                    let value = resp.headers().get(field).cloned();
+                    if let Some(value) = value {
+                        resp.extensions_mut()
+                            .get_or_insert_default::<HeaderNotes>()
+                            .0
+                            .insert(name.to_ascii_lowercase(), value);
+                    } else if let Some(notes) = resp.extensions_mut().get_mut::<HeaderNotes>() {
+                        notes.0.remove(&name.to_ascii_lowercase());
+                    }
                 }
             },
         );
+        if private_headers {
+            // Even an absent matching field can vary on a later request.
+            super::deny_foreign_host_cdn_caching(resp);
+        }
     }
     if has_charset {
         let basename = target_basename.unwrap_or_else(|| rel_path.rsplit('/').next().unwrap_or(""));
@@ -421,6 +483,198 @@ pub(super) fn apply_response_headers_for_target(
             apply_default_charset(resp, &charset);
         }
     }
+    if has_deflate || has_h2_policy {
+        apply_directory_response_policy(
+            chain,
+            rel_path,
+            target_basename,
+            request_path,
+            (has_deflate, has_h2_policy),
+            resp,
+        );
+    } else if resp
+        .extensions()
+        .get::<hj_core::SuppressH2EarlyHints>()
+        .is_some()
+    {
+        resp.extensions_mut()
+            .remove::<hj_core::SuppressH2EarlyHints>();
+    }
+}
+
+pub(super) fn attach_directory_response_policy(
+    chain: &[Arc<Htaccess>],
+    rel_path: &str,
+    target_basename: Option<&str>,
+    request_path: &str,
+    resp: &mut Response,
+) {
+    let (mut has_deflate, mut has_h2_policy) = (false, false);
+    for file in chain {
+        has_deflate |= file.has_deflate_filters();
+        has_h2_policy |= file.has_h2_early_hints_off();
+    }
+    if !has_h2_policy
+        && resp
+            .extensions()
+            .get::<hj_core::SuppressH2EarlyHints>()
+            .is_some()
+    {
+        resp.extensions_mut()
+            .remove::<hj_core::SuppressH2EarlyHints>();
+    }
+    apply_directory_response_policy(
+        chain,
+        rel_path,
+        target_basename,
+        request_path,
+        (has_deflate, has_h2_policy),
+        resp,
+    );
+}
+
+fn apply_directory_response_policy(
+    chain: &[Arc<Htaccess>],
+    rel_path: &str,
+    target_basename: Option<&str>,
+    request_path: &str,
+    (has_deflate, has_h2_policy): (bool, bool),
+    resp: &mut Response,
+) {
+    if !has_deflate && !has_h2_policy {
+        return;
+    }
+    let basename = target_basename.unwrap_or_else(|| rel_path.rsplit('/').next().unwrap_or(""));
+    if has_h2_policy {
+        if Htaccess::suppress_h2_early_hints(
+            chain.iter().map(AsRef::as_ref),
+            rel_path,
+            request_path,
+            basename,
+        ) {
+            resp.extensions_mut().insert(hj_core::SuppressH2EarlyHints);
+        } else {
+            resp.extensions_mut()
+                .remove::<hj_core::SuppressH2EarlyHints>();
+        }
+    }
+    if !has_deflate {
+        return;
+    }
+    let matches = resp
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ty| {
+            Htaccess::deflate_filter_matches(
+                chain.iter().map(AsRef::as_ref),
+                rel_path,
+                request_path,
+                basename,
+                ty,
+            )
+        });
+    if matches {
+        resp.extensions_mut().insert(hj_compress::DirectoryDeflate);
+    } else {
+        resp.extensions_mut()
+            .remove::<hj_compress::DirectoryDeflate>();
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct HeaderNotes(pub(super) std::collections::BTreeMap<String, http::HeaderValue>);
+
+pub(super) fn access_log_notes(ctx: &ReqCtx, response: &Response) -> Option<String> {
+    use std::fmt::Write as _;
+    let names = &ctx.vhost.access_log_file.as_ref()?.log_notes;
+    if names.is_empty() {
+        return None;
+    }
+    let notes = &response.extensions().get::<HeaderNotes>()?.0;
+    let mut out = String::new();
+    for name in names {
+        if let Some(value) = notes.get(name).filter(|value| !value.is_sensitive()) {
+            let max_field_bytes = name.len() + 4 * value.as_bytes().len() + 8;
+            if out.len().saturating_add(max_field_bytes)
+                > hj_rewrite::header_edit::HEADER_MUTATION_MAX_BYTES
+            {
+                continue;
+            }
+            if out.is_empty() {
+                out.push_str("+notes");
+            }
+            let _ = write!(&mut out, " {name}={value:?}");
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn echo_headers(
+    request: &http::HeaderMap,
+    response: &mut http::HeaderMap,
+    pattern: &hj_rewrite::HeaderEdit,
+) {
+    let mut fields = Vec::new();
+    let mut bytes = response.iter().fold(0usize, |total, (name, value)| {
+        total.saturating_add(name.as_str().len() + value.as_bytes().len() + 4)
+    });
+    for (name, value) in request {
+        if value.is_sensitive()
+            || !hj_rewrite::allowed_echo_header(name)
+            || !pattern.matches(name.as_str())
+        {
+            continue;
+        }
+        bytes = bytes.saturating_add(name.as_str().len() + value.as_bytes().len() + 4);
+        if bytes > hj_rewrite::header_edit::HEADER_MUTATION_MAX_BYTES {
+            return;
+        }
+        fields.push((name.clone(), value.clone()));
+    }
+    for (name, value) in fields {
+        if response.try_append(name, value).is_err() {
+            break;
+        }
+    }
+}
+
+pub(super) fn header_value_context<'a>(
+    ctx: &'a ReqCtx,
+    request_path: &'a str,
+) -> hj_rewrite::HeaderValueContext<'a> {
+    let mut input = hj_rewrite::HeaderValueContext::new(&ctx.env, request_path);
+    input.request_time = Some(ctx.request_time);
+    input.https = ctx.is_tls;
+    input.load_averages = Some(header_load_averages);
+    if let Some(tls) = &ctx.tls {
+        input.tls_protocol = Some(tls.protocol);
+        input.tls_cipher = Some(&tls.cipher);
+        input.tls_client_verify = Some("NONE");
+        if let Some(client) = &tls.client_cert {
+            input.tls_client_dn = Some(&client.subject_dn);
+            input.tls_client_issuer = Some(&client.issuer_dn);
+            input.tls_client_serial = Some(&client.serial_hex);
+            input.tls_client_verify = Some(if client.verified { "SUCCESS" } else { "FAILED" });
+        }
+    }
+    input
+}
+
+fn header_load_averages() -> Option<[f64; 3]> {
+    let mut load = [0.0; 3];
+    // SAFETY: the initialized array has room for the three requested samples.
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3).then_some(load)
+}
+
+pub(super) fn snapshot_response_request_headers(
+    chain: &[Arc<Htaccess>],
+    request_headers: &http::HeaderMap,
+) -> Option<http::HeaderMap> {
+    chain
+        .iter()
+        .any(|file| file.response_headers_read_request())
+        .then(|| request_headers.clone())
 }
 
 /// Attach the effective `.htaccess` expiry decision to a static 200/206/304. The
@@ -905,7 +1159,7 @@ mod tests {
         seed_server_env(&mut ctx);
         assert_eq!(ctx.get_env("HTTPS"), Some("on"));
         let mut resp: Response = Response::new(hj_core::Body::Empty);
-        apply_response_headers_for_request(&ctx, &chain, "/", "/", &mut resp);
+        apply_response_headers_for_request(&ctx, &chain, "/", "/", None, &mut resp);
         assert!(
             resp.headers().contains_key("strict-transport-security"),
             "HSTS must be emitted on a TLS request"
@@ -917,7 +1171,7 @@ mod tests {
         seed_server_env(&mut ctx2);
         assert_eq!(ctx2.get_env("HTTPS"), None);
         let mut resp2: Response = Response::new(hj_core::Body::Empty);
-        apply_response_headers_for_request(&ctx2, &chain, "/", "/", &mut resp2);
+        apply_response_headers_for_request(&ctx2, &chain, "/", "/", None, &mut resp2);
         assert!(
             !resp2.headers().contains_key("strict-transport-security"),
             "HSTS must NOT be emitted on a plaintext request"
@@ -940,7 +1194,14 @@ mod tests {
         let chain = vec![no_headers, with_headers];
         let ctx = super::super::tests::bare_ctx_for_headers();
         let mut resp: Response = Response::new(hj_core::Body::Empty);
-        apply_response_headers_for_request(&ctx, &chain, "/index.php", "/index.php", &mut resp);
+        apply_response_headers_for_request(
+            &ctx,
+            &chain,
+            "/index.php",
+            "/index.php",
+            None,
+            &mut resp,
+        );
         assert_eq!(
             resp.headers().get("x-sec").map(|v| v.to_str().unwrap()),
             Some("nosniff"),
@@ -1019,16 +1280,30 @@ mod tests {
         let ctx = super::super::tests::bare_ctx_for_headers();
         let mut resp: Response = Response::new(hj_core::Body::Empty);
         resp.headers_mut().insert(
-            http::header::CACHE_CONTROL,
+            http::HeaderName::from_static("x-list"),
             http::HeaderValue::from_static("no-cache"),
         );
 
-        apply_response_headers_for_request(&ctx, &chain, "/index.html", "/index.html", &mut resp);
+        let mut request = http::HeaderMap::new();
+        request.insert("x-request-probe", http::HeaderValue::from_static("echoed"));
+        apply_response_headers_for_request(
+            &ctx,
+            &chain,
+            "/index.html",
+            "/index.html",
+            Some(&request),
+            &mut resp,
+        );
 
         assert_eq!(
-            resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
+            resp.headers()["x-list"],
             "no-cache",
             "Merge de-duplicates an existing list value"
+        );
+        assert_eq!(resp.headers()["x-request-probe"], "echoed");
+        assert_eq!(
+            resp.headers()[http::header::CACHE_CONTROL],
+            "private, no-store"
         );
         assert!(
             resp.headers().contains_key("x-colon"),
@@ -1064,7 +1339,6 @@ mod tests {
             }
             HeaderOp::Set { value, .. } => {
                 if let Ok(v) = HeaderValue::from_str(value) {
-                    headers.remove(&name);
                     headers.insert(&name, v);
                 }
             }
@@ -1108,7 +1382,6 @@ mod tests {
                     _ => value.as_bytes().to_vec(),
                 };
                 if let Ok(v) = HeaderValue::from_bytes(&merged) {
-                    headers.remove(&name);
                     headers.insert(&name, v);
                 }
             }
@@ -1182,6 +1455,7 @@ mod tests {
                         rel_path,
                         target,
                         request_path,
+                        None,
                         &mut prepared,
                     );
                     assert_eq!(

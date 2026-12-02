@@ -19,8 +19,8 @@
 //! crate (`crates/httpjet/src/lscache.rs`).
 //!
 //! Private entries, vary dimensions, stale windows, tag purge, static bodies,
-//! and the optional tmpfs file tier all use the same store. ESI remains out of
-//! scope.
+//! and the optional tmpfs file tier all use the same store. The HTTPJet pipeline
+//! handles ESI assembly after reading a template from the store.
 
 pub mod admission;
 pub mod classify;
@@ -40,6 +40,7 @@ pub use key::{
     compute_vary_value_with_defaults, normalize_query, php_cookie_lookup, php_cookie_name,
     php_cookie_name_eq, php_trim, public_with_vary, vary_value_from_request,
 };
+pub use proto::esi_requested;
 pub use proto::{
     LsCacheControl, Purge, StdCacheControl, parse_lscache_control, parse_purge,
     parse_std_cache_control, parse_tags, parse_vary,

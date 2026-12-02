@@ -473,14 +473,18 @@ where
                 state.streaming.is_none()
                     && !state.end_stream
                     && state.headers_done
-                    && state.method.as_ref() == Some(&http::Method::POST)
-                    && hj_core::grpc::is_grpc(&state.headers)
+                    && (state.websocket()
+                        || state.method.as_ref() == Some(&http::Method::POST)
+                            && hj_core::grpc::is_grpc(&state.headers))
             });
             if eligible {
-                let timeout = match streams
-                    .get(&$sid)
-                    .map(|state| hj_core::grpc::timeout(&state.headers))
-                {
+                let timeout = match streams.get(&$sid).map(|state| {
+                    if state.websocket() {
+                        Ok(None)
+                    } else {
+                        hj_core::grpc::timeout(&state.headers)
+                    }
+                }) {
                     Some(Ok(timeout)) => timeout,
                     _ => reject_too_large!($sid, "400", true),
                 };
@@ -1042,6 +1046,7 @@ where
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                     headers: http::HeaderMap::with_capacity(hint),
                     end_stream: true,
+                    header_flags: u8::from(recv.websocket_connect) * StreamState::CONNECT_ALLOWED,
                     ..Default::default()
                 };
                 #[cfg(target_arch = "x86_64")]
@@ -1091,6 +1096,7 @@ where
             let st = streams.entry(sid).or_insert_with(|| StreamState {
                 recv_window: iw,
                 headers: http::HeaderMap::with_capacity(hint),
+                header_flags: u8::from(recv.websocket_connect) * StreamState::CONNECT_ALLOWED,
                 ..Default::default()
             });
             if refuse_new_stream {
@@ -1268,7 +1274,7 @@ where
                 // first overrunning frame instead of buffering the excess until END_STREAM.
                 rst!(sid, error_code::PROTOCOL_ERROR);
             }
-            if body_len > recv.max_request_body {
+            if body_len > recv.max_request_body && !st.websocket() {
                 if st.streaming.is_some() {
                     rst!(sid, error_code::CANCEL);
                 }
@@ -1849,7 +1855,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
     // trailer section (§8.1): it carries no pseudo-headers and requires none.
     let is_trailers = st.headers_done;
     let mut seen_regular = false;
-    let mut malformed = false;
+    let mut malformed = is_trailers && st.websocket();
     // (security #264) Track the regular `host` field: a second line is malformed
     // (mirrors the H1 dup-Host reject) and a host disagreeing with :authority is
     // malformed per RFC 9113 §8.3.1 — build_request REPLACES Host with :authority,
@@ -1857,7 +1863,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
     let mut host_value: Option<http::HeaderValue> = None;
     let mut scheme_is_http = false;
     let mut path_is_asterisk = false;
-    let mut seen = [false; 4]; // :method, :scheme, :path, :authority
+    let mut seen = [false; 5]; // :method, :scheme, :path, :authority, :protocol
     let mut decoded_bytes = 0usize;
     let result =
         dec.decode_octets_with_header_name(block, |name, pre_validated, value, pre_val| {
@@ -1885,6 +1891,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                     ":scheme" => 1,
                     ":path" => 2,
                     ":authority" => 3,
+                    ":protocol" if st.websocket_connect() && value == "websocket" => 4,
                     _ => {
                         malformed = true; // unknown or response (:status) pseudo-header
                         return;
@@ -1957,6 +1964,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                         scheme_is_http = value.eq_ignore_ascii_case("http")
                             || value.eq_ignore_ascii_case("https");
                     }
+                    ":protocol" => st.header_flags |= StreamState::WEBSOCKET,
                     _ => unreachable!("known pseudo-header matched above"),
                 }
                 return;
@@ -2025,7 +2033,7 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                         }
                         host_value = Some(v.clone());
                     } else if n == http::header::COOKIE {
-                        st.cookie_count = st.cookie_count.saturating_add(1).min(2);
+                        st.count_cookie();
                     }
                     st.headers.append(n, v);
                 }
@@ -2046,11 +2054,10 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
         if !seen[0] || !seen[1] || !seen[2] {
             return Decoded::Malformed;
         }
-        // (#1015) RFC 9113 §8.5: a CONNECT omits :scheme/:path (so a proper one already
-        // failed above) and extended CONNECT is never advertised, so one that carries them
-        // is malformed — the same verdict the H3 transport reaches. There is no tunnel to
-        // offer, and it must not reach the pipeline (PHP, hj-proxy) as an ordinary method.
-        if st.method.as_ref() == Some(&http::Method::CONNECT) {
+        let connect = st.method.as_ref() == Some(&http::Method::CONNECT);
+        if connect != st.websocket()
+            || connect && (!seen[3] || !scheme_is_http || st.content_length.is_some())
+        {
             return Decoded::Malformed;
         }
         // RFC 9112 §3.2.4: asterisk-form is only a server-wide OPTIONS request.
@@ -2351,14 +2358,56 @@ mod pseudo_header_tests {
     }
 
     fn decode(headers: &[(&str, &str)]) -> Decoded {
+        decode_with_websocket(headers, false)
+    }
+
+    fn decode_with_websocket(headers: &[(&str, &str)], websocket_connect: bool) -> Decoded {
         let mut encoder = Encoder::new();
         let mut block = Vec::new();
         for (name, value) in headers {
             encoder.encode_header(&mut block, name, value);
         }
         let mut decoder = Decoder::new(4096, 8192);
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            header_flags: u8::from(websocket_connect) * StreamState::CONNECT_ALLOWED,
+            ..Default::default()
+        };
         decode_block_from(&mut decoder, &mut state, &block)
+    }
+
+    #[test]
+    fn websocket_extended_connect_requires_negotiation_and_all_pseudo_headers() {
+        let head = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":path", "/chat"),
+            (":protocol", "websocket"),
+            (":authority", "example.test"),
+        ];
+        assert!(matches!(decode(&head), Decoded::Malformed));
+        assert!(matches!(decode_with_websocket(&head, true), Decoded::Ok));
+        assert!(matches!(
+            decode_with_websocket(&head[..4], true),
+            Decoded::Malformed
+        ));
+        let mut duplicate = head.to_vec();
+        duplicate.push((":protocol", "websocket"));
+        assert!(matches!(
+            decode_with_websocket(&duplicate, true),
+            Decoded::Malformed
+        ));
+        let mut framed = head.to_vec();
+        framed.push(("content-length", "0"));
+        assert!(matches!(
+            decode_with_websocket(&framed, true),
+            Decoded::Malformed
+        ));
+        let mut get = head;
+        get[0].1 = "GET";
+        assert!(matches!(
+            decode_with_websocket(&get, true),
+            Decoded::Malformed
+        ));
     }
 
     #[test]
@@ -2617,9 +2666,13 @@ fn build_request_head(st: &mut StreamState, body: IncomingBody) -> Option<Reques
     *req.method_mut() = method;
     *req.uri_mut() = uri;
     *req.headers_mut() = std::mem::take(&mut st.headers);
+    if st.websocket() {
+        req.extensions_mut()
+            .insert(hj_core::websocket::ExtendedConnect);
+    }
     // §8.2.3: rejoin split `cookie` field lines with "; " so PHP/cache/rewrite see
     // the standard single-line form (the generic ", " join corrupts sessions).
-    if st.cookie_count > 1 {
+    if st.cookie_count() > 1 {
         hj_core::coalesce_cookie_crumbs(req.headers_mut());
     }
     Some(req)

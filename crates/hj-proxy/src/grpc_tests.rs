@@ -270,3 +270,85 @@ async fn response_drop_cancels_upload_and_releases_its_backend_permit() {
     assert_eq!(response.headers()["grpc-status"], "7");
     server.abort();
 }
+
+#[tokio::test]
+async fn multiplexed_cancellation_resets_one_flow_blocked_stream() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (reset_tx, reset_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(socket)
+                .await
+                .unwrap();
+            let mut reset_tx = Some(reset_tx);
+            while let Some(Ok((request, mut reply))) = conn.accept().await {
+                let head = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .unwrap();
+                let mut stream = reply.send_response(head, false).unwrap();
+                if request.uri().path() == "/blocked" {
+                    let tx = reset_tx.take().unwrap();
+                    tokio::spawn(async move {
+                        let _request = request;
+                        tx.send(
+                            std::future::poll_fn(|cx| stream.poll_reset(cx))
+                                .await
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    });
+                } else {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    stream.send_trailers(trailers).unwrap();
+                }
+            }
+        });
+        let mut target = ProxyTarget::parse_url(&format!("h2://{address}")).unwrap();
+        target.max_conns = Some(2);
+        let mut proxy = Proxy::new();
+        proxy.set_shared_grpc(true);
+        let proxy = Arc::new(proxy);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (blocked_sender, request) = channel(Some(dropped.clone()));
+        blocked_sender
+            .send(Ok(Frame::data(Bytes::from_static(b"\0\0\0\0\x02{}"))))
+            .await
+            .unwrap();
+        let held = forward(proxy.clone(), target.clone(), rpc("/blocked", request)).await;
+        let (other_sender, request) = channel(None);
+        drop(other_sender);
+        let other = forward(proxy.clone(), target.clone(), rpc("/other", request)).await;
+        drop(held);
+        assert_eq!(reset_rx.await.unwrap(), h2::Reason::CANCEL);
+        let Body::Stream(other) = other.into_body() else {
+            panic!("missing surviving response")
+        };
+        assert_eq!(
+            other.collect().await.unwrap().trailers().unwrap()["grpc-status"],
+            "0"
+        );
+        while !dropped.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        drop(blocked_sender);
+        let (sender, request) = channel(None);
+        drop(sender);
+        let response = forward(proxy, target, rpc("/next", request)).await;
+        let Body::Stream(body) = response.into_body() else {
+            panic!("missing subsequent response")
+        };
+        assert_eq!(
+            body.collect().await.unwrap().trailers().unwrap()["grpc-status"],
+            "0"
+        );
+        server.abort();
+    })
+    .await
+    .expect("one socket must carry all three calls and observe one reset");
+}

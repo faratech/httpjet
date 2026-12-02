@@ -52,11 +52,14 @@ pub(crate) struct TcpPlan<'a> {
 
 pub(crate) struct AcquiredTcpPlan {
     pub(crate) targets: HashMap<TcpListenerId, crate::uring::worker_group::PreparedTcpHandoff>,
+    pub(crate) new_workers: HashMap<TcpListenerId, usize>,
+    pub(crate) quic_new: HashSet<Arc<str>>,
+    pub(crate) reload_quic_topology: bool,
 }
 
 pub(crate) struct AcquiredUdsTarget {
     pub(crate) target: UdsTarget,
-    pub(crate) handoff: crate::uring::worker_group::PreparedUdsHandoff,
+    pub(crate) handoff: Option<crate::uring::worker_group::PreparedUdsHandoff>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +144,73 @@ impl TcpPlan<'_> {
         }
         changes
     }
+}
+
+/// Shared by native and portable package validation and startup.
+pub(crate) fn packaged_settings(root: &std::path::Path) -> anyhow::Result<TcpLaunchPolicy> {
+    let path = root.join("listeners.env");
+    // Native systemd can read its EnvironmentFile before dropping privileges.
+    if let Ok(mode) = std::env::var("HTTPJET_LISTENER_MODE") {
+        let https = std::env::var("HTTPJET_HTTPS_ADDR").unwrap_or_default();
+        return packaged_policy(&path, &mode, &https);
+    }
+    let settings = match std::fs::read_to_string(&path) {
+        Ok(settings) => settings,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(anyhow::anyhow!("{}: {error}", path.display())),
+    };
+    let mut mode = "legacy";
+    let mut https = "";
+    for line in settings.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(value);
+        match key.trim() {
+            "HTTPJET_LISTENER_MODE" => mode = value,
+            "HTTPJET_HTTPS_ADDR" => https = value,
+            _ => {}
+        }
+    }
+    packaged_policy(&path, mode, https)
+}
+
+fn packaged_policy(
+    path: &std::path::Path,
+    mode: &str,
+    https: &str,
+) -> anyhow::Result<TcpLaunchPolicy> {
+    let mode = match mode {
+        "legacy" => ListenerMode::Legacy,
+        "xml" => ListenerMode::Xml,
+        _ => anyhow::bail!(
+            "{}: HTTPJET_LISTENER_MODE must be legacy or xml",
+            path.display()
+        ),
+    };
+    let https = if mode == ListenerMode::Legacy && !https.is_empty() {
+        Some(
+            https
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{}: invalid HTTPJET_HTTPS_ADDR", path.display()))?,
+        )
+    } else {
+        None
+    };
+    Ok(TcpLaunchPolicy {
+        mode,
+        http: SocketAddr::from(([0, 0, 0, 0], 80)),
+        https,
+    })
 }
 
 impl TcpLaunchPolicy {
@@ -257,7 +327,7 @@ pub(crate) fn parse_address(address: &str) -> anyhow::Result<SocketAddr> {
         .map_err(|error| anyhow::anyhow!("invalid listener address {address:?}: {error}"))
 }
 
-fn addresses_overlap(first: SocketAddr, second: SocketAddr) -> bool {
+pub(crate) fn addresses_overlap(first: SocketAddr, second: SocketAddr) -> bool {
     first.port() == second.port()
         && first.is_ipv4() == second.is_ipv4()
         && (first.ip() == second.ip()

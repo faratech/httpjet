@@ -135,17 +135,41 @@ struct TlsHtaccessEntry {
 
 const TLS_HTACCESS_SLOTS: usize = 256;
 
+struct TlsChainEntry {
+    cache_id: u64,
+    epoch: u64,
+    docroot: PathBuf,
+    dir_prefix: String,
+    access_file_name: String,
+    chain: Vec<(PathBuf, Arc<Htaccess>)>,
+    deadline: Instant,
+}
+
+const TLS_CHAIN_SLOTS: usize = 64;
+
 thread_local! {
     static HTACCESS_TLS_CACHE: std::cell::RefCell<[Option<TlsHtaccessEntry>; TLS_HTACCESS_SLOTS]> =
         const { std::cell::RefCell::new([const { None }; TLS_HTACCESS_SLOTS]) };
+    static HTACCESS_CHAIN_TLS_CACHE: std::cell::RefCell<[Option<TlsChainEntry>; TLS_CHAIN_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; TLS_CHAIN_SLOTS]) };
 }
 
 fn tls_htaccess_slot(cache_id: u64, path: &Path) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
     cache_id.hash(&mut h);
-    path.hash(&mut h);
+    path.as_os_str().as_encoded_bytes().hash(&mut h);
     (h.finish() as usize) & (TLS_HTACCESS_SLOTS - 1)
+}
+
+fn tls_chain_slot(cache_id: u64, docroot: &Path, dir_prefix: &str, access_file_name: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    cache_id.hash(&mut h);
+    docroot.as_os_str().as_encoded_bytes().hash(&mut h);
+    dir_prefix.as_bytes().hash(&mut h);
+    access_file_name.as_bytes().hash(&mut h);
+    (h.finish() as usize) & (TLS_CHAIN_SLOTS - 1)
 }
 
 /// Thread-safe cache of parsed `.htaccess` files, keyed by absolute directory.
@@ -382,6 +406,40 @@ impl HtaccessCache {
         access_file_name: &str,
         now: Instant,
     ) -> (Vec<(PathBuf, Arc<Htaccess>)>, Instant) {
+        let dir_prefix = if request_path.ends_with('/') {
+            request_path
+        } else if let Some(idx) = request_path.rfind('/') {
+            &request_path[..=idx]
+        } else {
+            ""
+        };
+        let use_chain_tls = !self.revalidate_ttl.is_zero() && dir_prefix.len() <= 512;
+        let cur_epoch = if use_chain_tls {
+            let epoch = self.epoch.load(Ordering::Acquire);
+            let slot = tls_chain_slot(self.id, docroot, dir_prefix, access_file_name);
+            let hit = HTACCESS_CHAIN_TLS_CACHE.with(|cell| {
+                let table = cell.borrow();
+                let entry = table.get(slot)?.as_ref()?;
+                if entry.cache_id == self.id
+                    && entry.epoch == epoch
+                    && now < entry.deadline
+                    && entry.docroot.as_path() == docroot
+                    && entry.dir_prefix == dir_prefix
+                    && entry.access_file_name == access_file_name
+                {
+                    Some((entry.chain.clone(), entry.deadline))
+                } else {
+                    None
+                }
+            });
+            if let Some(hit) = hit {
+                return hit;
+            }
+            epoch
+        } else {
+            0
+        };
+
         let mut deadline = now + self.revalidate_ttl;
         let mut chain = Vec::new();
 
@@ -438,6 +496,24 @@ impl HtaccessCache {
             WALK_SCRATCH.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     *b = cur;
+                }
+            });
+        }
+        if use_chain_tls && now < deadline {
+            let slot = tls_chain_slot(self.id, docroot, dir_prefix, access_file_name);
+            HTACCESS_CHAIN_TLS_CACHE.with(|cell| {
+                if let Ok(mut table) = cell.try_borrow_mut()
+                    && let Some(dst) = table.get_mut(slot)
+                {
+                    *dst = Some(TlsChainEntry {
+                        cache_id: self.id,
+                        epoch: cur_epoch,
+                        docroot: docroot.to_path_buf(),
+                        dir_prefix: dir_prefix.to_owned(),
+                        access_file_name: access_file_name.to_owned(),
+                        chain: chain.clone(),
+                        deadline,
+                    });
                 }
             });
         }
@@ -761,6 +837,11 @@ mod deadline_tests {
             .unwrap()
             .checked_at -= REVALIDATE_TTL;
         HTACCESS_TLS_CACHE.with(|cell| {
+            for slot in cell.borrow_mut().iter_mut() {
+                *slot = None;
+            }
+        });
+        HTACCESS_CHAIN_TLS_CACHE.with(|cell| {
             for slot in cell.borrow_mut().iter_mut() {
                 *slot = None;
             }

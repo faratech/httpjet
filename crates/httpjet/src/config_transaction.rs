@@ -129,6 +129,8 @@ impl Coordinator {
             || !publication.quic.is_empty()
             || !resources.is_prepared_for(&current.trust_epoch)
             || resources.has_quic_policy()
+            || resources.reload_quic_topology
+            || !resources.quic_additions.is_empty()
             || expected != actual
             || actual.len() != quic.len()
             || cfg!(feature = "acme")
@@ -354,6 +356,16 @@ impl Transaction<'_> {
         tls: Vec<crate::tcp_candidate::TcpTlsPolicy>,
         admission: crate::uring::bridge::BridgeAdmission,
     ) -> anyhow::Result<TransportResources> {
+        self.prepare_reload_tcp_workers(next, tls, admission, None)
+    }
+
+    pub(crate) fn prepare_reload_tcp_workers(
+        &self,
+        next: Arc<ServerState>,
+        tls: Vec<crate::tcp_candidate::TcpTlsPolicy>,
+        admission: crate::uring::bridge::BridgeAdmission,
+        new_workers: Option<usize>,
+    ) -> anyhow::Result<TransportResources> {
         #[cfg(feature = "ocsp")]
         if tls
             .iter()
@@ -374,10 +386,10 @@ impl Transaction<'_> {
             .tcp_plan(&next.server)
             .map_err(|e| anyhow::anyhow!("candidate plan: {e:?}"))?;
         let acquired = self
-            .acquire_tcp_plan(&next.server)
+            .acquire_tcp_transitions(&next.server, new_workers)
             .map_err(|e| anyhow::anyhow!("candidate sockets: {e:?}"))?;
         let uds = self
-            .acquire_uds(&next.server)
+            .acquire_uds(&next.server, new_workers.is_some())
             .map_err(|e| anyhow::anyhow!("candidate UDS socket: {e:?}"))?;
         crate::tcp_candidate::prepare(acquired, plan, uds, view, tls, admission)
     }
@@ -385,19 +397,28 @@ impl Transaction<'_> {
     fn acquire_uds(
         &self,
         candidate: &hj_core::config::ServerConfig,
+        allow_topology_change: bool,
     ) -> Result<Vec<crate::listener_plan::AcquiredUdsTarget>, PublishError> {
         let next = self.tcp_plan(candidate)?;
         let previous = self.tcp_plan(&self.current.server)?;
-        if next.unix.len() != previous.unix.len()
-            || next
-                .unix
-                .iter()
-                .any(|target| !previous.unix.iter().any(|old| old.path == target.path))
+        if !allow_topology_change
+            && (next.unix.len() != previous.unix.len()
+                || next
+                    .unix
+                    .iter()
+                    .any(|target| !previous.unix.iter().any(|old| old.path == target.path)))
         {
             return Err(PublishError::ResourceRequired);
         }
         let mut acquired = Vec::new();
         for target in next.unix {
+            if !previous.unix.iter().any(|old| old.path == target.path) {
+                acquired.push(crate::listener_plan::AcquiredUdsTarget {
+                    target,
+                    handoff: None,
+                });
+                continue;
+            }
             let source = {
                 let publication = self
                     .owner
@@ -428,46 +449,145 @@ impl Transaction<'_> {
             let handoff = source
                 .prepare(&target.path)
                 .map_err(|_| PublishError::ResourceRequired)?;
-            acquired.push(crate::listener_plan::AcquiredUdsTarget { target, handoff });
+            acquired.push(crate::listener_plan::AcquiredUdsTarget {
+                target,
+                handoff: Some(handoff),
+            });
         }
         Ok(acquired)
     }
     /// Reconcile all planned TCP endpoints with the current owner. This only
     /// supports handoffs, including renamed listeners. Add/remove transitions
     /// reject before acquisition; lookup failure never falls back to a bind.
+    #[cfg(test)]
     pub(crate) fn acquire_tcp_plan(
         &self,
         candidate: &hj_core::config::ServerConfig,
     ) -> Result<crate::listener_plan::AcquiredTcpPlan, PublishError> {
-        use crate::listener_plan::TcpTransition;
-        let plan = self.tcp_plan(candidate)?;
-        let previous = self.tcp_plan(&self.current.server)?;
-        let changes = plan.transitions_from(&previous);
-        if changes
-            .iter()
-            .any(|change| !matches!(change, TcpTransition::Handoff { .. }))
-        {
+        self.acquire_tcp_transitions(candidate, None)
+    }
+
+    fn acquire_tcp_transitions(
+        &self,
+        candidate: &hj_core::config::ServerConfig,
+        add_workers: Option<usize>,
+    ) -> Result<crate::listener_plan::AcquiredTcpPlan, PublishError> {
+        use crate::listener_plan::{TcpTransition, addresses_overlap};
+        let reload_quic_topology = add_workers.is_some();
+        if !reload_quic_topology && self.current.server.quic_enable != candidate.quic_enable {
             return Err(PublishError::ResourceRequired);
         }
+        let plan = self.tcp_plan(candidate)?;
+        let previous = self.tcp_plan(&self.current.server)?;
+        let quic_new = if reload_quic_topology {
+            self.quic_changes(candidate)?.1
+        } else {
+            Default::default()
+        };
         let mut targets = std::collections::HashMap::new();
-        for change in changes {
-            let TcpTransition::Handoff {
-                source,
-                target,
-                address,
-            } = change
-            else {
-                return Err(PublishError::ResourceRequired);
-            };
-            if self.current.server.quic_enable && source.tls && source.name != target.name {
-                // Existing QUIC connection IDs retain the bound worker's listener identity.
-                return Err(PublishError::ResourceRequired);
+        let mut new_workers = std::collections::HashMap::new();
+        for change in plan.transitions_from(&previous) {
+            match change {
+                TcpTransition::Handoff {
+                    source,
+                    target,
+                    address,
+                } => {
+                    if !reload_quic_topology
+                        && candidate.quic_enable
+                        && source.tls
+                        && source.name != target.name
+                    {
+                        // Bound QUIC connection IDs retain their listener identity.
+                        return Err(PublishError::ResourceRequired);
+                    }
+                    let acquired = self.tcp_handoff(&source, address)?;
+                    targets.insert(target, acquired);
+                }
+                TcpTransition::Add { target, address } => {
+                    let workers = add_workers.ok_or(PublishError::ResourceRequired)?;
+                    if previous
+                        .targets
+                        .iter()
+                        .any(|old| addresses_overlap(old.address, address))
+                    {
+                        // An overlapping bind can divert traffic before publication.
+                        return Err(PublishError::ResourceRequired);
+                    }
+                    new_workers.insert(target, workers);
+                }
+                TcpTransition::Remove { .. } => {
+                    if add_workers.is_none() {
+                        return Err(PublishError::ResourceRequired);
+                    }
+                }
             }
-            let acquired = self.tcp_handoff(&source, address)?;
-            targets.insert(target, acquired);
         }
-        Ok(crate::listener_plan::AcquiredTcpPlan { targets })
+        if (!new_workers.is_empty() || !quic_new.is_empty())
+            && self
+                .owner
+                .publication
+                .lock()
+                .expect("publication mutex poisoned")
+                .resources
+                .is_retiring()
+        {
+            // A removed address can still be owned by a draining generation.
+            // Wait for relinquishment before opening any new bind.
+            return Err(PublishError::RetirementBusy);
+        }
+        Ok(crate::listener_plan::AcquiredTcpPlan {
+            targets,
+            new_workers,
+            quic_new,
+            reload_quic_topology,
+        })
     }
+
+    /// Keep UDP sockets with the same name and address so existing
+    /// connection IDs stay on their original endpoints. Any fresh bind
+    /// must be disjoint from every live UDP address.
+    fn quic_changes(
+        &self,
+        candidate: &hj_core::config::ServerConfig,
+    ) -> Result<
+        (
+            std::collections::HashSet<Arc<str>>,
+            std::collections::HashSet<Arc<str>>,
+        ),
+        PublishError,
+    > {
+        let previous = self.tcp_plan(&self.current.server)?;
+        let next = self.tcp_plan(candidate)?;
+        let previous: Vec<_> = previous
+            .targets
+            .iter()
+            .filter(|old| old.identity.tls && self.current.server.quic_enable)
+            .collect();
+        let mut retained = std::collections::HashSet::new();
+        let mut added = std::collections::HashSet::new();
+        for endpoint in next
+            .targets
+            .iter()
+            .filter(|target| target.identity.tls && candidate.quic_enable)
+        {
+            if previous
+                .iter()
+                .any(|old| old.identity == endpoint.identity && old.address == endpoint.address)
+            {
+                retained.insert(endpoint.identity.name.clone());
+            } else if previous
+                .iter()
+                .any(|old| crate::listener_plan::addresses_overlap(old.address, endpoint.address))
+            {
+                return Err(PublishError::ResourceRequired);
+            } else {
+                added.insert(endpoint.identity.name.clone());
+            }
+        }
+        Ok((retained, added))
+    }
+
     /// Pure planning only. Binding/handoff and full resource admission remain
     /// separate, and the network API still rejects resource-changing requests.
     pub(crate) fn tcp_plan<'a>(
@@ -591,7 +711,7 @@ impl Transaction<'_> {
         self,
         expected: &str,
         next: Arc<ServerState>,
-        mut resources: Option<TransportResources>,
+        resources: Option<TransportResources>,
     ) -> Result<(), PublishError> {
         // Serialize shutdown with the complete publication/health transition.
         let mut publication = self
@@ -622,13 +742,32 @@ impl Transaction<'_> {
             {
                 return Err(PublishError::ResourceRequired);
             }
-            let policy_names: Vec<_> = resources.quic_policy_names().collect();
-            if policy_names.len() != publication.quic.len()
-                || policy_names
+            let policy_names: std::collections::HashSet<_> =
+                resources.quic_policy_names().cloned().collect();
+            let active_names: std::collections::HashSet<_> = publication
+                .quic
+                .iter()
+                .map(|endpoint| endpoint.name.clone())
+                .collect();
+            if resources.reload_quic_topology {
+                let (retained, added) = self.quic_changes(&next.server)?;
+                let staged: std::collections::HashSet<_> = resources
+                    .quic_additions
                     .iter()
-                    .zip(&publication.quic)
-                    .any(|(name, endpoint)| *name != &endpoint.name)
-            {
+                    .map(|endpoint| endpoint.name.clone())
+                    .collect();
+                if policy_names != retained
+                    || !retained.is_subset(&active_names)
+                    || staged != added
+                    || staged.len() != resources.quic_additions.len()
+                    || resources
+                        .quic_additions
+                        .iter()
+                        .any(|endpoint| !endpoint.is_prepared_for(&next.trust_epoch))
+                {
+                    return Err(PublishError::ResourceRequired);
+                }
+            } else if policy_names != active_names || !resources.quic_additions.is_empty() {
                 return Err(PublishError::ResourceRequired);
             }
             if !publication.resources.has_capacity() {
@@ -677,17 +816,28 @@ impl Transaction<'_> {
             commit.publish_catalog();
         }
         self.owner.holder.store(next.clone());
-        if let Some(resources) = resources.as_mut() {
-            for (endpoint, (_, policy)) in
-                publication.quic.iter().zip(resources.take_quic_policies())
-            {
-                endpoint.publish(policy);
-            }
-        }
         self.current.proxy.pool().stop_health_checks();
         next.proxy.pool().activate_health_checks();
-        if let Some(resources) = resources {
-            publication.resources.replace(resources);
+        if let Some(mut resources) = resources {
+            let mut policies: std::collections::HashMap<_, _> =
+                resources.take_quic_policies().into_iter().collect();
+            let mut retired = Vec::new();
+            let mut active = Vec::new();
+            for endpoint in std::mem::take(&mut publication.quic) {
+                if let Some(policy) = policies.remove(&endpoint.name) {
+                    endpoint.publish(policy);
+                    active.push(endpoint);
+                } else {
+                    retired.push(endpoint);
+                }
+            }
+            let additions = std::mem::take(&mut resources.quic_additions);
+            publication.resources.replace_with_quic(resources, retired);
+            for endpoint in additions {
+                endpoint.activate();
+                active.push(endpoint);
+            }
+            publication.quic = active;
         }
         #[cfg(feature = "acme")]
         if let Some(commit) = managed_commit {

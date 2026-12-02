@@ -67,7 +67,8 @@ pub use directives::{
     AccessDecision, EnvAssignment, ErrorDoc, HeaderOp, ReqAttrs, chain_response_headers,
 };
 pub use directives::{
-    HeaderOpKind, PreparedHeaderOp, chain_prepared_headers, for_each_prepared_header,
+    HeaderOpKind, PreparedHeaderOp, PreparedResponseOp, chain_prepared_headers,
+    for_each_prepared_header, for_each_response_header, for_each_response_header_with_request,
 };
 pub use error::RewriteError;
 pub use htaccess::{
@@ -93,6 +94,9 @@ pub use rules::{
 mod tests;
 
 pub mod header_edit;
+mod header_value;
 pub use header_edit::{HeaderEdit, HeaderMutationError};
+pub use header_value::{HeaderValueContext, HeaderValueTemplate};
 
-pub use directives::apply_request_headers;
+pub use directives::{apply_request_headers, apply_request_headers_with_context};
+pub use htaccess::allowed_echo_header;

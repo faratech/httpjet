@@ -126,6 +126,10 @@ pub struct StaticIdentityLength(pub u64);
 #[derive(Clone, Copy, Debug)]
 pub struct HeadResponse;
 
+/// The trusted directory policy also makes this response type compressible.
+#[derive(Clone, Copy)]
+pub struct DirectoryDeflate;
+
 /// Response extension: `encoded` is `identity` already encoded as `enc` by
 /// [`Compress::encode_full`] — the page cache stores that one encode and hands it on so the
 /// serve does not encode again. [`Compress`] uses it only where it would itself encode exactly
@@ -464,7 +468,7 @@ impl Compress {
         if ct_base(ct).eq_ignore_ascii_case("text/event-stream") {
             return None;
         }
-        if !self.compressible.matches(ct) {
+        if !self.compressible.matches(ct) && resp.extensions().get::<DirectoryDeflate>().is_none() {
             return None;
         }
 

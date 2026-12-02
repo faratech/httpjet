@@ -217,7 +217,7 @@ pub struct ServerState {
     pub(crate) request_decompression: crate::uring::request_body::RequestDecompression,
     /// Optional loopback request-inspection sidecar. Process-lifetime CLI
     /// policy, carried unchanged across application configuration reloads.
-    pub waf: Option<Arc<crate::waf::Sidecar>>,
+    pub waf: Option<Arc<crate::waf::Inspector>>,
     /// Compile-time linked request/response extensions. Empty in the shipped
     /// binary; process-lifetime and carried unchanged across config reloads.
     pub extensions: Arc<hj_extension::ExtensionRegistry>,
@@ -375,6 +375,7 @@ pub struct ServerState {
     /// (OPS2) Shutdown signal. The io_uring accept loops select on it (stop accepting
     /// + drain in-flight connections); the main loop then drains `active_conns`.
     pub shutdown: CancellationToken,
+    pub(crate) esi_vhosts: Arc<std::collections::HashSet<String>>,
 }
 
 /// Runtime OPS counters, held behind one `Arc<Metrics>` on [`ServerState`] and carried
@@ -1328,6 +1329,7 @@ impl ServerState {
             tracing::info!(extension = name, kind, "compile-time extension registered");
         }
         Ok(Arc::new(ServerState {
+            esi_vhosts: Default::default(),
             generation: 1,
             trust_epoch: Arc::new(()),
             response_cache_epoch: None,
@@ -1504,16 +1506,6 @@ impl ServerState {
                 );
             }
         }
-        // (#234 residual) quicEnable is read exactly once at boot to build the H3
-        // listener; a SIGHUP flip neither applies nor warns — make it loud instead.
-        if old.server.quic_enable != server.quic_enable {
-            tracing::warn!(
-                old = old.server.quic_enable,
-                new = server.quic_enable,
-                "SIGHUP: <quic><quicEnable> changed but the QUIC/H3 listener is fixed at \
-                 BOOT — RESTART httpjet to apply"
-            );
-        }
         let geo = Arc::new(build_geo_rules(&server)?);
         let fastcgi = configured_fastcgi_handlers(&server, &old.body_budget)?;
         for vhost in vhost_log_spec_changes(&old.server, &server) {
@@ -1524,6 +1516,7 @@ impl ServerState {
             );
         }
         Ok(Arc::new(ServerState {
+            esi_vhosts: old.esi_vhosts.clone(),
             generation,
             trust_epoch: old.trust_epoch.clone(),
             response_cache_epoch: old.response_cache_epoch.clone(),
@@ -1829,6 +1822,7 @@ mod tests {
             rolling_bytes: 0,
             keep_days: 0,
             log_headers: 0,
+            log_notes: Vec::new(),
         });
         let state = state(Arc::new(server));
         assert!(state.vhost_error_logger("site").is_some());
@@ -2917,6 +2911,7 @@ mod tests {
             rolling_bytes: 1,
             keep_days: 1,
             log_headers: 0,
+            log_notes: Vec::new(),
         };
         let added = with(log.clone(), false);
         assert_eq!(vhost_log_spec_changes(&base, &added), vec!["b".to_string()]);
@@ -2924,6 +2919,7 @@ mod tests {
         let headers = with(
             hj_core::config::VhostLogFile {
                 log_headers: 3,
+                log_notes: Vec::new(),
                 ..log.clone()
             },
             false,

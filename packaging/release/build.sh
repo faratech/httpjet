@@ -58,6 +58,14 @@ cp LICENSE THIRD_PARTY_NOTICES.md "$release_output/"
 release_session="$release_work/source-session"
 python3 packaging/release/build-session.py session "$release_source" "$release_session" "$release_commit" "$release_tag" "$release_arch" "$release_id" "$SOURCE_DATE_EPOCH"
 python3 packaging/release/build-session.py compile "$release_session"
+# Verify both managed HTTPS entry points on the actual carrier input.
+release_serve_help=$("$release_session/httpjet" serve --help)
+for release_flag in --acme-sites --acme-vhosts --acme-accept-terms --acme-enroll-store; do
+  if ! grep -Eq "^[[:space:]]+$release_flag([[:space:]]|$)" <<<"$release_serve_help"; then
+    printf 'static release binary lacks required ACME option %s\n' "$release_flag" >&2
+    exit 1
+  fi
+done
 python3 packaging/release/package-carriers.py "$release_source" "$release_session" "$release_output" "$release_arch" "$release_id"
 bash packaging/release/build-probe.sh "$release_arch" "$release_output/io-uring-probe-$release_arch"
 cp packaging/release/io-uring-probe.c "$release_output/"
@@ -89,7 +97,7 @@ for path in sorted(out.iterdir()):
 p={'schema':2,'version':version,'upstream_version':version,'revision':int(revision),'package_revision':int(revision),
  'release_id':rid,'debian_version':rid,'tag':tag,'commit':commit,'architecture':arch,'archive_fingerprint':fpr,
  'rustc_version':'1.100.1','source_date_epoch':int(epoch),'builder':'native Debian12/Rust1.100.1; static musl source payload; authenticated same-run carriers',
- 'features':[],'compatibility_flags':['--no-multishot-accept'],'libc':'musl',
+ 'features':['acme'],'compatibility_flags':['--no-multishot-accept'],'libc':'musl',
  'target':{'amd64':'x86_64-unknown-linux-musl','arm64':'aarch64-unknown-linux-musl'}[arch],
  'elf':m.load(work/'elf.json'),'dictionary_trainer':m.load(work/'trainer/trainer.json'),
  'source_tree_sha256':carriers['source_tree_sha256'],'binary_sha256':carriers['binary_sha256'],

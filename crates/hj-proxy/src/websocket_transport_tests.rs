@@ -39,6 +39,20 @@ async fn exchange(upgrade: crate::WebSocketUpgrade) {
 #[tokio::test]
 async fn wss_upgrade_verifies_issuer_and_name_and_preserves_buffered_bytes() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    struct Bundle(std::path::PathBuf);
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let bundle =
+        Bundle(std::env::temp_dir().join(format!("hj-wss-ca-{}-{unique}", std::process::id())));
+    std::fs::create_dir(&bundle.0).unwrap();
+    let trust = bundle.0.join("ca.pem");
     for (trusted, hostname, succeeds) in [
         (true, "localhost", true),
         (false, "localhost", false),
@@ -64,35 +78,13 @@ async fn wss_upgrade_verifies_issuer_and_name_and_preserves_buffered_bytes() {
                 false
             }
         });
-        let mut target =
-            ProxyTarget::parse_url(&format!("wss://{hostname}:{port}/socket")).unwrap();
-        target.name = Some("tls-upgrade-fixture".into());
+        std::fs::write(&trust, certificate.cert.pem()).unwrap();
+        let target = ProxyTarget::from_websocket_map(&hj_core::config::WebSocketMap {
+            uri: "/socket".into(),
+            address: format!("wss://{hostname}:{port}/socket"),
+            upstream_ca_file: trusted.then(|| trust.clone()),
+        });
         let proxy = Proxy::new();
-        if trusted {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(leaf).unwrap();
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            drop(
-                proxy
-                    .pool
-                    .get_or_create(
-                        &target,
-                        proxy.default_max_conns,
-                        proxy.default_keep_alive,
-                        proxy.default_connect_timeout,
-                    )
-                    .unwrap(),
-            );
-            let mut pools = proxy.pool.pools.write();
-            let (_, entry) = pools
-                .values_mut()
-                .flat_map(|bucket| bucket.iter_mut())
-                .next()
-                .unwrap();
-            Arc::get_mut(&mut entry.upstream).unwrap().tls_config = Some(Ok(Arc::new(config)));
-        }
         let attempt = tokio::time::timeout(
             Duration::from_secs(5),
             proxy.proxy_websocket(&ctx("192.0.2.1", false), sample_ws_request(), &target),
@@ -132,6 +124,7 @@ async fn unix_websocket_mapping_reaches_its_socket_and_preserves_buffered_bytes(
     let target = ProxyTarget::from_websocket_map(&hj_core::config::WebSocketMap {
         uri: "/socket".into(),
         address: format!("unix:{}|/socket", path.0.display()),
+        upstream_ca_file: None,
     });
     let upgrade = Proxy::new()
         .proxy_websocket(&ctx("192.0.2.1", false), sample_ws_request(), &target)

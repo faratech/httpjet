@@ -51,6 +51,15 @@ impl PrivateStore {
 
     /// Open the same private single-writer storage for a registry-owned schema.
     pub fn open_directory(path: &std::path::Path) -> io::Result<Self> {
+        Self::open_directory_inner(path, false)
+    }
+
+    /// Provision the final private directory beneath verified existing parents.
+    pub fn open_or_create_directory(path: &std::path::Path) -> io::Result<Self> {
+        Self::open_directory_inner(path, true)
+    }
+
+    fn open_directory_inner(path: &std::path::Path, create: bool) -> io::Result<Self> {
         if !path.is_absolute()
             || path == std::path::Path::new("/")
             || path
@@ -62,7 +71,8 @@ impl PrivateStore {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut directory = File::from(fs::open("/", flags, Mode::empty())?);
         let uid = rustix::process::geteuid().as_raw();
-        for component in path.components() {
+        let mut components = path.components().peekable();
+        while let Some(component) = components.next() {
             let Component::Normal(name) = component else {
                 continue;
             };
@@ -75,7 +85,18 @@ impl PrivateStore {
             {
                 return Err(invalid());
             }
-            directory = File::from(fs::openat(&directory, name, flags, Mode::empty())?);
+            let opened = match fs::openat(&directory, name, flags, Mode::empty()) {
+                Err(rustix::io::Errno::NOENT) if create && components.peek().is_none() => {
+                    match fs::mkdirat(&directory, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                        Ok(()) => directory.sync_all()?,
+                        Err(rustix::io::Errno::EXIST) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    fs::openat(&directory, name, flags, Mode::empty())?
+                }
+                result => result?,
+            };
+            directory = File::from(opened);
         }
         let metadata = directory.metadata()?;
         if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
@@ -205,6 +226,23 @@ mod tests {
             stdfs::remove_dir_all(&self.0).unwrap();
         }
     }
+    #[test]
+    fn provisioning_creates_only_the_final_private_directory() {
+        let parent = Fixture::new();
+        let target = parent.0.join("account");
+        let store = PrivateStore::open_or_create_directory(&target).unwrap();
+        assert_eq!(target.metadata().unwrap().mode() & 0o7777, 0o700);
+        assert!(PrivateStore::open_or_create_directory(&target).is_err());
+        drop(store);
+
+        let symlink_path = parent.0.join("alias");
+        symlink(&target, &symlink_path).unwrap();
+        assert!(PrivateStore::open_or_create_directory(&symlink_path).is_err());
+        assert!(PrivateStore::open_or_create_directory(&symlink_path.join("child")).is_err());
+        assert!(PrivateStore::open_or_create_directory(&parent.0.join("missing/child")).is_err());
+        assert!(!target.join("child").exists());
+    }
+
     #[test]
     fn snapshot_roundtrip_lock_and_restart() {
         let f = Fixture::new();

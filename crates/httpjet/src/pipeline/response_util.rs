@@ -286,12 +286,12 @@ async fn render_path_error_document(
             .extensions_mut()
             .insert(hj_static::IndexFilesOverride(index_files.to_vec()));
     }
-    if target_chain().any(|ht| ht.has_type_override) {
+    if target_chain().any(|ht| ht.has_type_override || ht.has_file_etag()) {
         let chain: Vec<Arc<Htaccess>> = target_chain_with_dirs
             .iter()
             .map(|(_, ht)| ht.clone())
             .collect();
-        super::apply_content_type_override(&chain, rel, &mut subreq);
+        super::apply_static_file_overrides(&chain, rel, ctx.server.tuning.file_etag, &mut subreq);
     }
     let mut served = run_handler(&state.static_handler, ctx, subreq).await;
     let withdrawn_chain: Vec<Arc<Htaccess>> = if super::symlinks_withdrawn(target_chain()) {
@@ -559,7 +559,16 @@ pub(super) async fn error_doc_or_page(
     let mut resp = error_page(status);
     apply_error_document(state, ctx, request_headers, chain, cur_path, &mut resp).await;
     let rel = resolved_rel_path(cur_path);
-    apply_error_response_headers(ctx, chain, &rel, None, request_path, status, &mut resp);
+    apply_error_response_headers(
+        ctx,
+        chain,
+        &rel,
+        None,
+        request_path,
+        request_headers,
+        status,
+        &mut resp,
+    );
     resp
 }
 
@@ -599,7 +608,16 @@ pub(super) async fn auth_refusal(
         }
     }
     let rel = resolved_rel_path(cur_path);
-    apply_error_response_headers(ctx, chain, &rel, None, request_path, status, &mut resp);
+    apply_error_response_headers(
+        ctx,
+        chain,
+        &rel,
+        None,
+        request_path,
+        request_headers,
+        status,
+        &mut resp,
+    );
     resp
 }
 
@@ -612,11 +630,20 @@ pub(super) fn apply_error_response_headers(
     rel_path: &str,
     target_basename: Option<&str>,
     request_path: &str,
+    request_headers: &http::HeaderMap,
     status: StatusCode,
     resp: &mut Response,
 ) {
     let served = std::mem::replace(resp.status_mut(), status);
-    apply_response_headers_for_target(ctx, chain, rel_path, target_basename, request_path, resp);
+    apply_response_headers_for_target(
+        ctx,
+        chain,
+        rel_path,
+        target_basename,
+        request_path,
+        Some(request_headers),
+        resp,
+    );
     *resp.status_mut() = served;
 }
 

@@ -990,6 +990,28 @@ mod tests {
     // ----- (Tier 2) per-listener proxyProtocol -----
 
     #[test]
+    fn websocket_ca_bundle_is_case_insensitive_and_requires_wss() {
+        let ctx = SubstCtx {
+            server_root: "/fixture".into(),
+            ..Default::default()
+        };
+        let xml = |address| {
+            format!(
+                "<virtualHostConfig><docRoot>/fixture/public</docRoot><websocketList><websocket><uri>/socket</uri>\
+                 <address>{address}</address><caCertFile>$SERVER_ROOT/custom.pem</caCertFile>\
+                 </websocket></websocketList></virtualHostConfig>"
+            )
+        };
+        let parsed = parse_vhost_config(&xml("wss://localhost:8443"), &ctx).unwrap();
+        assert_eq!(
+            parsed.websockets[0].upstream_ca_file.as_deref(),
+            Some(std::path::Path::new("/fixture/custom.pem"))
+        );
+        let error = parse_vhost_config(&xml("ws://localhost:8080"), &ctx).unwrap_err();
+        assert!(error.to_string().contains("requires a URI and an explicit wss:// upstream"));
+    }
+
+    #[test]
     fn proxy_protocol_is_per_listener_and_available_on_plain_listeners() {
         use super::raw::{RawListener, RawListenerList};
         let list = RawListenerList {

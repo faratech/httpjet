@@ -70,44 +70,74 @@ fn require_h2_alpn(authority: &str, negotiated: Option<&[u8]>) -> Result<(), Pro
     }
 }
 
-/// (Tier 2) Build a TLS client config with upstream mTLS client authentication.
-/// The cert/key pair authenticates this origin to the upstream backend.
-fn client_tls_config_with_cert(
-    cert_path: &std::path::Path,
-    key_path: &std::path::Path,
-    http2: bool,
-) -> Result<Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    use rustls::pki_types::pem::PemObject as _;
-    let certs: Vec<_> =
-        rustls::pki_types::CertificateDer::pem_reader_iter(std::fs::File::open(cert_path)?)
-            .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(std::fs::File::open(key_path)?)?;
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)?;
-    Ok(Arc::new(with_upstream_alpn(config, http2)))
-}
-
-/// Resolve the explicitly configured upstream TLS identity. Anonymous TLS is
-/// valid only when neither credential path is configured; an incomplete or
-/// unusable identity must remain a hard dial error rather than silently
-/// disabling client authentication.
+/// Resolve the explicitly configured upstream TLS trust or client identity.
+/// A private trust bundle replaces the shared public roots for this target.
 fn upstream_tls_config(
+    ca_path: Option<&std::path::Path>,
     cert_path: Option<&std::path::Path>,
     key_path: Option<&std::path::Path>,
     http2: bool,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    match (cert_path, key_path) {
-        (None, None) => Ok(client_tls_config(http2)),
-        (Some(cert), Some(key)) => client_tls_config_with_cert(cert, key, http2)
-            .map_err(|e| format!("invalid upstream client TLS certificate/key: {e}")),
-        _ => Err(
-            "upstream client TLS authentication requires both clientCertFile and clientKeyFile"
-                .to_string(),
-        ),
+    use rustls::pki_types::pem::PemObject as _;
+
+    if ca_path.is_none() && cert_path.is_none() && key_path.is_none() {
+        return Ok(client_tls_config(http2));
     }
+    if cert_path.is_some() != key_path.is_some() {
+        return Err(
+            "upstream client TLS authentication requires both clientCertFile and clientKeyFile"
+                .into(),
+        );
+    }
+    let roots = upstream_roots(ca_path)
+        .map_err(|error| format!("invalid upstream TLS CA bundle: {error}"))?;
+    let config = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let config = if let Some((cert_path, key_path)) = cert_path.zip(key_path) {
+        let load = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let certs: Vec<_> =
+                rustls::pki_types::CertificateDer::pem_reader_iter(std::fs::File::open(cert_path)?)
+                    .collect::<Result<Vec<_>, _>>()?;
+            let key =
+                rustls::pki_types::PrivateKeyDer::from_pem_reader(std::fs::File::open(key_path)?)?;
+            Ok(config.with_client_auth_cert(certs, key)?)
+        };
+        load().map_err(|error| format!("invalid upstream client TLS certificate/key: {error}"))?
+    } else {
+        config.with_no_client_auth()
+    };
+    Ok(Arc::new(with_upstream_alpn(config, http2)))
+}
+
+fn upstream_roots(
+    ca_path: Option<&std::path::Path>,
+) -> Result<rustls::RootCertStore, Box<dyn std::error::Error + Send + Sync>> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+    use std::io::Read as _;
+
+    let mut roots = rustls::RootCertStore::empty();
+    let Some(path) = ca_path else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        return Ok(roots);
+    };
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err("expected a regular PEM file of at most 1 MiB".into());
+    }
+    let mut pem = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut pem)?;
+    if pem.len() as u64 > MAX_BYTES {
+        return Err("CA bundle exceeds 1 MiB".into());
+    }
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(cert?)?;
+    }
+    if roots.is_empty() {
+        return Err("CA bundle has no certificates".into());
+    }
+    Ok(roots)
 }
 
 /// Consecutive connect failures before the circuit breaker opens.
@@ -198,6 +228,46 @@ impl AnySender {
     }
 }
 
+trait DialHandshake {
+    type Output;
+    fn finish<IO>(
+        self,
+        upstream: &Upstream,
+        io: IO,
+    ) -> impl std::future::Future<Output = Result<Self::Output, ProxyError>> + Send
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
+}
+
+struct ProxyHandshake(Option<tokio::sync::oneshot::Sender<OwnedDriver>>);
+
+impl DialHandshake for ProxyHandshake {
+    type Output = AnySender;
+    async fn finish<IO>(self, upstream: &Upstream, io: IO) -> Result<Self::Output, ProxyError>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        upstream.http_handshake(io, self.0).await
+    }
+}
+
+struct GrpcHandshake;
+
+impl DialHandshake for GrpcHandshake {
+    type Output = crate::grpc_shared::Session;
+    async fn finish<IO>(self, upstream: &Upstream, io: IO) -> Result<Self::Output, ProxyError>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::time::timeout(
+            upstream.dial_timeout(),
+            crate::grpc_shared::Session::open(io),
+        )
+        .await
+        .map_err(|_| ProxyError::ConnectTimeout)?
+    }
+}
+
 /// A pooled, ready-to-use upstream connection.
 pub(crate) struct PooledConn {
     pub(crate) sender: AnySender,
@@ -234,6 +304,7 @@ pub struct Upstream {
     /// Max time to wait for upstream response *headers* (not the body).
     response_timeout: Duration,
     idle: Mutex<VecDeque<PooledConn>>,
+    rpc_session: std::sync::OnceLock<tokio::sync::Mutex<Option<Arc<crate::grpc_shared::Session>>>>,
     /// Consecutive connect-failure count feeding the circuit breaker.
     fail_count: AtomicU32,
     /// Lock-free fast-path hint mirroring `tripped_at.is_some()`.
@@ -266,6 +337,7 @@ impl Upstream {
         let requires_h2 = target.http2;
         let tls_config = requires_tls.then(|| {
             upstream_tls_config(
+                target.upstream_ca_file.as_deref(),
                 target.client_cert_file.as_deref(),
                 target.client_key_file.as_deref(),
                 requires_h2,
@@ -304,6 +376,7 @@ impl Upstream {
             },
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             idle: Mutex::new(VecDeque::new()),
+            rpc_session: std::sync::OnceLock::new(),
             fail_count: AtomicU32::new(0),
             breaker_tripped: std::sync::atomic::AtomicBool::new(false),
             tripped_at: Mutex::new(None),
@@ -569,6 +642,45 @@ impl Upstream {
         &self,
         owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
     ) -> Result<AnySender, ProxyError> {
+        self.dial_transport(ProxyHandshake(owner)).await
+    }
+
+    pub(crate) async fn shared_rpc_session(
+        &self,
+        stale: Option<&Arc<crate::grpc_shared::Session>>,
+    ) -> Result<Arc<crate::grpc_shared::Session>, ProxyError> {
+        let slot = self.rpc_session.get_or_init(Default::default);
+        let mut slot = tokio::time::timeout(self.dial_timeout(), slot.lock())
+            .await
+            .map_err(|_| ProxyError::ConnectTimeout)?;
+        if let Some(current) = slot.as_ref()
+            && stale.is_none_or(|failed| !Arc::ptr_eq(failed, current))
+        {
+            return Ok(current.clone());
+        }
+        if matches!(self.breaker_gate(), BreakerGate::Open) {
+            return Err(ProxyError::CircuitOpen);
+        }
+        let _permit = dial_permit()?;
+        match self.dial_transport(GrpcHandshake).await {
+            Ok(session) => {
+                self.note_dial_success();
+                let session = Arc::new(session);
+                *slot = Some(session.clone());
+                Ok(session)
+            }
+            Err(error) => {
+                slot.take();
+                self.note_dial_failure();
+                Err(error)
+            }
+        }
+    }
+
+    async fn dial_transport<H: DialHandshake>(
+        &self,
+        handshake: H,
+    ) -> Result<H::Output, ProxyError> {
         match &self.transport {
             TargetTransport::Tcp(hostport) => {
                 // Resolve configured TLS credentials before opening a socket. A
@@ -610,9 +722,9 @@ impl Upstream {
                         // speak the wrong protocol.
                         require_h2_alpn(&self.authority, tls.get_ref().1.alpn_protocol())?;
                     }
-                    self.http_handshake(tls, owner).await
+                    handshake.finish(self, tls).await
                 } else {
-                    self.http_handshake(stream, owner).await
+                    handshake.finish(self, stream).await
                 }
             }
             #[cfg(unix)]
@@ -622,7 +734,7 @@ impl Upstream {
                     .await
                     .map_err(|_| ProxyError::ConnectTimeout)?
                     .map_err(ProxyError::Connect)?;
-                self.http_handshake(stream, owner).await
+                handshake.finish(self, stream).await
             }
             #[cfg(not(unix))]
             TargetTransport::Uds(_) => Err(ProxyError::Other(
@@ -845,6 +957,7 @@ struct PoolKey {
     transport: TargetTransport,
     client_cert_file: Option<std::path::PathBuf>,
     client_key_file: Option<std::path::PathBuf>,
+    upstream_ca_file: Option<std::path::PathBuf>,
     max_conns: u32,
     keep_alive: Duration,
     connect_timeout: Duration,
@@ -859,6 +972,7 @@ struct PoolKeyRef<'a> {
     transport: &'a TargetTransport,
     client_cert_file: Option<&'a std::path::Path>,
     client_key_file: Option<&'a std::path::Path>,
+    upstream_ca_file: Option<&'a std::path::Path>,
     max_conns: u32,
     keep_alive: Duration,
     connect_timeout: Duration,
@@ -879,6 +993,7 @@ impl<'a> PoolKeyRef<'a> {
             transport: &target.transport,
             client_cert_file: target.client_cert_file.as_deref(),
             client_key_file: target.client_key_file.as_deref(),
+            upstream_ca_file: target.upstream_ca_file.as_deref(),
             max_conns: max_conns.max(1),
             keep_alive,
             connect_timeout: if connect_timeout.is_zero() {
@@ -901,6 +1016,9 @@ impl<'a> PoolKeyRef<'a> {
         self.transport.hash(&mut h);
         self.client_cert_file.hash(&mut h);
         self.client_key_file.hash(&mut h);
+        if let Some(path) = self.upstream_ca_file {
+            ("upstream-ca", path).hash(&mut h);
+        }
         self.max_conns.hash(&mut h);
         self.keep_alive.hash(&mut h);
         self.connect_timeout.hash(&mut h);
@@ -918,6 +1036,7 @@ impl PoolKey {
             && &self.transport == r.transport
             && self.client_cert_file.as_deref() == r.client_cert_file
             && self.client_key_file.as_deref() == r.client_key_file
+            && self.upstream_ca_file.as_deref() == r.upstream_ca_file
             && self.max_conns == r.max_conns
             && self.keep_alive == r.keep_alive
             && self.connect_timeout == r.connect_timeout
@@ -932,6 +1051,7 @@ impl PoolKey {
             transport: &self.transport,
             client_cert_file: self.client_cert_file.as_deref(),
             client_key_file: self.client_key_file.as_deref(),
+            upstream_ca_file: self.upstream_ca_file.as_deref(),
             max_conns: self.max_conns,
             keep_alive: self.keep_alive,
             connect_timeout: self.connect_timeout,
@@ -954,6 +1074,7 @@ impl PoolKey {
             transport: target.transport.clone(),
             client_cert_file: target.client_cert_file.clone(),
             client_key_file: target.client_key_file.clone(),
+            upstream_ca_file: target.upstream_ca_file.clone(),
             max_conns: max_conns.max(1),
             keep_alive,
             connect_timeout: if connect_timeout.is_zero() {
@@ -964,8 +1085,10 @@ impl PoolKey {
         }
     }
 
-    fn has_configured_tls_identity(&self) -> bool {
-        self.client_cert_file.is_some() || self.client_key_file.is_some()
+    fn has_configured_tls_files(&self) -> bool {
+        self.client_cert_file.is_some()
+            || self.client_key_file.is_some()
+            || self.upstream_ca_file.is_some()
     }
 }
 
@@ -1098,7 +1221,7 @@ impl UpstreamPool {
         let now_ms = now_epoch_ms();
         let key_for = |peer: &ProxyTarget| {
             let mut key = PoolKey::new(peer, max, keep, connect);
-            if key.has_configured_tls_identity() {
+            if key.has_configured_tls_files() {
                 key.identity_epoch = self.identity_epoch;
             }
             key
@@ -1213,11 +1336,11 @@ impl UpstreamPool {
         let mut retained: HashMap<u64, Vec<(PoolKey, PoolEntry)>> = HashMap::new();
         for bucket in pools.values() {
             for (key, entry) in bucket {
-                // Credential files can rotate in place without changing their paths. Rebuild any
+                // TLS files can rotate in place without changing their paths. Rebuild any
                 // explicitly authenticated TLS upstream for the new generation so it re-reads the
                 // identity (or retains a new load error) while the old generation's in-flight handles
                 // drain naturally. Anonymous pools still retain their live connections.
-                if !key.has_configured_tls_identity()
+                if !key.has_configured_tls_files()
                     && (key.name.is_none() || retained_named.contains(key))
                 {
                     // (#584) Carry failover cooldowns together with retained upstreams.
@@ -1883,8 +2006,8 @@ mod tests {
         std::fs::write(&cert_path, generated.cert.pem()).expect("write client cert");
         std::fs::write(&key_path, generated.signing_key.serialize_pem()).expect("write client key");
 
-        let config =
-            client_tls_config_with_cert(&cert_path, &key_path, true).expect("build mTLS h2 config");
+        let config = upstream_tls_config(None, Some(&cert_path), Some(&key_path), true)
+            .expect("build mTLS h2 config");
         assert_eq!(config.alpn_protocols, [b"h2".to_vec()]);
         assert!(
             config.client_auth_cert_resolver.has_certs(),
@@ -1909,15 +2032,15 @@ mod tests {
         let missing_cert = std::env::temp_dir().join(format!("{unique}.missing-cert.pem"));
         let missing_key = std::env::temp_dir().join(format!("{unique}.missing-key.pem"));
         assert!(
-            upstream_tls_config(Some(&missing_cert), Some(&missing_key), false).is_err(),
+            upstream_tls_config(None, Some(&missing_cert), Some(&missing_key), false).is_err(),
             "missing configured credentials must fail instead of selecting anonymous HTTPS"
         );
         assert!(
-            upstream_tls_config(Some(&missing_cert), None, false).is_err(),
+            upstream_tls_config(None, Some(&missing_cert), None, false).is_err(),
             "a one-sided HTTPS identity must fail closed"
         );
         assert!(
-            upstream_tls_config(None, Some(&missing_key), true).is_err(),
+            upstream_tls_config(None, None, Some(&missing_key), true).is_err(),
             "a one-sided h2s identity must fail closed"
         );
         let mut target = ProxyTarget::parse_url("https://127.0.0.1:9/").unwrap();
@@ -1933,22 +2056,22 @@ mod tests {
         std::fs::write(&bad_cert, b"not a certificate").unwrap();
         std::fs::write(&bad_key, b"not a private key").unwrap();
         assert!(
-            upstream_tls_config(Some(&bad_cert), Some(&bad_key), false).is_err(),
+            upstream_tls_config(None, Some(&bad_cert), Some(&bad_key), false).is_err(),
             "malformed HTTPS credentials must fail closed"
         );
         assert!(
-            upstream_tls_config(Some(&bad_cert), Some(&bad_key), true).is_err(),
+            upstream_tls_config(None, Some(&bad_cert), Some(&bad_key), true).is_err(),
             "malformed h2s credentials must fail closed"
         );
         std::fs::remove_file(bad_cert).unwrap();
         std::fs::remove_file(bad_key).unwrap();
 
         assert!(
-            upstream_tls_config(None, None, false).is_ok(),
+            upstream_tls_config(None, None, None, false).is_ok(),
             "HTTPS without configured credentials remains anonymous"
         );
         assert!(
-            upstream_tls_config(None, None, true).is_ok(),
+            upstream_tls_config(None, None, None, true).is_ok(),
             "h2s without configured credentials remains anonymous"
         );
     }
@@ -2072,10 +2195,10 @@ mod tests {
         std::fs::write(&cert_path, generated.cert.pem()).unwrap();
         std::fs::write(&key_path, generated.signing_key.serialize_pem()).unwrap();
 
-        let https = upstream_tls_config(Some(&cert_path), Some(&key_path), false).unwrap();
+        let https = upstream_tls_config(None, Some(&cert_path), Some(&key_path), false).unwrap();
         assert!(https.alpn_protocols.is_empty());
         assert!(https.client_auth_cert_resolver.has_certs());
-        let h2s = upstream_tls_config(Some(&cert_path), Some(&key_path), true).unwrap();
+        let h2s = upstream_tls_config(None, Some(&cert_path), Some(&key_path), true).unwrap();
         assert_eq!(h2s.alpn_protocols, [b"h2".to_vec()]);
         assert!(h2s.client_auth_cert_resolver.has_certs());
 

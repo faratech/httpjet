@@ -49,11 +49,13 @@ pub fn apply_header_mutation(
         HeaderOpKind::Unset => {
             headers.remove(name);
         }
-        HeaderOpKind::SetIfEmpty if headers.contains_key(name) => {}
-        HeaderOpKind::Set | HeaderOpKind::SetIfEmpty => {
-            let value = built()?;
-            headers.remove(name);
-            headers.insert(name, value);
+        HeaderOpKind::SetIfEmpty => {
+            if let http::header::Entry::Vacant(slot) = headers.entry(name) {
+                slot.insert(built()?);
+            }
+        }
+        HeaderOpKind::Set => {
+            headers.insert(name, built()?);
         }
         HeaderOpKind::Add => {
             headers.append(name, built()?);
@@ -89,7 +91,6 @@ pub fn apply_header_mutation(
             merged.extend_from_slice(value.as_bytes());
             let merged =
                 HeaderValue::from_bytes(&merged).map_err(|_| HeaderMutationError::InvalidValue)?;
-            headers.remove(name);
             headers.insert(name, merged);
         }
     }
@@ -97,6 +98,10 @@ pub fn apply_header_mutation(
 }
 
 impl HeaderEdit {
+    pub fn matches(&self, name: &str) -> bool {
+        self.regex.is_match(name).unwrap_or(false)
+    }
+
     pub fn compile(pattern: &str, line: usize) -> Result<Self, RewriteError> {
         if pattern.len() > 8192 {
             return Err(RewriteError::Malformed {

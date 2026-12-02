@@ -228,7 +228,7 @@ from outside the host. Existing configurations, certificates and service state a
 preserved on upgrades.
 
 The default private key is `/etc/httpjet/tls/default.key` and its certificate is
-`/etc/httpjet/tls/default.crt`. To use a trusted certificate, set `keyFile` and
+`/etc/httpjet/tls/default.crt`. To use a certificate you already have, set `keyFile` and
 `certFile` on the HTTPS listener in `/etc/httpjet/conf/httpd_config.xml`, validate
 with `httpjet --root /etc/httpjet check --strict`, then restart the service.
 `/etc/httpjet/listeners.env` controls the packaged HTTPS bind address.
@@ -236,6 +236,30 @@ with `httpjet --root /etc/httpjet check --strict`, then restart the service.
 PHP execution, page caching, metrics and automatic `.htaccess` loading are
 disabled. PHP-shaped source paths are denied by the default rewrite rules. Configure application features explicitly
 before using them.
+
+### Enable automatic HTTPS
+
+The signed Linux packages and portable archive include ACME. To enroll a site
+with Let's Encrypt, point each public hostname at the server and make TCP port
+80 reachable for HTTP-01 validation. In `/etc/httpjet/conf/httpd_config.xml`,
+map the same exact hostnames to the vhost on both the active HTTP and HTTPS
+listeners. For the stock configuration, keep the vhost name `localhost` and
+replace `localhost,www.localhost,*` in both `<domain>` entries with the public
+hostnames you configured in DNS.
+
+After reviewing the CA terms, add these values to `/etc/httpjet/listeners.env`,
+using the XML vhost name for `HTTPJET_ACME_VHOSTS`.
+
+```ini
+HTTPJET_ACME_VHOSTS=localhost
+HTTPJET_ACME_ACCEPT_TERMS=true
+```
+
+Run `httpjet --root /etc/httpjet check --strict --packaged-listeners` and restart
+the installed service. HTTPJet stores the account and certificates under
+`/var/lib/httpjet/acme-managed`, renews them automatically, and redirects the
+enrolled hostnames to HTTPS after their certificate is ready. For wildcard
+certificates, use an explicit managed site manifest with DNS-01.
 
 ### Configure and manage the server
 
@@ -354,10 +378,8 @@ surface:
   example, not the production deployment model.
 - **systemd:** unit examples and install steps are in
   [`packaging/systemd/README.md`](packaging/systemd/README.md).
-- **ACME (optional):** certificate automation is available with
-  `--features acme` and explicit runtime opt-in (HTTP-01 and
-  DNS-01/wildcard). It is disabled by default and does not replace
-  existing certbot configuration automatically.
+- **ACME (optional):** [automatic HTTPS](#enable-automatic-https) is opt-in at
+  runtime. When building from source, enable it with `--features acme`.
 - **OCSP stapling (optional):** available with `--features ocsp` and an
   explicit responder URL. It is for compatible certificate authorities,
   not current Let's Encrypt certificates (whose issuer retired OCSP).

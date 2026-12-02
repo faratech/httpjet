@@ -132,6 +132,7 @@ pub(crate) struct StreamFrame {
 
 /// A response handed back across the runtime boundary.
 pub(crate) struct BridgeResp {
+    pub suppress_h2_hints: bool,
     pub completion: Option<hj_core::ResponseCompletion>,
     pub status: http::StatusCode,
     pub headers: http::HeaderMap,
@@ -500,53 +501,41 @@ pub(crate) fn no_upgrade_final(r: BridgeResp) -> BridgeResp {
 /// framers stream frame-by-frame (their `pulls` machinery). Status + every header are
 /// preserved verbatim; the H2/H3 framers recompute their own framing from this.
 pub(crate) fn bridge_resp_to_response(r: BridgeResp) -> Response {
+    let mut headers = r.headers;
     let body = match r.body {
         BridgeBody::Full(b) => Body::Full(b),
         BridgeBody::File(f) => Body::File(f),
         BridgeBody::Frames { rx, len } => {
-            let mut headers = r.headers;
             if let Some(length) = len {
                 headers.insert(
                     http::header::CONTENT_LENGTH,
                     http::HeaderValue::from(length),
                 );
             }
-            let body = Body::Stream(
+            Body::Stream(
                 FrameChannelBody {
                     rx,
                     remaining: len,
                     trailer_lease: None,
                 }
                 .boxed(),
-            );
-            let mut response = http::Response::new(body);
-            *response.status_mut() = r.status;
-            *response.headers_mut() = headers;
-            if let Some(completion) = r.completion {
-                response.extensions_mut().insert(completion);
-            }
-            return response;
+            )
         }
         BridgeBody::Stream { rx, len } => {
-            let mut headers = r.headers;
             // A known-length stream (an uncached file) keeps its Content-Length:
             // the exact size hint tells the h2 framer the header is truthful.
             if let Some(n) = len {
                 headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(n));
             }
-            let body = Body::Stream(ChannelBody { rx, remaining: len }.boxed());
-            let mut resp = http::Response::new(body);
-            *resp.status_mut() = r.status;
-            *resp.headers_mut() = headers;
-            if let Some(completion) = r.completion {
-                resp.extensions_mut().insert(completion);
-            }
-            return resp;
+            Body::Stream(ChannelBody { rx, remaining: len }.boxed())
         }
     };
     let mut resp = http::Response::new(body);
     *resp.status_mut() = r.status;
-    *resp.headers_mut() = r.headers;
+    *resp.headers_mut() = headers;
+    if r.suppress_h2_hints {
+        resp.extensions_mut().insert(hj_core::SuppressH2EarlyHints);
+    }
     if let Some(completion) = r.completion {
         resp.extensions_mut().insert(completion);
     }
@@ -677,6 +666,7 @@ where
 /// mid-stream error instead aborts the response (see `BridgeBody::Stream`).
 pub(crate) fn bad_gateway() -> BridgeResp {
     BridgeResp {
+        suppress_h2_hints: false,
         completion: None,
         status: http::StatusCode::BAD_GATEWAY,
         headers: http::HeaderMap::new(),
@@ -690,6 +680,7 @@ pub(crate) fn bad_gateway() -> BridgeResp {
 /// server capacity, not a client error.
 pub(crate) fn service_unavailable_resp() -> BridgeResp {
     BridgeResp {
+        suppress_h2_hints: false,
         completion: None,
         status: http::StatusCode::SERVICE_UNAVAILABLE,
         headers: http::HeaderMap::new(),
@@ -724,6 +715,10 @@ fn full_resp(mut parts: http::response::Parts, body: Bytes, bw_rate: Option<u64>
     // The Full arms own `parts` outright — move the header map instead of cloning it per
     // bridged response.
     BridgeResp {
+        suppress_h2_hints: parts
+            .extensions
+            .get::<hj_core::SuppressH2EarlyHints>()
+            .is_some(),
         completion: take_response_completion(&mut parts.extensions),
         status: parts.status,
         headers: parts.headers,
@@ -752,6 +747,10 @@ pub(crate) async fn fast_response(r: Response, direct_file: bool) -> BridgeResp 
             let status = parts.status;
             observe_response_head(&mut parts, status);
             BridgeResp {
+                suppress_h2_hints: parts
+                    .extensions
+                    .get::<hj_core::SuppressH2EarlyHints>()
+                    .is_some(),
                 completion: take_response_completion(&mut parts.extensions),
                 status: parts.status,
                 headers: strip_framing(parts.headers),
@@ -804,7 +803,7 @@ fn strip_framing(mut h: http::HeaderMap) -> http::HeaderMap {
 
 /// An SSE response must start streaming immediately (it is open-ended / slow — buffering
 /// to the threshold would never complete).
-fn is_event_stream(h: &http::HeaderMap) -> bool {
+pub(crate) fn is_event_stream(h: &http::HeaderMap) -> bool {
     h.get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| {
@@ -862,6 +861,10 @@ async fn forward_response_with_budget(
             let status = parts.status;
             observe_response_head(&mut parts, status);
             let _ = resp.send(BridgeResp {
+                suppress_h2_hints: parts
+                    .extensions
+                    .get::<hj_core::SuppressH2EarlyHints>()
+                    .is_some(),
                 completion: take_response_completion(&mut parts.extensions),
                 status: parts.status,
                 headers: strip_framing(parts.headers),
@@ -1096,6 +1099,10 @@ async fn forward_file(
     let headers = strip_framing(parts.headers);
     let (tx, rrx) = mpsc::channel(FILE_READ_AHEAD);
     let _ = resp.send(BridgeResp {
+        suppress_h2_hints: parts
+            .extensions
+            .get::<hj_core::SuppressH2EarlyHints>()
+            .is_some(),
         completion: take_response_completion(&mut parts.extensions),
         status: parts.status,
         headers,
@@ -1211,6 +1218,10 @@ async fn forward_stream(
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
         let headers = strip_framing(parts.headers);
         let _ = resp.send(BridgeResp {
+            suppress_h2_hints: parts
+                .extensions
+                .get::<hj_core::SuppressH2EarlyHints>()
+                .is_some(),
             completion: take_response_completion(&mut parts.extensions),
             status,
             headers,
@@ -1227,6 +1238,10 @@ async fn forward_stream(
         let headers = strip_framing(parts.headers);
         let (tx, rrx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
         let _ = resp.send(BridgeResp {
+            suppress_h2_hints: parts
+                .extensions
+                .get::<hj_core::SuppressH2EarlyHints>()
+                .is_some(),
             completion: take_response_completion(&mut parts.extensions),
             status: parts.status,
             headers,
@@ -1291,6 +1306,10 @@ async fn forward_stream(
                         let headers = strip_framing(parts.headers);
                         let (tx, rrx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
                         let _ = resp.send(BridgeResp {
+                            suppress_h2_hints: parts
+                                .extensions
+                                .get::<hj_core::SuppressH2EarlyHints>()
+                                .is_some(),
                             completion: take_response_completion(&mut parts.extensions),
                             status: parts.status,
                             headers,
@@ -3194,6 +3213,21 @@ mod tests {
         rx.await.unwrap()
     }
 
+    #[tokio::test]
+    async fn h2_early_hints_suppression_survives_the_runtime_bridge() {
+        let mut response = Response::new(Body::Full(Bytes::from_static(b"body")));
+        response
+            .extensions_mut()
+            .insert(hj_core::SuppressH2EarlyHints);
+        let reply = bridge_resp_to_response(run_forward(response).await);
+        assert!(
+            reply
+                .extensions()
+                .get::<hj_core::SuppressH2EarlyHints>()
+                .is_some()
+        );
+    }
+
     /// Forward a streamed response of `chunks` x 64 KiB that declares `declared` bytes,
     /// and collect what the transport would be given: (length, bytes received, aborted).
     async fn forward_declared(chunks: usize, declared: Option<u64>) -> (Option<u64>, u64, bool) {
@@ -3643,6 +3677,7 @@ mod tests {
     #[test]
     fn switching_protocols_final_becomes_bad_gateway_off_h1() {
         let resp = |status| BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status,
             headers: http::HeaderMap::new(),

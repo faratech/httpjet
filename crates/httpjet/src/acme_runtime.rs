@@ -9,14 +9,21 @@ use std::{
 };
 
 #[derive(clap::Args, Debug, Default, Clone)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("acme_enrollment").args(["acme_directory", "acme_vhosts"]).multiple(true)))]
 pub(crate) struct AcmeArgs {
-    #[arg(long, conflicts_with = "acme_sites", requires_all = ["acme_domains", "acme_store", "acme_accept_terms"])]
+    #[arg(
+        long,
+        env = "HTTPJET_ACME_DIRECTORY",
+        conflicts_with = "acme_sites",
+        requires = "acme_accept_terms"
+    )]
     pub(super) acme_directory: Option<String>,
     #[arg(long, value_delimiter = ',', requires = "acme_directory")]
     pub(super) acme_domains: Vec<String>,
     #[arg(long, requires = "acme_directory")]
     pub(super) acme_store: Option<PathBuf>,
-    #[arg(long, requires = "acme_directory")]
+    #[arg(long, env = "HTTPJET_ACME_ACCEPT_TERMS", requires = "acme_enrollment")]
     pub(super) acme_accept_terms: bool,
     /// Start with no listener default certificate; TLS fails until ACME succeeds.
     #[arg(long, requires = "acme_directory")]
@@ -41,8 +48,15 @@ pub(crate) struct AcmeArgs {
     #[arg(long, requires_all = ["acme_dns_webhook", "acme_test_mode"])]
     pub(super) acme_dns_test_root: Option<PathBuf>,
     /// Explicit, independently managed sites from a protected JSON manifest.
-    #[arg(long, conflicts_with = "acme_directory")]
+    #[arg(long, env = "HTTPJET_ACME_SITES", conflicts_with = "acme_directory")]
     pub(crate) acme_sites: Option<PathBuf>,
+    /// Enroll exact hostnames mapped to these named vhosts, using HTTP-01.
+    #[arg(long, env = "HTTPJET_ACME_VHOSTS", value_delimiter = ',', requires = "acme_accept_terms",
+        conflicts_with_all = ["acme_sites", "acme_domains", "acme_store", "acme_dns_webhook", "acme_bootstrap", "acme_reconcile_order"])]
+    pub(super) acme_vhosts: Vec<String>,
+    /// Private registry directory for --acme-vhosts (default /var/lib/httpjet/acme-managed).
+    #[arg(long, env = "HTTPJET_ACME_ENROLL_STORE", requires = "acme_vhosts")]
+    pub(super) acme_enroll_store: Option<PathBuf>,
 }
 
 pub(crate) struct Routing {
@@ -189,11 +203,8 @@ impl Prepared {
     pub(super) fn challenges(&self) -> ChallengeRegistry {
         self.manager.challenges()
     }
-    pub(super) fn installed(&self) -> anyhow::Result<Option<Arc<rustls::sign::CertifiedKey>>> {
-        Ok(self
-            .manager
-            .installed(&self.validator)?
-            .map(|certificate| certificate.certified_key()))
+    pub(super) fn installed(&self) -> anyhow::Result<Option<Arc<hj_acme::ValidatedCertificate>>> {
+        Ok(self.manager.installed(&self.validator)?.map(Arc::new))
     }
     pub(super) fn has_installed(&self) -> bool {
         self.manager.has_installed()
@@ -222,7 +233,7 @@ impl Prepared {
         mut publish: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(Arc<rustls::sign::CertifiedKey>) -> anyhow::Result<()> + Send + 'static,
+        F: FnMut(Arc<hj_acme::ValidatedCertificate>) -> anyhow::Result<()> + Send + 'static,
     {
         // Replay crash-left cleanup immediately, not at the next renewal date.
         // A failed cleanup leaves its journal intact and stops new mutations.
@@ -246,7 +257,7 @@ impl Prepared {
             match result {
                 Ok(issued) => match self.manager.install(issued, &self.validator) {
                     Ok(pair) => {
-                        publish(pair.certified_key())?;
+                        publish(Arc::new(pair))?;
                         tracing::info!("ACME certificate generation committed and activated");
                     }
                     Err(error) => {

@@ -307,6 +307,8 @@ pub(super) struct RawExtProcessor {
     pub(super) health_check: Option<RawHealthCheck>,
     #[serde(rename = "loadBalancePolicy", default)]
     pub(super) load_balance_policy: Option<String>,
+    #[serde(rename = "affinityKey", default)]
+    pub(super) affinity_key: Option<String>,
     #[serde(rename = "addressWeights", default)]
     pub(super) address_weights: Option<String>,
     #[serde(rename = "type", default)]
@@ -609,6 +611,8 @@ pub(super) struct RawAccessLogSpec {
     /// capture. Nonzero ⇒ httpjet emits the request headers with each record.
     #[serde(rename = "logHeaders", default)]
     pub(super) log_headers: Option<String>,
+    #[serde(rename = "logNotes", default)]
+    pub(super) log_notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -817,6 +821,8 @@ pub(super) struct RawWebsocket {
     pub(super) uri: Option<String>,
     #[serde(default)]
     pub(super) address: Option<String>,
+    #[serde(rename = "CACertFile", default)]
+    pub(super) ca_cert_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]

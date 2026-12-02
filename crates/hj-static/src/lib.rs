@@ -680,6 +680,13 @@ pub enum ContentTypeOverride {
     ByName(Arc<dyn Fn(&str) -> Option<String> + Send + Sync>),
 }
 
+/// Effective .htaccess validator mask. Index selection may determine the scope.
+#[derive(Clone)]
+pub enum FileEtagOverride {
+    Fixed(u32),
+    ByName(Arc<dyn Fn(&str) -> u32 + Send + Sync>),
+}
+
 /// Request extension that disables precompressed-sibling selection: a body
 /// filter (sub_filter) must see the identity file, not encoded `.br`/`.gz` bytes.
 #[derive(Clone, Copy)]
@@ -764,6 +771,7 @@ pub struct StaticRequestOverrides<'a> {
     pub index_files: Option<&'a [String]>,
     pub default_charset: Option<&'a str>,
     pub content_type: Option<&'a ContentTypeOverride>,
+    pub file_etag: Option<&'a FileEtagOverride>,
     pub no_precompressed_sibling: bool,
     pub ignore_range: bool,
 }
@@ -795,6 +803,7 @@ impl StaticFiles {
                     .get::<DefaultCharsetOverride>()
                     .map(|o| o.0.as_str()),
                 content_type: req.extensions().get::<ContentTypeOverride>(),
+                file_etag: req.extensions().get::<FileEtagOverride>(),
                 no_precompressed_sibling: req
                     .extensions()
                     .get::<NoPrecompressedSibling>()
@@ -906,6 +915,16 @@ impl StaticFiles {
         let content_type = match mime_override {
             Some(mime) => content_type_value(&mime, default_charset),
             None => self.content_type_for(ctx, ext, default_charset),
+        };
+        let fallback_etag = ctx.server.tuning.file_etag;
+        let file_etag = match overrides.file_etag {
+            None => fallback_etag,
+            Some(FileEtagOverride::Fixed(mask)) => *mask,
+            Some(FileEtagOverride::ByName(map)) => resolved
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or(fallback_etag, |name| map(name)),
         };
 
         // (Tier 2) Precompressed sibling serving (nginx gzip_static/brotli_static
@@ -1022,9 +1041,7 @@ impl StaticFiles {
             (resolved.path != resolved.resolved_path).then(|| resolved.path.clone());
         let resolved_target = resolved.resolved_path.clone();
 
-        // ETag from the server's fileETag bitmask (default 28 = Size|MTime|INode).
-        // `meta.etag` is `None` when the bitmask is NONE (no ETag header emitted).
-        let file_etag = ctx.server.tuning.file_etag;
+        // The selected validator mask is part of the metadata cache key.
         let mtime_secs = resolved
             .mtime
             .duration_since(UNIX_EPOCH)

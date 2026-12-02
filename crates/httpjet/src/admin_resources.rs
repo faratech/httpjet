@@ -366,6 +366,7 @@ mod tests {
                     rolling_bytes: 100,
                     keep_days: 1,
                     log_headers: 0,
+                    log_notes: Vec::new(),
                 })
             },
         ];

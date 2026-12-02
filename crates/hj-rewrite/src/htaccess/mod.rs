@@ -16,6 +16,7 @@ pub use auth_scope::{
 mod mod_access;
 mod parse;
 pub use parse::HeaderCompatibilityDiagnostic;
+pub use parse::allowed_echo_header;
 mod php;
 mod scope_index;
 
@@ -58,10 +59,12 @@ pub(crate) struct HeaderDirective {
     pub(crate) static_value: Option<http::HeaderValue>,
     /// `value` references `%{VAR}`, so it is interpolated per response.
     pub(crate) interpolated: bool,
+    pub(crate) template: Option<Box<crate::HeaderValueTemplate>>,
     /// Optional `env=NAME` guard (or `env=!NAME` for negation).
     pub(crate) env: Option<EnvGuard>,
-    /// Optional `expr=%{REQUEST_URI} =~|!~ ...` guard.
+    /// URI tests are independent of response status and request headers.
     pub(crate) expr: Vec<UriCond>,
+    pub(crate) header_guards: Vec<HeaderGuard>,
     /// `always` condition keyword (vs `onsuccess`).
     pub(crate) always: bool,
     /// The conjunction of every enclosing block's scope (`<Files*>`,
@@ -70,6 +73,34 @@ pub(crate) struct HeaderDirective {
     /// `record_access_rule` ANDs the open-section stack, so a nested
     /// `<If ...><Files ...>Header ...</Files></If>` honors the outer `<If>` too.
     pub(crate) scopes: Vec<Scope>,
+    /// Precomputed Apache merge phase (`scope_merge_phase(&self.scopes)`):
+    /// 0 = directory-wide, 1 = `<Files*>`, 2 = `<If>`.
+    pub(crate) merge_phase: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeaderGuard {
+    Status {
+        code: u16,
+        equal: bool,
+    },
+    RequestHeader {
+        name: http::HeaderName,
+        nonempty: bool,
+    },
+}
+
+impl HeaderGuard {
+    pub(crate) fn matches(&self, status: Option<u16>, headers: Option<&http::HeaderMap>) -> bool {
+        match self {
+            Self::Status { code, equal } => {
+                status.is_some_and(|status| (status == *code) == *equal)
+            }
+            Self::RequestHeader { name, nonempty } => headers.is_some_and(|headers| {
+                headers.get(name).is_some_and(|value| !value.is_empty()) == *nonempty
+            }),
+        }
+    }
 }
 
 /// The path-matching scope a directive inherits from its enclosing block.
@@ -196,6 +227,7 @@ pub(crate) enum HeaderAction {
     Merge,
     Unset,
     Echo,
+    Note,
 }
 
 /// `env=NAME` / `env=!NAME` guard on a `Header` directive.
@@ -979,10 +1011,27 @@ pub struct Htaccess {
     /// True iff some `handler_ops` entry names a non-PHP MIME type, so a static
     /// response may need its `Content-Type` overridden.
     pub has_type_override: bool,
+    pub(crate) file_etags: Vec<FileEtagDirective>,
+    pub(crate) deflate_filters: Vec<DeflateDirective>,
+    pub(crate) h2_early_hints: Vec<(Vec<Scope>, bool)>,
+    /// True iff any `H2EarlyHints off` directive is present in this file.
+    /// An all-`on` chain can skip scope matching because suppression is impossible.
+    pub(crate) has_h2_early_hints_off: bool,
     /// True iff `headers` is non-empty. Lets [`apply_response_headers`] skip the
     /// per-request `response_headers` call (and its `Vec` alloc) for chain
     /// entries (subdirectory `.htaccess` files) that carry no `Header` ops.
     pub has_resp_op: bool,
+    /// Minimum and maximum `merge_phase` among `headers` (0 = directory-wide only).
+    pub(crate) min_resp_header_phase: u8,
+    pub(crate) max_resp_header_phase: u8,
+    /// True iff `headers` have non-decreasing `merge_phase` in source order.
+    pub(crate) resp_headers_monotonic: bool,
+    pub(crate) has_echo: bool,
+    pub(crate) has_note: bool,
+    pub(crate) has_dynamic_header_values: bool,
+    pub(crate) has_header_guard_reads: bool,
+    pub(crate) has_value_header_reads: bool,
+    pub(crate) has_request_header_templates: bool,
     /// True iff some `handler_ops` entry can select PHP. The hot-path gate that
     /// keeps suffix routing byte-identical (and free of any scope-regex cost) for
     /// the overwhelmingly common case of no handler-override directive in the chain.
@@ -1008,6 +1057,114 @@ pub struct Htaccess {
     pub(crate) header_memo: [access_memo::AccessMatchMemo; 2],
     /// Some header directive has a scope or `expr=` matcher, so the memo pays off.
     pub(crate) header_memo_useful: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileEtagDirective {
+    pub(crate) replace: Option<u32>,
+    pub(crate) add: u32,
+    pub(crate) remove: u32,
+    pub(crate) scopes: Vec<Scope>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DeflateDirective {
+    pub(crate) scope_line: usize,
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) types: Vec<String>,
+}
+
+impl Htaccess {
+    pub fn has_h2_early_hints(&self) -> bool {
+        !self.h2_early_hints.is_empty()
+    }
+
+    pub fn has_h2_early_hints_off(&self) -> bool {
+        self.has_h2_early_hints_off
+    }
+
+    pub fn suppress_h2_early_hints<'a>(
+        chain: impl IntoIterator<Item = &'a Self>,
+        rel: &str,
+        uri: &str,
+        basename: &str,
+    ) -> bool {
+        chain
+            .into_iter()
+            .flat_map(|file| &file.h2_early_hints)
+            .filter(|(scopes, _)| crate::directives::scopes_match(scopes, rel, uri, basename))
+            .max_by_key(|(scopes, _)| scope_merge_phase(scopes))
+            .is_some_and(|(_, enabled)| !enabled)
+    }
+
+    pub fn has_deflate_filters(&self) -> bool {
+        !self.deflate_filters.is_empty()
+    }
+
+    /// Rules in the same scope add media types. A later, more specific scope
+    /// with its own matching directives replaces the inherited rules.
+    pub fn deflate_filter_matches<'a>(
+        chain: impl IntoIterator<Item = &'a Self>,
+        rel: &str,
+        uri: &str,
+        basename: &str,
+        content_type: &str,
+    ) -> bool {
+        let content_type = content_type.split(';').next().unwrap_or("").trim();
+        let Some((kind, subtype)) = content_type.split_once('/') else {
+            return false;
+        };
+        if kind.is_empty() || subtype.is_empty() {
+            return false;
+        }
+        let mut best = None;
+        let mut matched = false;
+        for (depth, ht) in chain.into_iter().enumerate() {
+            for rule in &ht.deflate_filters {
+                let precedence = (scope_merge_phase(&rule.scopes), depth, rule.scope_line);
+                if best.is_some_and(|best| precedence < best)
+                    || !crate::directives::scopes_match(&rule.scopes, rel, uri, basename)
+                {
+                    continue;
+                }
+                if best != Some(precedence) {
+                    best = Some(precedence);
+                    matched = false;
+                }
+                matched |= rule.types.iter().any(|ty| {
+                    ty == "*/*"
+                        || ty.eq_ignore_ascii_case(content_type)
+                        || ty
+                            .strip_suffix("/*")
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kind))
+                });
+            }
+        }
+        matched
+    }
+
+    pub fn has_file_etag(&self) -> bool {
+        !self.file_etags.is_empty()
+    }
+
+    /// Apply directory, file, and conditional scopes in Apache merge order.
+    pub fn static_etag_mask<'a>(
+        chain: impl IntoIterator<Item = &'a Self>,
+        rel: &str,
+        uri: &str,
+        basename: &str,
+        inherited: u32,
+    ) -> u32 {
+        let mut ops: Vec<_> = chain
+            .into_iter()
+            .flat_map(|file| &file.file_etags)
+            .filter(|op| crate::directives::scopes_match(&op.scopes, rel, uri, basename))
+            .collect();
+        ops.sort_by_key(|op| scope_merge_phase(&op.scopes));
+        ops.into_iter().fold(inherited, |mask, op| {
+            (op.replace.unwrap_or(mask) | op.add) & !op.remove
+        })
+    }
 }
 
 /// Resolve `.htaccess` expiry policy across a root-to-leaf chain for one

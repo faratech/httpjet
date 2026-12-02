@@ -205,6 +205,8 @@ pub struct TelemetryShard {
     pub proto_h1: AtomicU64,
     pub proto_h2: AtomicU64,
     pub proto_h3: AtomicU64,
+    pub h1_oncore: AtomicU64,
+    pub h1_bridged: AtomicU64,
     pub status_2xx: AtomicU64,
     pub status_3xx: AtomicU64,
     pub status_4xx: AtomicU64,
@@ -237,6 +239,12 @@ pub struct TelemetryShard {
     /// no Content-Length (progressive template output) vs a declared Content-Length.
     pub phase_collect_nocl: AtomicHistogram,
     pub phase_collect_cl: AtomicHistogram,
+    /// On-core PHP pre-dispatch work before LSAPI pool acquisition (sampled).
+    pub phase_oncore_pre_dispatch: AtomicHistogram,
+    /// On-core PHP response finalization: headers, policy, expires, compression (sampled).
+    pub phase_oncore_finalize: AtomicHistogram,
+    /// HTTP/1.1 response write/flush completion (sampled).
+    pub phase_h1_write: AtomicHistogram,
     /// Monotonic per-request tick used only to drive 1/N phase sampling (a single
     /// relaxed counter; the decision is `tick & (rate-1) == 0`).
     pub sample_tick: AtomicU64,
@@ -252,7 +260,7 @@ pub struct TelemetryShard {
 
 /// Stable column order for the disk snapshot + the counter render. Keep in sync
 /// with [`Telemetry::counter_values`].
-pub const COUNTER_NAMES: [&str; 38] = [
+pub const COUNTER_NAMES: [&str; 40] = [
     "cache_hits",
     "cache_misses",
     "cache_bypass",
@@ -294,6 +302,8 @@ pub const COUNTER_NAMES: [&str; 38] = [
     "status_502",
     "status_503",
     "status_504",
+    "h1_oncore",
+    "h1_bridged",
 ];
 
 impl TelemetryShard {
@@ -355,7 +365,7 @@ impl TelemetryShard {
 
     /// All histograms in stable order: `(prom_name, help, tsv_prefix, &hist)`.
     /// Single source of truth for render / snapshot / header so they can't drift.
-    fn histograms(&self) -> [(&'static str, &'static str, &'static str, &AtomicHistogram); 11] {
+    fn histograms(&self) -> [(&'static str, &'static str, &'static str, &AtomicHistogram); 14] {
         [
             (
                 "httpjet_request_duration_seconds",
@@ -422,6 +432,24 @@ impl TelemetryShard {
                 "Collecting a cacheable body with a declared Content-Length before serving it (sampled).",
                 "phase_collect_cl",
                 &self.phase_collect_cl,
+            ),
+            (
+                "httpjet_phase_oncore_pre_dispatch_seconds",
+                "On-core PHP pre-dispatch work before LSAPI pool acquisition (sampled).",
+                "phase_oncore_pre_dispatch",
+                &self.phase_oncore_pre_dispatch,
+            ),
+            (
+                "httpjet_phase_oncore_finalize_seconds",
+                "On-core PHP response finalization: headers, policy, expires, compression (sampled).",
+                "phase_oncore_finalize",
+                &self.phase_oncore_finalize,
+            ),
+            (
+                "httpjet_phase_h1_write_seconds",
+                "HTTP/1.1 response write and flush completion (sampled).",
+                "phase_h1_write",
+                &self.phase_h1_write,
             ),
         ]
     }
@@ -492,6 +520,8 @@ impl TelemetryShard {
             self.status_code[7].load(Relaxed),
             self.status_code[8].load(Relaxed),
             self.status_code[9].load(Relaxed),
+            self.h1_oncore.load(Relaxed),
+            self.h1_bridged.load(Relaxed),
         ]
     }
 }
@@ -1568,11 +1598,11 @@ mod tests {
         let cols: Vec<&str> = header.split('\t').collect();
         let row = t.snapshot_row(&ExtraSample::default());
         assert_eq!(cols.len(), row.split('\t').count());
-        // Counters + 11 histograms * (16 buckets + inf + sum + count = 19) + the trailing
+        // Counters + 14 histograms * (16 buckets + inf + sum + count = 19) + the trailing
         // section, which must stay LAST so every earlier column keeps its position.
-        let fixed = COUNTER_NAMES.len() + 11 * (NB + 3);
+        let fixed = COUNTER_NAMES.len() + 14 * (NB + 3);
         assert_eq!(cols.len(), fixed + EXTRA_NAMES.len());
-        assert_eq!(cols[fixed - 1], "phase_collect_cl_count");
+        assert_eq!(cols[fixed - 1], "phase_h1_write_count");
         assert_eq!(&cols[fixed..], &EXTRA_NAMES[..]);
         let unique: std::collections::HashSet<&str> = cols.iter().copied().collect();
         assert_eq!(unique.len(), cols.len(), "column names must be unique");

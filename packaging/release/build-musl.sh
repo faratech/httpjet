@@ -27,7 +27,7 @@ env "CC_$payload_target=musl-gcc" "CC_$payload_target_key=musl-gcc" \
     "CXX_$payload_target=musl-gcc" "CXX_$payload_target_key=musl-gcc" \
     "CFLAGS_$payload_target=$payload_cflags" "CFLAGS_$payload_target_key=$payload_cflags" \
     "CXXFLAGS_$payload_target=$payload_cflags" "CXXFLAGS_$payload_target_key=$payload_cflags" \
-    cargo rustc --locked --release -p httpjet --bin httpjet --target "$payload_target" \
+    cargo rustc --locked --release -p httpjet --bin httpjet --features acme --target "$payload_target" \
       -- -C link-arg=-Wl,--no-dynamic-linker
 install -D -m0755 "${CARGO_TARGET_DIR:-target}/$payload_target/release/httpjet" "$payload_output"
 python3 "$payload_root/packaging/release/build-session.py" elf "$payload_output" "$payload_arch"

@@ -164,6 +164,128 @@ async fn proxy_websocket_inner(
     resp
 }
 
+/// Cold entry point for a WebSocket carried on a single HTTP/2 stream.
+#[inline(never)]
+pub(super) fn proxy_extended_websocket<'a>(
+    state: &'a ServerState,
+    ctx: &'a ReqCtx,
+    req: Request,
+    target: ProxyTarget,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
+    use http_body_util::BodyExt as _;
+    Box::pin(async move {
+        let (mut upgrade, mut request_body) = match state
+            .proxy
+            .proxy_extended_websocket(ctx, req, &target)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error, "WebSocket CONNECT upstream error");
+                return error_page(error.status());
+            }
+        };
+        if !upgrade.is_switching() {
+            // A successful CONNECT response opens a tunnel. Only an actual
+            // upstream upgrade can be translated into a 2xx response.
+            return if upgrade.response.status().is_success() {
+                error_page(StatusCode::BAD_GATEWAY)
+            } else {
+                upgrade.response
+            };
+        }
+        let Some(upstream) = upgrade.upstream.into_io() else {
+            return error_page(StatusCode::BAD_GATEWAY);
+        };
+        let relay = start_uring_upgrade_relay(
+            hyper_util::rt::TokioIo::new(upstream),
+            upgrade.reservation.take(),
+            (upgrade.permit.take(), upgrade.relay_slot.take()),
+        );
+        let to_upstream = relay.to_upstream;
+        let upload = tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    _ = to_upstream.closed() => break,
+                    frame = request_body.frame() => frame,
+                };
+                let Some(Ok(frame)) = frame else { break };
+                let Ok(data) = frame.into_data() else { break };
+                if !data.is_empty() && to_upstream.send(data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = upgrade.response;
+        *response.status_mut() = StatusCode::OK;
+        for name in [
+            "connection",
+            "upgrade",
+            "sec-websocket-accept",
+            "content-length",
+            "content-encoding",
+            "transfer-encoding",
+            "trailer",
+            "expires",
+            "cdn-cache-control",
+            "cloudflare-cdn-cache-control",
+        ] {
+            response.headers_mut().remove(name);
+        }
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store, no-transform"),
+        );
+        response.extensions_mut().insert(hj_core::ProxiedBody);
+        response
+            .extensions_mut()
+            .insert(hj_core::websocket::TunnelResponse);
+        *response.body_mut() = hj_core::Body::Stream(
+            ExtendedWebSocketBody {
+                data: relay.from_upstream,
+                upload: upload.abort_handle(),
+                clean_eof: false,
+            }
+            .boxed(),
+        );
+        response
+    })
+}
+
+struct ExtendedWebSocketBody {
+    data: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
+    upload: tokio::task::AbortHandle,
+    clean_eof: bool,
+}
+
+impl Drop for ExtendedWebSocketBody {
+    fn drop(&mut self) {
+        if !self.clean_eof {
+            self.upload.abort();
+        }
+    }
+}
+
+impl http_body::Body for ExtendedWebSocketBody {
+    type Data = bytes::Bytes;
+    type Error = hj_core::BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, hj_core::BoxError>>> {
+        use std::task::Poll;
+        match std::task::ready!(self.data.poll_recv(cx)) {
+            Some(Ok(bytes)) => Poll::Ready(Some(Ok(http_body::Frame::data(bytes)))),
+            Some(Err(())) => Poll::Ready(Some(Err("WebSocket upstream relay failed".into()))),
+            None => {
+                self.clean_eof = true;
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
 /// After one direction of an upgraded relay reaches a clean EOF, the other direction
 /// keeps relaying (a WebSocket Close reply, a half-closed tunnel's tail) for at most
 /// this long, so a peer that never closes its half cannot pin the relay — and its

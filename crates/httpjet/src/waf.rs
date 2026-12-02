@@ -12,6 +12,29 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use hj_core::{BoxError, ReqCtx, Request};
 
+#[cfg(target_env = "gnu")]
+mod modsecurity;
+#[cfg(target_env = "gnu")]
+pub(crate) use modsecurity::{ResponseCheck, buffer_inspection_stream};
+
+#[cfg(not(target_env = "gnu"))]
+pub(crate) enum ResponseCheck {}
+
+#[cfg(not(target_env = "gnu"))]
+impl ResponseCheck {
+    pub(crate) async fn inspect(
+        &mut self,
+        _: &mut hj_core::Response,
+        _: &Arc<hj_core::budget::BodyBufferBudget>,
+    ) -> Result<Verdict, InspectError> {
+        match *self {}
+    }
+
+    pub(crate) fn attach(self, _: &mut hj_core::Response) {
+        match self {}
+    }
+}
+
 const MAX_RESPONSE_HEAD: usize = 4096;
 const MAX_INSPECT_BODY: u64 = 1024 * 1024;
 const MAX_CONCURRENCY: usize = 4096;
@@ -71,14 +94,14 @@ pub(crate) enum FailurePolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Allow,
-    Block,
+    Block(http::StatusCode),
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum InspectError {
     #[error("WAF sidecar configuration is invalid: {0}")]
     Configuration(&'static str),
-    #[error("WAF sidecar timed out")]
+    #[error("WAF inspection timed out")]
     Timeout,
     #[error("WAF sidecar I/O failed")]
     Io,
@@ -88,6 +111,153 @@ pub(crate) enum InspectError {
     Protocol,
     #[error("WAF sidecar socket is held by an unexpected user")]
     Identity,
+    #[cfg(target_env = "gnu")]
+    #[error("embedded ModSecurity could not evaluate the transaction")]
+    Engine,
+    #[cfg(target_env = "gnu")]
+    #[error("request body is outside the embedded inspection contract")]
+    UninspectableBody,
+    #[cfg(target_env = "gnu")]
+    #[error("response is outside the embedded inspection contract")]
+    UninspectableResponse,
+    #[cfg(target_env = "gnu")]
+    #[error("response failed while being buffered for inspection")]
+    ResponseLost,
+}
+
+impl InspectError {
+    pub(crate) fn can_pass_response(&self) -> bool {
+        #[cfg(target_env = "gnu")]
+        if matches!(self, Self::ResponseLost) {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(target_env = "gnu")]
+#[derive(Clone)]
+pub(crate) struct IncompleteResponse(pub InspectError);
+
+pub(crate) enum RequestDecision {
+    Allow(Option<Box<ResponseCheck>>),
+    Block(http::StatusCode),
+}
+
+pub(crate) enum Inspector {
+    Sidecar(Sidecar),
+    #[cfg(target_env = "gnu")]
+    Embedded(modsecurity::Embedded),
+}
+
+impl From<Sidecar> for Inspector {
+    fn from(sidecar: Sidecar) -> Self {
+        Self::Sidecar(sidecar)
+    }
+}
+
+impl Inspector {
+    pub(crate) fn embedded(
+        library: &Path,
+        rules: &Path,
+        timeout: Duration,
+        body_max: u64,
+        response_body_max: Option<u64>,
+        concurrency: usize,
+        policy: FailurePolicy,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_env = "gnu")]
+        {
+            Ok(Self::Embedded(modsecurity::Embedded::new(
+                library,
+                rules,
+                timeout,
+                body_max,
+                response_body_max,
+                concurrency,
+                policy,
+            )?))
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
+            let _ = (
+                library,
+                rules,
+                timeout,
+                body_max,
+                response_body_max,
+                concurrency,
+                policy,
+            );
+            anyhow::bail!("embedded ModSecurity requires a GNU/libc HTTPJet build");
+        }
+    }
+
+    pub(crate) fn failure_policy(&self) -> FailurePolicy {
+        match self {
+            Self::Sidecar(sidecar) => sidecar.failure_policy(),
+            #[cfg(target_env = "gnu")]
+            Self::Embedded(engine) => engine.policy(),
+        }
+    }
+
+    pub(crate) fn inspect_body_max(&self) -> u64 {
+        match self {
+            Self::Sidecar(sidecar) => sidecar.inspect_body_max(),
+            #[cfg(target_env = "gnu")]
+            Self::Embedded(engine) => engine.body_max(),
+        }
+    }
+
+    pub(crate) fn checks_response(&self) -> bool {
+        self.response_limits().is_some()
+    }
+
+    pub(crate) fn response_limits(&self) -> Option<(u64, Duration)> {
+        match self {
+            Self::Sidecar(_) => None,
+            #[cfg(target_env = "gnu")]
+            Self::Embedded(engine) => engine.response_limits(),
+        }
+    }
+
+    pub(crate) async fn inspect(
+        &self,
+        ctx: &ReqCtx,
+        req: &mut Request,
+        normalized_path: &str,
+        include_body: bool,
+    ) -> Result<RequestDecision, InspectError> {
+        match self {
+            Self::Sidecar(sidecar) => sidecar
+                .inspect(ctx, req, normalized_path, include_body)
+                .await
+                .map(|verdict| match verdict {
+                    Verdict::Allow => RequestDecision::Allow(None),
+                    Verdict::Block(status) => RequestDecision::Block(status),
+                }),
+            #[cfg(target_env = "gnu")]
+            Self::Embedded(engine) => {
+                engine
+                    .inspect(ctx, req, normalized_path, include_body)
+                    .await
+            }
+        }
+    }
+}
+
+async fn collect_inspection_body(req: &mut Request) -> Result<bytes::Bytes, InspectError> {
+    let incoming = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
+    let bytes = incoming
+        .collect()
+        .await
+        .map_err(|_| InspectError::Io)?
+        .to_bytes();
+    *req.body_mut() = Full::new(bytes.clone())
+        .map_err(|never| match never {})
+        .map_err(|error| Box::new(error) as BoxError)
+        .boxed();
+    Ok(bytes)
 }
 
 pub(crate) struct Sidecar {
@@ -181,17 +351,7 @@ impl Sidecar {
         // Only the raw bytes are kept here (shared with the restored body); the
         // hex copy is made once the permit and byte lease are held.
         let body_raw = if include_body {
-            let incoming = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
-            let bytes = incoming
-                .collect()
-                .await
-                .map_err(|_| InspectError::Io)?
-                .to_bytes();
-            *req.body_mut() = Full::new(bytes.clone())
-                .map_err(|never| match never {})
-                .map_err(|error| Box::new(error) as BoxError)
-                .boxed();
-            Some(bytes)
+            Some(collect_inspection_body(req).await?)
         } else {
             None
         };
@@ -440,7 +600,7 @@ async fn read_verdict<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Verdict, I
     // close-delimited): it must never become a sidecar failure that fail-open allows
     // (#934). An allow keeps the strict bodiless framing below.
     if status == 403 {
-        return Ok(Verdict::Block);
+        return Ok(Verdict::Block(http::StatusCode::FORBIDDEN));
     }
     let mut content_length = None;
     for line in lines.filter(|line| !line.is_empty()) {
@@ -464,7 +624,7 @@ async fn read_verdict<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Verdict, I
     }
     match status {
         204 => Ok(Verdict::Allow),
-        403 => Ok(Verdict::Block),
+        403 => Ok(Verdict::Block(http::StatusCode::FORBIDDEN)),
         _ => Err(InspectError::Protocol),
     }
 }
@@ -696,7 +856,7 @@ mod tests {
             let ctx = context();
             let mut req = request(5);
             let result = sidecar.inspect(&ctx, &mut req, "/inspect", true).await;
-            assert!(matches!(result, Ok(Verdict::Block)), "{result:?}");
+            assert!(matches!(result, Ok(Verdict::Block(http::StatusCode::FORBIDDEN))), "{result:?}");
             stub.await.unwrap();
         }
     }

@@ -43,8 +43,10 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
         value,
         reason: reason.into(),
     };
-    let specified =
-        e.load_balance_policy.is_some() || e.address_weights.is_some() || e.health_check.is_some();
+    let specified = e.load_balance_policy.is_some()
+        || e.address_weights.is_some()
+        || e.health_check.is_some()
+        || e.affinity_key.is_some();
     if specified {
         let mut scheme = None;
         for address in &e.address {
@@ -99,8 +101,47 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
         "primary-first" => LoadBalancePolicy::PrimaryFirst,
         "weighted-round-robin" => LoadBalancePolicy::WeightedRoundRobin,
         "weighted-least-active" => LoadBalancePolicy::WeightedLeastActive,
+        "consistent-hash" => {
+            let key = e.affinity_key.as_deref().unwrap_or("").trim();
+            let source = if key == "client-ip" {
+                AffinityKey::ClientIp
+            } else {
+                let (kind, name) = key.split_once(':').unwrap_or_default();
+                if name.is_empty()
+                    || name.len() > 128
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                {
+                    return Err(invalid(
+                        "affinityKey",
+                        key.into(),
+                        "expected client-ip, header:<name>, or cookie:<name>",
+                    ));
+                }
+                match kind {
+                    "header" => AffinityKey::Header(name.to_ascii_lowercase()),
+                    "cookie" => AffinityKey::Cookie(name.into()),
+                    _ => {
+                        return Err(invalid(
+                            "affinityKey",
+                            key.into(),
+                            "expected client-ip, header:<name>, or cookie:<name>",
+                        ));
+                    }
+                }
+            };
+            LoadBalancePolicy::ConsistentHash(source)
+        }
         other => return Err(invalid("loadBalancePolicy", other.into(), "unknown policy")),
     };
+    if e.affinity_key.is_some() && !matches!(&policy, LoadBalancePolicy::ConsistentHash(_)) {
+        return Err(invalid(
+            "affinityKey",
+            String::new(),
+            "requires consistent-hash",
+        ));
+    }
     let weights = match &e.address_weights {
         None => Vec::new(),
         Some(value) => {

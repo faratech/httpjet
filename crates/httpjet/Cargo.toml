@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 ocsp = ["hj-tls/ocsp"]
-acme = ["dep:hj-acme", "dep:parking_lot", "hj-tls/managed-certificates"]
+acme = ["dep:hj-acme", "dep:parking_lot", "hj-tls/managed-certificates", "clap/env"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:reqwest", "dep:opentelemetry-proto", "dep:prost", "dep:futures-executor"]
 # On-demand CPU profiles via a loopback+secret endpoint (raw pprof protobuf).
 # Default-OFF so plain `cargo build`/CI stays lean; the PGO/prod build opts in

@@ -639,13 +639,17 @@ impl<'a> CgiEnvBuilder<'a> {
         // activates it (the activation navigation carries no Sec-Purpose).
         // Check `sec-purpose` first (absent on 99% of requests -> 1 HeaderMap probe
         // instead of 4) and match "prefetch" ASCII case-insensitively without allocating.
+        const HDR_SEC_PURPOSE: http::HeaderName = http::HeaderName::from_static("sec-purpose");
+        const HDR_X_PURPOSE: http::HeaderName = http::HeaderName::from_static("x-purpose");
+        const HDR_PURPOSE: http::HeaderName = http::HeaderName::from_static("purpose");
+        const HDR_X_MOZ: http::HeaderName = http::HeaderName::from_static("x-moz");
         if let Some(sp) = req
             .headers()
-            .get("sec-purpose")
+            .get(&HDR_SEC_PURPOSE)
             .and_then(|v| v.to_str().ok())
-            && !req.headers().contains_key("x-purpose")
-            && !req.headers().contains_key("purpose")
-            && !req.headers().contains_key("x-moz")
+            && !req.headers().contains_key(&HDR_X_PURPOSE)
+            && !req.headers().contains_key(&HDR_PURPOSE)
+            && !req.headers().contains_key(&HDR_X_MOZ)
             && sp
                 .as_bytes()
                 .windows(8)

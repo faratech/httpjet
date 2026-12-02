@@ -18,6 +18,9 @@ pub(crate) struct TransportResources {
     groups: Vec<WorkerGroup>,
     certificates: std::collections::BTreeMap<Arc<str>, hj_tls::CertReloadHandle>,
     quic_policies: Vec<(Arc<str>, crate::uring::h3::PreparedQuicPolicy)>,
+    pub(crate) reload_quic_topology: bool,
+    pub(crate) quic_additions: Vec<QuicResources>,
+    retired_quic: Vec<QuicResources>,
     // Declared after workers so shutdown joins their drain before releasing
     // certificate refresh ownership. Retirement stop() intentionally preserves it.
     #[cfg(feature = "ocsp")]
@@ -57,6 +60,14 @@ impl QuicResources {
 
     pub(crate) fn stop(&self) {
         self.group.stop();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.group.is_finished()
+    }
+
+    pub(crate) fn is_prepared_for(&self, epoch: &Arc<()>) -> bool {
+        self.group.is_prepared_for(epoch)
     }
 
     pub(crate) fn publish(&self, policy: crate::uring::h3::PreparedQuicPolicy) {
@@ -188,6 +199,9 @@ impl TransportResources {
             groups,
             certificates: Default::default(),
             quic_policies: Vec::new(),
+            reload_quic_topology: false,
+            quic_additions: Vec::new(),
+            retired_quic: Vec::new(),
             #[cfg(feature = "ocsp")]
             ocsp: Vec::new(),
         })
@@ -216,10 +230,14 @@ impl TransportResources {
         for group in &self.groups {
             group.stop();
         }
+        for endpoint in self.quic_additions.iter().chain(&self.retired_quic) {
+            endpoint.stop();
+        }
     }
 
     fn is_finished(&self) -> bool {
         self.groups.iter().all(WorkerGroup::is_finished)
+            && self.retired_quic.iter().all(QuicResources::is_finished)
     }
 }
 
@@ -250,9 +268,24 @@ impl ResourceSlots {
         self.active.is_none() || self.retired.iter().any(Option::is_none)
     }
 
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.retired
+            .iter()
+            .flatten()
+            .any(|owner| !owner.is_finished())
+    }
+
     /// Requires an already checked free retirement slot. Only moves owners and
     /// signals workers; no join, bind, allocation or thread creation occurs.
     pub(crate) fn replace(&mut self, next: TransportResources) {
+        self.replace_with_quic(next, Vec::new());
+    }
+
+    pub(crate) fn replace_with_quic(
+        &mut self,
+        next: TransportResources,
+        retired_quic: Vec<QuicResources>,
+    ) {
         let slot = if self.active.is_some() {
             Some(
                 self.retired
@@ -263,7 +296,8 @@ impl ResourceSlots {
         } else {
             None
         };
-        if let Some(old) = self.active.replace(next) {
+        if let Some(mut old) = self.active.replace(next) {
+            old.retired_quic = retired_quic;
             old.stop();
             *slot.expect("active resource set has a retirement slot") = Some(old);
         }

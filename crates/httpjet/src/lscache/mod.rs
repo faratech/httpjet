@@ -56,6 +56,20 @@ const HDR_VARY: &str = "x-litespeed-vary";
 const HDR_PURGE: &str = "x-litespeed-purge";
 const HDR_XF_CAPSULE: &str = "x-wf-capsule";
 const HDR_XF_CAPSULE_TAGS: &str = "x-wf-capsule-tags";
+const HN_CACHE_CONTROL: HeaderName = HeaderName::from_static(HDR_CACHE_CONTROL);
+const HN_TAG: HeaderName = HeaderName::from_static(HDR_TAG);
+const HN_VARY: HeaderName = HeaderName::from_static(HDR_VARY);
+const HN_PURGE: HeaderName = HeaderName::from_static(HDR_PURGE);
+const HN_XF_CAPSULE: HeaderName = HeaderName::from_static(HDR_XF_CAPSULE);
+const HN_XF_CAPSULE_TAGS: HeaderName = HeaderName::from_static(HDR_XF_CAPSULE_TAGS);
+const CONTROL_HEADER_NAMES: [HeaderName; 6] = [
+    HN_CACHE_CONTROL,
+    HN_TAG,
+    HN_VARY,
+    HN_PURGE,
+    HN_XF_CAPSULE,
+    HN_XF_CAPSULE_TAGS,
+];
 const CAPSULE_HYDRATE_TOKEN: &str = "account-nav-v1";
 const CAPSULE_KEY_PREFIX: &str = "/__hj_xf_capsule/account-nav-v1";
 const CAPSULE_MEMBER_COOKIE: &str = "xf_wf_capsule_member";
@@ -414,16 +428,7 @@ fn is_control_header(name: &HeaderName) -> bool {
 
 /// Whether `headers` carries any internal control header (see [`is_control_header`]).
 pub(crate) fn has_control_header(headers: &HeaderMap) -> bool {
-    [
-        HDR_CACHE_CONTROL,
-        HDR_TAG,
-        HDR_VARY,
-        HDR_PURGE,
-        HDR_XF_CAPSULE,
-        HDR_XF_CAPSULE_TAGS,
-    ]
-    .iter()
-    .any(|h| headers.contains_key(*h))
+    CONTROL_HEADER_NAMES.iter().any(|h| headers.contains_key(h))
 }
 
 /// Joins a tag to the vhost it is scoped to. A control byte, so no header value (and
@@ -497,7 +502,7 @@ pub(crate) fn execute_vhost_purge(store: &hj_pagecache::PageStore, vhost_name: &
 /// through `cache_store` carries nothing left to act on.
 /// Whether `headers` carry an `X-LiteSpeed-Purge` directive.
 pub(crate) fn has_purge_header(headers: &HeaderMap) -> bool {
-    headers.contains_key(HDR_PURGE)
+    headers.contains_key(&HN_PURGE)
 }
 
 /// Strip the control headers from an on-core static response that carries no purge.
@@ -510,7 +515,7 @@ pub(crate) fn strip_static_control_headers(headers: &mut HeaderMap) {
 /// an io_uring serving core. Before the pipeline runtime exists they are left in place
 /// for [`settle_control_headers`] to run inline.
 pub(crate) fn defer_purges(state: &Arc<ServerState>, vhost_name: &str, headers: &mut HeaderMap) {
-    if !headers.contains_key(HDR_PURGE) || state.page_cache.is_none() {
+    if !headers.contains_key(&HN_PURGE) || state.page_cache.is_none() {
         return;
     }
     // The on-core caller is a monoio thread with no ambient Tokio runtime:
@@ -519,9 +524,9 @@ pub(crate) fn defer_purges(state: &Arc<ServerState>, vhost_name: &str, headers: 
         return;
     };
     let mut purges = HeaderMap::new();
-    if let http::header::Entry::Occupied(entry) = headers.entry(HDR_PURGE) {
+    if let http::header::Entry::Occupied(entry) = headers.entry(&HN_PURGE) {
         for value in entry.remove_entry_mult().1 {
-            purges.append(HDR_PURGE, value);
+            purges.append(HN_PURGE, value);
         }
     }
     let state = state.clone();
@@ -565,12 +570,9 @@ fn is_capsule_status_marker(value: &[u8]) -> bool {
 /// client / Cloudflare. (`Cache-Control` / `CDN-Cache-Control` are NOT touched —
 /// Cloudflare needs them.)
 fn strip_control_headers(headers: &mut HeaderMap) {
-    headers.remove(HDR_CACHE_CONTROL);
-    headers.remove(HDR_TAG);
-    headers.remove(HDR_VARY);
-    headers.remove(HDR_PURGE);
-    headers.remove(HDR_XF_CAPSULE);
-    headers.remove(HDR_XF_CAPSULE_TAGS);
+    for h in &CONTROL_HEADER_NAMES {
+        headers.remove(h);
+    }
 }
 
 /// The request-invariant cache inputs shared by [`cache_lookup`] + [`cache_store`].
@@ -663,8 +665,11 @@ pub struct CacheCtx<'a> {
 /// though we force `private, no-store` on Cache-Control itself. Strip the
 /// CDN-priority variants wherever we force the private guarantee.
 fn strip_shared_cdn_cache_directives(headers: &mut http::HeaderMap) {
-    headers.remove("cloudflare-cdn-cache-control");
-    headers.remove("cdn-cache-control");
+    const HDR_CF_CDN_CC: http::HeaderName =
+        http::HeaderName::from_static("cloudflare-cdn-cache-control");
+    const HDR_CDN_CC: http::HeaderName = http::HeaderName::from_static("cdn-cache-control");
+    headers.remove(&HDR_CF_CDN_CC);
+    headers.remove(&HDR_CDN_CC);
 }
 
 fn egress_ae<'a>(state: &ServerState, ctx: &'a ReqCtx) -> &'a str {
@@ -1199,6 +1204,41 @@ fn lookup(
     if !entry_scope_matches_route(&entry, &route) {
         return CacheOutcome::Miss(key_hash);
     }
+    if is_esi_template(&entry) {
+        if matches!(mode, LookupMode::FastPath)
+            || !crate::pipeline::esi::enabled(state, &ctx.vhost_name)
+        {
+            return CacheOutcome::Miss(key_hash);
+        }
+        let failures = hj_pagecache::BodyReadFailures::default();
+        let response = hit::build_hit_response(
+            &entry,
+            now,
+            AcceptEncoding::parse("identity"),
+            &state.compress,
+            method == Method::HEAD,
+            matching_dict(state, entry.dict_gen),
+            Some(store),
+            || store.body_bytes_deferred(&entry, &failures),
+            || stored_file_body(store, &entry, Some(&failures)),
+        );
+        store.settle_body_read_failures(failures, false);
+        return match response {
+            Some(mut response) => {
+                response
+                    .headers_mut()
+                    .remove(crate::pipeline::esi::STORED_MARKER);
+                response
+                    .extensions_mut()
+                    .insert(crate::pipeline::esi::Template);
+                CacheOutcome::Hit(response)
+            }
+            None => {
+                store.invalidate_entry_if_current(&key_ref.to_owned(), &entry);
+                CacheOutcome::Miss(key_hash)
+            }
+        };
+    }
     // Conditional revalidation: when CF's edge copy goes stale-but-revalidatable it sends
     // a conditional GET (If-None-Match) to the origin. If it matches our stored validator,
     // answer 304 (validators only) instead of re-shipping the full 50–200 KB HTML body
@@ -1448,6 +1488,9 @@ fn build_hit_response_with_successor_retry(
     // The caller already validated its lookup snapshot. Borrow it directly: an
     // Arc bump and a second dict/redirect/scope pass on every hit buy nothing.
     let candidate = entry.as_ref();
+    if is_esi_template(candidate) {
+        return None;
+    }
     // A swap that retired this snapshot's file reads as a missing body here; only
     // the successor outcome below tells it apart from a genuinely lost body.
     let snapshot_failures = hj_pagecache::BodyReadFailures::default();
@@ -1487,6 +1530,7 @@ fn build_hit_response_with_successor_retry(
     // silently switch this request to an unrelated re-render of the same key.
     if Arc::ptr_eq(entry, &successor)
         || successor.stored_at != entry.stored_at
+        || is_esi_template(&successor)
         || !valid(&successor)
     {
         store.settle_body_read_failures(snapshot_failures, false);
@@ -2984,10 +3028,18 @@ fn capsule_entry_shell_capable(entry: &CachedResponse) -> bool {
             .any(|tag| tag_name(tag) == CAPSULE_SHELL_TAG)
 }
 
+fn is_esi_template(entry: &CachedResponse) -> bool {
+    entry
+        .headers
+        .first()
+        .is_some_and(|(name, _)| name == crate::pipeline::esi::STORED_MARKER)
+}
+
 fn stored_headers_from(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
     let mut stored_headers = Vec::with_capacity(headers.len());
     for (k, v) in headers.iter() {
         if is_control_header(k)
+            || k == crate::pipeline::esi::STORED_MARKER
             || k == CONTENT_LENGTH
             || k == TRANSFER_ENCODING
             || k == CONTENT_ENCODING
@@ -4141,7 +4193,7 @@ pub async fn cache_store_leading(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    resp: Response,
+    mut resp: Response,
     leader: &mut Option<InflightLeader>,
 ) -> Response {
     #[cfg(feature = "otel")]
@@ -4157,12 +4209,18 @@ pub async fn cache_store_leading(
         host_foreign,
         ..
     } = cc;
+    crate::pipeline::esi::mark_if_requested(state, &ctx.vhost_name, &mut resp);
+    let esi_template = resp
+        .extensions()
+        .get::<crate::pipeline::esi::Template>()
+        .is_some();
     let Some(store) = state.page_cache.as_ref() else {
         let mut resp = resp;
         strip_control_headers(resp.headers_mut());
         return resp;
     };
 
+    let response_limits = state.waf.as_ref().and_then(|waf| waf.response_limits());
     let (mut parts, body) = resp.into_parts();
 
     // 1. Purge (acted on regardless of this response's own cacheability — a
@@ -4362,7 +4420,9 @@ pub async fn cache_store_leading(
         .flat_map(parse_tags)
         .map(|t| Arc::from(t.as_str()))
         .collect();
-    let capsule_control = if base_eligible
+    let capsule_control = if response_limits.is_none()
+        && !esi_template
+        && base_eligible
         && capsule_store_allowed(state, ctx, cc, store, status)
         && declared.global_only()
         && !sets_private_cookie(&parts.headers, &cfg.private_cookies)
@@ -4404,8 +4464,14 @@ pub async fn cache_store_leading(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok()),
     };
+    let max_bytes = response_limits.map_or(cfg.max_obj_bytes, |(limit, _)| limit.min(cfg.max_obj_bytes));
     if matches!(body, Body::File(_) | Body::Stream(_))
-        && known_len.is_some_and(|n| n > cfg.max_obj_bytes)
+        && known_len.is_some_and(|n| n > max_bytes)
+        || response_limits.is_some()
+            && (known_len.is_some_and(|n| n > max_bytes)
+                || parts.extensions.get::<hj_core::trailers::ForwardTrailers>().is_some()
+                || parts.headers.get_all(CONTENT_ENCODING).iter()
+                    .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity")))
     {
         strip_control_headers(&mut parts.headers);
         return Response::from_parts(parts, body);
@@ -4421,7 +4487,9 @@ pub async fn cache_store_leading(
     // Progressive template output (no Content-Length) reaches the client as the backend
     // writes it; the body is stored when the backend finishes. Framed (Content-Length) PHP
     // output arrives in one burst, so buffering it below costs nothing.
-    if capsule_control.is_none()
+    if response_limits.is_none()
+        && !esi_template
+        && capsule_control.is_none()
         && status == 200
         && matches!(scope, PageScope::Public)
         && known_len.is_none()
@@ -4486,8 +4554,16 @@ pub async fn cache_store_leading(
                 tags: with_owner_tag(entry_tags(store, &ctx.vhost_name, tags), &scope),
                 scope,
                 ttl: Duration::from_secs(ttl_secs as u64),
-                swr: Duration::from_secs(stale_secs as u64),
-                sie: Duration::from_secs(sie_secs as u64),
+                swr: if esi_template {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(stale_secs as u64)
+                },
+                sie: if esi_template {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(sie_secs as u64)
+                },
                 render_epoch,
                 started: ctx.request_time,
             },
@@ -4618,14 +4694,42 @@ pub async fn cache_store_leading(
     });
     // The fill lease lives until the store decision below; the served copy is charged by the
     // transport bridge (an entry kept in RAM gets its own copy, so these bytes stay fresh).
-    let (mut bytes, _fill_lease) = match collect_body(
-        body,
-        cfg.max_obj_bytes,
-        capacity_hint,
-        &state.body_budget,
-    )
-    .await
-    {
+    let collected = match (response_limits, body) {
+        #[cfg(target_env = "gnu")]
+        (Some((inspection_limit, timeout)), Body::Stream(stream)) => {
+            let mut replay = Body::Empty;
+            match Box::pin(crate::waf::buffer_inspection_stream(
+                stream,
+                &mut replay,
+                known_len,
+                inspection_limit,
+                timeout,
+                &state.body_budget,
+            ))
+            .await
+            {
+                Ok(bytes) if matches!(replay, Body::Full(_)) => Collected::Buffered(bytes, None),
+                Ok(_) => Collected::Passthrough(replay),
+                Err(error) if error.can_pass_response() => {
+                    parts.extensions.insert(crate::waf::IncompleteResponse(error));
+                    Collected::Passthrough(replay)
+                }
+                Err(_) => {
+                    return crate::pipeline::error_page(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+        (_, body) => {
+            collect_body(
+                body,
+                max_bytes,
+                capacity_hint.min(max_bytes as usize),
+                &state.body_budget,
+            )
+            .await
+        }
+    };
+    let (mut bytes, _fill_lease) = match collected {
         Collected::Buffered(b, lease) => (b, lease),
         Collected::Passthrough(passthrough) => {
             // An unknown-length (chunked) stream exceeded the cap mid-buffer: serve it through,
@@ -4711,6 +4815,14 @@ pub async fn cache_store_leading(
         );
     }
 
+    if esi_template && store_ok && !uncacheable_body && bytes.len() as u64 <= max_bytes {
+        match crate::pipeline::esi::prepare_cached_template(&bytes, &state.body_budget) {
+            Ok(Some(sanitized)) => bytes = sanitized,
+            Ok(None) => {}
+            Err(_) => store_ok = false,
+        }
+    }
+
     // 4. Store if within the per-object size cap. The stored copy drops the
     //    internal control headers, recomputable length/encoding, AND Set-Cookie
     //    (a shared cache entry must never replay one client's cookie — the same
@@ -4719,7 +4831,7 @@ pub async fn cache_store_leading(
     // The validator a committed store carries, so the fill response that Cloudflare caches has
     // the same ETag every later hit and 304 will use (it is a hash of these exact bytes).
     let mut fill_etag: Option<HeaderValue> = None;
-    if store_ok && !uncacheable_body && bytes.len() as u64 <= cfg.max_obj_bytes {
+    if store_ok && !uncacheable_body && bytes.len() as u64 <= max_bytes {
         let store_timer = state
             .telemetry
             .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
@@ -4740,7 +4852,9 @@ pub async fn cache_store_leading(
             .to_owned();
         // A capsule render with a dedicated entry shares one dictionary re-encode with its
         // public mirror, so it keeps that path; without one, the mirror is an ordinary store.
-        let egress_at_rest = (!(capsule_control.is_some() && state.xf_capsule.dedicated_store)
+        let egress_at_rest = (response_limits.is_none()
+            && !esi_template
+            && !(capsule_control.is_some() && state.xf_capsule.dedicated_store)
             && cfg.stores_egress_at_rest(&ctx.vhost_name)
             && bytes.len() as u64 >= hj_compress::DEFAULT_MIN_SIZE
             && state.compress.is_compressible_type(&content_type))
@@ -4851,22 +4965,47 @@ pub async fn cache_store_leading(
             },
         );
         if let Some(entry) = entry {
-            finalize_targets.extend(store_admitted(
-                state,
-                store,
-                entry,
-                &bytes,
-                || {
-                    eager_headers.unwrap_or_else(|| {
-                        let (headers, etag) =
-                            stored_headers_with_etag(status, &parts.headers, &bytes);
-                        stored_etag = etag;
-                        headers
-                    })
-                },
-                inline_at_rest.map_or(AtRest::Background, AtRest::Inline),
-                &mut pre_encoded,
-            ));
+            let build_headers = || {
+                if esi_template {
+                    let mut headers = stored_headers_from(&parts.headers);
+                    headers.retain(|(name, _)| name != ETAG && name != http::header::LAST_MODIFIED);
+                    headers.insert(
+                        0,
+                        (
+                            HeaderName::from_static(crate::pipeline::esi::STORED_MARKER),
+                            HeaderValue::from_static("1"),
+                        ),
+                    );
+                    return headers;
+                }
+                eager_headers.unwrap_or_else(|| {
+                    let (headers, etag) =
+                        stored_headers_with_etag(status, &parts.headers, &bytes);
+                    stored_etag = etag;
+                    headers
+                })
+            };
+            if response_limits.is_some() {
+                let headers = build_headers();
+                parts.extensions.insert(Arc::new(InspectedCacheFill {
+                    entry,
+                    headers,
+                    body: bytes.clone(),
+                    content_type: content_type.clone(),
+                    esi_template,
+                    _leader: leader.take(),
+                }));
+            } else {
+                finalize_targets.extend(store_admitted(
+                    state,
+                    store,
+                    entry,
+                    &bytes,
+                    build_headers,
+                    inline_at_rest.map_or(AtRest::Background, AtRest::Inline),
+                    &mut pre_encoded,
+                ));
+            }
         }
         if let Some(started) = store_timer {
             state
@@ -4884,7 +5023,7 @@ pub async fn cache_store_leading(
                 bytes.clone(),
                 encoded,
             ));
-        } else if inline_at_rest.is_none() {
+        } else if !esi_template && inline_at_rest.is_none() {
             // One encode covers the capsule entry and its public mirror (same bytes).
             spawn_store_finalize(
                 state,
@@ -4959,6 +5098,54 @@ struct PendingEntry {
     render_epoch: u64,
     /// When the request began, for the logout check on a private entry.
     started: std::time::SystemTime,
+}
+
+/// The origin store may publish this render only after successful response
+/// inspection. It owns the raw cache representation, never a visitor's
+/// assembled ESI output. Holding the single-flight leader preserves admission
+/// ordering through the WAF decision.
+pub(crate) struct InspectedCacheFill {
+    entry: PendingEntry,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: Bytes,
+    content_type: String,
+    esi_template: bool,
+    _leader: Option<InflightLeader>,
+}
+
+impl InspectedCacheFill {
+    pub(crate) fn commit(
+        self: Arc<Self>,
+        state: &Arc<ServerState>,
+        ctx: &ReqCtx,
+        status: StatusCode,
+        allow_template: bool,
+    ) {
+        let Ok(fill) = Arc::try_unwrap(self) else {
+            return;
+        };
+        if fill.entry.status != status.as_u16()
+            || (fill.esi_template && !allow_template)
+            || !state.extensions.is_empty()
+        {
+            return;
+        }
+        let Some(store) = state.page_cache.as_ref() else {
+            return;
+        };
+        let stored = store_admitted(
+            state,
+            store,
+            fill.entry,
+            &fill.body,
+            || fill.headers,
+            AtRest::Background,
+            &mut None,
+        );
+        if !fill.esi_template && let Some(target) = stored {
+            spawn_store_finalize(state, &ctx.vhost_name, vec![target], &fill.body, &fill.content_type);
+        }
+    }
 }
 
 /// Where an admitted body's at-rest zstd form comes from
@@ -5958,6 +6145,53 @@ async fn blocking_file_fill(
 /// Every byte a fill allocates is reserved from the server-wide body budget first
 /// (`budget`), so concurrent misses cannot materialize unbounded memory before the
 /// admission check; without room the body is served through uncached.
+/// Materialize a bounded ESI template or fragment with the existing body-budget
+/// and descriptor rules. Never return a partial body to the assembler.
+pub(crate) async fn esi_body_bytes(
+    body: Body,
+    limit: usize,
+    budget: &Arc<BodyBufferBudget>,
+) -> Option<Bytes> {
+    bounded_response_body(body, limit, budget).await.ok()
+}
+
+pub(crate) async fn bounded_response_body(
+    body: Body,
+    limit: usize,
+    budget: &Arc<BodyBufferBudget>,
+) -> Result<Bytes, Option<Body>> {
+    if body
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(Some(body));
+    }
+    match collect_body(body, limit as u64, limit.min(16 * 1024), budget).await {
+        Collected::Buffered(bytes, lease) if bytes.len() <= limit => {
+            if let Some(lease) = lease {
+                struct Owned {
+                    bytes: Bytes,
+                    _lease: BodyBufferLease,
+                }
+                impl AsRef<[u8]> for Owned {
+                    fn as_ref(&self) -> &[u8] {
+                        &self.bytes
+                    }
+                }
+                Ok(Bytes::from_owner(Owned {
+                    bytes,
+                    _lease: lease,
+                }))
+            } else {
+                Ok(bytes)
+            }
+        }
+        Collected::Buffered(bytes, _) => Err(Some(Body::Full(bytes))),
+        Collected::Passthrough(body) => Err(Some(body)),
+        Collected::Error => Err(None),
+    }
+}
+
 async fn collect_body(
     body: Body,
     max_obj_bytes: u64,

@@ -17,6 +17,7 @@ http-body = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
 hyper = { workspace = true }
+h2 = "0.4"
 hyper-util = { workspace = true }
 parking_lot = { workspace = true }
 # TCP keepalive on dialed-upstream + WebSocket sockets so a silently dead peer
@@ -31,6 +32,7 @@ rustls = { workspace = true }
 webpki-roots = { workspace = true }
 # RFC 6455 Sec-WebSocket-Accept check on the upstream's 101 (same versions hj-rewrite uses).
 base64 = "0.23"
+getrandom = "0.4"
 sha1 = "0.11"
 
 [dev-dependencies]

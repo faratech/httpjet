@@ -16,6 +16,10 @@ pub mod router;
 
 pub use body::{Body, BoxError, CountingBody, FileBody, IncomingBody, StreamBody, empty_incoming};
 pub use completion::{ResponseCompletion, ResponseEnd};
+
+/// Response policy that suppresses synthesized HTTP/2 103 headers.
+#[derive(Clone, Copy)]
+pub struct SuppressH2EarlyHints;
 pub use context::{
     ClientCert, CloseDelimitedBody, Http10Request, Proto, ProxiedBody, RedirectGuard, ReqCtx,
     TlsParams,
@@ -65,4 +69,14 @@ mod tests {
 }
 
 pub mod grpc;
+
+pub mod websocket {
+    /// RFC 8441 extended CONNECT validated by the HTTP/2 transport.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ExtendedConnect;
+
+    /// A live WebSocket response body carries wire frames rather than an entity.
+    #[derive(Clone, Copy, Debug)]
+    pub struct TunnelResponse;
+}
 pub mod trailers;

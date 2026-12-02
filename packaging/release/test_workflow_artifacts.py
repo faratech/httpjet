@@ -16,6 +16,21 @@ def artifact_steps(text, action):
 
 
 class WorkflowArtifactContracts(unittest.TestCase):
+    def test_native_release_image_matches_package_toolchain(self):
+        workflow = (WORKFLOWS/'installer-release.yml').read_text()
+        image_versions = re.findall(
+            r'^\s+rust:(\d+\.\d+\.\d+)-bookworm@sha256:[0-9a-f]{64}\s+\\$', workflow, re.M)
+        package_builder = (Path(__file__).parent/'build.sh').read_text()
+        payload_builder = (Path(__file__).parent/'build-musl.sh').read_text()
+        payload_version = re.search(r'^export RUSTUP_TOOLCHAIN=(\d+\.\d+\.\d+)$',
+                                    payload_builder, re.M)
+        package_version = re.search(r'^\[ .*rustc --version.* = (\d+\.\d+\.\d+) \]',
+                                    package_builder, re.M)
+        self.assertIsNotNone(payload_version)
+        self.assertIsNotNone(package_version)
+        self.assertEqual(package_version[1], payload_version[1])
+        self.assertEqual(image_versions, [payload_version[1]])
+
     def test_prepared_media_are_separate_from_the_signed_candidate(self):
         text = (WORKFLOWS/'installer-release.yml').read_text()
         uploads = artifact_steps(text, 'upload')

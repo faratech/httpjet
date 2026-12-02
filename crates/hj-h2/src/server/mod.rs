@@ -491,6 +491,8 @@ impl std::fmt::Debug for EarlyReject {
 /// Server-side HTTP/2 connection parameters we advertise + enforce.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Advertise and admit RFC 8441 WebSocket extended CONNECT.
+    pub websocket_connect: bool,
     pub header_table_size: u32,
     pub max_concurrent_streams: u32,
     pub initial_window_size: u32,
@@ -576,6 +578,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            websocket_connect: false,
             header_table_size: 4096,
             max_concurrent_streams: 256,
             initial_window_size: 1 << 21,
@@ -608,6 +611,19 @@ impl Default for Config {
 /// allocation class that re-faulted pages under `MIMALLOC_PURGE_DELAY=0` (see
 /// `reset_drain_idle_streams`). Entries of streams that left the map are dropped here;
 /// stream ids are never reused, so a stale entry is never applied to another stream.
+fn write_server_settings(out: &mut Vec<u8>, cfg: &Config) {
+    let settings = [
+        (settings::HEADER_TABLE_SIZE, cfg.header_table_size),
+        (settings::MAX_CONCURRENT_STREAMS, cfg.max_concurrent_streams),
+        (settings::INITIAL_WINDOW_SIZE, cfg.initial_window_size),
+        (settings::MAX_FRAME_SIZE, cfg.max_frame_size),
+        (settings::MAX_HEADER_LIST_SIZE, cfg.header_list_size),
+        (0x08, 1), // RFC 8441 SETTINGS_ENABLE_CONNECT_PROTOCOL.
+    ];
+    let count = settings.len() - usize::from(!cfg.websocket_connect);
+    frame::write_settings(out, &settings[..count]);
+}
+
 fn advance_body_deadlines(
     streams: &mut FxHashMap<u32, StreamState>,
     progress: &mut FxHashMap<u32, BodyProgress<tokio::time::Instant>>,
@@ -616,7 +632,7 @@ fn advance_body_deadlines(
 ) {
     let now = tokio::time::Instant::now();
     for (&sid, st) in streams.iter_mut() {
-        if st.headers_done && !st.end_stream && st.body_deadline.is_none() {
+        if st.headers_done && !st.end_stream && st.body_deadline.is_none() && !st.websocket() {
             st.body_deadline = Some(now + timeout);
             progress.insert(
                 sid,
@@ -831,21 +847,7 @@ where
     // response on this connection (capacity stays warm) — see begin_response.
     let mut block_scratch: Vec<u8> = Vec::new();
     out.frames(|b| {
-        frame::write_settings(
-            b,
-            &[
-                (settings::HEADER_TABLE_SIZE, config.header_table_size),
-                (
-                    settings::MAX_CONCURRENT_STREAMS,
-                    config.max_concurrent_streams,
-                ),
-                (settings::INITIAL_WINDOW_SIZE, config.initial_window_size),
-                (settings::MAX_FRAME_SIZE, config.max_frame_size),
-                // Advertise the decoded header-list cap so well-behaved peers (CF) self-limit;
-                // we also enforce it in the HPACK decoder (anti-"HTTP/2 Bomb", RFC 7540 §6.5.2).
-                (settings::MAX_HEADER_LIST_SIZE, config.header_list_size),
-            ],
-        );
+        write_server_settings(b, &config);
         // Grow the CONNECTION-level receive window to match the per-stream window.
         // SETTINGS_INITIAL_WINDOW_SIZE governs only STREAM windows (§6.9.2); the connection
         // window stays at the §6.9.1 default of 65535 until an explicit stream-0
@@ -871,6 +873,7 @@ where
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
         streaming: None,
+        websocket_connect: config.websocket_connect,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -1588,6 +1591,17 @@ fn maintain_rpc(
         .filter_map(|(&sid, deadline)| {
             let answering = handlers.contains_key(&sid) || outgoing.contains_key(&sid);
             if !answering {
+                if streams.get(&sid).is_some_and(|state| {
+                    state.websocket()
+                        && state
+                            .streaming
+                            .as_ref()
+                            .is_some_and(|input| !input.stopped())
+                }) {
+                    // A successful tunnel can still carry client-to-backend data
+                    // after the upstream has half-closed its write half.
+                    return None;
+                }
                 Some((sid, error_code::NO_ERROR))
             } else if deadline.is_some_and(|deadline| deadline <= now) {
                 Some((sid, error_code::CANCEL))
@@ -2513,19 +2527,7 @@ where
     };
     let mut block_scratch: Vec<u8> = Vec::new();
     out.frames(|b| {
-        frame::write_settings(
-            b,
-            &[
-                (settings::HEADER_TABLE_SIZE, config.header_table_size),
-                (
-                    settings::MAX_CONCURRENT_STREAMS,
-                    config.max_concurrent_streams,
-                ),
-                (settings::INITIAL_WINDOW_SIZE, config.initial_window_size),
-                (settings::MAX_FRAME_SIZE, config.max_frame_size),
-                (settings::MAX_HEADER_LIST_SIZE, config.header_list_size),
-            ],
-        );
+        write_server_settings(b, &config);
         if let Some(delta) = config
             .initial_window_size
             .checked_sub(65535)
@@ -2549,6 +2551,7 @@ where
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
         streaming: None,
+        websocket_connect: config.websocket_connect,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -4598,6 +4601,7 @@ mod tests {
     fn recv_for_header_test(last_client_stream: u32) -> Recv {
         Recv {
             streaming: None,
+            websocket_connect: false,
             seen_settings: true,
             last_client_stream,
             goaway_last: None,
@@ -5318,6 +5322,7 @@ mod tests {
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
             streaming: None,
+            websocket_connect: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5413,6 +5418,7 @@ mod tests {
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
             streaming: None,
+            websocket_connect: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5530,6 +5536,7 @@ mod tests {
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
             streaming: None,
+            websocket_connect: false,
             seen_settings: true,
             last_client_stream: 2 * RESETS - 1,
             goaway_last: None,
@@ -5654,6 +5661,7 @@ mod tests {
         let mut peer = PeerSettings::default();
         let mut recv = Recv {
             streaming: None,
+            websocket_connect: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,

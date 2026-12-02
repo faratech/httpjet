@@ -16,7 +16,7 @@ StateDirectoryMode=0750
 LogsDirectory=httpjet
 LogsDirectoryMode=0750
 WorkingDirectory=/var/lib/httpjet
-ExecStartPre=/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/httpjet --root /etc/httpjet check --strict
+ExecStartPre=/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/httpjet --root /etc/httpjet check --strict --packaged-listeners
 ExecStart=/opt/httpjet/libexec/launch
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -29,6 +29,7 @@ ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0027
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 TimeoutStartSec=30

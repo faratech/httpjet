@@ -811,20 +811,31 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
             .flatten()
             .collect();
 
-    let websockets = raw
-        .websocket_list
-        .map(|wl| {
-            wl.websocket
-                .into_iter()
-                .filter_map(|w| {
-                    Some(WebSocketMap {
-                        uri: nonempty(w.uri)?,
-                        address: nonempty(w.address)?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut websockets = Vec::new();
+    for mapping in raw.websocket_list.into_iter().flat_map(|list| list.websocket) {
+        let ca = nonempty(mapping.ca_cert_file);
+        let uri = nonempty(mapping.uri);
+        let address = nonempty(mapping.address);
+        if let Some(path) = &ca
+            && (uri.is_none() || !address.as_deref().is_some_and(|url| {
+                url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
+            }))
+        {
+            return Err(ConfigError::InvalidValue {
+                path: config_path.clone(),
+                directive: "websocket.CACertFile",
+                value: path.clone(),
+                reason: "requires a URI and an explicit wss:// upstream".into(),
+            });
+        }
+        if let (Some(uri), Some(address)) = (uri,address) {
+            websockets.push(WebSocketMap {
+                uri,
+                address,
+                upstream_ca_file: ca.map(|path| server_rooted(ctx, &path)),
+            });
+        }
+    }
 
     if let Some(ssl) = raw.vhssl.as_ref() {
         reject_vhost_client_verify(&config_path, ssl)?;
@@ -938,6 +949,7 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
             rolling_bytes: lsws_size(&s.rolling_size, 50 * 1024 * 1024),
             keep_days: u32_of(&s.keep_days, 30) as u64,
             log_headers: 0,
+            log_notes: Vec::new(),
         })
     };
     let mut access_log_file = raw
@@ -961,6 +973,37 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
             v @ 0..=7 => v as u8,
             _ => 3,
         };
+        if let Some(names) = &a.log_notes {
+            for name in names
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|name| !name.is_empty())
+            {
+                if name.len() > 128
+                    || !name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                {
+                    return Err(ConfigError::InvalidValue {
+                        path: config_path.clone(),
+                        directive: "logNotes",
+                        value: name.into(),
+                        reason: "expected a response note name".into(),
+                    });
+                }
+                let name = name.to_ascii_lowercase();
+                if !f.log_notes.contains(&name) {
+                    if f.log_notes.len() == 64 {
+                        return Err(ConfigError::InvalidValue {
+                            path: config_path.clone(),
+                            directive: "logNotes",
+                            value: String::new(),
+                            reason: "at most 64 note names are allowed".into(),
+                        });
+                    }
+                    f.log_notes.push(name);
+                }
+            }
+        }
     }
     let error_log_file = own_file(raw.logging.as_ref().and_then(|l| l.log.as_ref()));
 

@@ -42,8 +42,27 @@ pub(crate) fn collect(
     root: &Path,
     config: &hj_config::ServerConfig,
     recursive: bool,
+    additional_roots: &[PathBuf],
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let allowed_roots: HashSet<_> = additional_roots
+        .iter()
+        .filter_map(|path| match path.canonicalize() {
+            Ok(canonical) if canonical.is_dir() => Some(canonical),
+            result => {
+                let reason = match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "expected a directory".into(),
+                };
+                diagnostics.push(Diagnostic::error(
+                    path,
+                    "access_inspection_incomplete",
+                    format!("cannot inspect the requested external access root: {reason}"),
+                ));
+                None
+            }
+        })
+        .collect();
     let mut xml_files = HashSet::from([root.join("conf/httpd_config.xml")]);
     let mut access_files = HashSet::new();
     let acl = hj_acl::AccessControl::from_security(&config.security).ok();
@@ -62,6 +81,7 @@ pub(crate) fn collect(
                 filename,
                 vhost.allow_symbol_link,
                 acl.as_ref(),
+                &allowed_roots,
                 &mut access_files,
                 &mut diagnostics,
             );
@@ -104,7 +124,24 @@ pub(crate) fn collect(
                 explanation: finding.reason.into(),
             });
         }
-        if let Err(error) = hj_rewrite::Htaccess::parse_deferred(&text) {
+        let mut ignored = Vec::new();
+        let parsed = if recursive {
+            hj_rewrite::Htaccess::inspect_directives(&text, &mut ignored)
+        } else {
+            hj_rewrite::Htaccess::parse_deferred(&text).map(|_| ())
+        };
+        for (line, directive) in ignored {
+            diagnostics.push(Diagnostic {
+                severity: "error",
+                code: "ignored_access_directive",
+                file: file.clone(),
+                line,
+                directive,
+                action: String::new(),
+                explanation: "HTTPJet ignores this directive or container; review the original behavior before migration".into(),
+            });
+        }
+        if let Err(error) = parsed {
             let line = match &error {
                 hj_rewrite::RewriteError::BadRegex { line, .. }
                 | hj_rewrite::RewriteError::Malformed { line, .. } => *line,
@@ -137,6 +174,7 @@ fn discover_access_files(
     filename: &str,
     follow_links: bool,
     acl: Option<&hj_acl::AccessControl>,
+    allowed_roots: &HashSet<PathBuf>,
     files: &mut HashSet<PathBuf>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -150,6 +188,9 @@ fn discover_access_files(
             ));
             return;
         }
+    };
+    let within_scope = |path: &Path| {
+        path.starts_with(&canonical_root) || allowed_roots.iter().any(|root| path.starts_with(root))
     };
     let mut pending = vec![root.to_path_buf()];
     let mut visited = HashSet::new();
@@ -168,18 +209,18 @@ fn discover_access_files(
         if acl.is_some_and(|acl| acl.deny_dir_match(&canonical)) {
             continue;
         }
-        if !canonical.starts_with(&canonical_root) {
+        if !within_scope(&canonical) {
             diagnostics.push(Diagnostic::error(
                 &directory,
                 "access_inspection_incomplete",
-                "reachable directory leaves the inspected document root",
+                "reachable directory leaves the document root and explicitly selected access roots",
             ));
             continue;
         }
-        if !visited.insert(canonical) {
+        if !visited.insert(canonical.clone()) {
             continue;
         }
-        let entries = match std::fs::read_dir(&directory) {
+        let entries = match std::fs::read_dir(&canonical) {
             Ok(entries) => entries,
             Err(error) => {
                 diagnostics.push(Diagnostic::error(
@@ -204,7 +245,32 @@ fn discover_access_files(
             };
             let path = entry.path();
             if entry.file_name() == filename {
-                files.insert(path.clone());
+                let candidate = path.canonicalize().and_then(|canonical| {
+                    if within_scope(&canonical) && canonical.is_file() {
+                        Ok(canonical)
+                    } else {
+                        Err(std::io::Error::other(
+                            "access file is outside the inspected roots or is not a regular file",
+                        ))
+                    }
+                });
+                match candidate {
+                    Ok(canonical) => {
+                        // Serving access files as content is forbidden by default.
+                        // Inspect them as configuration when their directory is in scope.
+                        if !canonical
+                            .parent()
+                            .is_some_and(|parent| acl.is_some_and(|acl| acl.deny_dir_match(parent)))
+                        {
+                            files.insert(canonical);
+                        }
+                    }
+                    Err(error) => diagnostics.push(Diagnostic::error(
+                        &path,
+                        "access_inspection_incomplete",
+                        error.to_string(),
+                    )),
+                }
             }
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => pending.push(path),
@@ -310,6 +376,124 @@ fn explicitly_disabled(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_scan_only_follows_named_external_roots() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let fixture = std::env::temp_dir().join(format!(
+            "httpjet-migration-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = fixture.join("docroot");
+        let allowed = fixture.join("release");
+        let denied = fixture.join("release-other");
+        for path in [&root, &allowed, &denied, &allowed.join("nested")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(allowed.join("nested/.htaccess"), "# approved\n").unwrap();
+        fs::write(denied.join(".htaccess"), "# outside\n").unwrap();
+        symlink(&allowed, root.join("allowed")).unwrap();
+        symlink(&denied, root.join("denied")).unwrap();
+        symlink(denied.join(".htaccess"), allowed.join(".htaccess")).unwrap();
+        symlink(&root, allowed.join("cycle")).unwrap();
+
+        let acl = hj_acl::AccessControl::from_security(&hj_config::Security::default()).unwrap();
+        assert!(acl.deny_dir_match(&allowed.join("nested/.htaccess")));
+        let mut files = HashSet::new();
+        let mut diagnostics = Vec::new();
+        discover_access_files(
+            &root,
+            ".htaccess",
+            true,
+            Some(&acl),
+            &HashSet::new(),
+            &mut files,
+            &mut diagnostics,
+        );
+        assert!(files.is_empty());
+        assert_eq!(diagnostics.len(), 2);
+
+        diagnostics.clear();
+        discover_access_files(
+            &root,
+            ".htaccess",
+            true,
+            Some(&acl),
+            &HashSet::from([allowed.clone()]),
+            &mut files,
+            &mut diagnostics,
+        );
+        assert_eq!(files, HashSet::from([allowed.join("nested/.htaccess")]));
+        assert_eq!(diagnostics.len(), 2);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.file == root.join("denied"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.file == allowed.join(".htaccess"))
+        );
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn inventory_reports_ignored_directives_without_arguments() {
+        let text = "# comment\nDirectoryIndex index.html\nAddOutputFilterByType INCLUDES text/html\n<IfDefine SECRET>\nExampleUnknown secret-value\n</IfDefine>\n";
+        let mut findings = Vec::new();
+        hj_rewrite::Htaccess::inspect_directives(text, &mut findings).unwrap();
+        assert_eq!(
+            findings,
+            [
+                (3, "AddOutputFilterByType".into()),
+                (4, "<IfDefine>".into()),
+                (5, "ExampleUnknown".into()),
+            ]
+        );
+        assert!(hj_rewrite::Htaccess::parse_deferred(text).is_ok());
+    }
+
+    #[test]
+    fn inventory_distinguishes_static_etag_directives_from_unsupported_forms() {
+        let text = "FileETag Off\nFileETag MTime Size\nFileETag -INode\nFileETag Digest\n";
+        let mut ignored = Vec::new();
+        hj_rewrite::Htaccess::inspect_directives(text, &mut ignored).unwrap();
+        assert_eq!(ignored, [(4, "FileETag".into())]);
+    }
+
+    #[test]
+    fn inventory_accepts_deflate_rules_and_flags_other_output_filters() {
+        let text = "AddOutputFilterByType DEFLATE application/atom+xml application/ld+json\n\
+                    AddOutputFilterByType INCLUDES;DEFLATE text/html\n\
+                    AddOutputFilterByType DEFLATE missing-subtype\n";
+        let mut ignored = Vec::new();
+        hj_rewrite::Htaccess::inspect_directives(text, &mut ignored).unwrap();
+        assert_eq!(
+            ignored,
+            [
+                (2, "AddOutputFilterByType".into()),
+                (3, "AddOutputFilterByType".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inventory_accepts_h2_early_hints_switch_and_flags_invalid_values() {
+        let mut ignored = Vec::new();
+        hj_rewrite::Htaccess::inspect_directives(
+            "H2EarlyHints on\nH2EarlyHints off\nH2EarlyHints maybe\n",
+            &mut ignored,
+        )
+        .unwrap();
+        assert_eq!(ignored, [(3, "H2EarlyHints".into())]);
+    }
 
     #[test]
     fn security_diagnostics_include_source_and_activation() {

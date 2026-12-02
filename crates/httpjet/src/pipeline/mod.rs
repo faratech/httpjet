@@ -38,6 +38,7 @@ pub(crate) mod ack_first;
 #[cfg(test)]
 pub(crate) mod e2e;
 pub(crate) mod early_bridge;
+pub(crate) mod esi;
 #[cfg(test)]
 mod expires_tests;
 pub(crate) mod fast_bridge;
@@ -56,7 +57,8 @@ pub(crate) use rewrite_glue::{page_cache_header_vary, page_cache_ua_class};
 
 use htaccess_apply::{
     access_denied, access_deny_dir, apply_response_headers_for_request,
-    apply_set_env_iter_with_headers, apply_set_env_scoped, seed_server_env,
+    apply_set_env_iter_with_headers, apply_set_env_scoped, attach_directory_response_policy,
+    seed_server_env,
 };
 pub(crate) use proxy_glue::UPGRADE_HALF_CLOSE_DRAIN;
 use proxy_glue::{ProxyHandler, matching_proxy_context, proxy_websocket, resolve_proxy_target};
@@ -1086,7 +1088,10 @@ fn probe_borrowed_memo_inner(
         return None;
     }
     #[cfg(feature = "acme")]
-    if state.acme.is_some() && uri.path().starts_with("/.well-known/acme-challenge/") {
+    if state.acme.as_ref().is_some_and(|acme| {
+        uri.path().starts_with("/.well-known/acme-challenge/")
+            || !is_tls && acme.may_redirect(listener, uri, headers)
+    }) {
         return None;
     }
     let query = uri.query().unwrap_or("");
@@ -1252,7 +1257,10 @@ fn probe_borrowed_memo_inner(
     let (hit, client_ip, page, date_sec) = probed.ok()?;
     // Keep context-paced responses on their existing path in this first
     // prototype; H2's connection-wide pacer remains the only egress limiter.
-    if hit.status != StatusCode::OK || hit.bandwidth.is_some() {
+    if hit.status != StatusCode::OK
+        || hit.bandwidth.is_some()
+        || (proto == Proto::Http2 && hit.suppress_h2_hints)
+    {
         return None;
     }
     if !state
@@ -1434,48 +1442,11 @@ pub(crate) async fn fast_serve(
     .await
 }
 
-/// On-core fast path for HTTP/3 (`Send`, `lsapi_out = None`): keeps dynamic
-/// PHP/LSAPI scripts off the QUIC UDP driver loop via `early_bridge`, while
-/// serving static/page-cache/memo hits on-core with `hj_core::SharedHeaders`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn fast_serve_uring(
-    state: &Arc<ServerState>,
-    listener: &str,
-    peer_ip: IpAddr,
-    local_addr: std::net::SocketAddr,
-    peer_port: u16,
-    is_tls: bool,
-    client_auth_requested: bool,
-    peer_unix: bool,
-    proto: Proto,
-    tls: Option<&hj_core::TlsParams>,
-    req: &Request,
-    skip_memo_probe: bool,
-) -> Option<Response> {
-    fast_serve_inner(
-        state,
-        listener,
-        peer_ip,
-        local_addr,
-        peer_port,
-        is_tls,
-        client_auth_requested,
-        peer_unix,
-        proto,
-        tls,
-        req,
-        !state.request_id_header,
-        skip_memo_probe,
-        None,
-    )
-    .await
-}
-
-/// Thread-local (`!Send`) on-core fast path for monoio H1/H2 connections:
-/// extends [`fast_serve_uring`] with direct `monoio::net::UnixStream` LSAPI
-/// dispatch for eligible bodyless GET/HEAD PHP requests when the page cache
-/// is off. A script request this path sent is sent once: whatever it does not
-/// finalize here leaves through `resume`, for the bridged dispatch to finish.
+/// Thread-local (`!Send`) on-core fast path for monoio H1/H2/H3 connections:
+/// includes direct `monoio::net::UnixStream` LSAPI dispatch for eligible
+/// PHP requests. A script request this path sent is sent once: whatever it
+/// does not finalize here leaves through `resume`, for the bridged dispatch
+/// to finish.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fast_serve_uring_local(
     state: &Arc<ServerState>,
@@ -1551,8 +1522,8 @@ fn settle_inline_dispatch(
 ) -> Option<Response> {
     use crate::uring::monoio_lsapi::InlineDispatch;
     match dispatched {
-        InlineDispatch::Response(resp, sent_at, acquire) => {
-            match finish_fast_lsapi(state, *prep, req, resp, sent_at, acquire) {
+        InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
+            match finish_fast_lsapi(state, *prep, req, resp, sent_at, acquire, ttfb) {
                 Ok(done) => Some(done),
                 Err(response) => {
                     *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
@@ -1585,8 +1556,8 @@ fn ack_first_finish(
 ) -> bool {
     use crate::uring::monoio_lsapi::InlineDispatch;
     match dispatched {
-        InlineDispatch::Response(mut resp, sent_at, acquire) => {
-            record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire);
+        InlineDispatch::Response(mut resp, sent_at, acquire, ttfb) => {
+            record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
             if lscache::has_purge_header(resp.headers()) {
                 lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
             }
@@ -1746,6 +1717,7 @@ async fn ack_first_dispatch(
                         resp,
                         sent_at,
                         acquire,
+                        _ttfb,
                     ) => {
                         note_handback(req.method(), 7);
                         *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
@@ -1803,24 +1775,36 @@ async fn fast_serve_inner(
     // The on-core memo/static/page-cache path cannot perform asynchronous WAF
     // inspection. When a sidecar is configured, force every request through the
     // bridged full pipeline where inspection precedes every cache/backend path.
-    if state.waf.is_some()
-        || state.extensions.has_pre_handlers()
-        || req.headers().contains_key(http::header::RANGE)
-        || req
-            .extensions()
-            .get::<hj_core::body::StreamingRequest>()
-            .is_some()
-        || req
-            .extensions()
-            .get::<hj_core::body::RequestTrailers>()
-            .is_some()
-    {
+    if state.waf.is_some() {
+        return bridge(state, FastBridge::Waf);
+    }
+    if state.extensions.has_pre_handlers() {
         return bridge(state, FastBridge::PreHandler);
     }
+    if req.headers().contains_key(http::header::RANGE) {
+        return bridge(state, FastBridge::Range);
+    }
+    if req
+        .extensions()
+        .get::<hj_core::body::StreamingRequest>()
+        .is_some()
+    {
+        return bridge(state, FastBridge::StreamingRequest);
+    }
+    if req
+        .extensions()
+        .get::<hj_core::body::RequestTrailers>()
+        .is_some()
+    {
+        return bridge(state, FastBridge::RequestTrailers);
+    }
     #[cfg(feature = "acme")]
-    if state.acme.is_some() && req.uri().path().starts_with("/.well-known/acme-challenge/") {
-        // Never memoize a challenge or let static/page-cache state hide a token
-        // transition. The full funnel checks the raw URI before normalization.
+    if state.acme.as_ref().is_some_and(|acme| {
+        req.uri().path().starts_with("/.well-known/acme-challenge/")
+            || !is_tls && acme.may_redirect(listener, req.uri(), req.headers())
+    }) {
+        // Certificate publication can change the answer between requests.
+        // The full funnel also intercepts challenges before URI normalization.
         return bridge(state, FastBridge::Acme);
     }
     // Reserved cache endpoints (`/__hj_cache_purge|_ready`) are intercepted
@@ -1899,6 +1883,9 @@ async fn fast_serve_inner(
     };
     if vhost_cfg.disabled {
         return bridge(state, FastBridge::VhostDisabled);
+    }
+    if esi::enabled(state, vhost_name) {
+        return bridge(state, FastBridge::Esi);
     }
     let (peer_acl, trusted_proxy) = state.acl.classify_peer(peer_ip);
     if !peer_acl.is_allowed() {
@@ -2181,8 +2168,11 @@ async fn fast_serve_inner(
     if chain.iter().any(|h| h.has_auth()) {
         return bridge(state, FastBridge::Auth);
     }
-    if chain.iter().any(|h| h.has_request_headers()) {
-        return bridge(state, FastBridge::PreHandler);
+    if chain
+        .iter()
+        .any(|h| h.has_request_headers() || h.has_special_response_headers())
+    {
+        return bridge(state, FastBridge::SpecialHeaders);
     }
     // (#349) Memo store eligibility — the response must be a pure function of
     // the memo key plus the entry's vary-set. Each chain file's verdict is
@@ -2557,6 +2547,7 @@ async fn fast_serve_inner(
             inm,
             allow_page_responses && memo_store_ok && (!has_cookie || guest_cookie_vary.is_some()),
         ) {
+            attach_directory_response_policy(&chain, &route_rel, None, &orig_path, &mut resp);
             stamp_bandwidth(
                 &ctx,
                 &orig_path,
@@ -2649,6 +2640,44 @@ async fn fast_serve_inner(
     // proxy <context>, a PHP/script suffix, an access deny, or a non-success
     // status (so a `.htaccess` ErrorDocument, possibly a .php subrequest, renders on
     // the tokio path). dispatch() itself is untouched (this is an additive uring path).
+    if page_cache_branch
+        && let Some(slot) = lsapi_out.as_deref_mut()
+        && !host_foreign
+        && !proxy_rewrite
+        && !local_rewrite
+        && rewrite_env_empty
+        && !has_conditional_or_auth
+        && let Some(cached_script) = probe_script_target_cache(
+            state,
+            &ctx.vhost_name,
+            &method,
+            &orig_path,
+            &chain,
+            req_start,
+        )
+    {
+        if let Some(prep) = prepare_fast_lsapi(
+            state,
+            ctx,
+            req,
+            proto,
+            req_start,
+            chain,
+            &orig_path,
+            orig_query,
+            &orig_rel,
+            host_foreign,
+            proxy_rewrite,
+            local_rewrite,
+            rewrite_env_empty,
+            None,
+            Some(cached_script),
+        ) {
+            *slot = Some(Box::new(prep));
+            return None;
+        }
+        return bridge(state, FastBridge::Script);
+    }
     let mut pre_split: Option<(PathBuf, String, String)> = None;
     if page_cache_branch
         && let Some(why) = static_branch_bridge(
@@ -2743,7 +2772,8 @@ async fn fast_serve_inner(
         matching_static_context(&ctx, &route_path)
             .map(|_| static_context_extra_headers(&ctx, &route_path));
     let static_charset = static_context_charset(&ctx, &route_path);
-    let static_type = static_content_type_override(&chain, &route_path);
+    let (static_type, file_etag) =
+        static_file_overrides(&chain, &route_path, ctx.server.tuning.file_etag);
     let static_filter = sub_filter_matches(&ctx, &orig_path);
     let static_overrides = hj_static::StaticRequestOverrides {
         doc_root: static_location_override(&ctx, &route_path)
@@ -2751,6 +2781,7 @@ async fn fast_serve_inner(
         index_files: htaccess_index_files(&chain),
         default_charset: static_charset.as_deref(),
         content_type: static_type.as_ref(),
+        file_etag: file_etag.as_ref(),
         no_precompressed_sibling: static_filter,
         ignore_range: static_filter,
     };
@@ -3486,9 +3517,9 @@ fn oncore_lsapi_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var("HJ_ONCORE_LSAPI").is_ok_and(|v| v == "0"))
 }
 
-/// PHP counters, backend timing and the slow log for a response read on-core. The whole
-/// response is in hand here, so the time to the response stands in for the time to its
-/// first byte.
+/// PHP counters, backend timing and the slow log for a response read on-core.
+/// `ttfb` is measured at `RespHeader` arrival so `lsapi_ttfb` stays distinct from
+/// total `lsapi_dispatch` (`sent_at.elapsed()`).
 fn record_oncore_lsapi(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
@@ -3496,6 +3527,7 @@ fn record_oncore_lsapi(
     resp: &Response,
     sent_at: std::time::Instant,
     acquire: std::time::Duration,
+    ttfb: std::time::Duration,
 ) {
     state
         .telemetry
@@ -3507,13 +3539,15 @@ fn record_oncore_lsapi(
         let shard = state.telemetry.shard();
         shard.lsapi_dispatch.record(lsapi_elapsed);
         shard.lsapi_acquire.record(acquire);
-        shard.lsapi_ttfb.record(lsapi_elapsed);
+        shard.lsapi_ttfb.record(ttfb);
     }
     if let Some(slow) = state.php_slow.as_ref() {
         let bytes = resp.body().content_length().unwrap_or(0);
+        const HDR_X_XF_CACHE_STATUS: http::HeaderName =
+            http::HeaderName::from_static("x-xf-cache-status");
         let xf_cache = resp
             .headers()
-            .get("x-xf-cache-status")
+            .get(&HDR_X_XF_CACHE_STATUS)
             .and_then(|v| v.to_str().ok());
         slow.record(
             || {
@@ -3523,7 +3557,7 @@ fn record_oncore_lsapi(
                     ctx.request_id.to_string(),
                 )
             },
-            Some((acquire, lsapi_elapsed)),
+            Some((acquire, ttfb)),
             lsapi_elapsed,
             resp.status().as_u16(),
             bytes,
@@ -3696,6 +3730,7 @@ fn finish_fast_lsapi(
     mut resp: Response,
     sent_at: std::time::Instant,
     acquire: std::time::Duration,
+    ttfb: std::time::Duration,
 ) -> Result<Response, Response> {
     // Only clean 200 OK responses without purge/cache-control headers finalize
     // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
@@ -3737,7 +3772,21 @@ fn finish_fast_lsapi(
     {
         crate::script_memo::SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire);
+    record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
+    let finalize_sample = state
+        .telemetry
+        .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
+        .then(|| {
+            let pre_dispatch = sent_at
+                .saturating_duration_since(prep.req_start)
+                .saturating_sub(acquire);
+            state
+                .telemetry
+                .shard()
+                .phase_oncore_pre_dispatch
+                .record(pre_dispatch);
+            std::time::Instant::now()
+        });
     let orig_path = prep
         .orig_path_override
         .as_deref()
@@ -3754,6 +3803,7 @@ fn finish_fast_lsapi(
             orig_rel,
             script_basename,
             orig_path,
+            req.headers(),
             resp.status(),
             &mut resp,
         );
@@ -3762,9 +3812,9 @@ fn finish_fast_lsapi(
         // blocking pool and strip the control headers here.
         if lscache::has_control_header(resp.headers()) {
             script_memo_flip(state, &prep, req, crate::script_memo::Flip::Control);
+            lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+            lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
         }
-        lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
-        lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
     }
     mark_auth_sensitive(
         req.headers().contains_key(http::header::AUTHORIZATION),
@@ -3801,6 +3851,13 @@ fn finish_fast_lsapi(
     // an extra `SystemTime::now()` vDSO call on every PHP response.
     resp = hj_core::stamp_date_at(resp, prep.ctx.request_time);
     apply_request_id_header(state, &prep.ctx, &mut resp);
+    if let Some(t0) = finalize_sample {
+        state
+            .telemetry
+            .shard()
+            .phase_oncore_finalize
+            .record(t0.elapsed());
+    }
     Ok(record_served_response_with_vhost_idx(
         state,
         &prep.ctx,
@@ -4340,6 +4397,14 @@ async fn apply_response_transforms(
     resp: &mut Response,
     bridged: bool,
 ) {
+    if matches!(resp.body(), Body::Stream(_))
+        && resp
+            .extensions()
+            .get::<hj_core::websocket::TunnelResponse>()
+            .is_some()
+    {
+        return;
+    }
     // The distributed binary ships an empty compile-time registry. Avoid
     // constructing and polling its no-op async dispatcher on every response.
     if !state.extensions.is_empty() {
@@ -4520,6 +4585,38 @@ pub async fn handle(
         req,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+fn esi_subrequest<'a>(
+    state: Arc<ServerState>,
+    listener: &'a str,
+    peer_ip: IpAddr,
+    local_addr: std::net::SocketAddr,
+    peer_port: u16,
+    is_tls: bool,
+    peer_unix: bool,
+    client_auth_requested: bool,
+    tls: Option<hj_core::TlsParams>,
+    proto: Proto,
+    sni: Option<&'a str>,
+    req: Request,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
+    Box::pin(handle_inner(
+        state,
+        listener,
+        peer_ip,
+        local_addr,
+        peer_port,
+        is_tls,
+        peer_unix,
+        client_auth_requested,
+        tls,
+        proto,
+        sni,
+        req,
+    ))
 }
 
 async fn handle_inner(
@@ -4781,6 +4878,9 @@ async fn handle_inner(
 
     // OLS `processNewReqData`: a disabled/suspended vhost answers 403 to every
     // request before any handler or the page cache runs (#1000).
+    let esi_input =
+        esi::enabled(&state, &ctx.vhost_name).then(|| Box::new(esi::Input::capture(&req)));
+    let mut waf_check = None;
     let mut resp = if ctx.vhost.disabled {
         error_page(StatusCode::FORBIDDEN)
     } else if !state
@@ -4796,6 +4896,16 @@ async fn handle_inner(
         // CF-fronted visitor is evaluated by their real address.
         error_page(StatusCode::FORBIDDEN)
     } else {
+        #[cfg(feature = "acme")]
+        if !effective_https && route_exact
+            && let Some(location) = state.acme.as_ref().and_then(|acme| {
+                acme.https_location(listener, route_key.as_deref()?, &ctx.vhost_name, req.uri(), &state.router)
+            })
+        {
+            let mut response = redirect(308, &location);
+            deny_redirect_cdn_caching(&mut response);
+            return record_unrouted(&state, proto, peer_ip, peer_unix, &req, req_start, response);
+        }
         // Expose Accept-Encoding to the compression transform (which only sees ctx).
         if let Some(ae) = req
             .headers()
@@ -4817,7 +4927,7 @@ async fn handle_inner(
         if state.extensions.has_pre_handlers() {
             match state.extensions.run_pre_handlers(&ctx, &req).await {
                 Ok(hj_extension::PreHandlerDecision::Continue) => {
-                    dispatch(&state, host_foreign, req_host, &mut ctx, req).await
+                    dispatch(&state, host_foreign, req_host, &mut ctx, req, &mut waf_check).await
                 }
                 Ok(hj_extension::PreHandlerDecision::Respond(response)) => response,
                 Err(error) => {
@@ -4833,9 +4943,51 @@ async fn handle_inner(
                 }
             }
         } else {
-            dispatch(&state, host_foreign, req_host, &mut ctx, req).await
+            dispatch(&state, host_foreign, req_host, &mut ctx, req, &mut waf_check).await
         }
     };
+
+    if log_method == "CONNECT"
+        && proto == Proto::Http2
+        && resp.status().is_success()
+        && resp
+            .extensions()
+            .get::<hj_core::websocket::TunnelResponse>()
+            .is_none()
+    {
+        // A CONNECT 2xx opens a tunnel. A rewrite or other request handler
+        // cannot claim success without an established relay.
+        resp = error_page(StatusCode::BAD_GATEWAY);
+    }
+
+    let response_waf = state.waf.as_ref().filter(|waf| waf.checks_response());
+    let cache_fill = response_waf
+        .and_then(|_| resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>());
+    esi::mark_if_requested(&state, &ctx.vhost_name, &mut resp);
+    if resp.extensions_mut().remove::<esi::Template>().is_some() {
+        if let Some(input) = esi_input {
+            let tls = ctx.tls.clone();
+            resp = esi::assemble(&state, *input, resp, |subrequest| {
+                esi_subrequest(
+                    state.clone(),
+                    listener,
+                    peer_ip,
+                    local_addr,
+                    peer_port,
+                    is_tls,
+                    peer_unix,
+                    client_auth_requested,
+                    tls.clone(),
+                    proto,
+                    sni,
+                    subrequest,
+                )
+            })
+            .await;
+        } else {
+            return error_page(StatusCode::BAD_GATEWAY);
+        }
+    }
 
     // Terminals that skip `cache_store` (generated error pages, redirects, extension
     // responses) still owe their purges and must never egress the control headers.
@@ -4861,9 +5013,16 @@ async fn handle_inner(
         .telemetry
         .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
         .then(std::time::Instant::now);
+    if response_waf.is_some() {
+        ctx.set_env("no-gzip", "1");
+    }
     apply_response_transforms(&state, &ctx, &mut resp, true).await;
     if let Some(t) = _ct {
         state.telemetry.shard().phase_compress.record(t.elapsed());
+    }
+    if let Some(check) = waf_check {
+        let cache_fill = cache_fill.filter(|_| !sub_filtered);
+        Box::pin(finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, true)).await;
     }
 
     // A foreign Host must never get an edge-cacheable response: Cloudflare caches per
@@ -4873,7 +5032,7 @@ async fn handle_inner(
     // foreign-host static asset can't keep the `public` header `apply_expires` added, and
     // covers EVERY status (the existing redirect-decache only covers 3xx). Inert for
     // canonical hosts. Independent of `--page-cache`.
-    if host_foreign || ctx.get_env("HJ_REQUEST_HEADER_PRIVATE").is_some() {
+    if host_foreign || response_waf.is_some() || ctx.get_env("HJ_REQUEST_HEADER_PRIVATE").is_some() {
         deny_foreign_host_cdn_caching(&mut resp);
     }
     apply_request_id_header(&state, &ctx, &mut resp);
@@ -4921,7 +5080,8 @@ async fn handle_inner(
             request_id: Some(ctx.request_id.to_string()),
             peer_unix: ctx.peer_unix,
         };
-        resp = log_access(log, resp, record, None);
+        let notes = htaccess_apply::access_log_notes(&ctx, &resp);
+        resp = log_access(log, resp, record, notes);
     }
 
     resp
@@ -6284,6 +6444,7 @@ mod proxy_screen_tests {
         let ws = [WebSocketMap {
             uri: "/ws".into(),
             address: "127.0.0.1:8003".into(),
+            upstream_ca_file: None,
         }];
         assert_eq!(
             operator_target_addr(
@@ -6345,6 +6506,7 @@ mod proxy_screen_tests {
         let ws = [WebSocketMap {
             uri: "/ws".into(),
             address: "ws://10.0.0.7:8082".into(),
+            upstream_ca_file: None,
         }];
         assert_eq!(
             operator_target_addr(
@@ -6495,7 +6657,13 @@ fn spawn_revalidate(
         // `sub` carries the original request's host header, so this equals the triggering
         // request's host; recomputed here (off the hot path — revalidation only).
         let sub_host = lscache::request_host(&sub, &ctx);
-        drain_response(dispatch(&state, host_foreign, sub_host, &mut ctx, sub).await).await;
+        let mut check = None;
+        let mut resp = dispatch(&state, host_foreign, sub_host, &mut ctx, sub, &mut check).await;
+        if let Some(check) = check {
+            let cache_fill = resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>();
+            finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, false).await;
+        }
+        drain_response(resp).await;
     });
 }
 
@@ -6520,14 +6688,51 @@ fn spawn_capsule_revalidate(
     tokio::spawn(async move {
         let _guard = guard;
         let sub_host = lscache::request_host(&sub, &ctx);
-        drain_response(dispatch(&state, host_foreign, sub_host, &mut ctx, sub).await).await;
+        let mut check = None;
+        let mut resp = dispatch(&state, host_foreign, sub_host, &mut ctx, sub, &mut check).await;
+        if let Some(check) = check {
+            let cache_fill = resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>();
+            finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, false).await;
+        }
+        drain_response(resp).await;
     });
+}
+
+#[cold]
+async fn finish_waf_response(
+    state: &Arc<ServerState>,
+    ctx: &ReqCtx,
+    resp: &mut Response,
+    mut check: Box<crate::waf::ResponseCheck>,
+    cache_fill: Option<Arc<lscache::InspectedCacheFill>>,
+    allow_template: bool,
+) {
+    if let Some(waf) = state.waf.as_ref().filter(|waf| waf.checks_response()) {
+        match check.inspect(resp, &state.body_budget).await {
+            Ok(crate::waf::Verdict::Allow) => {
+                if let Some(fill) = cache_fill {
+                    fill.commit(state, ctx, resp.status(), allow_template);
+                }
+            }
+            Ok(crate::waf::Verdict::Block(status)) => *resp = error_page(status),
+            Err(error) if error.can_pass_response()
+                && waf.failure_policy() == crate::waf::FailurePolicy::Open => {
+                tracing::warn!(request_id = %ctx.request_id, %error, "WAF response inspection failure allowed by explicit fail-open policy");
+            }
+            Err(error) => {
+                tracing::error!(request_id = %ctx.request_id, %error, "WAF response inspection failure rejected response");
+                *resp = error_page(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
+    check.attach(resp);
 }
 
 /// Read a background render's response to the end: a page-cache miss stored while it streams
 /// (`--page-cache-stream-fill-vhosts`) commits only once its body has been fully read.
 async fn drain_response(resp: Response) {
-    if let Body::Stream(mut body) = resp.into_body() {
+    let (_parts, body) = resp.into_parts();
+    if let Body::Stream(mut body) = body {
         use http_body_util::BodyExt;
         while let Some(Ok(_)) = body.frame().await {}
     }
@@ -6539,7 +6744,19 @@ async fn dispatch(
     req_host: String,
     ctx: &mut ReqCtx,
     mut req: Request,
+    waf_check: &mut Option<Box<crate::waf::ResponseCheck>>,
 ) -> Response {
+    let esi_enabled = esi::enabled(state, &ctx.vhost_name);
+    if esi_enabled && state.page_cache.is_some() {
+        // LiteSpeed-aware PHP applications use this CGI variable to enable
+        // cache and ESI integration. It is separate from any HTTP header.
+        ctx.set_env("X-LSCACHE", "on");
+    }
+    let esi_fragment = req.extensions().get::<esi::Fragment>();
+    let uncached_esi_fragment = esi_fragment.is_some_and(|fragment| !fragment.cacheable);
+    if esi_fragment.is_some() {
+        ctx.set_env("no-gzip", "1");
+    }
     let has_request_trailers = req
         .extensions()
         .get::<hj_core::body::RequestTrailers>()
@@ -6602,26 +6819,30 @@ async fn dispatch(
     // continue to call `resolved_rel_path` (slash irrelevant there).
     let orig_path = normalized_request_path(&decoded_path);
     let orig_query = req.uri().query().unwrap_or("").to_string();
+    let extended_websocket = req.method() == http::Method::CONNECT
+        && req
+            .extensions()
+            .get::<hj_core::websocket::ExtendedConnect>()
+            .is_some();
     // Enforce the context body cap before rewrite can return a terminal result
     // and before any page-cache lookup or handler. The transport-buffered body's
     // exact size is authoritative and therefore also covers requests with no
     // Content-Length. Fail closed if a future transport supplies an inexact
     // streaming body under a capped path.
-    if let Err(status) = enforce_context_body_limit(
-        ctx,
-        &orig_path,
-        state.serve_config.max_req_body_size as u64,
-        &mut req,
-    )
-    .await
+    if !extended_websocket
+        && let Err(status) = enforce_context_body_limit(
+            ctx,
+            &orig_path,
+            state.serve_config.max_req_body_size as u64,
+            &mut req,
+        )
+        .await
     {
         return error_page(status);
     }
-    // Opt-in WAF sidecar runs before rewrite, every cache lookup, and every
-    // terminal backend/static path. Large bodies are described as omitted
-    // instead of being copied beyond the inspection cap; the sidecar still
-    // decides whether that request shape is allowed. Sidecar errors obey the
-    // explicit process-lifetime failure policy (closed by default).
+    // Run the configured WAF before rewrite, cache lookup and terminal dispatch.
+    // The sidecar can decide on omitted bodies. The embedded connector requires
+    // a complete body within its configured inspection bound.
     if let Some(waf) = &state.waf {
         let include_body = req
             .extensions()
@@ -6629,15 +6850,27 @@ async fn dispatch(
             .is_none()
             && exact_request_body_size(&req).is_some_and(|length| length <= waf.inspect_body_max());
         match waf.inspect(ctx, &mut req, &orig_path, include_body).await {
-            Ok(crate::waf::Verdict::Allow) => {}
-            Ok(crate::waf::Verdict::Block) => return error_page(StatusCode::FORBIDDEN),
+            Ok(crate::waf::RequestDecision::Allow(check)) => *waf_check = check,
+            Ok(crate::waf::RequestDecision::Block(status)) => {
+                let mut response = error_page(status);
+                // A request-specific denial may carry a heuristically
+                // cacheable status such as 404 or 410.
+                deny_foreign_host_cdn_caching(&mut response);
+                return response;
+            }
             Err(error) if waf.failure_policy() == crate::waf::FailurePolicy::Open => {
-                tracing::warn!(request_id = %ctx.request_id, %error, "WAF sidecar failure allowed by explicit fail-open policy");
+                tracing::warn!(request_id = %ctx.request_id, %error, "WAF inspection failure allowed by explicit fail-open policy");
             }
             Err(error) => {
-                tracing::error!(request_id = %ctx.request_id, %error, "WAF sidecar failure rejected request");
+                tracing::error!(request_id = %ctx.request_id, %error, "WAF inspection failure rejected request");
                 return error_page(StatusCode::SERVICE_UNAVAILABLE);
             }
+        }
+        if waf.checks_response() {
+            req.headers_mut().insert(
+                http::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
         }
     }
     // Borrow the original path/query; only the `Rewritten` arm below promotes them to Owned, so
@@ -6869,6 +7102,9 @@ async fn dispatch(
             env,
             authority_substituted,
         } => {
+            if extended_websocket {
+                return error_page(StatusCode::NOT_FOUND);
+            }
             // Merge the rewrite chain's env (incl. preceding `[E=]` rulesets) into ctx.env so
             // env-gated `Header ... env=` directives fire on the proxied response, and so
             // `[E=no-cache]` is visible to the page-cache lookup at the deferred dispatch below.
@@ -6885,7 +7121,14 @@ async fn dispatch(
             // scopes `always` to redirects — directives.rs), matching the Status arm.
             let mut resp = redirect(code, &location);
             let rel = resolved_rel_path(outcome_path);
-            apply_response_headers_for_request(ctx, outcome_chain, &rel, &orig_path, &mut resp);
+            apply_response_headers_for_request(
+                ctx,
+                outcome_chain,
+                &rel,
+                &orig_path,
+                Some(req.headers()),
+                &mut resp,
+            );
             return resp;
         }
         RwResult::Status { code, env } => {
@@ -6910,7 +7153,14 @@ async fn dispatch(
                 .await;
             }
             let mut resp = status_response(code);
-            apply_response_headers_for_request(ctx, outcome_chain, &rel, &orig_path, &mut resp);
+            apply_response_headers_for_request(
+                ctx,
+                outcome_chain,
+                &rel,
+                &orig_path,
+                Some(req.headers()),
+                &mut resp,
+            );
             return resp;
         }
         RwResult::Forbidden { env } => {
@@ -6994,13 +7244,14 @@ async fn dispatch(
     // page-cache lookup, or terminal handler. If the original-path check had to
     // collect a stream, the replacement body now has an exact size and this is
     // a cheap comparison.
-    if let Err(status) = enforce_context_body_limit(
-        ctx,
-        cur_path.as_ref(),
-        state.serve_config.max_req_body_size as u64,
-        &mut req,
-    )
-    .await
+    if !extended_websocket
+        && let Err(status) = enforce_context_body_limit(
+            ctx,
+            cur_path.as_ref(),
+            state.serve_config.max_req_body_size as u64,
+            &mut req,
+        )
+        .await
     {
         return error_page(status);
     }
@@ -7072,7 +7323,14 @@ async fn dispatch(
             location.push_str(&cur_query);
         }
         let mut resp = redirect(301, &location);
-        apply_response_headers_for_request(ctx, &chain, &rel_path, &orig_path, &mut resp);
+        apply_response_headers_for_request(
+            ctx,
+            &chain,
+            &rel_path,
+            &orig_path,
+            Some(req.headers()),
+            &mut resp,
+        );
         return resp;
     }
     if let Some(status) = context_refusal(&ctx.vhost.contexts, &cur_path) {
@@ -7240,7 +7498,14 @@ async fn dispatch(
             location.push_str(&cur_query);
         }
         let mut resp = redirect(code, &location);
-        apply_response_headers_for_request(ctx, &chain, &rel_path, &orig_path, &mut resp);
+        apply_response_headers_for_request(
+            ctx,
+            &chain,
+            &rel_path,
+            &orig_path,
+            Some(req.headers()),
+            &mut resp,
+        );
         return resp;
     }
     // Late RequestHeader fixups run only after the final resource's access and
@@ -7250,7 +7515,11 @@ async fn dispatch(
             .as_ref()
             .and_then(|(path, _, _)| path.file_name())
             .and_then(|name| name.to_str());
-        match hj_rewrite::apply_request_headers(
+        let header_values = chain
+            .iter()
+            .any(|file| file.has_request_header_templates())
+            .then(|| htaccess_apply::header_value_context(ctx, &orig_path));
+        match hj_rewrite::apply_request_headers_with_context(
             chain.iter().map(AsRef::as_ref),
             &rel_path,
             target_basename,
@@ -7258,6 +7527,7 @@ async fn dispatch(
             &ctx.env,
             req.headers_mut(),
             state.server.tuning.max_req_header_size,
+            header_values.as_ref(),
         ) {
             Ok(true) => ctx.set_env("HJ_REQUEST_HEADER_PRIVATE", "1"),
             Ok(false) => {}
@@ -7290,7 +7560,19 @@ async fn dispatch(
     if resumed_get {
         crate::script_memo::RESUMED_GET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if state.waf.as_ref().is_some_and(|waf| waf.checks_response()) {
+        ctx.set_env("no-gzip", "1");
+        // A 304 would reuse bytes sent under an earlier WAF decision. Apply
+        // this after RequestHeader fixups so the cache and backend both see
+        // an unconditional GET.
+        if req.method() == http::Method::GET && state.page_cache.is_some() {
+            req.headers_mut().remove(http::header::IF_NONE_MATCH);
+            req.headers_mut().remove(http::header::IF_MODIFIED_SINCE);
+        }
+    }
     let cache_on = state.page_cache.is_some()
+        && !uncached_esi_fragment
+        && !extended_websocket
         && !has_request_trailers
         && !resumed_get
         && !unresolved_script_candidate
@@ -7351,12 +7633,18 @@ async fn dispatch(
     // vhostMap alias is the one bounded exception (#938): the backend renders the raw Host,
     // so the alias is folded into both the key and this identity.
     let cache_identity = if cache_keyed {
-        cache_identity_for(
+        let mut identity = cache_identity_for(
             ctx.is_tls,
             &ctx.vhost_name,
             lscache::cache_alias_host(&ctx.vhost_name, &cache_host, host_foreign),
             &orig_path,
-        )
+        );
+        if esi_enabled {
+            // An older binary uses the same URL key but does not know the ESI
+            // marker. Its collision guard must reject our persisted template.
+            identity.insert_str(0, "esi-v1:");
+        }
+        identity
     } else {
         String::new()
     };
@@ -7466,6 +7754,12 @@ async fn dispatch(
     // `[P]` is non-cacheable, so this is inert for it). No single-flight: the `[P]` path is
     // low-volume; add it if a high-traffic cacheable `[P]` ever appears.
     if let Some((target_url, proxy_host, authority_substituted)) = proxy_target {
+        // The rule's source chain governs [P] responses, including cached ones.
+        let (header_chain, header_path): (&[Arc<Htaccess>], &str) = match &hop_render {
+            Some((hop_chain, hop_path)) => (hop_chain, hop_path),
+            None => (&chain, &cur_path),
+        };
+        let rel = resolved_rel_path(header_path);
         let is_refresh_p = req.extensions().get::<RefreshMode>().is_some();
         // OLS hands a ws/wss `[P]` target of an upgrade request to its WebSocket
         // handler; that relay is never a cacheable response.
@@ -7476,9 +7770,10 @@ async fn dispatch(
                 .headers()
                 .get(http::header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok());
-            if let lscache::CacheOutcome::Hit(hit) =
+            if let lscache::CacheOutcome::Hit(mut hit) =
                 lscache::cache_lookup(state, ctx, &cc, inm, false, None)
             {
+                attach_directory_response_policy(header_chain, &rel, None, &orig_path, &mut hit);
                 state
                     .telemetry
                     .record_cache_hit(ctx.peer_ip.is_loopback(), &ctx.vhost_name);
@@ -7487,11 +7782,8 @@ async fn dispatch(
         }
         // (#11) `.htaccess` `Header always set` (HSTS/CSP/CORS/...) applies to a [P] response,
         // from the chain whose rule produced it (#836).
-        let (header_chain, header_path): (&[Arc<Htaccess>], &str) = match &hop_render {
-            Some((hop_chain, hop_path)) => (hop_chain, hop_path),
-            None => (&chain, &cur_path),
-        };
-        let rel = resolved_rel_path(header_path);
+        let response_request_headers =
+            htaccess_apply::snapshot_response_request_headers(header_chain, req.headers());
         let mut resp = match ProxyTarget::parse_url(&target_url) {
             Ok(target) if rewrite_proxy_target_refused(&target).is_some() => {
                 tracing::warn!(request_id = %ctx.request_id, target = %target_url, "[P] target refused: unix transports are reserved for operator config");
@@ -7553,7 +7845,14 @@ async fn dispatch(
                 error_page(StatusCode::BAD_GATEWAY)
             }
         };
-        apply_response_headers_for_request(ctx, header_chain, &rel, &orig_path, &mut resp);
+        apply_response_headers_for_request(
+            ctx,
+            header_chain,
+            &rel,
+            &orig_path,
+            response_request_headers.as_ref(),
+            &mut resp,
+        );
         // Upstream LSCache controls were removed by hj-proxy. Trusted local
         // Header directives are applied above and must still execute purges and
         // be stripped even when this route has lookup/storage disabled.
@@ -7570,6 +7869,16 @@ async fn dispatch(
     // (after cache_store on the cacheable paths), waking followers; followers wait for that,
     // then serve from the cache the leader filled. `Bypass` (logged-in / non-GET / disabled)
     // never single-flights. Inert when --page-cache is off (`cache_on` false).
+    let apply_cached_directory_policy = |mut response: Response| {
+        attach_directory_response_policy(
+            &chain,
+            rewrite_glue::rel_from_normalized(&cur_path),
+            None,
+            &orig_path,
+            &mut response,
+        );
+        response
+    };
     let mut _sf_leader: Option<lscache::InflightLeader> = None;
     // (range) A Range request bypasses the page cache: serving a full cached 200 to a Range
     // client ignores the range, and range-aware cache hits aren't implemented — let it reach
@@ -7614,21 +7923,21 @@ async fn dispatch(
                     state
                         .telemetry
                         .record_cache_hit(ctx.peer_ip.is_loopback(), &ctx.vhost_name);
-                    return hit;
+                    return apply_cached_directory_policy(hit);
                 }
                 lscache::CacheOutcome::StaleHit(stale, key_hash) => {
                     let lb = ctx.peer_ip.is_loopback();
                     state.telemetry.record_cache_hit(lb, &ctx.vhost_name);
                     state.telemetry.record_cache_stale_serve(lb);
                     spawn_revalidate(state, host_foreign, ctx, &req, key_hash);
-                    return stale;
+                    return apply_cached_directory_policy(stale);
                 }
                 lscache::CacheOutcome::CapsuleStaleHit(stale, key_hash) => {
                     let lb = ctx.peer_ip.is_loopback();
                     state.telemetry.record_cache_hit(lb, &ctx.vhost_name);
                     state.telemetry.record_cache_stale_serve(lb);
                     spawn_capsule_revalidate(state, host_foreign, ctx, &req, key_hash);
-                    return stale;
+                    return apply_cached_directory_policy(stale);
                 }
                 lscache::CacheOutcome::Miss(_) | lscache::CacheOutcome::Bypass => {}
             }
@@ -7647,7 +7956,7 @@ async fn dispatch(
                 state
                     .telemetry
                     .record_cache_hit(ctx.peer_ip.is_loopback(), &ctx.vhost_name);
-                return hit;
+                return apply_cached_directory_policy(hit);
             }
             lscache::CacheOutcome::StaleHit(stale, key_hash) => {
                 // Serve the stale (CF-poison-guarded) body NOW and kick off exactly one
@@ -7658,14 +7967,14 @@ async fn dispatch(
                 state.telemetry.record_cache_hit(lb, &ctx.vhost_name);
                 state.telemetry.record_cache_stale_serve(lb);
                 spawn_revalidate(state, host_foreign, ctx, &req, key_hash);
-                return stale;
+                return apply_cached_directory_policy(stale);
             }
             lscache::CacheOutcome::CapsuleStaleHit(stale, key_hash) => {
                 let lb = ctx.peer_ip.is_loopback();
                 state.telemetry.record_cache_hit(lb, &ctx.vhost_name);
                 state.telemetry.record_cache_stale_serve(lb);
                 spawn_capsule_revalidate(state, host_foreign, ctx, &req, key_hash);
-                return stale;
+                return apply_cached_directory_policy(stale);
             }
             lscache::CacheOutcome::Bypass => {
                 state
@@ -7706,7 +8015,7 @@ async fn dispatch(
                             state
                                 .telemetry
                                 .record_cache_hit(ctx.peer_ip.is_loopback(), &ctx.vhost_name);
-                            return hit;
+                            return apply_cached_directory_policy(hit);
                         }
                         let _ = tokio::time::timeout(SINGLEFLIGHT_WAIT, follower.wait()).await;
                         if let lscache::CacheOutcome::Hit(hit) =
@@ -7716,7 +8025,7 @@ async fn dispatch(
                             state
                                 .telemetry
                                 .record_cache_hit(ctx.peer_ip.is_loopback(), &ctx.vhost_name);
-                            return hit;
+                            return apply_cached_directory_policy(hit);
                         }
                         // Leader stored nothing cacheable (or hung past the wait): fall through
                         // and render ourselves. We stay a non-leader (no guard) — a real miss.
@@ -7731,7 +8040,7 @@ async fn dispatch(
 
     // ---- 5. WebSocket upgrade --------------------------------------------
     let ws_upgrade = is_websocket_upgrade(req.headers());
-    if ws_upgrade {
+    if ws_upgrade || extended_websocket {
         // Most specific map wins (OLS `bestMatch`); `rev` keeps the first on a tie.
         if let Some(ws) = ctx
             .vhost
@@ -7752,7 +8061,13 @@ async fn dispatch(
             ) {
                 return error_page(status);
             }
+            if extended_websocket {
+                return proxy_glue::proxy_extended_websocket(state, ctx, req, target).await;
+            }
             return proxy_websocket(state, ctx, req, target).await;
+        }
+        if extended_websocket {
+            return error_page(StatusCode::NOT_FOUND);
         }
     }
 
@@ -7806,10 +8121,19 @@ async fn dispatch(
                 .shard()
                 .served_proxy
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let response_request_headers =
+                htaccess_apply::snapshot_response_request_headers(&chain, req.headers());
             let mut resp = run_handler(&h, ctx, req).await;
             // (#2/#7) `.htaccess` Header directives still apply to a proxied
             // response, but NOT error documents — the body is upstream's.
-            apply_response_headers_for_request(ctx, &chain, &rel_path, &orig_path, &mut resp);
+            apply_response_headers_for_request(
+                ctx,
+                &chain,
+                &rel_path,
+                &orig_path,
+                response_request_headers.as_ref(),
+                &mut resp,
+            );
             return lscache::cache_store_leading(state, ctx, &cc, resp, &mut _sf_leader).await;
         }
         tracing::error!(
@@ -7898,8 +8222,17 @@ async fn dispatch(
                 ctx.set_env("QUERY_STRING", cur_query.clone());
                 ctx.set_env("REDIRECT_URL", orig_path.clone());
             }
+            let response_request_headers =
+                htaccess_apply::snapshot_response_request_headers(&chain, req.headers());
             let mut resp = run_handler(handler.as_ref(), ctx, req).await;
-            apply_response_headers_for_request(ctx, &chain, &rel_path, &orig_path, &mut resp);
+            apply_response_headers_for_request(
+                ctx,
+                &chain,
+                &rel_path,
+                &orig_path,
+                response_request_headers.as_ref(),
+                &mut resp,
+            );
             return lscache::cache_store_leading(state, ctx, &cc, resp, &mut _sf_leader).await;
         }
         if let Some(registry) = state.lsapi.clone() {
@@ -8175,7 +8508,7 @@ async fn dispatch(
         req.extensions_mut()
             .insert(hj_static::IndexFilesOverride(index_files.to_vec()));
     }
-    apply_content_type_override(&chain, &cur_path, &mut req);
+    apply_static_file_overrides(&chain, &cur_path, ctx.server.tuning.file_etag, &mut req);
 
     // Static: if a rewrite changed the path, serve the rewritten file. `cur_path` is
     // canonical (decoded once and normalized by `run_rewrite`) and the terminal
@@ -8554,6 +8887,7 @@ async fn finalize_response(
         rel_path,
         target_basename,
         request_path,
+        request_headers,
         status,
         resp,
     );
@@ -8668,41 +9002,83 @@ fn set_env_scope_basename(
         .cloned()
 }
 
-/// Attach the chain's `.htaccess` `AddType`/`ForceType` MIME mapping for the
-/// static file `request_path` names (or, for a directory, the index file the
-/// resolver will select). Inert unless some chain file maps a MIME type.
-fn apply_content_type_override(chain: &[Arc<Htaccess>], request_path: &str, req: &mut Request) {
-    if let Some(mapping) = static_content_type_override(chain, request_path) {
+fn apply_static_file_overrides(
+    chain: &[Arc<Htaccess>],
+    request_path: &str,
+    inherited_etag: u32,
+    req: &mut Request,
+) {
+    let (content_type, etag) = static_file_overrides(chain, request_path, inherited_etag);
+    if let Some(mapping) = content_type {
         req.extensions_mut().insert(mapping);
+    }
+    if let Some(etag) = etag {
+        req.extensions_mut().insert(etag);
     }
 }
 
-fn static_content_type_override(
+/// Defer file-scoped policy for directory requests until the index is selected.
+fn static_file_overrides(
     chain: &[Arc<Htaccess>],
     request_path: &str,
-) -> Option<hj_static::ContentTypeOverride> {
-    if !chain.iter().any(|ht| ht.has_type_override) {
-        return None;
+    inherited_etag: u32,
+) -> (
+    Option<hj_static::ContentTypeOverride>,
+    Option<hj_static::FileEtagOverride>,
+) {
+    let (mut has_type, mut has_etag) = (false, false);
+    for file in chain {
+        has_type |= file.has_type_override;
+        has_etag |= file.has_file_etag();
+    }
+    if !has_type && !has_etag {
+        return (None, None);
     }
     let rel = resolved_rel_path(request_path);
-    let mapping = if suffix_routing::directory_like(request_path) {
-        let chain = chain.to_vec();
-        let dir = rel.trim_end_matches('/').to_owned();
-        hj_static::ContentTypeOverride::ByName(Arc::new(move |basename: &str| {
-            hj_rewrite::content_type_override(
-                chain.iter().map(AsRef::as_ref),
-                &format!("{dir}/{basename}"),
-                basename,
-            )
-        }))
-    } else {
-        let basename = rel.rsplit('/').next().unwrap_or("");
-        match hj_rewrite::content_type_override(chain.iter().map(AsRef::as_ref), &rel, basename) {
-            Some(mime) => hj_static::ContentTypeOverride::Fixed(mime),
-            None => return None,
-        }
-    };
-    Some(mapping)
+    if suffix_routing::directory_like(request_path) {
+        let dir = rel.trim_end_matches('/');
+        let content_type = has_type.then(|| {
+            let chain = chain.to_vec();
+            let dir = dir.to_owned();
+            hj_static::ContentTypeOverride::ByName(Arc::new(move |basename: &str| {
+                hj_rewrite::content_type_override(
+                    chain.iter().map(AsRef::as_ref),
+                    &format!("{dir}/{basename}"),
+                    basename,
+                )
+            }))
+        });
+        let etag = has_etag.then(|| {
+            let chain = chain.to_vec();
+            let dir = dir.to_owned();
+            let uri = request_path.to_owned();
+            hj_static::FileEtagOverride::ByName(Arc::new(move |basename: &str| {
+                Htaccess::static_etag_mask(
+                    chain.iter().map(AsRef::as_ref),
+                    &format!("{dir}/{basename}"),
+                    &uri,
+                    basename,
+                    inherited_etag,
+                )
+            }))
+        });
+        return (content_type, etag);
+    }
+    let basename = rel.rsplit('/').next().unwrap_or("");
+    let content_type = has_type
+        .then(|| hj_rewrite::content_type_override(chain.iter().map(AsRef::as_ref), &rel, basename))
+        .flatten()
+        .map(hj_static::ContentTypeOverride::Fixed);
+    let etag = has_etag.then(|| {
+        hj_static::FileEtagOverride::Fixed(Htaccess::static_etag_mask(
+            chain.iter().map(AsRef::as_ref),
+            &rel,
+            request_path,
+            basename,
+            inherited_etag,
+        ))
+    });
+    (content_type, etag)
 }
 
 /// (#9a/#505) Build the effective executable-suffix set for a vhost. Per-suffix
@@ -9131,6 +9507,8 @@ async fn acme_plaintext_static(
     *sreq.method_mut() = req.method().clone();
     *sreq.uri_mut() = req.uri().clone();
     *sreq.headers_mut() = req.headers().clone();
+    let response_request_headers =
+        htaccess_apply::snapshot_response_request_headers(chain, req.headers());
     drop(req);
     let mut resp = run_borrowed_handler(&state.static_handler, ctx, &mut sreq).await;
     if !matches!(resp.status().as_u16(), 200 | 206 | 304) {
@@ -9156,7 +9534,14 @@ async fn acme_plaintext_static(
             return denied;
         }
     }
-    apply_response_headers_for_request(ctx, chain, &rel, orig_path, &mut resp);
+    apply_response_headers_for_request(
+        ctx,
+        chain,
+        &rel,
+        orig_path,
+        response_request_headers.as_ref(),
+        &mut resp,
+    );
     resp
 }
 
@@ -9381,6 +9766,13 @@ fn mtls_gate_redirects(is_tls: bool, vhost_requires_mtls: bool, peer_ip: IpAddr)
 /// or a **trusted proxy** asserts https via a forwarded header. The `trusted_proxy` gate
 /// is the security boundary — without it, a direct `:80` client could spoof
 /// `X-Forwarded-Proto: https` and walk past the mTLS gate / be served as secure.
+const HDR_CF_VISITOR: http::HeaderName = http::HeaderName::from_static("cf-visitor");
+const HDR_X_FORWARDED_PROTO: http::HeaderName = http::HeaderName::from_static("x-forwarded-proto");
+const HDR_CF_CDN_CC: http::HeaderName =
+    http::HeaderName::from_static("cloudflare-cdn-cache-control");
+const HDR_CDN_CC: http::HeaderName = http::HeaderName::from_static("cdn-cache-control");
+const HDR_X_CACHE_OPTIMIZER: http::HeaderName = http::HeaderName::from_static("x-cache-optimizer");
+
 fn effective_request_https(
     physical_tls: bool,
     trusted_proxy: bool,
@@ -9395,7 +9787,7 @@ fn effective_request_https(
 /// these headers are client-controlled, so honoring them from an untrusted peer would let
 /// a direct `:80` client spoof `https` and bypass the mTLS trust-boundary gate.
 fn forwarded_scheme_is_https(headers: &http::HeaderMap) -> bool {
-    if let Some(v) = headers.get("cf-visitor").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers.get(&HDR_CF_VISITOR).and_then(|v| v.to_str().ok()) {
         // A small JSON object, e.g. `{"scheme":"https"}` (interior spacing varies).
         if v.split_whitespace()
             .collect::<String>()
@@ -9405,7 +9797,7 @@ fn forwarded_scheme_is_https(headers: &http::HeaderMap) -> bool {
         }
     }
     if let Some(v) = headers
-        .get("x-forwarded-proto")
+        .get(&HDR_X_FORWARDED_PROTO)
         .and_then(|v| v.to_str().ok())
     {
         // A proxy chain may comma-join; the left-most is the original client scheme.
@@ -9449,8 +9841,8 @@ fn deny_redirect_cdn_caching(resp: &mut Response) {
         return;
     }
     let h = resp.headers_mut();
-    h.remove("cloudflare-cdn-cache-control");
-    h.remove("cdn-cache-control");
+    h.remove(&HDR_CF_CDN_CC);
+    h.remove(&HDR_CDN_CC);
     h.insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("private, no-store"),
@@ -9463,7 +9855,7 @@ fn explicit_cacheable_redirect(resp: &Response) -> bool {
     }
     let Some(label) = resp
         .headers()
-        .get("x-cache-optimizer")
+        .get(&HDR_X_CACHE_OPTIMIZER)
         .and_then(|v| v.to_str().ok())
     else {
         return false;
@@ -9683,8 +10075,8 @@ fn deny_labeled_self_redirect(req_path_query: &str, resp: &mut Response) -> bool
         return false;
     }
     let h = resp.headers_mut();
-    h.remove("cloudflare-cdn-cache-control");
-    h.remove("cdn-cache-control");
+    h.remove(&HDR_CF_CDN_CC);
+    h.remove(&HDR_CDN_CC);
     h.insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("private, no-store"),
@@ -9775,17 +10167,21 @@ fn cache_control_blocks_shared_cache(value: &str) -> bool {
 /// backend set (no token surgery); `Expires` is dropped too, since it is an independent
 /// shared-cache freshness signal that could otherwise keep a `no-store` response cacheable.
 fn deny_foreign_host_cdn_caching(resp: &mut Response) {
-    let grpc = resp
+    let no_transform = resp
         .extensions()
         .get::<hj_core::grpc::GrpcResponse>()
-        .is_some();
+        .is_some()
+        || resp
+            .extensions()
+            .get::<hj_core::websocket::TunnelResponse>()
+            .is_some();
     let h = resp.headers_mut();
-    h.remove("cloudflare-cdn-cache-control");
-    h.remove("cdn-cache-control");
+    h.remove(&HDR_CF_CDN_CC);
+    h.remove(&HDR_CDN_CC);
     h.remove(http::header::EXPIRES);
     h.insert(
         http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static(if grpc {
+        http::HeaderValue::from_static(if no_transform {
             "private, no-store, no-transform"
         } else {
             "private, no-store"
@@ -10276,7 +10672,7 @@ fn mark_php_backend_failure(resp: &mut Response) {
     }
 }
 
-fn error_page(status: StatusCode) -> Response {
+pub(crate) fn error_page(status: StatusCode) -> Response {
     let reason = status.canonical_reason().unwrap_or("Error");
     let body = format!(
         "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head>\n<title>{code} {reason}</title>\n</head><body>\n<h1>{reason}</h1>\n</body></html>\n",
@@ -11933,7 +12329,7 @@ mod tests {
 
         // Redirect-shaped response (what the Redirect arm builds via `redirect`).
         let mut redir = redirect(301, "https://forum.example/canonical/");
-        apply_response_headers_for_request(&ctx, &chain, "/old", "/old", &mut redir);
+        apply_response_headers_for_request(&ctx, &chain, "/old", "/old", None, &mut redir);
         assert_eq!(
             redir.headers().get("x-test").unwrap(),
             "foo",
@@ -11943,7 +12339,7 @@ mod tests {
         // Proxy-shaped response (status 200, opaque upstream body).
         let mut proxied: Response = Response::new(Body::Empty);
         *proxied.status_mut() = StatusCode::OK;
-        apply_response_headers_for_request(&ctx, &chain, "/api", "/api", &mut proxied);
+        apply_response_headers_for_request(&ctx, &chain, "/api", "/api", None, &mut proxied);
         assert_eq!(
             proxied.headers().get("x-test").unwrap(),
             "foo",

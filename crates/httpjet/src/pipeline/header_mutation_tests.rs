@@ -78,3 +78,43 @@ async fn request_fixups_follow_auth_and_response_edits_preserve_privacy() {
     );
     upstream.await.unwrap();
 }
+
+#[test]
+fn request_conditioned_response_headers_are_private_on_both_branches() {
+    let h = hj_rewrite::Htaccess::parse(
+        r#"Header add X-Guest yes "expr=-z %{req:Cookie} && %{REQUEST_STATUS} == 200""#,
+    )
+    .unwrap();
+    assert!(!h.page_cache_keyed());
+    let chain = [std::sync::Arc::new(h)];
+    let ctx = crate::pipeline::tests::bare_ctx_for_headers();
+    for cookie in [None, Some("fixture=1")] {
+        let mut request_headers = http::HeaderMap::new();
+        if let Some(cookie) = cookie {
+            request_headers.insert(http::header::COOKIE, http::HeaderValue::from_static(cookie));
+        }
+        let snapshot = crate::pipeline::htaccess_apply::snapshot_response_request_headers(
+            &chain,
+            &request_headers,
+        );
+        assert!(snapshot.is_some());
+        let mut response = hj_core::Response::new(hj_core::Body::Empty);
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("public"),
+        );
+        crate::pipeline::htaccess_apply::apply_response_headers_for_request(
+            &ctx,
+            &chain,
+            "/",
+            "/",
+            snapshot.as_ref(),
+            &mut response,
+        );
+        assert_eq!(response.headers().contains_key("x-guest"), cookie.is_none());
+        assert_eq!(
+            response.headers()[http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+    }
+}

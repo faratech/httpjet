@@ -89,6 +89,23 @@ fn cache_directives(v: &str) -> Result<Vec<&str>, ()> {
     Ok(directives)
 }
 
+pub fn esi_requested(value: &str) -> bool {
+    cache_directives(value).is_ok_and(|directives| {
+        let mut enabled = false;
+        for directive in directives {
+            if let Some((key, value)) = directive.split_once('=')
+                && key.trim().eq_ignore_ascii_case("esi")
+            {
+                if !value.trim().eq_ignore_ascii_case("on") {
+                    return false;
+                }
+                enabled = true;
+            }
+        }
+        enabled
+    })
+}
+
 /// Parse an `X-LiteSpeed-Cache-Control` header value.
 pub fn parse_lscache_control(v: &str) -> LsCacheControl {
     let lower = v.trim().to_ascii_lowercase();

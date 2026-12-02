@@ -37,6 +37,7 @@ impl Default for PeerSettings {
 /// ordering/parity, the open header-block (CONTINUATION continuity), and the concurrent
 /// stream cap we advertise.
 pub(super) struct Recv {
+    pub(super) websocket_connect: bool,
     pub(super) streaming: Option<Box<super::streaming::Connection>>,
     /// RFC 9113 §3.4: the client preface is magic + a (non-ACK) SETTINGS frame;
     /// anything else first is a PROTOCOL_ERROR connection error (#625).
@@ -262,9 +263,9 @@ pub(super) struct StreamState {
     pub(super) headers: http::HeaderMap,
     pub(super) headers_done: bool,
     pub(super) end_stream: bool,
-    /// Number of `cookie` header field lines decoded on this stream (capped at 2);
-    /// `coalesce_cookie_crumbs` only needs to run when `cookie_count > 1`.
-    pub(super) cookie_count: u8,
+    /// Cookie count (capped at 2) and extended CONNECT flags. Keep these
+    /// in one byte so ordinary stream allocation and memo admission stay fixed.
+    pub(super) header_flags: u8,
     /// Refused for exceeding SETTINGS_MAX_CONCURRENT_STREAMS. The header block is STILL decoded
     /// (so the connection-wide HPACK dynamic table stays in sync) and CONTINUATIONs still find
     /// this stream; the RST_STREAM(REFUSED_STREAM) is deferred to the END_HEADERS decode-complete
@@ -294,6 +295,28 @@ pub(super) struct StreamState {
 }
 
 impl StreamState {
+    pub(super) const CONNECT_ALLOWED: u8 = 1 << 2;
+    pub(super) const WEBSOCKET: u8 = 1 << 3;
+    const COOKIE_COUNT: u8 = 0b11;
+
+    pub(super) fn websocket_connect(&self) -> bool {
+        self.header_flags & Self::CONNECT_ALLOWED != 0
+    }
+
+    pub(super) fn websocket(&self) -> bool {
+        self.header_flags & Self::WEBSOCKET != 0
+    }
+
+    pub(super) fn cookie_count(&self) -> u8 {
+        self.header_flags & Self::COOKIE_COUNT
+    }
+
+    pub(super) fn count_cookie(&mut self) {
+        if self.cookie_count() < 2 {
+            self.header_flags += 1;
+        }
+    }
+
     pub(super) fn received_body_len(&self) -> usize {
         self.streaming
             .as_ref()

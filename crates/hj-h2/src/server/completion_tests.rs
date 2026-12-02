@@ -23,6 +23,47 @@ use std::sync::{Arc, Mutex};
 type Events = Arc<Mutex<Vec<ResponseEnd>>>;
 
 #[test]
+fn suppressed_early_hints_keep_final_link_headers() {
+    let mut response = Response::new(Body::Empty);
+    let link = "</critical.css>; rel=preload; as=style";
+    response
+        .headers_mut()
+        .insert(http::header::LINK, http::HeaderValue::from_static(link));
+    response
+        .extensions_mut()
+        .insert(hj_core::SuppressH2EarlyHints);
+    let mut out = OutQueue::default();
+    send::begin_response(
+        1,
+        false,
+        response,
+        &mut Encoder::new(),
+        &mut out,
+        &mut FxHashMap::default(),
+        &mut SendSchedule::default(),
+        &mut FxHashMap::default(),
+        &mut 65535,
+        &PeerSettings::default(),
+        &mut Vec::new(),
+    );
+    let frame = FrameHeader::parse(&out.inline).unwrap();
+    assert_eq!(frame.kind, frame::kind::HEADERS);
+    assert_eq!(
+        frame.flags & frame::flags::END_STREAM,
+        frame::flags::END_STREAM
+    );
+    assert_eq!(out.inline.len(), FrameHeader::LEN + frame.length as usize);
+    let mut fields = Vec::new();
+    Decoder::new(4096, 65536)
+        .decode(&out.inline[FrameHeader::LEN..], |name, value| {
+            fields.push((name.to_owned(), value.to_owned()));
+        })
+        .unwrap();
+    assert!(fields.contains(&(":status".to_owned(), "200".to_owned())));
+    assert!(fields.contains(&("link".to_owned(), link.to_owned())));
+}
+
+#[test]
 fn borrowed_h2_sender_matches_ordinary_settings_hints_and_window_pressure() {
     let mut headers = http::HeaderMap::new();
     headers.insert(

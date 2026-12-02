@@ -204,6 +204,7 @@ fn admit_incoming(
     accepting: bool,
     runtime: &H3RuntimeConfig,
     handshakes: &Arc<AtomicU64>,
+    replacement_config: Option<Arc<ServerConfig>>,
 ) -> Admission {
     use std::sync::atomic::Ordering::Relaxed;
     release_aborted_handshake_slots(now);
@@ -237,7 +238,7 @@ fn admit_incoming(
         }
         return Admission::Transmit(endpoint.refuse(incoming, scratch));
     };
-    match endpoint.accept(incoming, now, scratch, None) {
+    match endpoint.accept(incoming, now, scratch, replacement_config) {
         Ok((handle, conn)) => Admission::Accepted(handle, conn, slot),
         Err(error) => {
             tracing::debug!(error = ?error.cause, "uring h3: accept rejected");
@@ -268,6 +269,14 @@ struct QuicServerPolicy {
     config: Arc<ServerConfig>,
     serving_view: Option<crate::serving_generation::ServingView>,
     client_auth: crate::uring::ClientAuth,
+}
+
+impl QuicServerPolicy {
+    fn is_current(&self) -> bool {
+        self.serving_view
+            .as_ref()
+            .is_none_or(|view| view.is_current_trust_epoch())
+    }
 }
 
 /// Fully validated replacement for future QUIC handshakes. Preparing this is
@@ -437,6 +446,7 @@ pub(crate) struct H3RuntimeConfig {
     /// The serving core's shutdown token, handed to every accepted connection so a
     /// streamed response idle on its backend ends during the drain (#1034).
     shutdown: Option<CancellationToken>,
+    policy_reload: Option<QuicReloadHandle>,
 }
 
 impl H3RuntimeConfig {
@@ -455,6 +465,7 @@ impl H3RuntimeConfig {
             active_conns,
             body_budget,
             shutdown: None,
+            policy_reload: None,
         }
     }
 
@@ -3666,13 +3677,40 @@ async fn recv_drain(
                         }
                         DatagramEvent::NewConnection(incoming) => {
                             scratch.clear();
-                            let accepting = accepting_connections
-                                && policy
-                                    .serving_view
-                                    .as_ref()
-                                    .is_none_or(|view| view.is_current_trust_epoch());
+                            // Publication can race a worker asleep in the readiness wait.
+                            // Only new admissions need to refresh stale policy; established
+                            // connections keep their original serving and trust snapshots.
+                            let refreshed;
+                            let (policy, replacement_config) =
+                                if accepting_connections && !policy.is_current() {
+                                    refreshed = runtime
+                                        .policy_reload
+                                        .as_ref()
+                                        .map(QuicReloadHandle::load_full);
+                                    let Some(latest) =
+                                        refreshed.as_deref().filter(|latest| latest.is_current())
+                                    else {
+                                        // The application and TLS policy stores have not both
+                                        // reached this worker. Let the client retransmit its Initial.
+                                        endpoint.ignore(incoming);
+                                        continue;
+                                    };
+                                    endpoint.set_server_config(Some(latest.config.clone()));
+                                    // Quinn captured the former config when it decoded this
+                                    // Initial. Apply the matching replacement explicitly.
+                                    (latest, Some(latest.config.clone()))
+                                } else {
+                                    (policy, None)
+                                };
                             match admit_incoming(
-                                endpoint, incoming, now, scratch, accepting, runtime, handshakes,
+                                endpoint,
+                                incoming,
+                                now,
+                                scratch,
+                                accepting_connections,
+                                runtime,
+                                handshakes,
+                                replacement_config,
                             ) {
                                 Admission::Accepted(handle, conn, slot) => {
                                     *epoch_ctr += 1;
@@ -4014,7 +4052,8 @@ async fn endpoint_loop_concurrent(
     ready: super::WorkerReadyTx,
     activation: super::worker_group::ActivationGate,
 ) -> io::Result<()> {
-    let runtime = runtime.with_shutdown(shutdown.clone());
+    let mut runtime = runtime.with_shutdown(shutdown.clone());
+    runtime.policy_reload = Some(policy_handle.clone());
     let mut conns: FxConnMap<quinn_proto::Connection> = FxConnMap::default();
     let mut h3: FxConnMap<H3State> = FxConnMap::default();
     let mut scratch: Vec<u8> = Vec::with_capacity(MAX_DATAGRAM);
@@ -8419,6 +8458,7 @@ mod admission_tests {
                 true,
                 &self.runtime,
                 &self.handshakes,
+                None,
             )
         }
 

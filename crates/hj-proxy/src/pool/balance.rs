@@ -1,5 +1,6 @@
 use super::*;
-use hj_core::config::{LoadBalanceConfig, LoadBalancePolicy};
+use hj_core::config::{AffinityKey, LoadBalanceConfig, LoadBalancePolicy};
+use sha1::{Digest, Sha1};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct GroupKey {
@@ -25,7 +26,7 @@ impl GroupKey {
         }
     }
     pub(super) fn authenticated(&self) -> bool {
-        self.peers.iter().any(PoolKey::has_configured_tls_identity)
+        self.peers.iter().any(PoolKey::has_configured_tls_files)
     }
 }
 pub(super) struct Peer {
@@ -74,30 +75,34 @@ pub struct PeerSnapshot {
     pub failures: u64,
 }
 impl Group {
-    fn select(&self) -> Option<(Arc<Upstream>, RequestReservation)> {
+    fn select(
+        &self,
+        request: Option<(std::net::IpAddr, &http::HeaderMap)>,
+    ) -> Option<(Arc<Upstream>, RequestReservation)> {
+        if let (LoadBalancePolicy::ConsistentHash(source), Some((ip, headers))) =
+            (&self.config.policy, request)
+            && let Some(key) = affinity_digest(source, ip, headers)
+        {
+            return self.select_affinity(&key);
+        }
         let mut current = self.currents.lock();
-        let active: Vec<_> = self
-            .peers
-            .iter()
-            .map(|p| p.active.load(Ordering::Relaxed))
-            .collect();
+        let least_active = self.config.policy == LoadBalancePolicy::WeightedLeastActive;
+        let active: Vec<_> = if least_active {
+            self.peers
+                .iter()
+                .map(|p| p.active.load(Ordering::Relaxed))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let now = now_epoch_ms();
         let mut candidates: Vec<usize> = self
             .peers
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| {
-                let bad = p
-                    .upstream
-                    .bad_until
-                    .lock()
-                    .as_ref()
-                    .map(|v| v.load(Ordering::Relaxed))
-                    .unwrap_or(0);
-                (bad <= now && p.health.lock().healthy).then_some(i)
-            })
+            .filter_map(|(i, p)| p.available(now).then_some(i))
             .collect();
-        if self.config.policy == LoadBalancePolicy::WeightedLeastActive {
+        if least_active {
             if let Some(best) = candidates.iter().copied().min_by(|&a, &b| {
                 (u128::from(active[a]) * u128::from(self.peers[b].weight))
                     .cmp(&(u128::from(active[b]) * u128::from(self.peers[a].weight)))
@@ -125,19 +130,94 @@ impl Group {
             current[best] -= total;
             best
         };
-        let peer = self.peers[selected].clone();
+        Some(Self::reserve(self.peers[selected].clone()))
+    }
+
+    #[cold]
+    fn select_affinity(&self, key: &[u8; 20]) -> Option<(Arc<Upstream>, RequestReservation)> {
+        let now = now_epoch_ms();
+        let (_, peer) = self
+            .peers
+            .iter()
+            .filter(|peer| peer.available(now))
+            .map(|peer| (affinity_score(key, peer), peer))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+        Some(Self::reserve(peer.clone()))
+    }
+
+    fn reserve(peer: Arc<Peer>) -> (Arc<Upstream>, RequestReservation) {
         peer.active.fetch_add(1, Ordering::Relaxed);
         peer.selected.fetch_add(1, Ordering::Relaxed);
-        Some((
+        (
             peer.upstream.clone(),
             RequestReservation {
                 peer,
                 successful: false,
                 permit: None,
             },
-        ))
+        )
     }
 }
+
+impl Peer {
+    fn available(&self, now: u64) -> bool {
+        let bad = self
+            .upstream
+            .bad_until
+            .lock()
+            .as_ref()
+            .map_or(0, |value| value.load(Ordering::Relaxed));
+        bad <= now && self.health.lock().healthy
+    }
+}
+
+fn affinity_digest(
+    source: &AffinityKey,
+    ip: std::net::IpAddr,
+    headers: &http::HeaderMap,
+) -> Option<[u8; 20]> {
+    let mut digest = Sha1::new();
+    match source {
+        AffinityKey::ClientIp => match ip.to_canonical() {
+            std::net::IpAddr::V4(ip) => digest.update(ip.octets()),
+            std::net::IpAddr::V6(ip) => digest.update(ip.octets()),
+        },
+        AffinityKey::Header(name) => {
+            let value = headers.get(name.as_str())?.as_bytes();
+            if value.is_empty() {
+                return None;
+            }
+            digest.update(value);
+        }
+        AffinityKey::Cookie(name) => {
+            let value = headers
+                .get_all(http::header::COOKIE)
+                .iter()
+                .filter_map(|header| header.to_str().ok())
+                .flat_map(|header| header.split(';'))
+                .filter_map(|pair| pair.trim().split_once('='))
+                .find_map(|(key, value)| (key == name && !value.is_empty()).then_some(value))?;
+            digest.update(value.as_bytes());
+        }
+    }
+    Some(digest.finalize().into())
+}
+
+fn affinity_score(key: &[u8; 20], peer: &Peer) -> f64 {
+    let (kind, endpoint) = match &peer.target.transport {
+        TargetTransport::Tcp(addr) => (0, addr),
+        TargetTransport::Uds(path) => (1, path),
+    };
+    let mut digest = Sha1::new();
+    digest.update(key);
+    digest.update([kind]);
+    digest.update(endpoint.as_bytes());
+    let hash = digest.finalize();
+    let bits = u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 12;
+    let uniform = (bits + 1) as f64 / ((1u64 << 52) + 1) as f64;
+    -uniform.ln() / f64::from(peer.weight)
+}
+
 impl UpstreamPool {
     pub(crate) fn select(
         &self,
@@ -145,13 +225,14 @@ impl UpstreamPool {
         max: u32,
         keep: Duration,
         connect: Duration,
+        request: Option<(std::net::IpAddr, &http::HeaderMap)>,
     ) -> Result<(Arc<Upstream>, Option<RequestReservation>), hj_core::HandlerError> {
         // No group allocation or scheduler on the unchanged default path.
         if target.name.is_none() || target.load_balance == LoadBalanceConfig::default() {
             return Ok((self.get_or_create(target, max, keep, connect)?, None));
         }
         self.group(target, max, keep, connect)
-            .select()
+            .select(request)
             .map(|(up, r)| (up, Some(r)))
             .ok_or(hj_core::HandlerError::ServiceUnavailable)
     }
@@ -243,7 +324,7 @@ mod tests {
         t
     }
     fn select(pool: &UpstreamPool, t: &ProxyTarget) -> (Arc<Upstream>, Option<RequestReservation>) {
-        pool.select(t, 10, Duration::from_secs(5), Duration::from_secs(1))
+        pool.select(t, 10, Duration::from_secs(5), Duration::from_secs(1), None)
             .unwrap()
     }
     #[test]
@@ -306,6 +387,47 @@ mod tests {
         );
         // A generous smoke threshold avoids treating host scheduling noise as a benchmark.
         assert!(ratio < 2.0, "unexpected default-path selection overhead");
+    }
+
+    #[test]
+    fn affinity_survives_reordering_and_uses_healthy_peers() {
+        let pool = UpstreamPool::new();
+        let mut target = target(LoadBalancePolicy::ConsistentHash(AffinityKey::Cookie(
+            "session".into(),
+        )));
+        let mut headers = http::HeaderMap::new();
+        headers.append(http::header::COOKIE, "ignored=1".parse().unwrap());
+        headers.append(
+            http::header::COOKIE,
+            "session=sticky; another=2".parse().unwrap(),
+        );
+        let request = Some(("127.0.0.1".parse().unwrap(), &headers));
+        let group = |target: &ProxyTarget| {
+            pool.group(target, 10, Duration::from_secs(5), Duration::from_secs(1))
+        };
+        let first = group(&target);
+        let chosen = first.select(request).unwrap().0.authority.clone();
+        for _ in 0..4 {
+            assert_eq!(first.select(request).unwrap().0.authority, chosen);
+        }
+        let second = match target.failover.pop().unwrap() {
+            TargetTransport::Tcp(addr) => addr,
+            TargetTransport::Uds(_) => unreachable!(),
+        };
+        target.failover.push(target.transport.clone());
+        target.transport = TargetTransport::Tcp(second.clone());
+        target.authority = second;
+        target.load_balance.weights.reverse();
+        assert_eq!(group(&target).select(request).unwrap().0.authority, chosen);
+        let peer = first
+            .peers
+            .iter()
+            .find(|peer| peer.upstream.authority == chosen)
+            .unwrap();
+        peer.health.lock().healthy = false;
+        assert_ne!(first.select(request).unwrap().0.authority, chosen);
+        peer.health.lock().healthy = true;
+        assert_eq!(first.select(request).unwrap().0.authority, chosen);
     }
 
     #[test]

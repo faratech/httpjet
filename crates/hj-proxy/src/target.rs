@@ -62,6 +62,8 @@ pub struct ProxyTarget {
     /// (Tier 2) Upstream mTLS: client certificate + key for TLS upstream connections.
     pub client_cert_file: Option<std::path::PathBuf>,
     pub client_key_file: Option<std::path::PathBuf>,
+    /// Explicit trust roots for a WSS mapping, scoped to its pool.
+    pub(crate) upstream_ca_file: Option<std::path::PathBuf>,
     /// (Tier 2) Speak HTTP/2 prior-knowledge to this upstream (`h2://`/`h2s://`).
     pub http2: bool,
     /// OLS `[P,E=Proxy-Host:value]`: replaces the outbound `Host` (and h2
@@ -197,6 +199,7 @@ impl ProxyTarget {
                 failover: Vec::new(),
                 client_cert_file: None,
                 client_key_file: None,
+                upstream_ca_file: None,
                 http2: false,
                 path_and_query: path,
                 name: None,
@@ -244,6 +247,7 @@ impl ProxyTarget {
             failover: Vec::new(),
             client_cert_file: None,
             client_key_file: None,
+            upstream_ca_file: None,
             http2,
             scheme,
             authority,
@@ -314,6 +318,7 @@ impl ProxyTarget {
             host_override: None,
             client_cert_file: ep.client_cert_file.clone(),
             client_key_file: ep.client_key_file.clone(),
+            upstream_ca_file: None,
         }
     }
 
@@ -327,6 +332,7 @@ impl ProxyTarget {
                 if t.scheme == "http" {
                     t.scheme = "ws".into();
                 }
+                t.upstream_ca_file = ws.upstream_ca_file.clone();
                 t.name = Some(format!("websocket:{}", ws.uri));
                 return t;
             }
@@ -342,6 +348,7 @@ impl ProxyTarget {
             failover: Vec::new(),
             client_cert_file: None,
             client_key_file: None,
+            upstream_ca_file: ws.upstream_ca_file.clone(),
             path_and_query: String::new(),
             name: Some(format!("websocket:{}", ws.uri)),
             max_conns: None,
@@ -541,6 +548,7 @@ mod tests {
         let ws = WebSocketMap {
             uri: "/".into(),
             address: "127.0.0.1:8001".into(),
+            upstream_ca_file: None,
         };
         let t = ProxyTarget::from_websocket_map(&ws);
         assert!(t.is_websocket());
@@ -549,6 +557,7 @@ mod tests {
         let explicit = ProxyTarget::from_websocket_map(&WebSocketMap {
             uri: "/chat".into(),
             address: "ws://127.0.0.1:8001/socket".into(),
+            upstream_ca_file: None,
         });
         assert_eq!(explicit.name.as_deref(), Some("websocket:/chat"));
     }

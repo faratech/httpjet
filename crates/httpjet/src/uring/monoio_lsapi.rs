@@ -240,7 +240,8 @@ fn try_parse_packet(
 }
 
 enum AttemptResult {
-    Response(Response),
+    /// Complete inline response and its measured TTFB (`RespHeader` arrival minus `sent_at`).
+    Response(Response, Duration),
     /// Clean pre-header EOF/reset on a reused idle socket: safe to retry once on a fresh dial.
     RetryFresh,
     /// The request was not sent: the full Tokio pipeline serves it.
@@ -299,9 +300,9 @@ impl LiveParts {
 /// What one request's on-core attempt left for the caller.
 pub(crate) enum InlineDispatch {
     /// The whole response was read; `finish_fast_lsapi` decides whether to finalize it here.
-    /// The instant is when the request reached the backend and the duration how long the
-    /// pool slot took to get.
-    Response(Response, Instant, Duration),
+    /// Carries `(response, sent_at, acquire, ttfb)` where `ttfb` is `RespHeader` arrival
+    /// relative to `sent_at` (distinct from total `sent_at.elapsed()`).
+    Response(Response, Instant, Duration, Duration),
     /// Nothing was sent: the full pipeline dispatches the request.
     NotSent,
     /// The request ran: the pipeline must finish this result instead of dispatching again.
@@ -416,24 +417,28 @@ async fn dispatch_inline(
     // Acquire a global `max_conns` permit shared with the Tokio pool so total
     // concurrent + idle sockets never exceed `--php-children` (#896).
     let mut pooled_slot = PooledSlot::new();
-    let acq_start = super::write_watch::coarse_now();
-    let permit_window = read_timeout.min(Duration::from_secs(5));
-    let _permit = match with_slot(
-        pooled_slot.as_mut(),
-        acq_start + permit_window,
-        target.pool.acquire_monoio_permit(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        _ => {
-            return_begin_buf(begin);
-            return InlineDispatch::NotSent;
+    let (_permit, now, acquire) = match target.pool.try_acquire_monoio_permit() {
+        Some(p) => (p, Instant::now(), Duration::ZERO),
+        None => {
+            let acq_start = Instant::now();
+            let permit_window = read_timeout.min(Duration::from_secs(5));
+            let p = match with_slot(
+                pooled_slot.as_mut(),
+                super::write_watch::coarse_now() + permit_window,
+                target.pool.acquire_monoio_permit(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => {
+                    return_begin_buf(begin);
+                    return InlineDispatch::NotSent;
+                }
+            };
+            let now = Instant::now();
+            (p, now, now.saturating_duration_since(acq_start))
         }
     };
-
-    let now = super::write_watch::coarse_now();
-    let acquire = now.saturating_duration_since(acq_start);
     for attempt in 0..2u8 {
         let (stream, reused) = if attempt == 0 {
             if let Some(std_s) = target.pool.pop_monoio_idle(generation, now)
@@ -476,9 +481,9 @@ async fn dispatch_inline(
         .await;
         begin = returned_buf;
         match result {
-            AttemptResult::Response(resp) => {
+            AttemptResult::Response(resp, ttfb) => {
                 return_begin_buf(begin);
-                return InlineDispatch::Response(resp, now, acquire);
+                return InlineDispatch::Response(resp, now, acquire, ttfb);
             }
             AttemptResult::RetryFresh if reused && attempt == 0 && !begin.is_empty() => continue,
             AttemptResult::RetryFresh | AttemptResult::Fallback => {
@@ -739,7 +744,7 @@ async fn run_once(
                         match parsed {
                             Ok(h) => {
                                 head_end = next_pos;
-                                break (h, super::write_watch::coarse_now());
+                                break (h, Instant::now());
                             }
                             Err(_) => {
                                 return_read_buf(acc);
@@ -1015,7 +1020,8 @@ async fn run_once(
     } else {
         Body::Full(body)
     };
-    (AttemptResult::Response(response), begin_buf)
+    let ttfb = head_at.saturating_duration_since(sent_at);
+    (AttemptResult::Response(response, ttfb), begin_buf)
 }
 
 #[cfg(test)]
@@ -1335,7 +1341,7 @@ mod tests {
             });
             let target = target(&backend.path);
             let result = dispatch(&target, "GET").await;
-            let InlineDispatch::Response(response, _, _) = &result else {
+            let InlineDispatch::Response(response, _, _, _) = &result else {
                 panic!(
                     "a 404 read on-core is a response, got {}",
                     describe(&result)
@@ -1642,7 +1648,7 @@ mod tests {
             let target = target(&backend.path);
             for _ in 0..2 {
                 let result = dispatch(&target, "GET").await;
-                let InlineDispatch::Response(response, _, _) = &result else {
+                let InlineDispatch::Response(response, _, _, _) = &result else {
                     panic!(
                         "a small response is served on-core, got {}",
                         describe(&result)
@@ -1841,7 +1847,7 @@ mod tests {
             let sent_after = started.elapsed();
             let (result, done_after) = dispatch.await;
             assert!(
-                matches!(&result, InlineDispatch::Response(r, _, _) if r.status() == 200),
+                matches!(&result, InlineDispatch::Response(r, _, _, _) if r.status() == 200),
                 "got {}",
                 describe(&result)
             );
@@ -1912,7 +1918,7 @@ mod tests {
             .await;
             let backend = started.join().expect("mock");
             assert!(
-                matches!(&result, InlineDispatch::Response(r, _, _) if r.status() == 200),
+                matches!(&result, InlineDispatch::Response(r, _, _, _) if r.status() == 200),
                 "got {}",
                 describe(&result)
             );
@@ -1932,7 +1938,7 @@ mod tests {
             let target = target(&backend.path);
             for _ in 0..2 {
                 let result = post(&target, POST_BODY).await;
-                let InlineDispatch::Response(response, _, _) = &result else {
+                let InlineDispatch::Response(response, _, _, _) = &result else {
                     panic!("expected a response, got {}", describe(&result));
                 };
                 assert_eq!(response.status(), http::StatusCode::OK);
@@ -2124,6 +2130,43 @@ mod tests {
                 (connections, requests),
                 (0, 0),
                 "nothing reached the backend"
+            );
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    #[test]
+    fn inline_response_records_ttfb_before_delayed_body() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("ttfb-before-body", |_n, conn| {
+                let mut hdr = Vec::new();
+                put_packet(
+                    &mut hdr,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                );
+                conn.send(&hdr);
+                std::thread::sleep(Duration::from_millis(35));
+                let mut tail = Vec::new();
+                put_packet(&mut tail, PacketType::RespStream, b"delayed");
+                put_packet(&mut tail, PacketType::RespEnd, b"");
+                conn.send(&tail);
+            });
+            let target = target(&backend.path);
+            let result = dispatch(&target, "GET").await;
+            let InlineDispatch::Response(response, sent_at, _acquire, ttfb) = result else {
+                panic!("expected inline response, got {}", describe(&result));
+            };
+            let total = sent_at.elapsed();
+            assert_eq!(response.status(), 200);
+            assert!(
+                total >= Duration::from_millis(30),
+                "total elapsed {total:?} should include delayed body"
+            );
+            assert!(
+                ttfb < total && ttfb < Duration::from_millis(25),
+                "ttfb {ttfb:?} must reflect RespHeader arrival, not full body {total:?}"
             );
             let _ = std::fs::remove_file(&backend.path);
         });

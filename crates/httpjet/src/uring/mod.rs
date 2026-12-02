@@ -135,7 +135,7 @@ impl CoreHandler {
 
     async fn dispatch_h1(
         &self,
-        state: Arc<ServerState>,
+        state: &Arc<ServerState>,
         ctx: &BridgeCtx,
         mut req: hj_core::Request,
         upgrade: bool,
@@ -144,10 +144,15 @@ impl CoreHandler {
     ) -> Option<bridge::BridgeResp> {
         if !upgrade {
             match self
-                .fast_local(&state, ctx, &mut req, skip_memo_probe)
+                .fast_local(state, ctx, &mut req, skip_memo_probe)
                 .await
             {
                 Some(FastLocal::Response(response)) => {
+                    state
+                        .telemetry
+                        .shard()
+                        .h1_oncore
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(cache) = reusable_head {
                         cache.store(req);
                     }
@@ -162,8 +167,13 @@ impl CoreHandler {
         // Only a request that crosses to the Tokio runtime carries its selected
         // generation. Keep it in the bridge sideband so ordinary misses do not
         // allocate and hash an `http::Extensions` map.
+        state
+            .telemetry
+            .shard()
+            .h1_bridged
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut ctx = ctx.clone();
-        ctx.request_generation = Some(RequestGeneration(state));
+        ctx.request_generation = Some(RequestGeneration(Arc::clone(state)));
         #[cfg(feature = "otel")]
         crate::otel::execution_path(false);
         self.bridge.dispatch(req, ctx).await
@@ -236,20 +246,19 @@ impl CoreHandler {
         resume.map(FastLocal::Executed)
     }
 
-    /// Shared on-core entry point for protocol engines that already selected a
-    /// request generation. The transport owns that snapshot and never reloads it
-    /// between a fast-path decline and bridged dispatch.
-    async fn fast_for_listener(
+    /// Thread-local (`!Send`) on-core fast path for H3 and other protocol engines
+    /// that already hold a pinned `ServerState` generation snapshot: includes direct
+    /// `monoio::net::UnixStream` LSAPI dispatch and returns `FastLocal::Executed`
+    /// when a sent script must be finished by the bridged pipeline.
+    pub(super) async fn fast_local_for_listener(
         listener_name: &str,
         st: &Arc<ServerState>,
         ctx: &BridgeCtx,
-        req: &hj_core::Request,
+        req: &mut hj_core::Request,
         skip_memo_probe: bool,
-    ) -> Option<hj_core::Response> {
-        // Stamp Date here (insert-if-absent): the page cache strips the stored Date
-        // expecting the serve boundary to re-add one, and the uring writers never do — the
-        // tokio path stamps at server::stamp_date, this is its on-core fast-path twin.
-        crate::pipeline::fast_serve_uring(
+    ) -> Option<FastLocal> {
+        let mut resume = None;
+        let response = crate::pipeline::fast_serve_uring_local(
             st,
             listener_name,
             ctx.peer.ip(),
@@ -262,13 +271,18 @@ impl CoreHandler {
             ctx.tls.as_ref(),
             req,
             skip_memo_probe,
+            &mut resume,
         )
         .await
         .map(|response| {
             #[cfg(feature = "otel")]
             crate::otel::execution_path(true);
             hj_core::stamp_date(response)
-        })
+        });
+        if let Some(resp) = response {
+            return Some(FastLocal::Response(resp));
+        }
+        resume.map(FastLocal::Executed)
     }
 }
 
@@ -286,7 +300,7 @@ pub(super) type WorkerReadyTx = std::sync::mpsc::Sender<Result<(), String>>;
 
 /// What the on-core fast path produced: a finished response, or a script request it
 /// already sent, which the bridged dispatch finishes without sending it again.
-enum FastLocal {
+pub(super) enum FastLocal {
     Response(hj_core::Response),
     Executed(hj_lsapi::LsapiResume),
 }
@@ -745,6 +759,9 @@ pub(crate) fn spawn_uring_http(
 }
 
 /// (#296) Kill switch for per-core thread pinning (`--no-core-pinning`).
+pub(crate) static H2_WEBSOCKETS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) static CORE_PINNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
@@ -1950,6 +1967,7 @@ async fn serve_h2_bridged<S>(
 {
     let state = core.holder.load();
     let mut h2_cfg = hj_h2::server::Config::default();
+    h2_cfg.websocket_connect = H2_WEBSOCKETS.load(std::sync::atomic::Ordering::Relaxed);
     h2_cfg.header_table_size = h2_header_table_size();
     h2_cfg.conn_idle_timeout = conn_idle_timeout(&state, &ctx);
     h2_cfg.preface_timeout = state.serve_config.header_read_timeout;
@@ -2539,6 +2557,7 @@ async fn handle_h1_bridged<S>(
                             keep_alive = false;
                         }
                         let resp = bridge::BridgeResp {
+                            suppress_h2_hints: false,
                             status: http::StatusCode::OK,
                             headers: http::HeaderMap::new(),
                             shared_headers: Some(shared_headers),
@@ -2979,7 +2998,7 @@ async fn handle_h1_bridged<S>(
         #[cfg(feature = "otel")]
         let mut trace = core.trace_request(&state, &ctx, &mut req);
         let dispatch = core.dispatch_h1(
-            state,
+            &state,
             &ctx,
             req,
             upgrade_ready.is_some(),
@@ -3040,6 +3059,10 @@ async fn handle_h1_bridged<S>(
         if keep_alive && shutdown.is_cancelled() {
             keep_alive = false;
         }
+        let write_sample = state
+            .telemetry
+            .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
+            .then(std::time::Instant::now);
         let outcome = write_h1_response_reusing(
             &mut stream,
             resp,
@@ -3053,6 +3076,13 @@ async fn handle_h1_bridged<S>(
             &mut response_buffers,
         )
         .await;
+        if let Some(t0) = write_sample {
+            state
+                .telemetry
+                .shard()
+                .phase_h1_write
+                .record(t0.elapsed());
+        }
         #[cfg(feature = "otel")]
         if let Some(trace) = trace.take() {
             trace.finish(if outcome.failed { "error" } else { "complete" });
@@ -4057,6 +4087,7 @@ mod early_hints_tests {
 
     fn writes_for(body: bridge::BridgeBody, http10: bool) -> Vec<Vec<u8>> {
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: hinted_headers(),
@@ -4975,6 +5006,7 @@ mod send_progress_tests {
         throttle: Option<hj_http::BandwidthThrottle>,
     ) -> (bool, Duration, W) {
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -5139,6 +5171,7 @@ mod send_progress_tests {
         use socket2::{Domain, Socket, Type};
 
         let response = |len: usize| bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -5204,6 +5237,7 @@ mod send_progress_tests {
             .set_len(len as u64)
             .unwrap();
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7105,6 +7139,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let start = 117u64;
         let end = bytes.len() as u64 - 219;
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::PARTIAL_CONTENT,
             headers: http::HeaderMap::new(),
@@ -7141,6 +7176,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             std::env::temp_dir().join(format!("httpjet-sendfile-short-{}.bin", std::process::id()));
         std::fs::write(&path, b"short").unwrap();
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7170,6 +7206,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         source.set_len(32 * 1024 * 1024).unwrap();
         drop(source);
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7232,6 +7269,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             std::env::temp_dir().join(format!("httpjet-sendfile-head-{}.bin", std::process::id()));
         std::fs::write(&path, b"body-must-not-appear").unwrap();
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7260,6 +7298,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let body = bytes::Bytes::from(vec![b'x'; 512 * 1024]);
         let tail = body.slice(body.len() - 16..);
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7289,6 +7328,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let body = bytes::Bytes::from(vec![b'y'; 512 * 1024]);
         let tail = body.slice(body.len() - 16..);
         let response = bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7308,6 +7348,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     #[test]
     fn full_and_stream_writers_discard_forbidden_response_bodies() {
         let full = capture_h1_response(bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::NO_CONTENT,
             headers: http::HeaderMap::new(),
@@ -7320,6 +7361,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         tx.try_send(Ok(bytes::Bytes::from_static(b"stream-sentinel")))
             .unwrap();
         let streamed = capture_h1_response(bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::NO_CONTENT,
             headers: http::HeaderMap::new(),
@@ -7346,6 +7388,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             .unwrap();
         drop(tx);
         let wire = capture_h1_response(bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
@@ -7374,6 +7417,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         drop(tx);
         let (wire, failed) = capture_h1_response_options(
             bridge::BridgeResp {
+                suppress_h2_hints: false,
                 completion: None,
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),
@@ -7406,6 +7450,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         drop(tx);
         let (wire, failed) = capture_h1_response_options(
             bridge::BridgeResp {
+                suppress_h2_hints: false,
                 completion: None,
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),

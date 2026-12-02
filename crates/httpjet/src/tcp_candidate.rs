@@ -94,14 +94,9 @@ impl TcpTlsPolicy {
             None => self.ocsp.is_none(),
         }
     }
-
-    pub(crate) fn certificate_handle(&self) -> hj_tls::CertReloadHandle {
-        self.certificates.clone()
-    }
 }
 
-/// Returns only the TCP portion of the candidate. Callers must still acquire
-/// all non-TCP resources and validate the complete generation before publishing.
+/// Stage a complete listener generation without activating any new worker.
 pub(crate) fn prepare(
     mut acquired: AcquiredTcpPlan,
     plan: TcpPlan<'_>,
@@ -119,7 +114,7 @@ pub(crate) fn prepare(
             anyhow::bail!("TLS policy belongs to a different candidate or duplicates a listener");
         }
     }
-    if acquired.targets.len() != plan.targets.len()
+    if acquired.targets.len() + acquired.new_workers.len() != plan.targets.len()
         || policies.len()
             != plan
                 .targets
@@ -131,11 +126,15 @@ pub(crate) fn prepare(
         anyhow::bail!("candidate listener resources do not match the plan");
     }
     for target in &plan.targets {
-        if acquired
-            .targets
-            .get(&target.identity)
-            .is_none_or(|handoff| handoff.listeners.is_empty())
-            || target.identity.tls && !policies.contains_key(&target.identity)
+        if acquired.targets.get(&target.identity).map_or_else(
+            || {
+                acquired
+                    .new_workers
+                    .get(&target.identity)
+                    .is_none_or(|n| *n == 0)
+            },
+            |handoff| handoff.listeners.is_empty(),
+        ) || target.identity.tls && !policies.contains_key(&target.identity)
         {
             anyhow::bail!(
                 "candidate listener {} has no owned descriptors or TLS policy",
@@ -153,30 +152,23 @@ pub(crate) fn prepare(
         }
     }
     let mut quic_policies = Vec::new();
-    for policy in policies.values() {
-        let quic = policy
-            .quic
-            .clone()
-            .map(|config| {
-                uring::h3::PreparedQuicPolicy::prepare(view.clone(), config, policy.client_auth)
-            })
-            .transpose()?;
-        if quic.is_some() != view.load_full().server.quic_enable {
-            anyhow::bail!("candidate QUIC policy does not match configured topology");
-        }
-        if let Some(quic) = quic {
-            quic_policies.push((policy.listener.name.clone(), quic));
-        }
-    }
+    let mut quic_additions = Vec::new();
+    let quic_enabled = view.load_full().server.quic_enable;
     let mut groups = Vec::with_capacity(plan.targets.len() + uds.len());
     let mut certificates = Vec::new();
     #[cfg(feature = "ocsp")]
     let mut ocsp = Vec::new();
     for target in plan.targets {
-        let handoff = acquired
-            .targets
-            .remove(&target.identity)
-            .ok_or_else(|| anyhow::anyhow!("candidate listener descriptor ownership is missing"))?;
+        let (workers, listeners, predecessor) =
+            if let Some(handoff) = acquired.targets.remove(&target.identity) {
+                (
+                    handoff.listeners.len(),
+                    Some(handoff.listeners),
+                    Some(handoff.predecessor),
+                )
+            } else {
+                (acquired.new_workers[&target.identity], None, None)
+            };
         let binding = uring::ListenerBinding {
             proxy_protocol: target
                 .listener
@@ -186,7 +178,38 @@ pub(crate) fn prepare(
             let policy = policies
                 .remove(&target.identity)
                 .ok_or_else(|| anyhow::anyhow!("candidate TLS policy is missing"))?;
-            certificates.push((policy.listener.clone(), policy.certificate_handle()));
+            anyhow::ensure!(
+                policy.quic.is_some() == quic_enabled,
+                "candidate QUIC policy does not match configured topology"
+            );
+            if let Some(quic) = policy.quic {
+                let name = target.identity.name.clone();
+                if acquired.quic_new.contains(&name) {
+                    let (group, handle) = uring::spawn_uring_h3(
+                        view.clone(),
+                        name.clone(),
+                        target.address,
+                        workers,
+                        quic,
+                        policy.client_auth,
+                        None,
+                        admission.clone(),
+                    )?;
+                    quic_additions.push(crate::resource_generation::QuicResources::new(
+                        name, group, handle, &epoch,
+                    )?);
+                } else {
+                    quic_policies.push((
+                        name,
+                        uring::h3::PreparedQuicPolicy::prepare(
+                            view.clone(),
+                            quic,
+                            policy.client_auth,
+                        )?,
+                    ));
+                }
+            }
+            certificates.push((policy.listener.clone(), policy.certificates));
             #[cfg(feature = "ocsp")]
             if let Some(manager) = policy.ocsp.clone() {
                 ocsp.push(manager);
@@ -195,11 +218,11 @@ pub(crate) fn prepare(
                 view.clone(),
                 target.identity.name,
                 target.address,
-                handoff.listeners.len(),
+                workers,
                 policy.config,
                 policy.client_auth,
                 policy.ktls,
-                Some(handoff.listeners),
+                listeners,
                 admission.clone(),
                 binding,
             )?
@@ -208,13 +231,15 @@ pub(crate) fn prepare(
                 view.clone(),
                 target.identity.name,
                 target.address,
-                handoff.listeners.len(),
-                Some(handoff.listeners),
+                workers,
+                listeners,
                 admission.clone(),
                 binding,
             )?
         };
-        group.follow_acceptors(handoff.predecessor)?;
+        if let Some(predecessor) = predecessor {
+            group.follow_acceptors(predecessor)?;
+        }
         groups.push(group);
     }
     for unix in uds {
@@ -222,11 +247,13 @@ pub(crate) fn prepare(
             view.clone(),
             unix.target.name,
             unix.target.path,
-            Some(uring::UdsListenerInput::Handoff(unix.handoff)),
+            unix.handoff.map(uring::UdsListenerInput::Handoff),
             admission.clone(),
         )?);
     }
     let mut resources = crate::resource_generation::TransportResources::new(epoch, groups)?;
+    resources.reload_quic_topology = acquired.reload_quic_topology;
+    resources.quic_additions = quic_additions;
     for (identity, handle) in certificates {
         resources = resources.with_certificate(identity, handle)?;
     }

@@ -1178,6 +1178,14 @@ impl LsapiPool {
         self.max_conns
     }
 
+    /// Non-blocking try-acquire for the shared `max_conns` semaphore used by
+    /// on-core monoio LSAPI dispatch. Avoids clock reads and deadline-slot setup
+    /// on the uncontended path.
+    #[inline]
+    pub fn try_acquire_monoio_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.sem.try_acquire().ok()
+    }
+
     /// Acquire one borrowed permit from this pool's `max_conns` semaphore for
     /// on-core monoio LSAPI dispatch. Fast-paths uncontended `try_acquire()`
     /// without cloning `Arc<Semaphore>` on every PHP request.

@@ -26,20 +26,27 @@ fn unsupported_header_formatter(value: &str) -> bool {
     let mut rest = value;
     while let Some(percent) = rest.find('%') {
         rest = &rest[percent + 1..];
+        if let Some(escaped) = rest.strip_prefix('%') {
+            rest = escaped;
+            continue;
+        }
         if let Some(braced) = rest.strip_prefix('{') {
             if let Some(close) = braced.find('}') {
+                let name = &braced[..close];
                 rest = &braced[close + 1..];
-                if rest.starts_with(['s', 'i']) {
+                if rest.starts_with('i')
+                    || rest.starts_with('s') && !crate::header_value::supported_tls_variable(name)
+                {
                     return true;
                 }
                 continue;
             }
         }
-        if rest.starts_with(['D', 't', 'l', 'i', 'b', '%']) {
+        if rest.starts_with(['i', 'b']) {
             return true;
         }
     }
-    value.starts_with("expr=")
+    false
 }
 
 impl Htaccess {
@@ -71,25 +78,32 @@ impl Htaccess {
                 tokens.remove(0);
             }
             let action = tokens.first().cloned().unwrap_or_default();
-            let supported = [
-                "set",
-                "setifempty",
-                "add",
-                "append",
-                "merge",
-                "unset",
-                "edit",
-                "edit*",
-            ]
-            .iter()
-            .any(|v| action.eq_ignore_ascii_case(v));
-            let parsed = parse_header(rest, line);
             let request_header = directive.eq_ignore_ascii_case("RequestHeader");
+            let response_action = !request_header
+                && ["echo", "note"]
+                    .iter()
+                    .any(|value| action.eq_ignore_ascii_case(value));
+            let supported = response_action
+                || [
+                    "set",
+                    "setifempty",
+                    "add",
+                    "append",
+                    "merge",
+                    "unset",
+                    "edit",
+                    "edit*",
+                ]
+                .iter()
+                .any(|v| action.eq_ignore_ascii_case(v));
+            let parsed = parse_header(rest, line);
             let reason = if !supported {
                 Some("header action is not implemented")
             } else if tokens.last().is_some_and(|token| token == "early")
                 && tokens.len()
-                    >= if action.eq_ignore_ascii_case("unset") {
+                    >= if action.eq_ignore_ascii_case("unset")
+                        || action.eq_ignore_ascii_case("echo")
+                    {
                         3
                     } else if action.eq_ignore_ascii_case("edit")
                         || action.eq_ignore_ascii_case("edit*")
@@ -99,9 +113,18 @@ impl Htaccess {
                         4
                     }
             {
-                Some("early header processing is not implemented")
+                Some("Apache early headers require server or virtual-host scope")
             } else {
                 match parsed {
+                    Ok(Some(op))
+                        if request_header
+                            && op
+                                .header_guards
+                                .iter()
+                                .any(|guard| matches!(guard, HeaderGuard::Status { .. })) =>
+                    {
+                        Some("RequestHeader cannot test REQUEST_STATUS before a response exists")
+                    }
                     Ok(Some(op))
                         if request_header
                             && op.field_name.as_ref().is_some_and(protected_request_header) =>
@@ -110,14 +133,23 @@ impl Htaccess {
                             "request header is owned by routing, framing, connection, or proxy trust validation",
                         )
                     }
-                    Ok(Some(op)) if op.field_name.is_none() => Some("invalid header field name"),
-                    Ok(Some(op)) if unsupported_header_formatter(&op.value) => {
+                    Ok(Some(op)) if op.field_name.is_none() && op.action != HeaderAction::Echo => {
+                        Some("invalid header field name")
+                    }
+                    Ok(Some(op))
+                        if !op.value.starts_with("expr=")
+                            && unsupported_header_formatter(&op.value) =>
+                    {
                         Some("Apache header value formatter is not implemented")
                     }
                     Ok(Some(op))
                         if !op.interpolated
-                            && op.action != HeaderAction::Unset
-                            && op.static_value.is_none() =>
+                            && !matches!(
+                                op.action,
+                                HeaderAction::Unset | HeaderAction::Echo | HeaderAction::Note
+                            )
+                            && op.static_value.is_none()
+                            && op.template.is_none() =>
                     {
                         Some("invalid header field value")
                     }
@@ -143,7 +175,7 @@ impl Htaccess {
     /// directives are treated as no-ops (but `RewriteRule ... [E=...]` inside
     /// their blocks is still parsed into `rules`).
     pub fn parse(text: &str) -> Result<Htaccess, RewriteError> {
-        Self::parse_with(text, false)
+        Self::parse_with::<false>(text, false, &mut Vec::new())
     }
 
     /// [`parse`](Self::parse) without building the rewrite prefilter, which is most of
@@ -151,7 +183,7 @@ impl Htaccess {
     /// [`build_prefilter`](Self::build_prefilter), off the request path; until then
     /// the rules evaluate unfiltered, with the same results.
     pub fn parse_deferred(text: &str) -> Result<Htaccess, RewriteError> {
-        Self::parse_with(text, true)
+        Self::parse_with::<false>(text, true, &mut Vec::new())
     }
 
     /// Build the rewrite prefilter left out by [`parse_deferred`](Self::parse_deferred).
@@ -164,7 +196,20 @@ impl Htaccess {
         self.rules.prefilter_pending()
     }
 
-    fn parse_with(text: &str, defer_prefilter: bool) -> Result<Htaccess, RewriteError> {
+    /// Parse for offline migration inspection and collect ignored directives
+    /// as (source line, directive name), without including argument values.
+    pub fn inspect_directives(
+        text: &str,
+        ignored: &mut Vec<(usize, String)>,
+    ) -> Result<(), RewriteError> {
+        Self::parse_with::<true>(text, true, ignored).map(|_| ())
+    }
+
+    fn parse_with<const INSPECT: bool>(
+        text: &str,
+        defer_prefilter: bool,
+        ignored: &mut Vec<(usize, String)>,
+    ) -> Result<Htaccess, RewriteError> {
         // Apache skips a leading UTF-8 BOM; kept, it would hide the first directive.
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         let mut h = Htaccess::default();
@@ -245,6 +290,14 @@ impl Htaccess {
                 let depth = section_stack.len();
                 let prior = if_chains.remove(&depth);
                 let pending = PendingSection::open(line, lineno, prior.as_deref())?;
+                if INSPECT
+                    && pending.is_unmodelled()
+                    && !matches!(&pending.expires_location, Some(Some(_)))
+                    && pending.branch.is_none()
+                {
+                    ignored.push((lineno, format!("<{}>", pending.kind_name)));
+                }
+
                 // Apache: "<Files> cannot occur within <Limit> section" (likewise
                 // Directory*/If*). Scoping inside a method block also has no
                 // per-scope legacy slot to land in (#791).
@@ -419,7 +472,21 @@ impl Htaccess {
                             });
                         }
                         op.scopes = cur_scopes.clone();
+                        op.merge_phase = super::scope_merge_phase(&op.scopes);
                         if dlow == "requestheader" {
+                            if matches!(op.action, HeaderAction::Echo | HeaderAction::Note) {
+                                continue;
+                            }
+                            if op
+                                .header_guards
+                                .iter()
+                                .any(|guard| matches!(guard, HeaderGuard::Status { .. }))
+                            {
+                                return Err(RewriteError::Malformed {
+                                    line: lineno,
+                                    msg: "RequestHeader cannot test REQUEST_STATUS before a response exists".into(),
+                                });
+                            }
                             if op.field_name.is_none() {
                                 return Err(RewriteError::Malformed {
                                     line: lineno,
@@ -431,7 +498,9 @@ impl Htaccess {
                             {
                                 return Err(RewriteError::Malformed {
                                     line: lineno,
-                                    msg: "early RequestHeader processing is unsupported".into(),
+                                    msg:
+                                        "Apache early headers require server or virtual-host scope"
+                                            .into(),
                                 });
                             }
                             if let Some(name) = op.field_name.as_ref()
@@ -443,10 +512,35 @@ impl Htaccess {
                                 });
                             }
                             op.always = true;
+                            h.has_request_header_templates |= op.template.is_some();
                             h.request_headers.push(op);
                             h.memo.block(lineno, "request_header_mutation");
                             h.memo.unkeyed(lineno, "request_header_mutation");
                         } else {
+                            if let Some(template) = &op.template
+                                && !template.is_literal()
+                            {
+                                h.has_dynamic_header_values = true;
+                                h.has_value_header_reads |= template.needs_request_headers();
+                                h.memo.block(lineno, "dynamic_response_header_value");
+                                h.memo.unkeyed(lineno, "dynamic_response_header_value");
+                            }
+                            if !op.header_guards.is_empty() {
+                                h.has_header_guard_reads |= op.header_guards.iter().any(|guard| {
+                                    matches!(guard, HeaderGuard::RequestHeader { .. })
+                                });
+                                // A cached 200 can be rendered as a 304 without
+                                // revisiting the header directive chain.
+                                h.has_dynamic_header_values = true;
+                                h.memo.block(lineno, "dynamic_response_header_guard");
+                                h.memo.unkeyed(lineno, "dynamic_response_header_guard");
+                            }
+                            if matches!(op.action, HeaderAction::Echo | HeaderAction::Note) {
+                                h.has_echo |= op.action == HeaderAction::Echo;
+                                h.has_note |= op.action == HeaderAction::Note;
+                                h.memo.block(lineno, "response_header_echo_or_note");
+                                h.memo.unkeyed(lineno, "response_header_echo_or_note");
+                            }
                             h.headers.push(op);
                         }
                     }
@@ -593,6 +687,63 @@ impl Htaccess {
                         h.php_directives.push(pd);
                     }
                 }
+                "h2earlyhints" => {
+                    let enabled = match tokenize(rest).as_slice() {
+                        [arg] if arg.eq_ignore_ascii_case("on") => Some(true),
+                        [arg] if arg.eq_ignore_ascii_case("off") => Some(false),
+                        _ => None,
+                    };
+                    if let Some(enabled) = enabled
+                        && !section_stack.iter().any(|section| {
+                            section.method.is_some() || section.require_kind.is_some()
+                        })
+                        && reject_unscopable(&section_stack, &cur_scopes, lineno, directive).is_ok()
+                    {
+                        h.h2_early_hints.push((cur_scopes.clone(), enabled));
+                        h.has_h2_early_hints_off |= !enabled;
+                    } else if INSPECT {
+                        ignored.push((lineno, directive.to_owned()));
+                    }
+                }
+                "addoutputfilterbytype" => {
+                    let tokens = tokenize(rest);
+                    let supported_scope = !section_stack
+                        .iter()
+                        .any(|section| section.method.is_some() || section.require_kind.is_some())
+                        && reject_unscopable(&section_stack, &cur_scopes, lineno, directive)
+                            .is_ok();
+                    if let [filter, types @ ..] = tokens.as_slice()
+                        && filter.eq_ignore_ascii_case("deflate")
+                        && !types.is_empty()
+                        && types.iter().all(|ty| valid_filter_type(ty))
+                        && supported_scope
+                    {
+                        let scope_line = section_stack
+                            .iter()
+                            .rev()
+                            .find(|scope| scope.is_scoping())
+                            .map_or(0, |scope| scope.lineno);
+                        h.deflate_filters.push(DeflateDirective {
+                            scope_line,
+                            scopes: cur_scopes.clone(),
+                            types: types.to_vec(),
+                        });
+                    } else if INSPECT {
+                        ignored.push((lineno, directive.to_owned()));
+                    }
+                }
+                "fileetag" => {
+                    match parse_file_etag(rest).filter(|_| {
+                        reject_unscopable(&section_stack, &cur_scopes, lineno, directive).is_ok()
+                    }) {
+                        Some(mut op) => {
+                            op.scopes = cur_scopes.clone();
+                            h.file_etags.push(op);
+                        }
+                        None if INSPECT => ignored.push((lineno, directive.to_owned())),
+                        None => {}
+                    }
+                }
                 "sethandler" | "forcetype" | "addhandler" | "addtype" | "removehandler"
                 | "removetype" => {
                     if let Some(kind) = parse_handler_op(&dlow, rest) {
@@ -631,11 +782,11 @@ impl Htaccess {
                         h.follow_symlinks = Some(true);
                     }
                 }
-                "options" => {}
-                "esi" | "h2earlyhints" | "fileetag" | "addoutputfilterbytype" | "allowoverride" => {
-                }
+                // These directives and unsupported forms remain lenient at runtime.
                 _ => {
-                    // Unknown directive: ignore.
+                    if INSPECT {
+                        ignored.push((lineno, directive.to_owned()));
+                    }
                 }
             }
         }
@@ -654,6 +805,14 @@ impl Htaccess {
         // `headers` are fully populated (so they share this Htaccess's Arc + mtime
         // TTL and can never be stale vs the rules they index).
         h.has_resp_op = !h.headers.is_empty();
+        // Stable-sort response headers by Apache merge phase (0 = dir, 1 = Files*, 2 = If)
+        // at parse time. Source order within each phase is preserved, and every single file
+        // is guaranteed monotonic so `for_each_response_header_with_request` can stream
+        // directly with zero staging Vec allocation.
+        h.headers.sort_by_key(|d| d.merge_phase);
+        h.min_resp_header_phase = h.headers.first().map_or(0, |d| d.merge_phase);
+        h.max_resp_header_phase = h.headers.last().map_or(0, |d| d.merge_phase);
+        h.resp_headers_monotonic = true;
         h.has_handler_override = h.handler_ops.iter().any(HandlerOp::can_force_php);
         h.has_type_override = h.handler_ops.iter().any(HandlerOp::can_set_mime);
         if let Some(policy) = &mut h.auth {
@@ -1630,7 +1789,10 @@ fn split_if_top_level<'a>(expr: &'a str, operator: &[u8; 2]) -> Option<Vec<&'a s
             i += 1;
             continue;
         }
-        if b == b'm' && i + 1 < bytes.len() {
+        if b == b'm'
+            && i + 1 < bytes.len()
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'~')
+        {
             let delim = bytes[i + 1];
             if !delim.is_ascii_alphanumeric() && !delim.is_ascii_whitespace() {
                 regex_delim = Some(delim);
@@ -1872,6 +2034,14 @@ fn fnmatch_to_regex(glob: &str) -> String {
 // Directive parsers
 // ===========================================================================
 
+pub fn allowed_echo_header(name: &http::HeaderName) -> bool {
+    !protected_request_header(name)
+        && !matches!(
+            name.as_str(),
+            "authorization" | "cookie" | "set-cookie" | "www-authenticate"
+        )
+}
+
 fn protected_request_header(name: &http::HeaderName) -> bool {
     let name = name.as_str();
     matches!(
@@ -1900,6 +2070,45 @@ fn protected_request_header(name: &http::HeaderName) -> bool {
     ) || name.starts_with("x-forwarded-")
         || name.starts_with("sec-websocket-")
         || name.starts_with("proxy-")
+}
+
+fn valid_note_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn parse_header_guard(expr: &str) -> Option<HeaderGuard> {
+    let words: Vec<_> = expr.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [variable, operator @ ("==" | "!=" | "-eq" | "-ne"), operand]
+            if variable.eq_ignore_ascii_case("%{REQUEST_STATUS}") =>
+        {
+            let operand = operand.trim_matches(['\'', '"']);
+            if operand.len() != 3 || !operand.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let code = operand.parse::<u16>().ok()?;
+            (100..=599).contains(&code).then_some(HeaderGuard::Status {
+                code,
+                equal: matches!(*operator, "==" | "-eq"),
+            })
+        }
+        [operator @ ("-z" | "-n"), variable] => {
+            let name = variable.strip_prefix("%{")?.strip_suffix('}')?;
+            let (source, name) = name.split_once(':')?;
+            if !source.eq_ignore_ascii_case("req") {
+                return None;
+            }
+            Some(HeaderGuard::RequestHeader {
+                name: http::HeaderName::from_bytes(name.as_bytes()).ok()?,
+                nonempty: *operator == "-n",
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, RewriteError> {
@@ -1931,6 +2140,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
         "merge" => HeaderAction::Merge,
         "unset" => HeaderAction::Unset,
         "echo" => HeaderAction::Echo,
+        "note" => HeaderAction::Note,
         _ => return Ok(None),
     };
     if toks.is_empty() {
@@ -1947,11 +2157,13 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
             });
         }
         Some(crate::HeaderEdit::compile(&toks.remove(0), line)?)
+    } else if action == HeaderAction::Echo {
+        Some(crate::HeaderEdit::compile(&name, line)?)
     } else {
         None
     };
 
-    if edit.is_some()
+    if matches!(action, HeaderAction::Edit | HeaderAction::EditAll)
         && matches!(
             name.to_ascii_lowercase().as_str(),
             "content-length" | "transfer-encoding" | "connection" | "upgrade" | "trailer"
@@ -1968,6 +2180,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
     let mut has_value = false;
     let mut env = None;
     let mut expr = Vec::new();
+    let mut header_guards = Vec::new();
     let mut has_expr = false;
     let mut i = 0;
     while i < toks.len() {
@@ -1986,6 +2199,17 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
             env = Some(EnvGuard { var, negate });
             i += 1;
         } else if tok.starts_with("expr=") {
+            if !has_value
+                && !matches!(
+                    action,
+                    HeaderAction::Unset | HeaderAction::Echo | HeaderAction::Note
+                )
+            {
+                value = tok.clone();
+                has_value = true;
+                i += 1;
+                continue;
+            }
             if has_expr {
                 return Err(RewriteError::Malformed {
                     line,
@@ -2002,18 +2226,20 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
                 raw.push_str(&toks[i]);
                 i += 1;
             }
-            expr = split_if_top_level(&raw, b"&&")
-                .and_then(|parts| {
-                    parts
-                        .into_iter()
-                        .map(|part| parse_if_uri_cond(part.trim()))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .filter(|conditions| !conditions.is_empty())
-                .ok_or_else(|| RewriteError::Malformed {
-                    line,
-                    msg: "unsupported or malformed Header expression".into(),
-                })?;
+            let malformed = || RewriteError::Malformed {
+                line,
+                msg: "unsupported or malformed Header expression".into(),
+            };
+            for part in split_if_top_level(&raw, b"&&").ok_or_else(malformed)? {
+                let part = part.trim();
+                if let Some(uri) = parse_if_uri_cond(part) {
+                    expr.push(uri);
+                } else if let Some(guard) = parse_header_guard(part) {
+                    header_guards.push(guard);
+                } else {
+                    return Err(malformed());
+                }
+            }
         } else if !has_value {
             value = tok.clone();
             has_value = true;
@@ -2034,11 +2260,59 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
             msg: "Header action requires a value".into(),
         });
     }
+    if matches!(action, HeaderAction::Unset | HeaderAction::Echo) && has_value {
+        return Err(RewriteError::Malformed {
+            line,
+            msg: "header action does not take a value".into(),
+        });
+    }
     let field_name = http::HeaderName::from_bytes(name.as_bytes()).ok();
-    let interpolated = value.contains("%{");
+    if action == HeaderAction::Note && (field_name.is_none() || !valid_note_name(&value)) {
+        return Err(RewriteError::Malformed {
+            line,
+            msg: "Header note requires a field and a note name".into(),
+        });
+    }
+    let template = if let Some(expression) = value.strip_prefix("expr=") {
+        Some(Box::new(
+            crate::HeaderValueTemplate::compile(expression, true).map_err(|msg| {
+                RewriteError::Malformed {
+                    line,
+                    msg: msg.into(),
+                }
+            })?,
+        ))
+    } else if crate::HeaderValueTemplate::uses_extra_format(&value)
+        && !unsupported_header_formatter(&value)
+    {
+        Some(Box::new(
+            crate::HeaderValueTemplate::compile(&value, false).map_err(|msg| {
+                RewriteError::Malformed {
+                    line,
+                    msg: msg.into(),
+                }
+            })?,
+        ))
+    } else {
+        None
+    };
+    if template
+        .as_ref()
+        .is_some_and(|template| !template.is_literal())
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "upgrade" | "trailer"
+        )
+    {
+        return Err(RewriteError::Malformed {
+            line,
+            msg: "dynamic header value cannot change transport framing fields".into(),
+        });
+    }
+    let interpolated = template.is_none() && action != HeaderAction::Note && value.contains("%{");
     let static_value = match action {
-        HeaderAction::Unset | HeaderAction::Echo => None,
-        _ if interpolated => None,
+        HeaderAction::Unset | HeaderAction::Echo | HeaderAction::Note => None,
+        _ if interpolated || template.is_some() => None,
         _ => http::HeaderValue::from_str(&value).ok(),
     };
     Ok(Some(HeaderDirective {
@@ -2049,10 +2323,13 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
         field_name,
         static_value,
         interpolated,
+        template,
         env,
         expr,
+        header_guards,
         always,
         scopes: vec![],
+        merge_phase: 0,
     }))
 }
 
@@ -2393,6 +2670,58 @@ fn type_spec(mime: &str) -> TypeSpec {
         mime: mime.to_string(),
         php: type_is_php(mime),
     }
+}
+
+fn valid_filter_type(value: &str) -> bool {
+    let valid_token = |token: &str| {
+        !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'+-.^`_|~".contains(&b))
+    };
+    value == "*/*"
+        || value.split_once('/').is_some_and(|(kind, subtype)| {
+            valid_token(kind) && (subtype == "*" || valid_token(subtype))
+        })
+}
+
+fn parse_file_etag(rest: &str) -> Option<FileEtagDirective> {
+    // Use the LiteSpeed fileETag mask consumed by the static handler.
+    let (mut replace, mut add, mut remove) = (None, 0, 0);
+    for token in tokenize(rest) {
+        let token = token.to_ascii_lowercase();
+        let component = token.strip_prefix(['+', '-']).unwrap_or(&token);
+        let relative = component != token;
+        let bits = match component {
+            "inode" => 4,
+            "mtime" | "lmtime" | "lastmodified" => 8,
+            "size" => 16,
+            "all" if !relative => 28,
+            "none" | "off" if !relative => 0,
+            _ => return None,
+        };
+        if token.starts_with('+') {
+            add |= bits;
+            remove &= !bits;
+        } else if token.starts_with('-') {
+            remove |= bits;
+            add &= !bits;
+        } else {
+            if matches!(token.as_str(), "all" | "none" | "off") {
+                replace = Some(bits);
+            } else {
+                replace = Some(replace.unwrap_or(0) | bits);
+            }
+            add = 0;
+            remove = 0;
+        }
+    }
+    (replace.is_some() || add != 0 || remove != 0).then_some(FileEtagDirective {
+        replace,
+        add,
+        remove,
+        scopes: Vec::new(),
+    })
 }
 
 fn parse_handler_op(dlow: &str, rest: &str) -> Option<HandlerOpKind> {

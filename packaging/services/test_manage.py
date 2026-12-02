@@ -231,6 +231,21 @@ class GenericStateTests(unittest.TestCase):
             uid.assert_called_once_with(12345)
             caller_groups.assert_not_called()
 
+    def test_validate_only_passes_supported_listener_flags(self):
+        manager = generic.Manager(self.manager.root)
+        state = {"uid": 12345, "gid": 22222}
+        for help_text, settings in [
+            (b"Options:\n  --strict\n", []),
+            (b"Options:\n  --listener-mode <MODE>\n", ["--listener-mode", "legacy"]),
+            (b"Options:\n  --listener-mode <MODE>\n  --packaged-listeners\n", ["--packaged-listeners"]),
+        ]:
+            with self.subTest(help_text=help_text), patch.object(generic, "run") as command:
+                command.return_value.stdout = help_text
+                manager.validate(self.key, state)
+                self.assertEqual(command.call_args.args[0], [
+                    self.key, "--root", manager.path("/etc/httpjet"), "check", "--strict", *settings,
+                ])
+
     def test_launch_preserves_only_notify_and_target_group_initialization(self):
         class Identity:
             def lstat(self): return SimpleNamespace(st_mode=0o100644, st_uid=0, st_nlink=1)
@@ -240,7 +255,17 @@ class GenericStateTests(unittest.TestCase):
             def exists(self): return False
             def __fspath__(self): return absent
             def __str__(self): return '/run/httpjet/ready'
-        with patch.object(generic, "Path", side_effect=lambda value: Identity() if value.endswith('identity.json') else Ready()), patch.object(generic.os, "geteuid", return_value=0), patch.object(generic.os, "umask"), patch.object(generic.shutil, "which", return_value="/usr/bin/setpriv"), patch.object(generic.os, "execve") as execute, patch.dict(os.environ, {"NOTIFY_SOCKET":"@test-notify","PRIVATE_API_TOKEN":"do-not-forward"}, clear=True):
+        settings = self.root / "listeners.env"
+        paths = {"/etc/httpjet/listeners.env": settings}
+
+        def launch_path(value):
+            if value.endswith("identity.json"):
+                return Identity()
+            return paths.get(value, Ready())
+
+        caller_env = {"NOTIFY_SOCKET": "@test-notify", "PRIVATE_API_TOKEN": "do-not-forward",
+                      "HTTPJET_ACME_SITES": "/tmp/unconfigured.json"}
+        with patch.object(generic, "Path", side_effect=launch_path), patch.object(generic.os, "geteuid", return_value=0), patch.object(generic.os, "umask"), patch.object(generic.shutil, "which", return_value="/usr/bin/setpriv"), patch.object(generic.os, "execve") as execute, patch.dict(os.environ, caller_env, clear=True):
             generic.launch()
             arguments, environment = execute.call_args.args[1:]
             self.assertIn("--init-groups", arguments)
@@ -248,6 +273,27 @@ class GenericStateTests(unittest.TestCase):
             self.assertIn("--no-multishot-accept", arguments)
             self.assertEqual(environment["NOTIFY_SOCKET"], "@test-notify")
             self.assertEqual(set(environment), {"PATH","HTTPJET_LOG_DIR","RUST_LOG","NOTIFY_SOCKET"})
+
+            settings.write_text("HTTPJET_HTTPS_ADDR=0.0.0.0:443\nHTTPJET_ACME_SITES=/etc/httpjet/acme-sites.json\n")
+            generic.launch()
+            arguments, environment = execute.call_args.args[1:]
+            self.assertIn("--packaged-listeners", arguments)
+            self.assertEqual(environment["HTTPJET_ACME_SITES"], "/etc/httpjet/acme-sites.json")
+            self.assertNotIn("PRIVATE_API_TOKEN", environment)
+
+            settings.write_text(
+                "HTTPJET_ACME_VHOSTS=first,second\nHTTPJET_ACME_ACCEPT_TERMS=true\n"
+                "HTTPJET_ACME_ENROLL_STORE=/var/lib/httpjet/enrolled\n"
+                "HTTPJET_ACME_DIRECTORY=https://ca.example.test/directory\nPRIVATE_API_TOKEN=ignored\n"
+            )
+            generic.launch()
+            _, environment = execute.call_args.args[1:]
+            self.assertEqual(environment["HTTPJET_ACME_VHOSTS"], "first,second")
+            self.assertEqual(environment["HTTPJET_ACME_ACCEPT_TERMS"], "true")
+            self.assertEqual(environment["HTTPJET_ACME_ENROLL_STORE"], "/var/lib/httpjet/enrolled")
+            self.assertEqual(environment["HTTPJET_ACME_DIRECTORY"], "https://ca.example.test/directory")
+            self.assertNotIn("HTTPJET_ACME_SITES", environment)
+            self.assertNotIn("PRIVATE_API_TOKEN", environment)
 
     def test_process_matches_current_release_and_recovers_recorded_live_pid(self):
         self.install("1.0.0-1")

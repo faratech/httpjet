@@ -346,10 +346,13 @@ mod tests {
             field_name: None,
             static_value: None,
             interpolated: false,
+            template: None,
             env: None,
             expr: Vec::new(),
+            header_guards: Vec::new(),
             always: false,
             scopes: vec![scope],
+            merge_phase: 1,
         };
         let idx = build_header_index(std::slice::from_ref(&h));
         assert_eq!(idx.residual, vec![0]);

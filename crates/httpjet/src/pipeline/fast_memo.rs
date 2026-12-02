@@ -293,6 +293,7 @@ struct MemoEntry {
     headers: Arc<http::HeaderMap>,
     /// `headers` ends with a placeholder `Date` that each replay overwrites in place.
     stamp_date: bool,
+    suppress_h2_hints: bool,
     /// Last observed epoch second, shared by access logging and generated Date headers.
     stamped_date_sec: u64,
     /// Page-cache entry whose `Age` header was not overridden by header transforms:
@@ -518,6 +519,11 @@ pub(super) fn probe_serve<E>(
         result.map(|(hit, client_ip, page_serve, date_sec)| {
             let mut response = http::Response::new(Body::Full(hit.body));
             *response.status_mut() = hit.status;
+            if hit.suppress_h2_hints {
+                response
+                    .extensions_mut()
+                    .insert(hj_core::SuppressH2EarlyHints);
+            }
             if let Some(rate) = hit.bandwidth {
                 response.extensions_mut().insert(rate);
             }
@@ -536,6 +542,7 @@ pub(super) fn probe_serve<E>(
 /// An authorized immutable memo serve before protocol response allocation.
 /// Never retained as a permission token; all live checks below run per probe.
 pub(super) struct SharedMemoServe {
+    pub suppress_h2_hints: bool,
     pub status: http::StatusCode,
     pub headers: Arc<http::HeaderMap>,
     pub body: Bytes,
@@ -653,6 +660,7 @@ pub(super) fn probe_shared_serve<E>(
                             e.stamped_date_sec = date_sec;
                         }
                         let response = SharedMemoServe {
+                            suppress_h2_hints: e.suppress_h2_hints,
                             status: e.status,
                             headers: Arc::clone(&e.headers),
                             body: e.body.clone(),
@@ -854,6 +862,11 @@ pub(super) fn store_until(
         status: resp.status(),
         headers,
         stamp_date,
+        suppress_h2_hints: resp
+            .extensions()
+            .get::<hj_core::SuppressH2EarlyHints>()
+            .is_some()
+            && resp.headers().contains_key(http::header::LINK),
         stamped_date_sec,
         stamp_age,
         stamped_age_sec,

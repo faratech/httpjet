@@ -88,7 +88,9 @@ pub fn classify_response(
     let mut ls_private_ttl: Option<u32> = None;
     let mut decl_stale: u32 = 0;
     let mut decl_sie: u32 = 0;
-    for v in headers.get_all("x-litespeed-cache-control") {
+    const HN_LS_CACHE_CONTROL: http::HeaderName =
+        http::HeaderName::from_static("x-litespeed-cache-control");
+    for v in headers.get_all(&HN_LS_CACHE_CONTROL) {
         // A value this parser cannot read may carry a veto; never treat it as absent.
         let Ok(v) = v.to_str() else {
             return Disposition::Bypass(NON_TEXT_CACHE_CONTROL);

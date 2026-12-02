@@ -371,6 +371,7 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-test", http::HeaderValue::from_static(value));
         super::super::bridge::BridgeResp {
+            suppress_h2_hints: false,
             completion: Some(hj_core::ResponseCompletion::new(move |end| {
                 events.lock().unwrap().push(end)
             })),

@@ -56,14 +56,23 @@ fn own_upload(mut body: StreamBody) -> (StreamBody, UploadOwner) {
     )
 }
 
+enum Call {
+    Dedicated {
+        _connection: crate::pool::DedicatedConnection,
+        _upload: UploadOwner,
+    },
+    Shared {
+        _call: crate::grpc_shared::Call,
+    },
+}
+
 struct RpcBody {
     inner: StreamBody,
     lifetime: Option<Arc<RpcLifetime>>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     require_status: bool,
     terminal: bool,
-    connection: Option<crate::pool::DedicatedConnection>,
-    upload: Option<UploadOwner>,
+    call: Option<Call>,
 }
 
 impl RpcBody {
@@ -79,15 +88,13 @@ impl RpcBody {
             deadline: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into()))),
             require_status,
             terminal: false,
-            connection: None,
-            upload: None,
+            call: None,
         }
     }
 
     fn finish(&mut self) {
         self.terminal = true;
-        self.upload.take();
-        self.connection.take();
+        self.call.take();
         self.lifetime.take();
         self.inner = crate::empty_stream_body();
     }
@@ -208,6 +215,7 @@ impl Proxy {
                     target
                         .connect_timeout
                         .unwrap_or(self.default_connect_timeout),
+                    Some((ctx.client_ip, req.headers())),
                 )?;
                 let head_timeout = timeout_override
                     .map(std::time::Duration::from_secs)
@@ -220,68 +228,69 @@ impl Proxy {
                     _permit: permit,
                     reservation: parking_lot::Mutex::new(reservation),
                 });
-                let mut connection = upstream
-                    .checkout_dedicated()
-                    .await
-                    .map_err(HandlerError::from)?;
-                let mut outbound =
-                    crate::build_forward_request(ctx, req, target, &upstream.authority)?;
-                if let Some(deadline) = deadline {
-                    let remaining = deadline
-                        .checked_duration_since(std::time::Instant::now())
-                        .ok_or(HandlerError::GatewayTimeout)?;
-                    outbound.headers_mut().insert(
-                        "grpc-timeout",
-                        hj_core::grpc::format_timeout(remaining)
-                            .parse()
-                            .map_err(|_| HandlerError::BadRequest)?,
-                    );
-                }
+                let outbound = crate::build_forward_request(ctx, req, target, &upstream.authority)?;
                 let (parts, upload) = outbound.into_parts();
                 let upload = RpcBody::new(upload, lifetime.clone(), deadline, false).boxed();
-                let (upload, upload_owner) = own_upload(upload);
-                let (outbound, eof, progress) = crate::wrap_body_inactivity_timeout(
-                    http::Request::from_parts(parts, upload),
-                    crate::BODY_INACTIVITY_TIMEOUT,
-                );
-                let response = tokio::select! {
-                    biased;
-                    response = connection.send_request(outbound) => response.map_err(|error| crate::ProxyError::Request(error.to_string()))?,
-                    _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
-                    _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
+                let mut outbound = http::Request::from_parts(parts, upload);
+                let (response, call) = if self.shared_grpc {
+                    let (response, call) =
+                        crate::grpc_shared::send(&upstream, outbound, head_timeout, deadline)
+                            .await?;
+                    (shared_response(response), Call::Shared { _call: call })
+                } else {
+                    let mut connection = upstream.checkout_dedicated().await?;
+                    set_upstream_deadline(&mut outbound, deadline)?;
+                    let (parts, upload) = outbound.into_parts();
+                    let (upload, upload_owner) = own_upload(upload);
+                    let (outbound, eof, progress) = crate::wrap_body_inactivity_timeout(
+                        http::Request::from_parts(parts, upload),
+                        crate::BODY_INACTIVITY_TIMEOUT,
+                    );
+                    let response = tokio::select! {
+                        biased;
+                        response = connection.send_request(outbound) => response.map_err(|error| crate::ProxyError::Request(error.to_string()))?,
+                        _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
+                        _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
+                    };
+                    (
+                        crate::into_streaming_response(response, None),
+                        Call::Dedicated {
+                            _connection: connection,
+                            _upload: upload_owner,
+                        },
+                    )
                 };
                 if let Some(reservation) = lifetime.reservation.lock().as_mut() {
                     reservation.response_received();
                 }
-                Ok::<_, HandlerError>((response, lifetime, connection, upload_owner))
+                Ok::<_, HandlerError>((response, lifetime, call))
             };
-            let (upstream, lifetime, connection, upload_owner) = match deadline {
+            let (mut response, lifetime, call) = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline.into(), forward_head)
                     .await
                     .map_err(|_| HandlerError::GatewayTimeout)??,
                 None => forward_head.await?,
             };
-            let grpc_response = upstream.status() == http::StatusCode::OK;
-            if grpc_response && !hj_core::grpc::is_grpc(upstream.headers()) {
+            let grpc_response = response.status() == http::StatusCode::OK;
+            if grpc_response && !hj_core::grpc::is_grpc(response.headers()) {
                 return Err(HandlerError::BadGateway(
                     "gRPC upstream returned an invalid content type".into(),
                 ));
             }
-            let trailers_only = upstream.headers().contains_key("grpc-status");
+            let trailers_only = response.headers().contains_key("grpc-status");
             if grpc_response
                 && trailers_only
-                && (!valid_status(upstream.headers()) || !upstream.body().is_end_stream())
+                && (!valid_status(response.headers()) || !matches!(response.body(), Body::Empty))
             {
                 return Err(HandlerError::BadGateway(
                     "invalid gRPC trailers-only response".into(),
                 ));
             }
-            if grpc_response && !trailers_only && upstream.body().is_end_stream() {
+            if grpc_response && !trailers_only && matches!(response.body(), Body::Empty) {
                 return Err(HandlerError::BadGateway(
                     "gRPC response ended without status trailers".into(),
                 ));
             }
-            let mut response = crate::into_streaming_response(upstream, None);
             response
                 .extensions_mut()
                 .insert(hj_core::grpc::GrpcResponse);
@@ -294,11 +303,49 @@ impl Proxy {
             if let Body::Stream(body) = std::mem::replace(response.body_mut(), Body::Empty) {
                 let mut body =
                     RpcBody::new(body, lifetime, deadline, grpc_response && !trailers_only);
-                body.connection = Some(connection);
-                body.upload = Some(upload_owner);
+                body.call = Some(call);
                 *response.body_mut() = Body::Stream(body.boxed());
             }
             Ok(response)
         })
     }
+}
+
+fn shared_response(resp: http::Response<StreamBody>) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    if !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+        || parts
+            .headers
+            .get_all("x-accel-buffering")
+            .iter()
+            .any(|value| value.as_bytes().trim_ascii().eq_ignore_ascii_case(b"no"))
+    {
+        parts.extensions.insert(hj_core::ProxiedBody);
+    }
+    parts.extensions.insert(hj_core::trailers::ForwardTrailers);
+    crate::headers::sanitize_response_headers(&mut parts.headers, false);
+    let body = if body.is_end_stream() {
+        Body::Empty
+    } else {
+        Body::Stream(body)
+    };
+    http::Response::from_parts(parts, body)
+}
+
+pub(super) fn set_upstream_deadline(
+    outbound: &mut http::Request<StreamBody>,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), HandlerError> {
+    if let Some(deadline) = deadline {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or(HandlerError::GatewayTimeout)?;
+        outbound.headers_mut().insert(
+            "grpc-timeout",
+            hj_core::grpc::format_timeout(remaining)
+                .parse()
+                .map_err(|_| HandlerError::BadRequest)?,
+        );
+    }
+    Ok(())
 }

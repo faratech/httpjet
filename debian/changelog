@@ -1,3 +1,28 @@
+httpjet (0.3.0-1) stable; urgency=medium
+
+  * Hosting parity: embedded ModSecurity v3 request/response WAF inspection
+    with audit logging and cache admission gating; LiteSpeed ESI fragment
+    assembly for opted-in PHP virtual hosts; transactional reload of
+    self-bound XML TCP, Unix, and QUIC listeners; HTTP/2 WebSocket relay
+    and shared upstream HTTP/2 gRPC multiplexing; opt-in ACME automatic
+    HTTPS enrollment and post-activation redirect.
+  * Apache/.htaccess compatibility: response Header value expressions,
+    formatters, echo, notes, and status/request-header guards; FileETag,
+    directory-scoped AddOutputFilterByType DEFLATE, and scoped H2EarlyHints;
+    nested access-file inspection in strict migration checks.
+  * Telemetry and observability: split FastBridge::PreHandler into explicit
+    reasons, fix on-core LSAPI coarse-clock skew, record true lsapi_ttfb
+    separately from lsapi_dispatch, and sample H1/PHP request stages.
+  * Performance: parse-time sorted header merge phases with zero-allocation
+    monotonic streaming; all-on H2EarlyHints fast path; HtaccessCache
+    thread-local chain cache and byte-slice hashing; static HeaderName
+    constants for hot-path LSCache and LSAPI lookups; single-probe
+    HeaderMap::insert/entry; page-cache script-target cache shortcut;
+    on-core monoio LSAPI for HTTP/3; uncontended LSAPI permit try-acquire;
+    serialized background log-archive gzip compression.
+
+ -- httpjet <mjfara@gmail.com>  Wed, 02 Dec 2026 03:20:00 +0000
+
 httpjet (0.2.9-1) stable; urgency=high
 
   * Fix a cancelled PHP request re-pooling its LSAPI socket mid-script, so

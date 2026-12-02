@@ -38,6 +38,7 @@
 
 mod error;
 mod grpc;
+mod grpc_shared;
 mod headers;
 mod pool;
 mod target;
@@ -105,6 +106,7 @@ pub struct Proxy {
     default_max_conns: u32,
     default_keep_alive: Duration,
     default_connect_timeout: Duration,
+    shared_grpc: bool,
 }
 
 impl Default for Proxy {
@@ -121,6 +123,7 @@ impl Proxy {
             default_max_conns: 100,
             default_keep_alive: DEFAULT_KEEP_ALIVE,
             default_connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            shared_grpc: false,
         }
     }
 
@@ -144,7 +147,13 @@ impl Proxy {
             } else {
                 default_connect_timeout
             },
+            shared_grpc: false,
         }
+    }
+
+    /// Allow gRPC calls to multiplex through a separate upstream HTTP/2 session.
+    pub fn set_shared_grpc(&mut self, enabled: bool) {
+        self.shared_grpc = enabled;
     }
 
     /// Access the shared upstream pool (for metrics/inspection).
@@ -168,6 +177,7 @@ impl Proxy {
             default_max_conns: self.default_max_conns,
             default_keep_alive: self.default_keep_alive,
             default_connect_timeout: self.default_connect_timeout,
+            shared_grpc: self.shared_grpc,
         };
         next.prepare_groups(targets);
         next
@@ -226,6 +236,7 @@ impl Proxy {
             target
                 .connect_timeout
                 .unwrap_or(self.default_connect_timeout),
+            Some((ctx.client_ip, req.headers())),
         )?;
         // One response-head duration applies to every forward shape. In particular,
         // a context override must govern bodyless requests and their transparent retry
@@ -445,6 +456,11 @@ impl Proxy {
         req: Request,
         target: &ProxyTarget,
     ) -> Result<WebSocketUpgrade, HandlerError> {
+        if target.upstream_ca_file.is_some() && !target.is_tls() {
+            return Err(HandlerError::BadGateway(
+                "a WebSocket CA bundle requires a valid TLS upstream".into(),
+            ));
+        }
         let (selected, mut reservation) = self.pool.select(
             target,
             target.max_conns.unwrap_or(self.default_max_conns),
@@ -452,6 +468,7 @@ impl Proxy {
             target
                 .connect_timeout
                 .unwrap_or(self.default_connect_timeout),
+            Some((ctx.client_ip, req.headers())),
         )?;
         let mut selected_target = target.clone();
         selected_target.authority = selected.authority.clone();
@@ -588,6 +605,39 @@ impl Proxy {
             response: resp,
             upstream: UpstreamUpgraded::Rejected(status),
         })
+    }
+
+    /// Translate a transport-validated extended CONNECT into an HTTP/1.1
+    /// WebSocket handshake; keep its original byte stream for the relay.
+    pub async fn proxy_extended_websocket(
+        &self,
+        ctx: &ReqCtx,
+        request: Request,
+        target: &ProxyTarget,
+    ) -> Result<(WebSocketUpgrade, hj_core::IncomingBody), HandlerError> {
+        use base64::Engine as _;
+        let (mut head, body) = request.into_parts();
+        let mut versions = head.headers.get_all("sec-websocket-version").iter();
+        if versions.next().is_none_or(|version| version != "13") || versions.next().is_some() {
+            return Err(HandlerError::BadRequest);
+        }
+        let mut key = [0_u8; 16];
+        getrandom::fill(&mut key)
+            .map_err(|error| HandlerError::Other(format!("WebSocket nonce: {error}")))?;
+        head.headers.insert(
+            SEC_WEBSOCKET_KEY,
+            HeaderValue::from_str(&base64::engine::general_purpose::STANDARD.encode(key))
+                .expect("base64 nonce is an HTTP field value"),
+        );
+        head.headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("upgrade"),
+        );
+        head.headers
+            .insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+        head.method = http::Method::GET;
+        let handshake = Request::from_parts(head, hj_core::empty_incoming());
+        Ok((self.proxy_websocket(ctx, handshake, target).await?, body))
     }
 
     /// Build (but do not send) the upstream upgrade request, for orchestrators
@@ -1722,6 +1772,7 @@ mod tests {
         let target = ProxyTarget::from_websocket_map(&hj_core::config::WebSocketMap {
             uri: "/".into(),
             address: "127.0.0.1:8001".into(),
+            upstream_ca_file: None,
         });
         let out = Proxy::build_upstream_upgrade_request(&c, req, &target).unwrap();
         assert_eq!(out.version(), Version::HTTP_11);
@@ -1745,6 +1796,7 @@ mod tests {
         let target = ProxyTarget::from_websocket_map(&hj_core::config::WebSocketMap {
             uri: "/".into(),
             address: "127.0.0.1:8001".into(),
+            upstream_ca_file: None,
         });
         let out = Proxy::build_upstream_upgrade_request(&c, req, &target).unwrap();
         assert_eq!(out.uri().path(), "/socket");
@@ -2072,6 +2124,7 @@ mod tests {
         let target = ProxyTarget::from_websocket_map(&hj_core::config::WebSocketMap {
             uri: "/".into(),
             address: "127.0.0.1:8001".into(),
+            upstream_ca_file: None,
         });
         let out = Proxy::build_upstream_upgrade_request(&c, req, &target).unwrap();
         assert!(

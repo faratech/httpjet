@@ -375,7 +375,13 @@ pub(super) fn begin_ready_response(
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let mut hint_copy: Vec<u8> = Vec::new();
     let mut any_hint = false;
-    if head.status.is_success() {
+    if head.status.is_success()
+        && (head.extensions.is_empty()
+            || head
+                .extensions
+                .get::<hj_core::SuppressH2EarlyHints>()
+                .is_none())
+    {
         // One scan decides hint-ness per Link value (bit i ⇒ value i is a hint), so the
         // emit loop below doesn't re-scan ~2.5 KB of Link values a second time per
         // response. Single pass avoids a duplicate `get_all(LINK)` probe when absent.

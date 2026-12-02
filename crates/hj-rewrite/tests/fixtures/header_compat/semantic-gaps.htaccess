@@ -1,5 +1,5 @@
 # These lines parse, but have narrower semantics than Apache mod_headers.
-Header merge Cache-Control no-cache
-Header echo ^X-Request-
+Header merge X-List no-cache
+Header echo ^x-request-
 Header always set X-Early late-only early
 Header set X-Colon: value

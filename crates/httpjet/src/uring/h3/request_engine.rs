@@ -70,7 +70,7 @@ impl H3RequestEngine {
     pub(crate) async fn dispatch(
         &self,
         bridge: &Bridge,
-        request: hj_core::Request,
+        mut request: hj_core::Request,
         context: BridgeCtx,
     ) -> Option<BridgeResp> {
         if self.mode != H3EngineMode::Legacy {
@@ -99,6 +99,7 @@ impl H3RequestEngine {
                     if let Some((shared_headers, body)) = memo_hit {
                         ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
                         return Some(BridgeResp {
+                            suppress_h2_hints: false,
                             completion: None,
                             status: http::StatusCode::OK,
                             headers: http::HeaderMap::new(),
@@ -111,19 +112,25 @@ impl H3RequestEngine {
                 } else {
                     false
                 };
-                if let Some(response) = super::super::CoreHandler::fast_for_listener(
+                match super::super::CoreHandler::fast_local_for_listener(
                     &self.listener_name,
                     &snapshot.0,
                     &context,
-                    &request,
+                    &mut request,
                     skip_memo_probe,
                 )
                 .await
                 {
-                    ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
-                    return bridge
-                        .forward_fast_response(response, context.response_budget)
-                        .await;
+                    Some(super::super::FastLocal::Response(response)) => {
+                        ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                        return bridge
+                            .forward_fast_response(response, context.response_budget)
+                            .await;
+                    }
+                    Some(super::super::FastLocal::Executed(resume)) => {
+                        request.extensions_mut().insert(resume);
+                    }
+                    None => {}
                 }
             }
             // A fast-path decline leaves the driver's inline poll before acquiring

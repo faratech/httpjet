@@ -104,13 +104,20 @@ enum Command {
         /// check output over time; split-DNS nodes are not expected to match.
         #[arg(long)]
         strict: bool,
-        /// Recursively inspect reachable per-directory access files.
+        /// Recursively inspect reachable access files and report ignored directives.
         #[arg(long)]
         scan_access_files: bool,
+        /// Allow recursive inspection into this external symlink target directory.
+        /// Repeat for each directory you intend to inspect.
+        #[arg(long, requires = "scan_access_files")]
+        scan_access_root: Vec<PathBuf>,
         #[arg(long, value_enum, default_value = "text")]
         format: migration::CheckFormat,
         #[arg(long, value_enum, default_value = "xml")]
         listener_mode: listener_plan::ListenerMode,
+        /// Read listener mode and addresses from the packaged service settings.
+        #[arg(long, conflicts_with = "listener_mode")]
+        packaged_listeners: bool,
     },
     /// Serve the configured vhosts.
     Serve(ServeArgs),
@@ -210,6 +217,7 @@ fn h3_udp_settings_keep_legacy_and_independent_operator_overrides() {
 }
 
 #[derive(Parser, Debug)]
+#[command(group(clap::ArgGroup::new("waf_backend").args(["waf_sidecar_addr", "waf_modsecurity_rules"])))]
 struct ServeArgs {
     /// Atomically publish this process's PID after worker activation. The absolute
     /// path must be fresh and its parent directory owned by root or this account.
@@ -230,6 +238,17 @@ struct ServeArgs {
     /// XML addresses are used by default; explicit legacy address flags retain the first-pair launch.
     #[arg(long, value_enum)]
     listener_mode: Option<listener_plan::ListenerMode>,
+    #[arg(long, hide = true, conflicts_with_all = ["listener_mode", "http_addr", "https_addr"])]
+    packaged_listeners: bool,
+    /// Share one upstream HTTP/2 connection per gRPC backend peer.
+    #[arg(long)]
+    grpc_shared_upstreams: bool,
+    /// Enable WebSocket extended CONNECT on HTTP/2 connections.
+    #[arg(long)]
+    h2_websockets: bool,
+    /// Virtual host names allowed to assemble application ESI templates.
+    #[arg(long, value_delimiter = ',')]
+    esi_vhosts: Vec<String>,
     /// Number of accept-loop workers (SO_REUSEPORT sockets). Defaults to CPUs.
     #[arg(long)]
     workers: Option<usize>,
@@ -415,20 +434,31 @@ struct ServeArgs {
     /// return 204 to allow or 403 to block; absent keeps the WAF seam inert.
     #[arg(long, value_parser = waf::parse_sidecar_addr)]
     waf_sidecar_addr: Option<waf::SidecarAddr>,
+    /// Absolute path to the ModSecurity v3 shared library (GNU/libc builds).
+    #[arg(long, requires = "waf_modsecurity_rules")]
+    waf_modsecurity_library: Option<PathBuf>,
+    /// Absolute path to a ModSecurity rule file, which may include OWASP CRS.
+    #[arg(long, requires = "waf_modsecurity_library")]
+    waf_modsecurity_rules: Option<PathBuf>,
+    /// Run ModSecurity response phases. Requires bounded identity responses.
+    #[arg(long, requires = "waf_modsecurity_rules")]
+    waf_modsecurity_response: bool,
+    /// Maximum ModSecurity response body in bytes (default 65536, maximum 1048576).
+    #[arg(long, requires = "waf_modsecurity_response")]
+    waf_response_body_max: Option<u64>,
     /// The uid a `unix:` sidecar must run as. Default: root or this process's uid.
     #[arg(long, requires = "waf_sidecar_addr")]
     waf_sidecar_uid: Option<u32>,
     #[arg(long, default_value = "/inspect", requires = "waf_sidecar_addr")]
     waf_sidecar_path: String,
-    #[arg(long, default_value_t = 100, requires = "waf_sidecar_addr")]
+    #[arg(long, default_value_t = 100, requires = "waf_backend")]
     waf_timeout_ms: u64,
-    #[arg(long, default_value_t = 64 * 1024, requires = "waf_sidecar_addr")]
+    #[arg(long, default_value_t = 64 * 1024, requires = "waf_backend")]
     waf_body_max: u64,
-    #[arg(long, default_value_t = 128, requires = "waf_sidecar_addr")]
+    #[arg(long, default_value_t = 128, requires = "waf_backend")]
     waf_concurrency: usize,
-    /// Continue when the configured WAF sidecar is unavailable or malformed.
-    /// Default is fail-closed (503); this weaker policy requires explicit opt-in.
-    #[arg(long, default_value_t = false, requires = "waf_sidecar_addr")]
+    /// Continue after an inspection error. The default response is 503.
+    #[arg(long, default_value_t = false, requires = "waf_backend")]
     waf_fail_open: bool,
     /// Additional request Content-Encoding values to decode before dispatch.
     /// Gzip remains enabled for compatibility; Brotli and zstd are opt-in.
@@ -889,21 +919,37 @@ fn main() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Check {
         strict: false,
         scan_access_files: false,
+        scan_access_root: Vec::new(),
         format: migration::CheckFormat::Text,
         listener_mode: listener_plan::ListenerMode::Xml,
+        packaged_listeners: false,
     }) {
         Command::Check {
             strict,
             scan_access_files,
+            scan_access_root,
             format,
             listener_mode,
+            packaged_listeners,
         } => {
+            let listener_mode = if packaged_listeners {
+                listener_plan::packaged_settings(&root)?.mode
+            } else {
+                listener_mode
+            };
             // One-shot config dump: plain stdout logging is enough.
             tracing_subscriber::fmt()
                 .with_env_filter(default_env_filter())
                 .with_writer(std::io::stderr)
                 .init();
-            run_check(&root, strict, scan_access_files, format, listener_mode)
+            run_check(
+                &root,
+                strict,
+                scan_access_files,
+                &scan_access_root,
+                format,
+                listener_mode,
+            )
         }
         // `serve` installs its own layered subscriber (stdout + persistent error
         // log) inside the runtime — see `init_logging`.
@@ -1341,11 +1387,16 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 .map_err(|error| anyhow::anyhow!("invalid --https-addr {value:?}: {error}"))?,
         ),
     };
-    let tcp_launch_policy = listener_plan::TcpLaunchPolicy {
-        mode: listener_mode,
-        http: legacy_http,
-        https: legacy_https,
+    let tcp_launch_policy = if args.packaged_listeners {
+        listener_plan::packaged_settings(&root)?
+    } else {
+        listener_plan::TcpLaunchPolicy {
+            mode: listener_mode,
+            http: legacy_http,
+            https: legacy_https,
+        }
     };
+    let listener_mode = tcp_launch_policy.mode;
     let uds_launch_policy = args
         .http_uds
         .clone()
@@ -1841,7 +1892,23 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 "rewrite-outcome cache tuning"
             );
         }
-        let state = ServerState::new(server.clone(), php_registry.clone(), alt_svc, page_cache, page_cache_dicts, args.page_cache.admit_threshold, xf_capsule, purge, cf_send_zstd, php_slow, args.request_id_header, rewrite_tuning).map_err(anyhow::Error::msg)?;
+        let mut state = ServerState::new(server.clone(), php_registry.clone(), alt_svc, page_cache, page_cache_dicts, args.page_cache.admit_threshold, xf_capsule, purge, cf_send_zstd, php_slow, args.request_id_header, rewrite_tuning).map_err(anyhow::Error::msg)?;
+        uring::H2_WEBSOCKETS.store(args.h2_websockets, std::sync::atomic::Ordering::Relaxed);
+        if !args.esi_vhosts.is_empty() {
+            let enabled: std::collections::HashSet<_> = args.esi_vhosts.iter()
+                .map(|name| name.trim().to_ascii_lowercase()).collect();
+            for name in &enabled {
+                anyhow::ensure!(
+                    server.vhosts.contains_key(name),
+                    "ESI vhost {:?} is not configured", name,
+                );
+            }
+            Arc::get_mut(&mut state).expect("startup state is unshared").esi_vhosts = Arc::new(enabled);
+        }
+        if args.grpc_shared_upstreams {
+            let boot = Arc::get_mut(&mut state).expect("startup state is unshared");
+            Arc::get_mut(&mut boot.proxy).expect("startup proxy is unshared").set_shared_grpc(true);
+        }
         state.buffered_work.set_threshold(args.buffered_work_min_bytes);
         let state = {
             let mut state = state;
@@ -1867,12 +1934,12 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         };
         let state = {
             let mut state = state;
+            let policy = if args.waf_fail_open {
+                waf::FailurePolicy::Open
+            } else {
+                waf::FailurePolicy::Closed
+            };
             if let Some(address) = args.waf_sidecar_addr.clone() {
-                let policy = if args.waf_fail_open {
-                    waf::FailurePolicy::Open
-                } else {
-                    waf::FailurePolicy::Closed
-                };
                 let sidecar = waf::Sidecar::new(
                     address,
                     args.waf_sidecar_uid,
@@ -1882,7 +1949,17 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     args.waf_concurrency,
                     policy,
                 )?;
-                Arc::get_mut(&mut state).expect("unshared boot state").waf = Some(Arc::new(sidecar));
+                Arc::get_mut(&mut state).expect("unshared boot state").waf = Some(Arc::new(sidecar.into()));
+            } else if let (Some(library), Some(rules)) =
+                (&args.waf_modsecurity_library, &args.waf_modsecurity_rules)
+            {
+                let inspector = waf::Inspector::embedded(
+                    library, rules, std::time::Duration::from_millis(args.waf_timeout_ms),
+                    args.waf_body_max,
+                    args.waf_modsecurity_response.then(|| args.waf_response_body_max.unwrap_or(64 * 1024)),
+                    args.waf_concurrency, policy,
+                )?;
+                Arc::get_mut(&mut state).expect("unshared boot state").waf = Some(Arc::new(inspector));
             }
             state
         };
@@ -1969,6 +2046,8 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         };
 
         let mut inherited = server::listeners_from_plan(&tcp_plan, listener_mode, server.quic_enable)?;
+        let xml_reload_workers = (listener_mode == listener_plan::ListenerMode::Xml && inherited.is_none())
+            .then_some(workers);
         let bridge_admission = uring::pipeline_admission(holder.clone());
         let mut transport_workers = Vec::new();
         let mut quic_resources = Vec::new();
@@ -2162,6 +2241,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                                 cfg.tuning.per_ip_rate = rate;
                             }
                             let new_server = Arc::new(cfg);
+                            // A finished generation can still occupy a retirement slot
+                            // until the periodic reaper's next tick.
+                            transactions.reap_retired();
                             let Ok(transaction) = tokio::time::timeout(
                                 config_transaction::BEGIN_TIMEOUT,
                                 transactions.begin(),
@@ -2173,7 +2255,17 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                             };
                             let revision = transaction.revision();
                             let cur = transaction.current.clone();
-                            if let Some(reason) = hard_config_change(&cur.server, &new_server) {
+                            let resource_change = listener_sig(&cur.server) != listener_sig(&new_server)
+                                || cur.server.quic_enable != new_server.quic_enable;
+                            let reload_resources = resource_change && listener_mode == listener_plan::ListenerMode::Xml;
+                            let restart = if reload_resources {
+                                (php_pool_sig(&cur.server) != php_pool_sig(&new_server)
+                                    || xml_reload_workers.is_none() && cur.server.quic_enable != new_server.quic_enable)
+                                    .then_some("lsphp pool or socket-activated QUIC mode changed")
+                            } else {
+                                hard_config_change(&cur.server, &new_server)
+                            };
+                            if let Some(reason) = restart {
                                 tracing::warn!(
                                     reason,
                                     "SIGHUP: change requires a restart — keeping current config (hot-reload covers vhost/rewrite/access/expires/tuning only)"
@@ -2213,6 +2305,35 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                                         continue;
                                     }
                                 };
+                                if reload_resources {
+                                    let mut next = next;
+                                    let candidate = Arc::get_mut(&mut next).expect("unpublished reload candidate");
+                                    candidate.trust_epoch = Arc::new(());
+                                    if let Err(error) = update_quic_advertisement(candidate, tcp_launch_policy) {
+                                        tracing::warn!(%error, "SIGHUP: invalid listener advertisement; keeping active listeners");
+                                        continue;
+                                    }
+                                    let resources = transaction.prepare_tcp_tls(next.clone(), acme_bootstrap, want_ktls)
+                                        .and_then(|tls| transaction.prepare_reload_tcp_workers(
+                                            next.clone(), tls, bridge_admission.clone(), xml_reload_workers
+                                        ));
+                                    let resources = match resources {
+                                        Ok(resources) => resources,
+                                        Err(error) => {
+                                            tracing::warn!(%error, "SIGHUP: listener change rejected; keeping active listeners");
+                                            continue;
+                                        }
+                                    };
+                                    #[cfg(feature = "acme")]
+                                    let transaction = transaction.with_acme_update(managed_update);
+                                    if let Err(error) = transaction.publish_resources(&revision, next, resources) {
+                                        tracing::error!(?error, "SIGHUP: listener publication rejected; keeping active listeners");
+                                        continue;
+                                    }
+                                    bridge_admission.limit_changed();
+                                    tracing::info!("SIGHUP: listener generation replaced and old connections draining");
+                                    continue;
+                                }
                                 // (OPS9) Live cert reload: re-read the (possibly
                                 // renewed) cert files and swap them into the running
                                 // resolver — new handshakes use the new certs, no
@@ -2958,11 +3079,40 @@ fn refresh_current_certificates(transaction: &config_transaction::Transaction<'_
 /// mTLS-required set would change while the TLS acceptor stays put) or simply
 /// ineffective. Such a change needs a restart; everything else (vhosts, rewrite,
 /// access control, expires, tuning) is safe to swap. `None` ⇒ safe to hot-reload.
+fn update_quic_advertisement(
+    state: &mut ServerState,
+    policy: listener_plan::TcpLaunchPolicy,
+) -> anyhow::Result<()> {
+    let plan = policy.plan(&state.server)?;
+    let ports = plan
+        .targets
+        .iter()
+        .filter(|target| target.identity.tls && state.server.quic_enable)
+        .map(|target| {
+            let port = target.address.port();
+            Ok((
+                port,
+                http::HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))?,
+            ))
+        })
+        .collect::<anyhow::Result<std::collections::HashMap<_, _>>>()?;
+    state.alt_svc = plan
+        .primary_https()
+        .and_then(|target| ports.get(&target.address.port()))
+        .cloned();
+    state.alt_svc_ports = if ports.len() > 1 {
+        ports
+    } else {
+        Default::default()
+    };
+    Ok(())
+}
+
 fn hard_config_change(
     old: &hj_core::config::ServerConfig,
     new: &hj_core::config::ServerConfig,
 ) -> Option<&'static str> {
-    if listener_sig(old) != listener_sig(new) {
+    if listener_sig(old) != listener_sig(new) || old.quic_enable != new.quic_enable {
         return Some("listener address / TLS / PROXY-protocol binding changed");
     }
     if php_pool_sig(old) != php_pool_sig(new) {
@@ -3037,6 +3187,7 @@ fn check(root: &std::path::Path, strict: bool) -> anyhow::Result<()> {
         root,
         strict,
         false,
+        &[],
         migration::CheckFormat::Text,
         listener_plan::ListenerMode::Legacy,
     )
@@ -3046,6 +3197,7 @@ fn run_check(
     root: &std::path::Path,
     strict: bool,
     recursive: bool,
+    additional_roots: &[PathBuf],
     format: migration::CheckFormat,
     mode: listener_plan::ListenerMode,
 ) -> anyhow::Result<()> {
@@ -3064,7 +3216,7 @@ fn run_check(
             return Err(error.into());
         }
     };
-    let mut diagnostics = migration::collect(root, &cfg, recursive);
+    let mut diagnostics = migration::collect(root, &cfg, recursive, additional_roots);
     if matches!(format, migration::CheckFormat::Json) {
         let (warnings, errors, fingerprint) = topology_report(&cfg, &skipped, mode);
         let source = root.join("conf/httpd_config.xml");

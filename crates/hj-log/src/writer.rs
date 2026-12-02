@@ -293,6 +293,11 @@ fn gzip_file(src: &Path) -> io::Result<()> {
     use std::io::copy;
     use std::os::unix::fs::OpenOptionsExt;
 
+    // Serialize background log-archive compression across vhosts so bursty
+    // log rolls never gang-schedule multiple deflate encoders onto serving cores.
+    static GZIP_SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GZIP_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+
     let dst = with_gz(src);
     let mut input = StdOpenOptions::new()
         .read(true)

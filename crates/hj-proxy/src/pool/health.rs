@@ -424,7 +424,7 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(
-            p.select(&t, 10, Duration::from_secs(5), Duration::from_secs(1))
+            p.select(&t, 10, Duration::from_secs(5), Duration::from_secs(1), None)
                 .is_err()
         );
         assert!(p.health_tasks.lock().is_empty());

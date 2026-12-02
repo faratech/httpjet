@@ -718,7 +718,14 @@ class Manager:
             os.initgroups("httpjet", state["gid"])
             os.setgid(state["gid"])
             os.setuid(state["uid"])
-        run([binary, "--root", self.path("/etc/httpjet"), "check", "--strict", "--listener-mode", "legacy"], preexec_fn=demote, timeout=30)
+        check = [binary, "--root", self.path("/etc/httpjet"), "check"]
+        help_text = run([*check, "--help"], preexec_fn=demote, capture_output=True, timeout=30).stdout
+        settings = []
+        if b"--packaged-listeners" in help_text:
+            settings = ["--packaged-listeners"]
+        elif b"--listener-mode" in help_text:
+            settings = ["--listener-mode", "legacy"]
+        run([*check, "--strict", *settings], preexec_fn=demote, timeout=30)
 
     def initialize_defaults(self, payload, state):
         """Resume only initial seeding; existing administrator bytes always win."""
@@ -904,17 +911,21 @@ def launch():
         if not re.fullmatch(rb"[1-9][0-9]*\n", body) or Path("/proc/" + body.decode().strip()).exists():
             raise InstallError("readiness marker is live or malformed")
         ready.unlink()
-    https = ""
+    acme_keys = {"HTTPJET_ACME_SITES", "HTTPJET_ACME_VHOSTS", "HTTPJET_ACME_DIRECTORY",
+                 "HTTPJET_ACME_ENROLL_STORE", "HTTPJET_ACME_ACCEPT_TERMS"}
+    acme_settings = {}
     settings = Path("/etc/httpjet/listeners.env")
     if settings.exists():
         for line in settings.read_text().splitlines():
-            if line.startswith("HTTPJET_HTTPS_ADDR="):
-                https = line.partition("=")[2].strip()
-    arguments = ["/usr/local/bin/httpjet", "--root", "/etc/httpjet", "serve", "--listener-mode", "legacy", "--http-addr", "0.0.0.0:80",
-                 "--https-addr=" + https, "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", str(ready)]
+            key, _, value = line.partition("=")
+            if key in acme_keys:
+                acme_settings[key] = value.strip()
+    arguments = ["/usr/local/bin/httpjet", "--root", "/etc/httpjet", "serve", "--packaged-listeners",
+                 "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", str(ready)]
     # This redirection is evaluated only after the identity/capability drop.
     arguments = ["/bin/sh", "-c", 'exec "$@" >> /var/log/httpjet/service.log 2>&1', "httpjet-log", *arguments]
     environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HTTPJET_LOG_DIR": "/var/log/httpjet", "RUST_LOG": "httpjet=info"}
+    environment.update({key: value for key, value in acme_settings.items() if value})
     if os.environ.get("NOTIFY_SOCKET"):
         environment["NOTIFY_SOCKET"] = os.environ["NOTIFY_SOCKET"]
     os.umask(0o027)

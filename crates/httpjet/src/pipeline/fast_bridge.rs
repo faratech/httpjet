@@ -10,8 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum FastBridge {
-    /// WAF sidecar, trusted pre-handler, or a Range request.
+    /// Embedded or sidecar WAF inspection requires the bridged pipeline.
+    Waf,
+    /// A trusted pre-handler extension is registered.
     PreHandler,
+    /// An HTTP `Range` request requires the bridged static/handler path.
+    Range,
+    /// A streaming request body cannot run on the inline fast path.
+    StreamingRequest,
+    /// A request carrying trailers requires the bridged pipeline.
+    RequestTrailers,
+    /// Virtual host has ESI assembly enabled.
+    Esi,
+    /// `.htaccess` chain has `RequestHeader` or echo/note/dynamic response headers.
+    SpecialHeaders,
     Acme,
     Method,
     RequestBody,
@@ -67,8 +79,14 @@ pub(crate) enum FastBridge {
 }
 
 impl FastBridge {
-    pub(crate) const ALL: [FastBridge; 34] = [
+    pub(crate) const ALL: [FastBridge; 40] = [
+        FastBridge::Waf,
         FastBridge::PreHandler,
+        FastBridge::Range,
+        FastBridge::StreamingRequest,
+        FastBridge::RequestTrailers,
+        FastBridge::Esi,
+        FastBridge::SpecialHeaders,
         FastBridge::Acme,
         FastBridge::Method,
         FastBridge::RequestBody,
@@ -106,7 +124,13 @@ impl FastBridge {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            FastBridge::Waf => "waf",
             FastBridge::PreHandler => "pre_handler",
+            FastBridge::Range => "range",
+            FastBridge::StreamingRequest => "streaming_request",
+            FastBridge::RequestTrailers => "request_trailers",
+            FastBridge::Esi => "esi",
+            FastBridge::SpecialHeaders => "special_headers",
             FastBridge::Acme => "acme",
             FastBridge::Method => "method",
             FastBridge::RequestBody => "request_body",
