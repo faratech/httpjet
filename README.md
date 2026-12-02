@@ -48,14 +48,14 @@ definitions in `crates/httpjet/src/main.rs`:
 
 | Area | What is implemented |
 |---|---|
-| Protocols | HTTP/1.1, native HTTP/2, HTTP/3 (QUIC), TLS/mTLS |
-| PHP | LSAPI to `lsphp`, with an optional standalone supervised pool (`httpjet lsphp`, `httpjet lsphp-reload`) |
-| Content | Static files, reverse proxy with WebSocket and SSE forwarding |
-| Rewrites | Apache `mod_rewrite` / `.htaccess` subset, including a limited `mod_headers` subset |
+| Protocols | HTTP/1.1, native HTTP/2 (including RFC 8441 WebSockets and multiplexed gRPC), HTTP/3 (QUIC with on-core LSAPI), TLS/mTLS, opt-in ACME automatic HTTPS, transactional TCP/Unix/QUIC listener reloads |
+| PHP | Native LSAPI to `lsphp` (on-core across HTTP/1.1, HTTP/2, and HTTP/3), with an optional standalone supervised pool (`httpjet lsphp`, `httpjet lsphp-reload`) |
+| Content & Gateways | Static files, reverse proxy with HTTP/1 & HTTP/2 WebSockets, SSE, shared upstream HTTP/2 gRPC multiplexing, and LiteSpeed ESI fragment assembly |
+| Rewrites & `.htaccess` | Apache `mod_rewrite` / `.htaccess`, `mod_headers` (value expressions, formatters, `echo`, `note`, status/header guards, `RequestHeader`), `FileETag`, directory-scoped `AddOutputFilterByType DEFLATE`, scoped `H2EarlyHints` |
 | Compression | Response zstd, Brotli, and gzip; gzip request decompression by default, Brotli/zstd opt-in via `--request-decompression-extra` |
-| Caching | Opt-in LSCache-equivalent full-page cache (`--page-cache`, off by default); short-TTL origin (microcache) caching |
-| Access control | LiteSpeed-compatible IP allow/deny, plus GeoIP/ASN sources loaded offline |
-| Operations | Loopback Prometheus metrics (`--metrics-addr`, default `127.0.0.1:9090`), optional loopback admin and WAF-sidecar endpoints, access/error logging |
+| Caching | Opt-in LSCache-equivalent full-page cache (`--page-cache`, off by default) with public/private tiers and per-vhost zstd dictionaries; short-TTL origin (microcache) caching |
+| Access control & WAF | LiteSpeed-compatible IP allow/deny, offline GeoIP/ASN, embedded ModSecurity v3 request/response inspection (with cache gating and audit logging), optional WAF sidecar |
+| Operations & Telemetry | Loopback Prometheus metrics (`--metrics-addr`, default `127.0.0.1:9090`) with split `FastBridge` attribution, true on-core `lsapi_ttfb` vs `lsapi_dispatch`, sampled H1/PHP stage histograms, optional loopback admin API, and serialized background log-archive gzip |
 
 The `httpjet` binary is under `crates/httpjet`; reusable components are the
 `hj-*` crates (`hj-config`, `hj-lsapi`, `hj-h2`, `hj-pagecache`, `hj-proxy`,
@@ -116,6 +116,20 @@ methodology, the per-release speed curve, per-round TSVs, checks, and all
 raw logs are at
 [httpjet.net/docs/performance](https://httpjet.net/docs/performance) and on
 the [benchmark page](https://httpjet.net/benchmarks/).
+
+### 0.3.0 vs 0.2.9 (matched native-PGO verification)
+
+In isolated matched native-PGO ARM64 comparisons (`unshare`+`chroot` jail,
+calibrated A/A controls, alternating AB/BA pairs, two chained 17.6M-request
+8-workload runs comparing 0.3.0 against 0.2.9 `c4200be2`), `0.3.0` improved
+`php-h1` (11M matched requests total) by **~+2.82% RPS**, **~−4.63% CPU/req**,
+**~−2.36% p50**, and **~−5.49% p99**, while also reducing CPU/req on
+`static-h2` (−2.58%) and `heavy-h1` (−4.81%) and p50 on `cache-h2` (−4.07%)
+with no statistically significant regression on any workload. On a 4-core
+`x86_64` isolated `--page-cache` check, 0.3.0 sustained **38.4K req/s** on
+PHP/H1 (`99.98%` on-core, `phase_oncore_finalize` −16.4% to `3.82 µs`),
+**39.1K req/s** on PHP/H2 (`100.0%` on-core LSAPI), and **1.69M req/s** on
+static H2 (`1.70 GB/s`).
 
 ## Install on Linux
 
