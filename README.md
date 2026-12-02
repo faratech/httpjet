@@ -117,19 +117,41 @@ raw logs are at
 [httpjet.net/docs/performance](https://httpjet.net/docs/performance) and on
 the [benchmark page](https://httpjet.net/benchmarks/).
 
-### 0.3.0 vs 0.2.9 (matched native-PGO verification)
+### 0.3.0 vs 0.2.9 (dedicated lab & ARM64 verification)
 
-In isolated matched native-PGO ARM64 comparisons (`unshare`+`chroot` jail,
-calibrated A/A controls, alternating AB/BA pairs, two chained 17.6M-request
+Same-VM 10-round interleaved matched Unified-PGO comparison on a dedicated GCE
+`c4-highmem-8` VM (loopback, 4 server / 4 load-generator vCPUs, **340 runs,
+53,200,000 requests, 0 errors**, 2026-12-02; raw TSVs and interactive charts at
+[httpjet.net/docs/performance#release-0-3-0](https://httpjet.net/docs/performance#release-0-3-0)):
+
+| Workload (c4-highmem-8, 10-round matched) | 0.2.9 req/s | 0.3.0 req/s | Change | 0.2.9 p99 | 0.3.0 p99 |
+|---|---:|---:|---:|---:|---:|
+| H2 empty body | 1,661,514 | 1,614,108 | −2.85% | 0.135 ms | 0.140 ms |
+| H2 static 1 KiB | 1,433,233 | 1,378,868 | −3.79% | 0.232 ms | 0.272 ms |
+| H2 static 64 KiB | 139,695 | 138,058 | −1.17% | 2.275 ms | **2.205 ms** |
+| H2 heavy `.htaccess` | 1,072,098 | 1,063,603 | −0.79% | 0.209 ms | **0.205 ms** |
+| H2 page-cache hit | 1,227,664 | 1,207,396 | −1.65% | 0.867 ms | **0.682 ms** |
+| H2 cookied cache | 154,698 | **158,577** | **+2.51%** | 10.610 ms | **10.545 ms** |
+| H1 static 1 KiB | 366,304 | **373,307** | **+1.91%** | 0.530 ms | **0.516 ms** |
+| H1 heavy `.htaccess` | 353,265 | 350,237 | −0.86% | 0.438 ms | 0.439 ms |
+| H1 PHP/LSAPI | 63,321 | 62,490 | −1.31% | 1.100 ms | **1.095 ms** |
+| H2 PHP/LSAPI | 57,715 | **59,388** | **+2.90%** | 6.240 ms | **6.080 ms** |
+| H3 empty body | 123,597 | **123,882** | **+0.23%** | 3.805 ms | 3.877 ms |
+| H3 static 1 KiB | 106,315 | 103,424 | −2.72% | 4.653 ms | 4.745 ms |
+| H3 heavy `.htaccess` | 90,093 | 87,444 | −2.94% | 5.080 ms | 5.170 ms |
+| H3 page-cache hit | 30,912 | 30,745 | −0.54% | 16.256 ms | **16.082 ms** |
+| H3 cookied cache | 31,484 | 30,809 | −2.14% | 15.294 ms | 15.508 ms |
+| H3 PHP/LSAPI\* | 43,498 | 27,367 | −37.08% | 11.523 ms | 16.710 ms |
+| H3 static 64 KiB | 10,428 | 10,309 | −1.14% | 42.038 ms | 43.176 ms |
+
+\*The new on-core H3 LSAPI path regressed high-concurrency `H3 PHP/LSAPI` at 96×4 QUIC streams and is tracked for `0.3.1`.
+
+In separate isolated matched native-PGO **ARM64** comparisons (`unshare`+`chroot`
+jail, calibrated A/A controls, alternating AB/BA pairs, two chained 17.6M-request
 8-workload runs comparing 0.3.0 against 0.2.9 `c4200be2`), `0.3.0` improved
 `php-h1` (11M matched requests total) by **~+2.82% RPS**, **~−4.63% CPU/req**,
 **~−2.36% p50**, and **~−5.49% p99**, while also reducing CPU/req on
-`static-h2` (−2.58%) and `heavy-h1` (−4.81%) and p50 on `cache-h2` (−4.07%)
-with no statistically significant regression on any workload. On a 4-core
-`x86_64` isolated `--page-cache` check, 0.3.0 sustained **38.4K req/s** on
-PHP/H1 (`99.98%` on-core, `phase_oncore_finalize` −16.4% to `3.82 µs`),
-**39.1K req/s** on PHP/H2 (`100.0%` on-core LSAPI), and **1.69M req/s** on
-static H2 (`1.70 GB/s`).
+`static-h2` (−2.58%) and `heavy-h1` (−4.81%) and p50 on `cache-h2` (−4.07%).
 
 ## Install on Linux
 
