@@ -27,8 +27,18 @@ pub(crate) fn vhost_access_log_format(log_headers: u8) -> LogFormat {
     }
 }
 
+/// Startup-configured JSON access-log toggle (`--access-log-format json` or
+/// `HTTPJET_ACCESS_LOG_FORMAT=json`).
+static ACCESS_LOG_JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn configure_access_log_json(json: bool) {
+    ACCESS_LOG_JSON.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn access_log_format() -> LogFormat {
-    if std::env::var("HTTPJET_ACCESS_LOG_FORMAT").as_deref() == Ok("json") {
+    if ACCESS_LOG_JSON.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("HTTPJET_ACCESS_LOG_FORMAT").as_deref() == Ok("json")
+    {
         LogFormat::Json
     } else {
         LogFormat::Combined
@@ -237,6 +247,8 @@ pub struct ServerState {
     /// Reverse-proxy engine for this config generation. Reload retains unchanged
     /// upstream Arcs while obsolete named definitions drain with the old state.
     pub proxy: Arc<Proxy>,
+    /// True iff at least one configured proxy target supports HTTP/2 (gRPC).
+    pub has_grpc_proxy: bool,
     /// `.htaccess` parse cache (per-directory, mtime-invalidated).
     pub rewrite_cache: Arc<HtaccessCache>,
     /// Pre-parsed inline `<rewrite><rules>` per vhost (by vhost name).
@@ -251,6 +263,9 @@ pub struct ServerState {
     /// Shared across reloads that keep the same limits, so a SIGHUP neither resets
     /// per-IP windows nor runs the counters backwards (#933).
     pub client_throttle: Arc<hj_acl::ClientThrottle>,
+    /// Per-route per-IP request throttles keyed by vhost name (empty when unused).
+    pub route_throttles:
+        HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>>,
     /// Per-client Basic-auth attempt accounting; carried across reloads.
     pub auth_limiter: Arc<crate::pipeline::AuthLimiter>,
     /// (Tier 2) Resolved GeoIP/ASN rules (empty/inert unless <geoipDBFile> plus
@@ -580,6 +595,19 @@ impl ShardedAtomic {
 }
 
 #[derive(Default)]
+pub struct NativeAuthMetrics {
+    pub forward_auth_allow: AtomicU64,
+    pub forward_auth_deny: AtomicU64,
+    pub forward_auth_error: AtomicU64,
+    pub forward_auth_timeout: AtomicU64,
+    pub jwt_auth_allow: AtomicU64,
+    pub jwt_auth_deny: AtomicU64,
+    pub basic_auth_allow: AtomicU64,
+    pub basic_auth_deny: AtomicU64,
+    pub route_throttle_rejected: AtomicU64,
+}
+
+#[derive(Default)]
 pub struct Metrics {
     /// (OPS1) Currently-open connections (the io_uring accept loop does ±1 around each
     /// connection task); the graceful-drain loop waits on this reaching the in-flight count.
@@ -631,6 +659,9 @@ pub struct Metrics {
     pub cache_entries_renders: Arc<AtomicU64>,
     /// `/cache-entries` requests rejected by the debug-render throttle.
     pub cache_entries_throttled: Arc<AtomicU64>,
+    /// Native middleware auth & per-route throttle counters (forward_auth, JWT,
+    /// Basic Auth, and per-route 429s). Shared across SIGHUP reloads.
+    pub native_auth: Arc<NativeAuthMetrics>,
     /// Rewrite-outcome cache hits (a memoized result skipped full chain evaluation).
     pub rewrite_outcome_hits: Arc<PaddedAtomic>,
     /// Rewrite-outcome cache misses (cacheable chain, evaluated + stored).
@@ -792,6 +823,8 @@ struct ConfigDerived {
     has_cgi_script_routes: bool,
     acl: Arc<AccessControl>,
     client_throttle: hj_acl::ClientThrottle,
+    route_throttles:
+        HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>>,
     compress: Arc<Compress>,
     expires: Arc<ExpiresRules>,
     mtls_required_vhosts: HashSet<String>,
@@ -931,6 +964,29 @@ fn build_config_derived(
     }
     let acl = Arc::new(AccessControl::from_security(&server.security)?);
     let client_throttle = hj_acl::ClientThrottle::from_tuning(&server.tuning);
+    let mut route_throttles = HashMap::new();
+    for (vh_name, decl) in &server.vhosts {
+        if let Some(vh_cfg) = decl.config.as_deref()
+            && !vh_cfg.route_rate_limits.is_empty()
+        {
+            let entries = vh_cfg
+                .route_rate_limits
+                .iter()
+                .map(|rule| {
+                    let tuning = hj_core::config::Tuning {
+                        per_ip_rate: rule.max_requests,
+                        per_ip_rate_window: std::time::Duration::from_secs(rule.window_secs.max(1)),
+                        ..Default::default()
+                    };
+                    (
+                        rule.clone(),
+                        Arc::new(hj_acl::ClientThrottle::from_tuning(&tuning)),
+                    )
+                })
+                .collect();
+            route_throttles.insert(vh_name.clone(), entries);
+        }
+    }
     let compress = Arc::new(Compress::from_tuning(&server.tuning).with_cf_send_zstd(cf_send_zstd));
     let expires = Arc::new(ExpiresRules::from_pairs(
         server
@@ -950,6 +1006,7 @@ fn build_config_derived(
         has_cgi_script_routes,
         acl,
         client_throttle,
+        route_throttles,
         compress,
         expires,
         mtls_required_vhosts,
@@ -1316,7 +1373,9 @@ impl ServerState {
         let telemetry = Arc::new(crate::telemetry::Telemetry::new(
             server.vhosts.keys().cloned(),
         ));
-        let proxy = Arc::new(Proxy::with_targets(configured_proxy_targets(&server)));
+        let proxy_targets = configured_proxy_targets(&server);
+        let has_grpc_proxy = proxy_targets.iter().any(|t| t.http2);
+        let proxy = Arc::new(Proxy::with_targets(proxy_targets));
         let geo = Arc::new(build_geo_rules(&server)?);
         let body_budget = lsapi.as_ref().map(|r| r.body_budget()).unwrap_or_else(|| {
             Arc::new(hj_core::budget::BodyBufferBudget::new(
@@ -1363,12 +1422,14 @@ impl ServerState {
             fastcgi,
             has_cgi_script_routes: cd.has_cgi_script_routes,
             proxy,
+            has_grpc_proxy,
             rewrite_cache: Arc::new(HtaccessCache::new()),
             inline_rules: cd.inline_rules,
             ext_by_name: cd.ext_by_name,
             php_suffixes: cd.php_suffixes,
             acl: cd.acl,
             client_throttle: Arc::new(cd.client_throttle),
+            route_throttles: cd.route_throttles,
             auth_limiter: Arc::default(),
             geo,
             compress: cd.compress,
@@ -1468,7 +1529,9 @@ impl ServerState {
             &vhost_expires,
             &vhost_expires_enabled,
         );
-        let proxy = Arc::new(old.proxy.next_generation(configured_proxy_targets(&server)));
+        let proxy_targets = configured_proxy_targets(&server);
+        let has_grpc_proxy = proxy_targets.iter().any(|t| t.http2);
+        let proxy = Arc::new(old.proxy.next_generation(proxy_targets));
         // (#234) The PageStore freezes its `StoreConfig` at BOOT (main.rs builds it
         // exactly once and this reload carries the same Arc forward), so a SIGHUP
         // edit to the server-level `<cache>` block silently keeps the boot-time
@@ -1544,6 +1607,7 @@ impl ServerState {
                 cd.client_throttle.inherit_counters(&old.client_throttle);
                 Arc::new(cd.client_throttle)
             },
+            route_throttles: merge_route_throttles(&old.route_throttles, cd.route_throttles),
             geo,
             compress: cd.compress,
             buffered_work: old.buffered_work.clone(),
@@ -1554,6 +1618,7 @@ impl ServerState {
             fastcgi,
             has_cgi_script_routes: cd.has_cgi_script_routes,
             proxy,
+            has_grpc_proxy,
             // Candidate construction must not clear live caches. Separate generations
             // also prevent an in-flight old request repopulating the new rule memo.
             // The new cache starts from the files the old one parsed (each re-stat'd
@@ -1594,6 +1659,58 @@ impl ServerState {
             shutdown: old.shutdown.clone(),
         }))
     }
+
+    /// Evaluate any per-route per-IP rate limits configured on `vhost` for `path`.
+    /// Returns `Ok(())` when admitted, or `Err(retry_after_secs)` when throttled.
+    #[inline]
+    pub fn allow_route_rate(
+        &self,
+        vhost: &str,
+        path: &str,
+        client_ip: std::net::IpAddr,
+    ) -> Result<(), u64> {
+        if self.route_throttles.is_empty() {
+            return Ok(());
+        }
+        let Some(rules) = self.route_throttles.get(vhost) else {
+            return Ok(());
+        };
+        for (rule, throttle) in rules {
+            if rule.matches_path(path) && !throttle.allow(client_ip) {
+                self.metrics
+                    .native_auth
+                    .route_throttle_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(rule.window_secs.max(1));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Carry per-route throttle state across `SIGHUP` reloads (parity with `client_throttle`).
+fn merge_route_throttles(
+    old: &HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>>,
+    mut fresh: HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>>,
+) -> HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>> {
+    for (vh_name, rules) in &mut fresh {
+        let Some(old_rules) = old.get(vh_name) else {
+            continue;
+        };
+        for (rule, throttle_arc) in rules.iter_mut() {
+            if let Some((_, prev)) = old_rules
+                .iter()
+                .find(|(r, _)| r.path_prefix == rule.path_prefix)
+            {
+                if prev.same_limits(throttle_arc) {
+                    *throttle_arc = prev.clone();
+                } else {
+                    throttle_arc.inherit_counters(prev);
+                }
+            }
+        }
+    }
+    fresh
 }
 
 #[cfg(test)]

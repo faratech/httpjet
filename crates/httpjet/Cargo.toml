@@ -32,7 +32,7 @@ allocount = []
 # After the rustls handshake on a monoio core the socket fd is
 # upgraded to a kTLS socket (kernel encrypt/decrypt), H1/H2 serve plaintext over the raw
 # fd, and H1 `Body::File` can use sendfile into NIC TLS TX offload. Validate on an alt port first.
-ktls = ["dep:ktls-sys", "dep:nix", "dep:aws-lc-rs"]
+ktls = ["dep:ktls-sys", "dep:nix"]
 
 [dependencies]
 parking_lot = { workspace = true, optional = true }
@@ -46,6 +46,9 @@ opentelemetry = { version = "0.33", default-features = false, features = ["trace
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
+base64 = "0.22"
+bcrypt = "0.19"
 subtle = "2.6"
 serde = { workspace = true }
 serde_json = "1"
@@ -86,6 +89,8 @@ httparse = { version = "1" }
 memchr = { version = "2" }
 # rustls types for the quinn-proto QUIC server config + the monoio TLS path.
 rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 # Kernel-TLS (gated by `ktls`). We do NOT use the tokio-coupled `ktls` crate: instead
 # `ktls-sys` gives the kernel-ABI crypto_info structs/constants, `nix` parses the RX
 # TLS control messages (TlsGetRecordType) for KeyUpdate/alert handling, and `aws-lc-rs`
@@ -94,7 +99,7 @@ rustls = { workspace = true }
 # sendmsg syscalls and the KtlsStream serve loop are ours.
 ktls-sys = { version = "1", optional = true }
 nix = { version = "0.32.0", optional = true, features = ["socket", "uio", "net"] }
-aws-lc-rs = { version = "1", optional = true }
+aws-lc-rs = { version = "1" }
 # libc: PR_SET_PDEATHSIG / fd passing in the lsphp supervisor + the monoio cores.
 libc = { version = "0.2" }
 hj-config = { workspace = true }

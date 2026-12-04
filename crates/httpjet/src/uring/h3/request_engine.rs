@@ -44,6 +44,10 @@ pub(crate) fn engine_counts() -> H3EngineCounts {
     }
 }
 
+pub(super) fn record_on_core_response() {
+    ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+}
+
 #[derive(Clone)]
 pub(crate) struct H3RequestEngine {
     mode: H3EngineMode,
@@ -53,6 +57,10 @@ pub(crate) struct H3RequestEngine {
 impl H3RequestEngine {
     pub(super) fn allows_inline(&self) -> bool {
         self.mode != H3EngineMode::Legacy
+    }
+
+    pub(super) fn listener_name_arc(&self) -> Arc<str> {
+        Arc::clone(&self.listener_name)
     }
 
     pub(crate) fn configured(listener_name: Arc<str>) -> Self {
@@ -67,11 +75,23 @@ impl H3RequestEngine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn dispatch(
         &self,
         bridge: &Bridge,
         request: hj_core::Request,
         context: BridgeCtx,
+    ) -> Option<BridgeResp> {
+        self.dispatch_with_raw_qpack(bridge, request, context, None)
+            .await
+    }
+
+    pub(super) async fn dispatch_with_raw_qpack(
+        &self,
+        bridge: &Bridge,
+        request: hj_core::Request,
+        context: BridgeCtx,
+        raw_qpack: Option<&[u8]>,
     ) -> Option<BridgeResp> {
         if self.mode != H3EngineMode::Legacy {
             // The existing H3 bridge owns tracing roots. Preserve those roots
@@ -95,6 +115,7 @@ impl H3RequestEngine {
                         request.method(),
                         request.uri(),
                         request.headers(),
+                        raw_qpack,
                     );
                     if let Some((shared_headers, body)) = memo_hit {
                         ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
@@ -346,5 +367,87 @@ mod tests {
             .unwrap()
             .finish(hj_core::ResponseEnd::Complete);
         assert_eq!(completed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn raw_qpack_memo_hint_hits_exact_bytes_and_enforces_guards() {
+        let fixture = Fixture::new(b"raw qpack fast path");
+        let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
+            panic!("memo hit must bypass bridge")
+        });
+        let raw_qpack = b"\x00\x00\xd1\xd7\x50\x0a\x63\x61\x6e\x6f\x6e\x2e\x74\x65\x73\x74\x51\x0a\x2f\x61\x73\x73\x65\x74\x2e\x74\x78\x74";
+        // 1. Cold serve populates fast_memo.
+        let _ = engine(H3EngineMode::Accelerated)
+            .dispatch_with_raw_qpack(&bridge, request(), fixture.context(), Some(raw_qpack))
+            .await
+            .unwrap();
+        // 2. Warm memo hit populates H3_RAW_MEMO_HINTS for `raw_qpack`.
+        let _ = engine(H3EngineMode::Accelerated)
+            .dispatch_with_raw_qpack(&bridge, request(), fixture.context(), Some(raw_qpack))
+            .await
+            .unwrap();
+        let peer_ip = fixture.context().peer.ip();
+        let now = std::time::Instant::now();
+        // 3. Direct raw-QPACK probe hits with zero Request/HeaderMap allocation.
+        let mut seen = None;
+        let hit = crate::pipeline::probe_borrowed_h3_raw_memo(
+            &fixture.state,
+            "http",
+            peer_ip,
+            false,
+            false,
+            raw_qpack,
+            now,
+            &mut |headers, body| {
+                assert!(headers.contains_key(http::header::DATE));
+                seen = Some(body.clone());
+                true
+            },
+        );
+        assert!(hit, "exact raw QPACK bytes must hit H3_RAW_MEMO_HINTS");
+        assert_eq!(seen.as_deref(), Some(&b"raw qpack fast path"[..]));
+
+        // 4. Guard checks: different bytes, different listener, different client-cert,
+        // or declined visitor must never hit.
+        assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
+            &fixture.state,
+            "http",
+            peer_ip,
+            false,
+            false,
+            b"\x00\x00\xd1\xd7\xc1",
+            now,
+            &mut |_, _| true,
+        ));
+        assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
+            &fixture.state,
+            "other-listener",
+            peer_ip,
+            false,
+            false,
+            raw_qpack,
+            now,
+            &mut |_, _| true,
+        ));
+        assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
+            &fixture.state,
+            "http",
+            peer_ip,
+            false,
+            true,
+            raw_qpack,
+            now,
+            &mut |_, _| true,
+        ));
+        assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
+            &fixture.state,
+            "http",
+            peer_ip,
+            false,
+            false,
+            raw_qpack,
+            now,
+            &mut |_, _| false,
+        ));
     }
 }

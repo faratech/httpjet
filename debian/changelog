@@ -1,3 +1,40 @@
+httpjet (0.3.2-1) stable; urgency=medium
+
+  * HTTP/3 & io_uring frontier: raw-QPACK zero-decode memo fast path,
+    pre-framed zero-clone TLS-borrowed H3 wire cache, direct synchronous
+    >4 KiB H3 memo writes (zero egress-budget CAS / lease allocs when fitting
+    in the stream window), 64-hit/250ms batched H3 memo accounting,
+    MAX_TX_DATAGRAMS=32 GSO bursts, io_uring RecvMsgMultiStream over
+    ProvidedBufRing, per-core FixedFd UDP registration, SO_ATTACH_REUSEPORT_CBPF
+    QUIC DCID steering with automatic QUIC connection migration, and QUIC
+    transport tuning (--h3-cc cubic|bbr).
+  * HTTP/2, HTTP/1.1 & page-cache performance: fat LTO in [profile.release],
+    cookied guest page-cache on-core + memo fast path (+478.8% H2 cookied
+    cache vs 0.2.9), shared ActiveMemoBatch body backings for >16 KiB H2
+    responses, 4 KiB H2 inline bodies, 256 KiB uncached file_stream_body
+    chunks, 15 KiB H1 borrowed-memo wire coalescing, in-place Date/Age hint
+    refresh across H1/H2/H3, per-core H1 scratch and ResponseBuffers
+    recycling, and hj-lsapi zero-alloc REQUEST_URI and single-pass framing.
+  * Native declarative httpjet.toml configuration (--config <path>, `httpjet init`)
+    compiling into the same ServerConfig IR as LiteSpeed XML, plus first-class
+    `--access-log-format clf|json`.
+  * Native Day-1 middleware (zero hot-path overhead when disabled): external
+    forward-auth (TCP/TLS/UDS keep-alive pool, multi-header H2/H3 cookie
+    joining), built-in JWT/JWKS (HS256/384/512, RS256/384/512, PS256,
+    ES256/384, EdDSA with X.509 SPKI PEM and key-rotation refresh), declarative
+    CORS with 204 OPTIONS preflight, async bcrypt Basic Auth, per-route rate
+    limiting, force_https, redirects, spa_fallback, proxy strip_prefix,
+    custom error_pages, opt-in symlink-confined autoindex, and /healthz.
+  * Security & reliability hardening: bind H1MemoHint to H1RequestHeadEntry,
+    pin QUIC handshake_peer across migrations, normalize paths before auth
+    and rate-limit checks, reject wildcard CORS with credentials, enforce
+    strict control-header stripping, exact vhost match for cache foreignness,
+    JWKS URI userinfo/scheme validation, monoio ProvidedBufRing::drop runtime
+    teardown guard, ARM64 PGO CFLAGS fix for aws-lc-sys, CLI `check` SIGPIPE
+    fix, and RFC 8446 trailing self-signed root-CA trimming.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 03 Dec 2026 23:45:00 +0000
+
 httpjet (0.3.1-2) stable; urgency=medium
 
   * Fix HTTP/3 PHP/LSAPI performance regression (-37.08% -> +1.45% vs 0.2.9)

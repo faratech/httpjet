@@ -323,6 +323,23 @@ impl H3FrameCounter {
     /// The request received through FIN: its field sections, `body` (carrying `lease`)
     /// and the head decoded on the receive path, if any. `None` when the stream does not
     /// hold exactly one request (dispatch answers 400).
+    /// Borrow the raw QPACK field section when this stream is a complete,
+    /// well-formed, bodiless, trailerless request without a pre-decoded head.
+    /// Enforces the exact same frame-boundary and malformedness invariants as
+    /// [`Self::finish`].
+    pub(super) fn raw_bodiless_field(&self, body_empty: bool) -> Option<&[u8]> {
+        if !body_empty
+            || self.malformed
+            || !matches!(self.phase, H3FramePhase::Type)
+            || self.varint.len != 0
+            || self.trailers.is_some()
+            || !matches!(self.head, H3RequestHead::Pending)
+        {
+            return None;
+        }
+        self.field.as_deref()
+    }
+
     pub(super) fn finish(
         self,
         body: Vec<u8>,

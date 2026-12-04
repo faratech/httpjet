@@ -280,6 +280,10 @@ impl<T> MultiOp<T> {
     }
 
     #[cfg(all(target_os = "linux", feature = "iouring"))]
+    pub(crate) fn data(&self) -> &T {
+        unsafe { self.data.as_ref().unwrap_unchecked() }
+    }
+
     pub(crate) fn data_mut(&mut self) -> &mut T {
         unsafe { self.data.as_mut().unwrap_unchecked() }
     }
@@ -310,6 +314,16 @@ impl<T> MultiOp<T> {
             self.index = usize::MAX;
         }
         result
+    }
+
+    #[cfg(all(target_os = "linux", feature = "iouring"))]
+    pub(crate) fn attach_buf_ring(
+        &self,
+        ring: std::rc::Rc<crate::driver::uring::buf_ring::ProvidedBufRing>,
+    ) {
+        if self.index != usize::MAX {
+            self.driver.set_multi_buf_ring(self.index, ring);
+        }
     }
 
     /// Request cancellation without detaching the completion consumer. The

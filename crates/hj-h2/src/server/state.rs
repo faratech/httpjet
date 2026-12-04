@@ -38,6 +38,7 @@ impl Default for PeerSettings {
 /// stream cap we advertise.
 pub(super) struct Recv {
     pub(super) websocket_connect: bool,
+    pub(super) rpc_streaming: bool,
     pub(super) streaming: Option<Box<super::streaming::Connection>>,
     /// RFC 9113 §3.4: the client preface is magic + a (non-ACK) SETTINGS frame;
     /// anything else first is a PROTOCOL_ERROR connection error (#625).

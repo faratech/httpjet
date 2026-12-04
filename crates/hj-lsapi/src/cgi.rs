@@ -364,11 +364,8 @@ impl<'a> CgiEnvBuilder<'a> {
             None => push_borrow!("SCRIPT_NAME", path),
         }
         push_borrow!("QUERY_STRING", query);
-        if let Some(q) = uri.query() {
-            env.push((
-                Cow::Borrowed("REQUEST_URI"),
-                Cow::Owned(format!("{path}?{q}")),
-            ));
+        if let Some(pq) = uri.path_and_query() {
+            push_borrow!("REQUEST_URI", pq.as_str());
         } else {
             push_borrow!("REQUEST_URI", path);
         }
@@ -541,75 +538,115 @@ impl<'a> CgiEnvBuilder<'a> {
         let mut seen_flags: u8 = 0;
 
         let mut have_host = false;
-        for name in req.headers().keys() {
-            let nm = name.as_str();
-            if !header_forwardable(nm, ctx.forwarding_trusted) {
-                continue;
-            }
-            // A buffered chunked request has a synthesized concrete length.
-            // Ignore every inbound Content-Length value (including malformed or
-            // repeated values) and add the authoritative override below.
-            if content_length.is_some() && name == http::header::CONTENT_LENGTH {
-                continue;
-            }
-            // Accept both UTF-8 and raw bytes (obs-text per RFC 7230). Borrow the
-            // common UTF-8 case (zero-alloc); only a non-UTF-8 value (lossy) or a
-            // repeated header allocates — restoring the pre-43a5aa7 borrow-first path
-            // that the "lossy-only" rewrite regressed to a Vec<String>+clone per header
-            // on every PHP request (#130).
-            let mut values = req.headers().get_all(name).iter();
-            let Some(first_hv) = values.next() else {
-                continue;
-            };
-            let second_hv = values.next();
-            if second_hv.is_none() && self.header_block && header_block_registers_copy(nm) {
-                continue;
-            }
-            let first: Cow<'r, str> = match first_hv.to_str() {
-                Ok(v) => Cow::Borrowed(v),
-                Err(_) => Cow::Owned(String::from_utf8_lossy(first_hv.as_bytes()).into_owned()),
-            };
-            let is_host = nm.eq_ignore_ascii_case("host");
-            // Drop the scheme-default port from HTTP_HOST so it matches SERVER_NAME
-            // and XenForo's port-less boardUrl (else a `:443` host triggers an XF
-            // canonical 301 the page cache mistakes for a self-redirect).
-            let first: Cow<'r, str> = if is_host {
-                match first {
-                    Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
-                    Cow::Owned(s) => host_without_default_port(&s, ctx.is_tls).to_owned().into(),
+        let headers_map = req.headers();
+        if headers_map.keys_len() == headers_map.len() {
+            // Fast path (no duplicate header names): iterate the flat HeaderMap
+            // entries directly with zero `get_all` hash lookups.
+            for (name, first_hv) in headers_map.iter() {
+                let nm = name.as_str();
+                if !header_forwardable(nm, ctx.forwarding_trusted) {
+                    continue;
                 }
-            } else {
-                first
-            };
-            // Common case: a single value -> use as-is (borrowed). Repeated header
-            // -> join with ", " like CGI does (allocates only then).
-            let value: Cow<'r, str> = match second_hv {
-                None => first,
-                Some(second_hv) => {
-                    // Cookie crumbs join with `; ` (RFC 9113 §8.2.3), the form every
-                    // cookie parser splits on (#671).
-                    let sep = if nm.eq_ignore_ascii_case("cookie") {
-                        "; "
-                    } else {
-                        ", "
-                    };
-                    let mut joined = String::with_capacity(first.len() + 8);
-                    joined.push_str(&first);
-                    for hv in std::iter::once(second_hv).chain(values) {
-                        joined.push_str(sep);
-                        match hv.to_str() {
-                            Ok(v) => joined.push_str(v),
-                            Err(_) => joined.push_str(&String::from_utf8_lossy(hv.as_bytes())),
+                if content_length.is_some() && name == http::header::CONTENT_LENGTH {
+                    continue;
+                }
+                if self.header_block && header_block_registers_copy(nm) {
+                    continue;
+                }
+                let first: Cow<'r, str> = match first_hv.to_str() {
+                    Ok(v) => Cow::Borrowed(v),
+                    Err(_) => Cow::Owned(String::from_utf8_lossy(first_hv.as_bytes()).into_owned()),
+                };
+                let is_host = nm.eq_ignore_ascii_case("host");
+                let value: Cow<'r, str> = if is_host {
+                    match first {
+                        Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
+                        Cow::Owned(s) => {
+                            host_without_default_port(&s, ctx.is_tls).to_owned().into()
                         }
                     }
-                    Cow::Owned(joined)
+                } else {
+                    first
+                };
+                have_host |= is_host;
+                if nm.eq_ignore_ascii_case("accept-encoding") {
+                    seen_flags |= SEEN_AE;
                 }
-            };
-            have_host |= is_host;
-            if nm.eq_ignore_ascii_case("accept-encoding") {
-                seen_flags |= SEEN_AE;
+                env.push((http_var_name(nm), value));
             }
-            env.push((http_var_name(nm), value));
+        } else {
+            for name in headers_map.keys() {
+                let nm = name.as_str();
+                if !header_forwardable(nm, ctx.forwarding_trusted) {
+                    continue;
+                }
+                // A buffered chunked request has a synthesized concrete length.
+                // Ignore every inbound Content-Length value (including malformed or
+                // repeated values) and add the authoritative override below.
+                if content_length.is_some() && name == http::header::CONTENT_LENGTH {
+                    continue;
+                }
+                // Accept both UTF-8 and raw bytes (obs-text per RFC 7230). Borrow the
+                // common UTF-8 case (zero-alloc); only a non-UTF-8 value (lossy) or a
+                // repeated header allocates — restoring the pre-43a5aa7 borrow-first path
+                // that the "lossy-only" rewrite regressed to a Vec<String>+clone per header
+                // on every PHP request (#130).
+                let mut values = headers_map.get_all(name).iter();
+                let Some(first_hv) = values.next() else {
+                    continue;
+                };
+                let second_hv = values.next();
+                if second_hv.is_none() && self.header_block && header_block_registers_copy(nm) {
+                    continue;
+                }
+                let first: Cow<'r, str> = match first_hv.to_str() {
+                    Ok(v) => Cow::Borrowed(v),
+                    Err(_) => Cow::Owned(String::from_utf8_lossy(first_hv.as_bytes()).into_owned()),
+                };
+                let is_host = nm.eq_ignore_ascii_case("host");
+                // Drop the scheme-default port from HTTP_HOST so it matches SERVER_NAME
+                // and XenForo's port-less boardUrl (else a `:443` host triggers an XF
+                // canonical 301 the page cache mistakes for a self-redirect).
+                let first: Cow<'r, str> = if is_host {
+                    match first {
+                        Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
+                        Cow::Owned(s) => {
+                            host_without_default_port(&s, ctx.is_tls).to_owned().into()
+                        }
+                    }
+                } else {
+                    first
+                };
+                // Common case: a single value -> use as-is (borrowed). Repeated header
+                // -> join with ", " like CGI does (allocates only then).
+                let value: Cow<'r, str> = match second_hv {
+                    None => first,
+                    Some(second_hv) => {
+                        // Cookie crumbs join with `; ` (RFC 9113 §8.2.3), the form every
+                        // cookie parser splits on (#671).
+                        let sep = if nm.eq_ignore_ascii_case("cookie") {
+                            "; "
+                        } else {
+                            ", "
+                        };
+                        let mut joined = String::with_capacity(first.len() + 8);
+                        joined.push_str(&first);
+                        for hv in std::iter::once(second_hv).chain(values) {
+                            joined.push_str(sep);
+                            match hv.to_str() {
+                                Ok(v) => joined.push_str(v),
+                                Err(_) => joined.push_str(&String::from_utf8_lossy(hv.as_bytes())),
+                            }
+                        }
+                        Cow::Owned(joined)
+                    }
+                };
+                have_host |= is_host;
+                if nm.eq_ignore_ascii_case("accept-encoding") {
+                    seen_flags |= SEEN_AE;
+                }
+                env.push((http_var_name(nm), value));
+            }
         }
         if let Some(cl) = content_length {
             env.push((Cow::Borrowed("HTTP_CONTENT_LENGTH"), Cow::Borrowed(cl)));
@@ -1032,6 +1069,7 @@ pub(crate) mod tests {
             vhosts: BTreeMap::new(),
             vhost_order: vec![],
             mime: Default::default(),
+            ..ServerConfig::default()
         })
     }
 

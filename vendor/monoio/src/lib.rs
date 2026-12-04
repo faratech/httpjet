@@ -41,6 +41,8 @@ pub use builder::{Buildable, RuntimeBuilder};
 pub use driver::Driver;
 #[cfg(all(target_os = "linux", feature = "iouring"))]
 pub use driver::IoUringDriver;
+#[cfg(all(target_os = "linux", feature = "iouring"))]
+pub use driver::uring::buf_ring;
 #[cfg(feature = "legacy")]
 pub use driver::LegacyDriver;
 #[cfg(all(target_os = "linux", feature = "iouring"))]

@@ -143,10 +143,7 @@ impl CoreHandler {
         reusable_head: Option<&mut H1RequestHeadCache>,
     ) -> Option<bridge::BridgeResp> {
         if !upgrade {
-            match self
-                .fast_local(state, ctx, &mut req, skip_memo_probe)
-                .await
-            {
+            match self.fast_local(state, ctx, &mut req, skip_memo_probe).await {
                 Some(FastLocal::Response(response)) => {
                     state
                         .telemetry
@@ -1978,6 +1975,7 @@ async fn serve_h2_bridged<S>(
     let state = core.holder.load();
     let mut h2_cfg = hj_h2::server::Config::default();
     h2_cfg.websocket_connect = H2_WEBSOCKETS.load(std::sync::atomic::Ordering::Relaxed);
+    h2_cfg.rpc_streaming = state.has_grpc_proxy;
     h2_cfg.header_table_size = h2_header_table_size();
     h2_cfg.conn_idle_timeout = conn_idle_timeout(&state, &ctx);
     h2_cfg.preface_timeout = state.serve_config.header_read_timeout;
@@ -2188,27 +2186,81 @@ async fn handle_h1_bridged<S>(
     // Requests served on this keep-alive connection (LiteSpeed maxKeepAliveReq enforcement).
     let mut served: u32 = 0;
     let end = H1EndGuard::new(&core);
-    let mut read_scratch: Vec<u8> = Vec::new();
-    let mut response_buffers = h1_write_buffers::ResponseBuffers::default();
+    thread_local! {
+        static POOLED_READ_SCRATCH: std::cell::RefCell<Vec<Vec<u8>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct PooledReadScratch(Vec<u8>);
+    impl std::ops::Deref for PooledReadScratch {
+        type Target = Vec<u8>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PooledReadScratch {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+    impl Drop for PooledReadScratch {
+        fn drop(&mut self) {
+            let mut rs = std::mem::take(&mut self.0);
+            if rs.capacity() <= INTAKE_RETAIN_CAP && rs.capacity() > 0 {
+                rs.clear();
+                POOLED_READ_SCRATCH.with(|cell| {
+                    let mut pool = cell.borrow_mut();
+                    if pool.len() < 8 {
+                        pool.push(rs);
+                    }
+                });
+            }
+        }
+    }
+    struct PooledResponseBuffers(h1_write_buffers::ResponseBuffers);
+    impl std::ops::Deref for PooledResponseBuffers {
+        type Target = h1_write_buffers::ResponseBuffers;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PooledResponseBuffers {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+    impl Drop for PooledResponseBuffers {
+        fn drop(&mut self) {
+            let rb = std::mem::take(&mut self.0);
+            rb.return_to_pool();
+        }
+    }
+    let mut read_scratch = PooledReadScratch(
+        POOLED_READ_SCRATCH
+            .with(|cell| cell.borrow_mut().pop())
+            .unwrap_or_default(),
+    );
+    let mut response_buffers =
+        PooledResponseBuffers(h1_write_buffers::ResponseBuffers::take_pooled());
     let reuse_heads = cfg!(all(
         any(target_arch = "x86_64", target_arch = "aarch64"),
         not(feature = "otel")
     ));
     struct H1MemoHintGuard<'a> {
         holder: &'a crate::serving_generation::ServingView,
-        hint: Option<crate::pipeline::H1MemoHint>,
+        cache: H1RequestHeadCache,
     }
     impl Drop for H1MemoHintGuard<'_> {
         fn drop(&mut self) {
-            if self.hint.is_some() {
-                crate::pipeline::flush_h1_memo_hint(&self.holder.load(), &mut self.hint);
+            if let Some(slot) = self.cache.memo_slot_mut()
+                && slot.is_some()
+            {
+                crate::pipeline::flush_h1_memo_hint(&self.holder.load(), slot);
             }
         }
     }
-    let mut head_cache = H1RequestHeadCache::default();
-    let mut memo_hint = H1MemoHintGuard {
+    let mut head_cache = H1MemoHintGuard {
         holder: &core.holder,
-        hint: None,
+        cache: H1RequestHeadCache::default(),
     };
     let mut read_slot = write_watch::Slot::default();
     // (Tier 2) One bucket per CONNECTION — pacing must not reset per response. Rebuilt
@@ -2296,7 +2348,7 @@ async fn handle_h1_bridged<S>(
         let mut reused_head = false;
         let parsed = loop {
             let step: ParsedReq =
-                if reuse_heads && let Some(parsed) = head_cache.take(&acc, max_head) {
+                if reuse_heads && let Some(parsed) = head_cache.cache.take(&acc, max_head) {
                     reused_head = true;
                     parsed
                 } else {
@@ -2424,6 +2476,7 @@ async fn handle_h1_bridged<S>(
             http10,
             has_upgrade,
         ) = parsed;
+        let mut displaced_hint = None;
         let retain_head = reused_head
             || (reuse_heads
                 && head_len <= 1024
@@ -2434,11 +2487,23 @@ async fn handle_h1_bridged<S>(
                 && !has_upgrade
                 && (method == http::Method::GET || method == http::Method::HEAD)
                 && uri.authority().is_none()
-                && !headers.contains_key(http::header::COOKIE)
                 && !headers.contains_key(http::header::AUTHORIZATION)
                 && !headers.contains_key(http::header::PROXY_AUTHORIZATION)
                 && !headers.contains_key(http::header::CONTENT_ENCODING)
-                && head_cache.prepare(&acc[..head_len]));
+                && {
+                    let (retained, displaced) = head_cache.cache.prepare(&acc[..head_len]);
+                    displaced_hint = displaced;
+                    retained
+                });
+        if displaced_hint.is_some() {
+            crate::pipeline::flush_h1_memo_hint(&state_guard, &mut displaced_hint);
+        }
+        if !retain_head
+            && let Some(slot) = head_cache.cache.memo_slot_mut()
+            && slot.is_some()
+        {
+            crate::pipeline::flush_h1_memo_hint(&state_guard, slot);
+        }
         // Lazily initialized only when a body actually requires another socket read
         // (avoids an Instant::now() vDSO call on every bodiless GET/HEAD request).
         let mut body_deadline: Option<Option<H1BodyDeadline>> = None;
@@ -2471,6 +2536,11 @@ async fn handle_h1_bridged<S>(
                 && default_bw_rate == 0
                 && throttle.is_none()
                 && !shutdown.is_cancelled();
+            let hint_slot = if retain_head {
+                head_cache.cache.memo_slot_mut()
+            } else {
+                None
+            };
             let outcome = crate::pipeline::probe_borrowed_h1_memo_with_hint(
                 &state_guard,
                 &core.listener_name,
@@ -2482,12 +2552,11 @@ async fn handle_h1_bridged<S>(
                 &method,
                 &uri,
                 &headers,
-                reused_head,
                 write_watch::coarse_now(),
-                &mut memo_hint.hint,
+                hint_slot,
                 &mut |headers_arc, body| {
-                    if try_shared_wire && !body.is_empty() {
-                        if body.len() <= 4096 {
+                    if try_shared_wire {
+                        if body.len() <= 15360 {
                             if let Some(wire) = response_buffers.take_shared_wire(headers_arc, body)
                             {
                                 h1_hit = Some(H1BorrowedHit::Wire(wire));
@@ -2516,7 +2585,7 @@ async fn handle_h1_bridged<S>(
                     acc.drain(..head_len);
                 }
                 if retain_head && keep_alive {
-                    head_cache.store_parts(method, uri, headers);
+                    head_cache.cache.store_parts(method, uri, headers);
                 }
                 drop(state_guard);
                 match h1_hit {
@@ -3013,7 +3082,7 @@ async fn handle_h1_bridged<S>(
             req,
             upgrade_ready.is_some(),
             skip_memo_probe,
-            (retain_head && keep_alive).then_some(&mut head_cache),
+            (retain_head && keep_alive).then_some(&mut head_cache.cache),
         );
         #[cfg(feature = "otel")]
         let response = match &trace {
@@ -3087,11 +3156,7 @@ async fn handle_h1_bridged<S>(
         )
         .await;
         if let Some(t0) = write_sample {
-            state
-                .telemetry
-                .shard()
-                .phase_h1_write
-                .record(t0.elapsed());
+            state.telemetry.shard().phase_h1_write.record(t0.elapsed());
         }
         #[cfg(feature = "otel")]
         if let Some(trace) = trace.take() {
@@ -3132,6 +3197,7 @@ struct H1RequestHeadCache {
 struct H1RequestHeadEntry {
     wire: Box<[u8]>,
     parsed: Option<(http::Method, http::Uri, http::HeaderMap)>,
+    memo: Option<crate::pipeline::H1MemoHint>,
 }
 
 impl H1RequestHeadCache {
@@ -3155,24 +3221,31 @@ impl H1RequestHeadCache {
         })
     }
 
-    fn prepare(&mut self, wire: &[u8]) -> bool {
+    fn prepare(&mut self, wire: &[u8]) -> (bool, Option<crate::pipeline::H1MemoHint>) {
         if let Some(entry) = self.entry.as_deref()
             && entry.wire.as_ref() == wire
         {
-            return true;
+            return (true, None);
         }
         use std::hash::Hasher;
         let mut hasher = rustc_hash::FxHasher::default();
         hasher.write(wire);
         let hash = hasher.finish();
         let repeated = self.last_hash.replace(hash) == Some(hash);
+        let mut displaced = None;
         if repeated {
+            displaced = self.entry.take().and_then(|e| e.memo);
             self.entry = Some(Box::new(H1RequestHeadEntry {
                 wire: wire.into(),
                 parsed: None,
+                memo: None,
             }));
         }
-        repeated
+        (repeated, displaced)
+    }
+
+    fn memo_slot_mut(&mut self) -> Option<&mut Option<crate::pipeline::H1MemoHint>> {
+        self.entry.as_deref_mut().map(|entry| &mut entry.memo)
     }
 
     fn store(&mut self, request: hj_core::Request) {
@@ -4533,7 +4606,7 @@ where
             let body_forbidden = hj_core::response_body_forbidden(is_head, resp.status);
             let result = if throttle.is_none() {
                 let hdrs = resp.shared_headers.as_deref().unwrap_or(&resp.headers);
-                const SMALL_RESPONSE_LIMIT: usize = 4096;
+                const SMALL_RESPONSE_LIMIT: usize = 15360;
                 let share = resp.shared_headers.as_ref().filter(|_| {
                     !is_head && keep_alive && !http10 && resp.status == http::StatusCode::OK
                 });
@@ -4587,7 +4660,7 @@ where
                         match progress.write_all(stream, head).await {
                             Ok(wire) => {
                                 if let Some(headers_arc) = share.filter(|_| small) {
-                                    if !body_forbidden && !body.is_empty() {
+                                    if !body_forbidden {
                                         buffers.recycle_shared_wire(
                                             wire,
                                             head_len,
@@ -6894,8 +6967,8 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     fn validated_head_cache_moves_exact_request_and_preserves_pipeline_boundary() {
         let raw = b"GET /tiny HTTP/1.1\r\nHost: origin.test\r\n\r\n";
         let mut cache = H1RequestHeadCache::default();
-        assert!(!cache.prepare(raw));
-        assert!(cache.prepare(raw));
+        assert!(!cache.prepare(raw).0);
+        assert!(cache.prepare(raw).0);
         cache.store(
             http::Request::builder()
                 .method(http::Method::GET)
@@ -6931,6 +7004,212 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert_eq!(headers[http::header::HOST], "origin.test");
         assert!(matches!(framing, BodyFraming::Length(0)));
         assert!(cache.take(raw, 8192).is_none());
+    }
+
+    #[test]
+    fn h1_keep_alive_head_reuse_isolates_memo_hint_same_and_cross_vhost() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "httpjet-h1-memo-iso-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let doc_a = root.join("vhosts/a");
+        let doc_b = root.join("vhosts/b");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(&doc_a).unwrap();
+        std::fs::create_dir_all(&doc_b).unwrap();
+        std::fs::write(doc_a.join("a.txt"), b"BODY-A-VHOST1").unwrap();
+        std::fs::write(doc_a.join("x.txt"), b"BODY-X-VHOST1-LONGER").unwrap();
+        std::fs::write(doc_b.join("x.txt"), b"BODY-X-VHOST2-DIFFERENT").unwrap();
+
+        let state = runtime.block_on(async {
+            let mut config = hj_core::config::ServerConfig::default();
+            config.server_root = root.clone();
+            config.tuning.max_keep_alive_req = 100;
+            let mut vh_a = hj_core::config::VHostConfig::default();
+            vh_a.doc_root = doc_a.clone();
+            let mut vh_b = hj_core::config::VHostConfig::default();
+            vh_b.doc_root = doc_b.clone();
+            config.vhosts.insert(
+                "a.test".into(),
+                hj_core::config::VHostDecl {
+                    name: "a.test".into(),
+                    vh_root: doc_a.clone(),
+                    config_file: root.join("conf/vhosts/a.test.xml"),
+                    allow_symbol_link: None,
+                    restrained: false,
+                    enable_script: false,
+                    config: Some(Arc::new(vh_a)),
+                },
+            );
+            config.vhosts.insert(
+                "b.test".into(),
+                hj_core::config::VHostDecl {
+                    name: "b.test".into(),
+                    vh_root: doc_b.clone(),
+                    config_file: root.join("conf/vhosts/b.test.xml"),
+                    allow_symbol_link: None,
+                    restrained: false,
+                    enable_script: false,
+                    config: Some(Arc::new(vh_b)),
+                },
+            );
+            config.listeners.push(hj_core::config::Listener {
+                name: "Default".into(),
+                address: "*:80".into(),
+                secure: false,
+                tls: None,
+                vhost_map: vec![
+                    hj_core::config::VhostMap {
+                        vhost: "a.test".into(),
+                        domains: vec!["a.test".into()],
+                    },
+                    hj_core::config::VhostMap {
+                        vhost: "b.test".into(),
+                        domains: vec!["b.test".into()],
+                    },
+                ],
+                uds_path: None,
+                proxy_protocol: false,
+                proxy_protocol_peers: Vec::new(),
+            });
+            crate::state::ServerState::new(
+                Arc::new(config),
+                None,
+                None,
+                None,
+                Arc::new(hj_compress::PageDictRegistry::empty()),
+                1,
+                crate::state::XfCapsuleConfig::disabled(),
+                None,
+                false,
+                None,
+                false,
+                crate::state::RewriteTuning::default(),
+            )
+            .unwrap()
+        });
+        let holder = crate::serving_generation::ServingView::new(Arc::new(arc_swap::ArcSwap::new(
+            state.clone(),
+        )));
+        let state_for_bridge = state.clone();
+        let bridge = bridge::spawn_bridge(1, move |req: hj_core::Request, ctx: BridgeCtx| {
+            let st = state_for_bridge.clone();
+            async move {
+                crate::pipeline::handle(
+                    st,
+                    "Default",
+                    ctx.peer.ip(),
+                    ctx.local,
+                    ctx.peer.port(),
+                    ctx.is_tls,
+                    ctx.client_auth_requested,
+                    ctx.peer_unix,
+                    ctx.tls,
+                    ctx.proto,
+                    None,
+                    req,
+                )
+                .await
+            }
+        })
+        .unwrap();
+        let core = CoreHandler {
+            holder,
+            bridge,
+            listener_name: Arc::from("Default"),
+        };
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+
+        let client = std::thread::spawn(move || {
+            let stream = std::net::TcpStream::connect(local).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            let mut send_and_read = |req: &str| -> String {
+                writer.write_all(req.as_bytes()).unwrap();
+                writer.flush().unwrap();
+                let mut status_line = String::new();
+                reader.read_line(&mut status_line).unwrap();
+                assert!(
+                    status_line.starts_with("HTTP/1.1 200"),
+                    "unexpected status: {status_line:?}"
+                );
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                String::from_utf8(body).unwrap()
+            };
+
+            let req_a = "GET /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n";
+            let req_x1 = "GET /x.txt HTTP/1.1\r\nHost: a.test\r\n\r\n";
+            let req_x2 = "GET /x.txt HTTP/1.1\r\nHost: b.test\r\n\r\n";
+
+            // Warm memo for all 3 targets, then run X, A, A, X, A (same vhost)
+            // and X2, A, A, X2, A (cross-vhost) on the same keep-alive connection.
+            assert_eq!(send_and_read(req_x1), "BODY-X-VHOST1-LONGER");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+            assert_eq!(send_and_read(req_x1), "BODY-X-VHOST1-LONGER");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+
+            assert_eq!(send_and_read(req_x2), "BODY-X-VHOST2-DIFFERENT");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+            assert_eq!(send_and_read(req_x2), "BODY-X-VHOST2-DIFFERENT");
+            assert_eq!(send_and_read(req_a), "BODY-A-VHOST1");
+        });
+
+        let mut monoio_rt = build_core_runtime().unwrap();
+        monoio_rt.block_on(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_h1_bridged(
+                stream,
+                Vec::new(),
+                BridgeCtx::plain(peer, local, Proto::Http1),
+                core,
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        });
+        client.join().unwrap();
+        assert!(
+            state.metrics.fast_memo_hits.load(Ordering::Relaxed) > 0,
+            "fast memo must have served hits during keep-alive test"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ---- (U1) response-writer serialization ----
@@ -10417,6 +10696,8 @@ mod uds_tests {
                 by_suffix,
                 default_type: None,
             },
+            health_path: None,
+            access_log_json: None,
         };
         // The logger + bridge spawn on the CURRENT tokio runtime; keep the
         // runtime alive for the whole test (client I/O below is sync).

@@ -39,6 +39,48 @@ pub struct StreamingRequest;
 #[derive(Clone)]
 pub struct RequestTrailers(pub Vec<http::HeaderName>);
 
+/// Wrap an incoming body so any trailer frames matching `strip` are removed
+/// before reaching downstream handlers/proxies.
+pub fn strip_incoming_trailers(
+    body: IncomingBody,
+    strip: Vec<http::header::HeaderName>,
+) -> IncomingBody {
+    struct StripTrailers {
+        body: IncomingBody,
+        strip: Vec<http::header::HeaderName>,
+    }
+    impl HttpBody for StripTrailers {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(mut frame))) => {
+                    if let Some(trailers) = frame.trailers_mut() {
+                        for name in &self.strip {
+                            trailers.remove(name);
+                        }
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                other => other,
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.body.is_end_stream()
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            self.body.size_hint()
+        }
+    }
+    http_body_util::BodyExt::boxed(StripTrailers { body, strip })
+}
+
 /// Apply a cumulative body limit without buffering or losing trailer frames.
 pub fn limit_incoming(body: IncomingBody, limit: u64) -> IncomingBody {
     struct Limited {

@@ -79,6 +79,7 @@ fn ctx(doc_root: &Path) -> ReqCtx {
         vhosts: BTreeMap::new(),
         vhost_order: vec![],
         mime: Default::default(),
+        ..ServerConfig::default()
     });
     ReqCtx {
         server,

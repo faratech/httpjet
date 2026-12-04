@@ -48,7 +48,8 @@ definitions in `crates/httpjet/src/main.rs`:
 
 | Area | What is implemented |
 |---|---|
-| Protocols | HTTP/1.1, native HTTP/2 (including RFC 8441 WebSockets and multiplexed gRPC), HTTP/3 (QUIC with on-core LSAPI), TLS/mTLS, opt-in ACME automatic HTTPS, transactional TCP/Unix/QUIC listener reloads |
+| Protocols | HTTP/1.1, native HTTP/2 (including RFC 8441 WebSockets and multiplexed gRPC), HTTP/3 (QUIC with DCID cBPF steering, connection migration, and `FixedFd`), TLS/mTLS, opt-in ACME automatic HTTPS, transactional TCP/Unix/QUIC listener reloads |
+| Configuration & Middleware | Both LiteSpeed XML (`--root`) and declarative `httpjet.toml` (`--config`, scaffolded via `httpjet init`) with `force_https`, `spa_fallback`, `redirects`, proxy `strip_prefix`, CORS (with preflight), Basic Auth, external `forward_auth` (TCP/TLS/UDS keep-alive pool), built-in JWT/JWKS (`HS256/384/512`, `RS256/384/512`, `PS256`, `ES256/384`, `EdDSA`), per-route rate limiting, `error_pages`, opt-in `autoindex`, and `/healthz` |
 | PHP | Native LSAPI to `lsphp` (on-core across HTTP/1.1, HTTP/2, and HTTP/3), with an optional standalone supervised pool (`httpjet lsphp`, `httpjet lsphp-reload`) |
 | Content & Gateways | Static files, reverse proxy with HTTP/1 & HTTP/2 WebSockets, SSE, shared upstream HTTP/2 gRPC multiplexing, and LiteSpeed ESI fragment assembly |
 | Rewrites & `.htaccess` | Apache `mod_rewrite` / `.htaccess`, `mod_headers` (value expressions, formatters, `echo`, `note`, status/header guards, `RequestHeader`), `FileETag`, directory-scoped `AddOutputFilterByType DEFLATE`, scoped `H2EarlyHints` |
@@ -116,6 +117,34 @@ methodology, the per-release speed curve, per-round TSVs, checks, and all
 raw logs are at
 [httpjet.net/docs/performance](https://httpjet.net/docs/performance) and on
 the [benchmark page](https://httpjet.net/benchmarks/).
+
+### 0.3.2 vs 0.2.9 (dedicated lab)
+
+Same-VM 10-round interleaved matched Unified-PGO comparison on a dedicated GCE
+`c4-highmem-8` VM (loopback, 4 server / 4 load-generator vCPUs, **340 runs,
+53,200,000 requests, 0 errors**, 2026-12-03, `0.3.2` with `lto = "fat"`; raw
+TSVs and interactive charts at
+[httpjet.net/docs/performance#release-0-3-2](https://httpjet.net/docs/performance#release-0-3-2)):
+
+| Workload (c4-highmem-8, 10-round matched) | 0.2.9 req/s | 0.3.2 req/s | Change | 0.2.9 p99 | 0.3.2 p99 |
+|---|---:|---:|---:|---:|---:|
+| H2 empty body | 1,757,607 | **1,788,213** | **+1.74%** | 0.142 ms | **0.132 ms** |
+| H2 static 1 KiB | 1,509,905 | **1,556,574** | **+3.09%** | 0.224 ms | **0.217 ms** |
+| H2 static 64 KiB | 152,524 | **153,229** | **+0.46%** | 2.050 ms | 2.070 ms |
+| H2 heavy `.htaccess` | 1,146,603 | **1,185,052** | **+3.35%** | 0.200 ms | **0.195 ms** |
+| H2 page-cache hit | 1,318,265 | 1,314,780 | −0.26% | 0.828 ms | 0.874 ms |
+| H2 cookied cache | 165,479 | **957,806** | **+478.81%** | 10.625 ms | **1.070 ms** |
+| H1 static 1 KiB | 407,918 | **413,352** | **+1.33%** | 0.467 ms | **0.462 ms** |
+| H1 heavy `.htaccess` | 375,915 | **376,702** | **+0.21%** | 0.424 ms | **0.417 ms** |
+| H1 PHP/LSAPI | 68,244 | **69,198** | **+1.40%** | 1.020 ms | **1.008 ms** |
+| H2 PHP/LSAPI | 63,092 | **64,876** | **+2.83%** | 2.575 ms | **2.490 ms** |
+| H3 empty body | 139,549 | **217,023** | **+55.52%** | 3.420 ms | **2.426 ms** |
+| H3 static 1 KiB | 121,439 | **186,623** | **+53.68%** | 4.222 ms | **2.804 ms** |
+| H3 heavy `.htaccess` | 101,094 | **144,992** | **+43.42%** | 4.762 ms | 6.305 ms |
+| H3 page-cache hit | 98,116 | **121,871** | **+24.21%** | 5.178 ms | 22.432 ms |
+| H3 cookied cache | 61,317 | **114,572** | **+86.85%** | 9.788 ms | 22.729 ms |
+| H3 PHP/LSAPI | 44,596 | 43,414 | −2.65% | 13.482 ms | 14.144 ms |
+| H3 static 64 KiB | 11,780 | 11,743 | −0.32% | 39.184 ms | 50.117 ms |
 
 ### 0.3.1-2 vs 0.2.9 (dedicated lab & ARM64 verification)
 

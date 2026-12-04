@@ -435,8 +435,16 @@ pub(super) fn begin_ready_response(
             let hdr_pos = b.len();
             b.resize(hdr_pos + 9, 0);
             enc.encode_header(b, ":status", head.status.as_str());
+            let mut deferred_date: Option<&http::HeaderValue> = None;
             for (name, value) in headers_ref.iter() {
+                if name == http::header::DATE && deferred_date.is_none() {
+                    deferred_date = Some(value);
+                    continue;
+                }
                 enc.encode_header(b, name.as_str(), value.as_bytes());
+            }
+            if let Some(date_val) = deferred_date {
+                enc.encode_header(b, "date", date_val.as_bytes());
             }
             let block_len = b.len() - (hdr_pos + 9);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -642,9 +650,10 @@ fn file_stream_body(
     use std::sync::Arc;
 
     const CHUNK: usize = 64 * 1024;
-    // Large transfers (above the file-cache in-mem tier, so every request streams)
-    // read in 1 MiB chunks: 16× fewer read syscalls + blocking-pool hops for a big
-    // download, while small/ranged serves keep the lean 64 KiB buffer.
+    // Mid-sized uncached files (256 KiB ..= 4 MiB) read in 256 KiB chunks (4x fewer
+    // Tokio blocking-pool hops than 64 KiB); very large downloads (> 4 MiB) use 1 MiB.
+    const MEDIUM: u64 = 256 * 1024;
+    const MEDIUM_CHUNK: usize = 256 * 1024;
     const LARGE: u64 = 4 * 1024 * 1024;
     const LARGE_CHUNK: usize = 1024 * 1024;
     let (start, total) = match range {
@@ -654,24 +663,34 @@ fn file_stream_body(
         }
         None => (0, len),
     };
-    let chunk = if total > LARGE { LARGE_CHUNK } else { CHUNK };
+    let chunk = if total > LARGE {
+        LARGE_CHUNK
+    } else if total >= MEDIUM {
+        MEDIUM_CHUNK
+    } else {
+        CHUNK
+    };
     let file = file.map(Arc::new);
-    // State: (the open file once we have it, current offset, bytes still to send).
+    let path_opt = if file.is_some() { None } else { Some(path) };
+    // State: (the open file once we have it, optional path until opened, current offset, bytes still to send).
     // Positional reads (pread) never touch the descriptor's cursor, so a pinned
     // `FileBody.file` fd shared with other in-flight responses stays undisturbed.
-    let stream =
-        futures_util::stream::unfold((file, start, total), move |(file, off, remaining)| {
-            let path = path.clone();
-            async move {
-                if remaining == 0 {
-                    return None;
-                }
-                let read = async {
-                    let f = match file {
-                        Some(f) => f,
-                        None => Arc::new(
+    let stream = futures_util::stream::unfold(
+        (file, path_opt, start, total),
+        move |(file, path_opt, off, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let read = async {
+                let f = match file {
+                    Some(f) => f,
+                    None => {
+                        let open_path = path_opt.ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::Other, "missing file path")
+                        })?;
+                        Arc::new(
                             run_blocking(move || {
-                                let f = std::fs::File::open(&path)?;
+                                let f = std::fs::File::open(&open_path)?;
                                 if total > LARGE {
                                     // Kernel readahead for the sequential scan; advisory, errors ignored.
                                     let _ = rustix::fs::fadvise(
@@ -684,63 +703,64 @@ fn file_stream_body(
                                 Ok(f)
                             })
                             .await?,
-                        ),
-                    };
-                    let want = (remaining as usize).min(chunk);
-                    let reader = f.clone();
-                    let buf = run_blocking(move || {
-                        // Reuse a warm buffer from `BODY_BUFS` (avoids 16 minor page
-                        // faults + `madvise(MADV_DONTNEED)` per 64 KiB chunk under
-                        // `MIMALLOC_PURGE_DELAY=0`) and read into uninitialized spare
-                        // capacity capped to `want` bytes. EINTR retries instead of
-                        // resetting the stream (parity with the bridge read loop).
-                        let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, want);
-                        let read_len = loop {
-                            let spare = &mut buf.spare_capacity_mut()[..want];
-                            match rustix::io::pread(&*reader, spare, off) {
-                                Ok((init, _)) => break init.len(),
-                                Err(rustix::io::Errno::INTR) => continue,
-                                Err(e) => {
-                                    hj_core::recycle::BODY_BUFS
-                                        .give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
-                                    return Err(std::io::Error::from(e));
-                                }
+                        )
+                    }
+                };
+                let want = (remaining as usize).min(chunk);
+                let reader = f.clone();
+                let buf = run_blocking(move || {
+                    // Reuse a warm buffer from `BODY_BUFS` (avoids 16 minor page
+                    // faults + `madvise(MADV_DONTNEED)` per 64 KiB chunk under
+                    // `MIMALLOC_PURGE_DELAY=0`) and read into uninitialized spare
+                    // capacity capped to `want` bytes. EINTR retries instead of
+                    // resetting the stream (parity with the bridge read loop).
+                    let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, want);
+                    let read_len = loop {
+                        let spare = &mut buf.spare_capacity_mut()[..want];
+                        match rustix::io::pread(&*reader, spare, off) {
+                            Ok((init, _)) => break init.len(),
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(e) => {
+                                hj_core::recycle::BODY_BUFS
+                                    .give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+                                return Err(std::io::Error::from(e));
                             }
-                        };
-                        // SAFETY: `rustix::io::pread` initialized the first `read_len`
-                        // bytes of `buf.spare_capacity_mut()[..want]`, and `buf` was
-                        // empty (`len == 0`) with `capacity >= want >= read_len`.
-                        unsafe { buf.set_len(read_len) };
-                        Ok(buf)
-                    })
-                    .await?;
-                    Ok::<_, std::io::Error>((
-                        f,
-                        hj_core::recycle::BODY_BUFS.freeze(buf, hj_core::recycle::BODY_BUF_CAP),
-                    ))
+                        }
+                    };
+                    // SAFETY: `rustix::io::pread` initialized the first `read_len`
+                    // bytes of `buf.spare_capacity_mut()[..want]`, and `buf` was
+                    // empty (`len == 0`) with `capacity >= want >= read_len`.
+                    unsafe { buf.set_len(read_len) };
+                    Ok(buf)
+                })
+                .await?;
+                Ok::<_, std::io::Error>((
+                    f,
+                    hj_core::recycle::BODY_BUFS.freeze(buf, hj_core::recycle::BODY_BUF_CAP),
+                ))
+            }
+            .await;
+            match read {
+                Ok((_, chunk)) if chunk.is_empty() => {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file shortened while streaming response",
+                    );
+                    let item: Result<Frame<Bytes>, hj_core::BoxError> = Err(Box::new(err));
+                    Some((item, (None, None, off, 0)))
                 }
-                .await;
-                match read {
-                    Ok((_, chunk)) if chunk.is_empty() => {
-                        let err = std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "file shortened while streaming response",
-                        );
-                        let item: Result<Frame<Bytes>, hj_core::BoxError> = Err(Box::new(err));
-                        Some((item, (None, off, 0)))
-                    }
-                    Ok((f, chunk)) => {
-                        let n = chunk.len() as u64;
-                        let item: Result<Frame<Bytes>, hj_core::BoxError> = Ok(Frame::data(chunk));
-                        Some((item, (Some(f), off + n, remaining - n)))
-                    }
-                    Err(e) => {
-                        let item: Result<Frame<Bytes>, hj_core::BoxError> = Err(Box::new(e));
-                        Some((item, (None, off, 0))) // yield the error, then end next poll
-                    }
+                Ok((f, chunk)) => {
+                    let n = chunk.len() as u64;
+                    let item: Result<Frame<Bytes>, hj_core::BoxError> = Ok(Frame::data(chunk));
+                    Some((item, (Some(f), None, off + n, remaining - n)))
+                }
+                Err(e) => {
+                    let item: Result<Frame<Bytes>, hj_core::BoxError> = Err(Box::new(e));
+                    Some((item, (None, None, off, 0))) // yield the error, then end next poll
                 }
             }
-        });
+        },
+    );
     StreamBody::new(stream).boxed()
 }
 

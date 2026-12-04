@@ -690,7 +690,76 @@ pub(crate) fn load_cert_chain(
         }
     }
 
+    // RFC 8446 §4.4.2: omit redundant trailing self-signed root CAs from chains
+    // that already include at least one intermediate (`chain.len() > 2`), saving
+    // ~1.4 KiB TX on every cold TLS 1.3 handshake while keeping 2-cert chains intact.
+    while chain.len() > 2
+        && chain
+            .last()
+            .is_some_and(|cert| is_self_signed_cert(cert.as_ref()))
+    {
+        chain.pop();
+    }
+
     Ok(chain)
+}
+
+/// Parse an ASN.1 DER TLV `(tag, value_slice, rest_slice)` without panicking.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len < 0x80 {
+        (first_len as usize, rest)
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let (len_bytes, tail) = rest.split_at_checked(n)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | (b as usize);
+        }
+        (len, tail)
+    };
+    let (val, tail) = rest.split_at_checked(len)?;
+    Some((tag, val, tail))
+}
+
+/// Returns `true` if `der` is an X.509 certificate whose DER-encoded `issuer`
+/// and `subject` fields are byte-identical (a self-signed root CA).
+fn is_self_signed_cert(der: &[u8]) -> bool {
+    let Some((0x30, cert_seq, _)) = der_tlv(der) else {
+        return false;
+    };
+    let Some((0x30, mut tbs, _)) = der_tlv(cert_seq) else {
+        return false;
+    };
+    // Optional explicit [0] version tag.
+    if let Some((0xa0, _, rest)) = der_tlv(tbs) {
+        tbs = rest;
+    }
+    // serialNumber (INTEGER)
+    let Some((0x02, _, rest)) = der_tlv(tbs) else {
+        return false;
+    };
+    // signature AlgorithmIdentifier (SEQUENCE)
+    let Some((0x30, _, rest)) = der_tlv(rest) else {
+        return false;
+    };
+    // issuer (SEQUENCE)
+    let Some((0x30, issuer, rest)) = der_tlv(rest) else {
+        return false;
+    };
+    // validity (SEQUENCE)
+    let Some((0x30, _, rest)) = der_tlv(rest) else {
+        return false;
+    };
+    // subject (SEQUENCE)
+    let Some((0x30, subject, _)) = der_tlv(rest) else {
+        return false;
+    };
+    !issuer.is_empty() && issuer == subject
 }
 
 /// Load and parse all PEM certificates from a file into DER form.
@@ -1935,6 +2004,8 @@ mod tests {
             vhosts: Default::default(),
             vhost_order: vec![],
             mime: Default::default(),
+            health_path: None,
+            access_log_json: None,
         }
     }
 

@@ -320,6 +320,12 @@ where
     out.put_bytes(0, 4);
 
     // --- env table ---
+    let env_total_bytes: usize = env
+        .iter()
+        .map(|(k, v)| 4 + k.as_ref().len() + 1 + v.as_ref().len() + 1)
+        .sum::<usize>()
+        + 4;
+    out.reserve(env_total_bytes);
     for (k, v) in env {
         let kb = k.as_ref().as_bytes();
         let vb = v.as_ref().as_bytes();
@@ -329,8 +335,13 @@ where
         if klen > u16::MAX as usize || vlen > u16::MAX as usize {
             return Err(FieldTooLong("LSAPI env field exceeds u16 length prefix"));
         }
-        out.put_u16(klen as u16); // big-endian
-        out.put_u16(vlen as u16); // big-endian
+        let prefix = [
+            (klen as u16).to_be_bytes()[0],
+            (klen as u16).to_be_bytes()[1],
+            (vlen as u16).to_be_bytes()[0],
+            (vlen as u16).to_be_bytes()[1],
+        ];
+        out.extend_from_slice(&prefix);
         out.extend_from_slice(kb);
         out.put_u8(0);
         let value_pos = out.len(); // absolute buffer index of the value bytes
@@ -384,12 +395,21 @@ where
 
     // Per-slot (len, off) for the 25 well-known headers (off 0 == absent).
     let mut known: [(u16, i32); KNOWN_HEADER_COUNT] = [(0, 0); KNOWN_HEADER_COUNT];
-    // Pass 1: count unknown headers so the offset-table reservation is exact.
-    let unknown_cnt = headers
-        .iter()
-        .filter(|header| header.known_index().is_none())
-        .count();
+    // Pass 1: count unknown headers and exact header-block byte size so `out`
+    // reserves once for both the offset tables and the raw header block.
+    let mut unknown_cnt = 0usize;
+    let mut hdr_block_bytes = 0usize;
+    for header in headers {
+        if header.known_index().is_none() {
+            unknown_cnt += 1;
+        }
+        hdr_block_bytes = hdr_block_bytes
+            .saturating_add(header.name().len())
+            .saturating_add(header.value().len())
+            .saturating_add(4);
+    }
     let unknown_table_len = unknown_cnt * 16; // (nameOff, nameLen, valueOff, valueLen)
+    out.reserve(HEADER_INDEX_LEN + unknown_table_len + hdr_block_bytes);
 
     // --- reserve: lsapi_http_header_index + lsapi_header_offset[unknown] ------
     let index_start = out.len();

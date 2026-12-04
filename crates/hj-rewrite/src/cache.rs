@@ -162,7 +162,12 @@ fn tls_htaccess_slot(cache_id: u64, path: &Path) -> usize {
     (h.finish() as usize) & (TLS_HTACCESS_SLOTS - 1)
 }
 
-fn tls_chain_slot(cache_id: u64, docroot: &Path, dir_prefix: &str, access_file_name: &str) -> usize {
+fn tls_chain_slot(
+    cache_id: u64,
+    docroot: &Path,
+    dir_prefix: &str,
+    access_file_name: &str,
+) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
     cache_id.hash(&mut h);

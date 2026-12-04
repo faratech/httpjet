@@ -315,7 +315,7 @@ struct GcmMessageEncrypter {
 }
 
 /// Records with at least this much plaintext take [`hj_gcm::GatherGcm`]; below it the copy is
-/// cheaper than the extra cipher calls.
+/// cheaper than the extra cipher calls (verified by A/B: 256 B regressed small-record H1/H2).
 const GATHER_MIN: usize = 2048;
 
 /// Kill switch: env `RUSTLS_HJ_GATHER_SEAL=0` (read once) keeps the copy-then-seal path.

@@ -1224,6 +1224,8 @@ mod tests {
             vhosts: Default::default(),
             vhost_order: vec![],
             mime: Default::default(),
+            health_path: None,
+            access_log_json: None,
         })
     }
 

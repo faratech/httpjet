@@ -812,14 +812,20 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
             .collect();
 
     let mut websockets = Vec::new();
-    for mapping in raw.websocket_list.into_iter().flat_map(|list| list.websocket) {
+    for mapping in raw
+        .websocket_list
+        .into_iter()
+        .flat_map(|list| list.websocket)
+    {
         let ca = nonempty(mapping.ca_cert_file);
         let uri = nonempty(mapping.uri);
         let address = nonempty(mapping.address);
         if let Some(path) = &ca
-            && (uri.is_none() || !address.as_deref().is_some_and(|url| {
-                url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
-            }))
+            && (uri.is_none()
+                || !address.as_deref().is_some_and(|url| {
+                    url.split_once("://")
+                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
+                }))
         {
             return Err(ConfigError::InvalidValue {
                 path: config_path.clone(),
@@ -828,7 +834,7 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
                 reason: "requires a URI and an explicit wss:// upstream".into(),
             });
         }
-        if let (Some(uri), Some(address)) = (uri,address) {
+        if let (Some(uri), Some(address)) = (uri, address) {
             websockets.push(WebSocketMap {
                 uri,
                 address,
@@ -1055,6 +1061,18 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
         access_file_name,
         // OLS `enable(getLongValue(.., "enabled", 0, 1, 1))` on the vhost file.
         disabled: ols_long_value(&raw.enabled, 0, 1, 1) == 0,
+        forward_auth: Vec::new(),
+        jwt_auth: Vec::new(),
+        route_rate_limits: Vec::new(),
+        force_https: false,
+        spa_fallback: None,
+        redirects: Vec::new(),
+        strip_prefix_routes: Vec::new(),
+        cors: Vec::new(),
+        basic_auth: Vec::new(),
+        error_pages: std::collections::BTreeMap::new(),
+        autoindex: false,
+        identity_headers: Vec::new(),
     })
 }
 

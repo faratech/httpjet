@@ -108,6 +108,23 @@ impl AsyncWriteRent for DirectWriteSocket {
             if count == 0 {
                 return (Ok(0), buf_vec);
             }
+            if self.ring_small {
+                // Match `write`: small H1-over-TLS vectored writes (e.g. a 2-record
+                // TLS flush) ride the io_uring ring so many keep-alive sockets batch
+                // into shared `io_uring_enter` calls.
+                // SAFETY: `read_iovec_ptr()` yields `count` valid `libc::iovec` entries.
+                let iovecs = unsafe { std::slice::from_raw_parts(buf_vec.read_iovec_ptr(), count) };
+                let mut total = 0usize;
+                for iov in iovecs {
+                    total = total.saturating_add(iov.iov_len);
+                    if total > RING_WRITE_MAX {
+                        break;
+                    }
+                }
+                if total <= RING_WRITE_MAX {
+                    return self.inner.writev(buf_vec).await;
+                }
+            }
             // SAFETY: an all-zero msghdr is an empty C message header. Set
             // only the iovecs so both libc layouts retain zeroed padding.
             let mut message: libc::msghdr = unsafe { std::mem::zeroed() };

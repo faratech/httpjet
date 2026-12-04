@@ -19,6 +19,8 @@ pub enum HandlerError {
     BadRequest,
     #[error("not found")]
     NotFound,
+    #[error("directory has no index file")]
+    DirWithoutIndex,
     #[error("forbidden")]
     Forbidden,
     #[error("bad gateway: {0}")]
@@ -43,7 +45,7 @@ impl HandlerError {
         use http::StatusCode as S;
         match self {
             HandlerError::BadRequest => S::BAD_REQUEST,
-            HandlerError::NotFound => S::NOT_FOUND,
+            HandlerError::NotFound | HandlerError::DirWithoutIndex => S::NOT_FOUND,
             HandlerError::Forbidden => S::FORBIDDEN,
             HandlerError::BadGateway(_) => S::BAD_GATEWAY,
             HandlerError::ServiceUnavailable => S::SERVICE_UNAVAILABLE,

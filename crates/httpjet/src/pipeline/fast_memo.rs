@@ -492,6 +492,9 @@ pub(super) struct PageMemoServe {
     pub key_hash: u64,
     pub variant_codec: Option<u8>,
     pub deadline: Instant,
+    pub stored_at: Instant,
+    pub stamp_age: bool,
+    pub stamped_age_sec: u64,
     pub lease: hj_pagecache::SnapshotLease,
 }
 
@@ -646,6 +649,9 @@ pub(super) fn probe_shared_serve<E>(
                                 key_hash: page.key_hash,
                                 variant_codec: e.variant_codec,
                                 deadline: effective_deadline.min(e.expires),
+                                stored_at: page.stored_at,
+                                stamp_age: e.stamp_age,
+                                stamped_age_sec: e.stamped_age_sec,
                                 lease: page.lease.clone(),
                             })
                         } else {

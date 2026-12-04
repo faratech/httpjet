@@ -63,6 +63,7 @@ fn router(maps: &[(&str, &[&str])]) -> Router {
             by_suffix: BTreeMap::new(),
             default_type: None,
         },
+        ..ServerConfig::default()
     }))
 }
 

@@ -474,7 +474,8 @@ where
                     && !state.end_stream
                     && state.headers_done
                     && (state.websocket()
-                        || state.method.as_ref() == Some(&http::Method::POST)
+                        || recv.rpc_streaming
+                            && state.method.as_ref() == Some(&http::Method::POST)
                             && hj_core::grpc::is_grpc(&state.headers))
             });
             if eligible {

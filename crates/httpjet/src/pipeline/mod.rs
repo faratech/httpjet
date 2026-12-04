@@ -43,7 +43,9 @@ pub(crate) mod esi;
 mod expires_tests;
 pub(crate) mod fast_bridge;
 pub(crate) mod fast_memo;
+mod forward_auth;
 mod htaccess_apply;
+mod native_mw;
 mod proxy_glue;
 mod response_util;
 mod rewrite_glue;
@@ -582,6 +584,21 @@ thread_local! {
         const { std::cell::RefCell::new([const { None }; H2_MEMO_HINT_SLOTS]) };
 }
 
+#[inline]
+fn refresh_page_age_in_place(
+    page: &mut fast_memo::PageMemoServe,
+    headers: &mut Arc<http::HeaderMap>,
+    now: std::time::Instant,
+) {
+    if page.stamp_age {
+        let age_sec = now.saturating_duration_since(page.stored_at).as_secs();
+        if age_sec != page.stamped_age_sec {
+            Arc::make_mut(headers).insert(http::header::AGE, http::HeaderValue::from(age_sec));
+            page.stamped_age_sec = age_sec;
+        }
+    }
+}
+
 /// Probe only a transport-validated, complete H2 GET head. Every application
 /// guard remains live; returning `false` grants nothing and uses the ordinary
 /// handler path. On a warm `H2_MEMO_HINTS` hit, invokes `visit` with borrowed
@@ -625,8 +642,8 @@ pub(crate) fn probe_borrowed_h2_memo(
                 .map_or(0, |store| store.memo_epoch());
             let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
             let fast_hit = H2_MEMO_HINTS.with(|cell| {
-                let table = cell.borrow();
-                let Some(hint) = table.get(slot_idx).and_then(Option::as_ref) else {
+                let mut table = cell.borrow_mut();
+                let Some(hint) = table.get_mut(slot_idx).and_then(Option::as_mut) else {
                     return false;
                 };
                 if hint.template_id != template_id
@@ -645,16 +662,26 @@ pub(crate) fn probe_borrowed_h2_memo(
                 if now >= hint.expires {
                     return false;
                 }
-                if let Some(page) = hint.page.as_ref()
-                    && (now >= page.deadline || !page.lease.is_current())
-                {
-                    return false;
+                if let Some(page) = hint.page.as_mut() {
+                    if now >= page.deadline || !page.lease.is_current() {
+                        return false;
+                    }
+                    refresh_page_age_in_place(page, &mut hint.headers, now);
                 }
                 let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
-                if changed.is_some()
-                    || !state
-                        .client_throttle
-                        .allow_deferring_rejection_at(hint.client_ip, now)
+                if let Some(new_date) = changed {
+                    if hint.headers.contains_key(http::header::EXPIRES) {
+                        return false;
+                    }
+                    // Second rolled over while the memo entry itself is still valid:
+                    // refresh only `Date` + `date_sec` in place instead of dropping
+                    // the warm hint and triggering a 100-connection memo stampede.
+                    hint.date_sec = date_sec;
+                    Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
+                }
+                if !state
+                    .client_throttle
+                    .allow_deferring_rejection_at(hint.client_ip, now)
                 {
                     return false;
                 }
@@ -730,6 +757,7 @@ pub(crate) fn probe_borrowed_h2_memo(
         method,
         uri,
         headers,
+        None,
         None,
         None,
     ) {
@@ -813,13 +841,16 @@ pub(crate) fn h2_memo_batch_eligible(state: &ServerState, template_id: u64) -> b
 /// while still validating `generation`, `purge_epoch`, `response_epoch`,
 /// `expires`, `date_sec`, `client_throttle`, telemetry, and access logging.
 pub(crate) struct H1MemoHint {
+    state_ptr: usize,
     generation: u64,
     purge_epoch: u64,
     response_epoch: Option<Arc<str>>,
     vhost_idx: usize,
+    peer_is_loopback: bool,
     client_ip: IpAddr,
     date_sec: u64,
     expires: std::time::Instant,
+    page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
     body: bytes::Bytes,
     log: Option<Arc<hj_log::AccessLogger>>,
@@ -849,6 +880,17 @@ pub(crate) fn flush_h1_memo_hint(state: &ServerState, hint_slot: &mut Option<H1M
         .metrics
         .fast_memo_hits
         .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    if let Some(page) = hint.page.as_ref() {
+        state
+            .telemetry
+            .record_cache_hits_batch_idx(hint.peer_is_loopback, hint.vhost_idx, count);
+        crate::lscache::record_response_memo_hits_batch(
+            state,
+            page.key_hash,
+            page.variant_codec,
+            count,
+        );
+    }
     state
         .telemetry
         .record_requests_batch_200(Proto::Http1, hint.vhost_idx, count);
@@ -900,13 +942,14 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
     method: &http::Method,
     uri: &http::Uri,
     headers: &http::HeaderMap,
-    reused_head: bool,
     now: std::time::Instant,
-    hint_slot: &mut Option<H1MemoHint>,
+    mut hint_slot: Option<&mut Option<H1MemoHint>>,
     visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes),
 ) -> BorrowedMemoOutcome {
-    if reused_head
-        && let Some(hint) = hint_slot.as_mut()
+    let state_ptr = std::ptr::from_ref(state) as usize;
+    if let Some(slot) = hint_slot.as_deref_mut()
+        && let Some(hint) = slot.as_mut()
+        && hint.state_ptr == state_ptr
         && hint.generation == state.generation
         && hint.purge_epoch
             == state
@@ -915,10 +958,28 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                 .map_or(0, |store| store.memo_epoch())
         && hint.response_epoch.as_deref() == state.response_cache_epoch.as_deref()
         && now < hint.expires
+        && hint
+            .page
+            .as_ref()
+            .is_none_or(|page| now < page.deadline && page.lease.is_current())
     {
+        if let Some(page) = hint.page.as_mut() {
+            refresh_page_age_in_place(page, &mut hint.headers, now);
+        }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
+        let date_ok = if let Some(new_date) = changed {
+            if hint.headers.contains_key(http::header::EXPIRES) {
+                false
+            } else {
+                hint.date_sec = date_sec;
+                Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
+                true
+            }
+        } else {
+            true
+        };
         let throttle_disabled = state.client_throttle.is_disabled();
-        if changed.is_none()
+        if date_ok
             && (throttle_disabled
                 || state
                     .client_throttle
@@ -941,6 +1002,19 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                         .metrics
                         .fast_memo_hits
                         .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(page) = hint.page.as_ref() {
+                        state.telemetry.record_cache_hits_batch_idx(
+                            hint.peer_is_loopback,
+                            hint.vhost_idx,
+                            count,
+                        );
+                        crate::lscache::record_response_memo_hits_batch(
+                            state,
+                            page.key_hash,
+                            page.variant_codec,
+                            count,
+                        );
+                    }
                     state
                         .telemetry
                         .record_requests_batch_200(Proto::Http1, hint.vhost_idx, count);
@@ -961,6 +1035,16 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     .metrics
                     .fast_memo_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(page) = hint.page.as_ref() {
+                    state
+                        .telemetry
+                        .record_cache_hit_idx(hint.peer_is_loopback, hint.vhost_idx);
+                    crate::lscache::record_response_memo_hit_codec(
+                        state,
+                        page.key_hash,
+                        page.variant_codec,
+                    );
+                }
                 state.telemetry.record_request(
                     Proto::Http1,
                     200,
@@ -993,9 +1077,11 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
             return BorrowedMemoOutcome::Hit;
         }
     }
-    if hint_slot.is_some() {
-        flush_h1_memo_hint(state, hint_slot);
-        *hint_slot = None;
+    if let Some(slot) = hint_slot.as_deref_mut()
+        && slot.is_some()
+    {
+        flush_h1_memo_hint(state, slot);
+        *slot = None;
     }
     let mut probed_miss = false;
     if let Some((hdrs, body)) = probe_borrowed_memo_inner(
@@ -1011,7 +1097,8 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         method,
         uri,
         headers,
-        Some(hint_slot),
+        hint_slot,
+        None,
         Some(&mut probed_miss),
     ) {
         visit(&hdrs, &body);
@@ -1023,9 +1110,231 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
     }
 }
 
+const H3_RAW_MEMO_SLOTS: usize = 64;
+const H3_RAW_QPACK_MAX: usize = 512;
+
+/// Thread-local 64-slot direct-mapped H3 memo hint keyed by exact validated raw
+/// QPACK field-section bytes (`raw_qpack == field`). Populated only AFTER full
+/// RFC 9114 QPACK decode + authorized `probe_borrowed_h3_memo` hit, allowing
+/// `drive_one_conn` to serve repeated H3 static/page-cache GETs directly with
+/// zero QPACK decode, zero `http::Request`/`HeaderMap` allocation, zero
+/// `Recycled<F>` boxing, and zero `flume` completion-channel hops.
+struct H3RawMemoHint {
+    raw_hash: u64,
+    raw_qpack: Vec<u8>,
+    state_ptr: usize,
+    generation: u64,
+    listener: Box<str>,
+    peer_ip: IpAddr,
+    peer_is_loopback: bool,
+    client_auth_requested: bool,
+    has_client_cert: bool,
+    purge_epoch: u64,
+    response_epoch: Option<Arc<str>>,
+    vhost_idx: usize,
+    client_ip: IpAddr,
+    date_sec: u64,
+    expires: std::time::Instant,
+    page: Option<fast_memo::PageMemoServe>,
+    headers: Arc<http::HeaderMap>,
+    body: bytes::Bytes,
+    log: Option<Arc<hj_log::AccessLogger>>,
+    log_chunk_slot: usize,
+    log_prefix: Option<Box<[u8]>>,
+    pending_hits: u64,
+    batch_started: Option<std::time::Instant>,
+    last_now: Option<std::time::Instant>,
+}
+
+fn flush_h3_raw_memo_hint(state: &ServerState, hint: &mut H3RawMemoHint) {
+    let count = std::mem::take(&mut hint.pending_hits);
+    hint.batch_started = None;
+    if count == 0 {
+        return;
+    }
+    state
+        .metrics
+        .fast_memo_hits
+        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    if let Some(page) = hint.page.as_ref() {
+        state
+            .telemetry
+            .record_cache_hits_batch_idx(hint.peer_is_loopback, hint.vhost_idx, count);
+        crate::lscache::record_response_memo_hits_batch(
+            state,
+            page.key_hash,
+            page.variant_codec,
+            count,
+        );
+    }
+    state
+        .telemetry
+        .record_requests_batch_200(Proto::Http3, hint.vhost_idx, count);
+    if let Some(log) = hint.log.as_ref()
+        && let Some(prefix) = hint.log_prefix.as_deref()
+    {
+        let now = hint.last_now.unwrap_or_else(std::time::Instant::now);
+        record_prefixed_access_lines_batch(log, hint.log_chunk_slot, now, prefix, count);
+    }
+}
+
+thread_local! {
+    static H3_RAW_MEMO_HINTS: std::cell::RefCell<[Option<H3RawMemoHint>; H3_RAW_MEMO_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; H3_RAW_MEMO_SLOTS]) };
+}
+
+#[inline]
+fn hash_raw_qpack(raw: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(raw);
+    h.finish()
+}
+
+/// Zero-allocation synchronous H3 fast-memo probe directly from raw QPACK bytes.
+/// Invokes `visit` with borrowed `(&Arc<HeaderMap>, &Bytes)` inside the TLS
+/// borrow; returning `true` confirms the response was written/queued and records
+/// metrics, telemetry, and access logs. Any miss, expiry, or guard mismatch
+/// returns `false` so the caller falls through to the full RFC 9114 path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_borrowed_h3_raw_memo(
+    state: &ServerState,
+    listener: &str,
+    peer_ip: IpAddr,
+    client_auth_requested: bool,
+    has_client_cert: bool,
+    raw_qpack: &[u8],
+    now: std::time::Instant,
+    visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes) -> bool,
+) -> bool {
+    if raw_qpack.is_empty()
+        || raw_qpack.len() > H3_RAW_QPACK_MAX
+        || state.request_id_header
+        || state.waf.is_some()
+        || !state.extensions.is_empty()
+    {
+        return false;
+    }
+    #[cfg(feature = "otel")]
+    if crate::otel::enabled() {
+        return false;
+    }
+    let raw_hash = hash_raw_qpack(raw_qpack);
+    let slot_idx = (raw_hash as usize) & (H3_RAW_MEMO_SLOTS - 1);
+    let state_ptr = std::ptr::from_ref(state) as usize;
+    let purge_epoch = state
+        .page_cache
+        .as_ref()
+        .map_or(0, |store| store.memo_epoch());
+    H3_RAW_MEMO_HINTS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let Some(hint) = table.get_mut(slot_idx).and_then(Option::as_mut) else {
+            return false;
+        };
+        if hint.raw_hash != raw_hash
+            || hint.state_ptr != state_ptr
+            || hint.generation != state.generation
+            || hint.peer_ip != peer_ip
+            || hint.client_auth_requested != client_auth_requested
+            || hint.has_client_cert != has_client_cert
+            || hint.purge_epoch != purge_epoch
+            || hint.listener.as_ref() != listener
+            || hint.response_epoch.as_deref() != state.response_cache_epoch.as_deref()
+            || hint.raw_qpack.as_slice() != raw_qpack
+        {
+            if hint.state_ptr == state_ptr && hint.pending_hits > 0 {
+                flush_h3_raw_memo_hint(state, hint);
+            }
+            return false;
+        }
+        if now >= hint.expires {
+            if hint.pending_hits > 0 {
+                flush_h3_raw_memo_hint(state, hint);
+            }
+            return false;
+        }
+        if let Some(page) = hint.page.as_mut() {
+            if now >= page.deadline || !page.lease.is_current() {
+                if hint.pending_hits > 0 {
+                    flush_h3_raw_memo_hint(state, hint);
+                }
+                return false;
+            }
+            refresh_page_age_in_place(page, &mut hint.headers, now);
+        }
+        let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
+        if let Some(new_date) = changed {
+            if hint.headers.contains_key(http::header::EXPIRES) {
+                if hint.pending_hits > 0 {
+                    flush_h3_raw_memo_hint(state, hint);
+                }
+                return false;
+            }
+            hint.date_sec = date_sec;
+            Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
+        }
+        let throttle_disabled = state.client_throttle.is_disabled();
+        if !throttle_disabled
+            && !state
+                .client_throttle
+                .allow_deferring_rejection_at(hint.client_ip, now)
+        {
+            if hint.pending_hits > 0 {
+                flush_h3_raw_memo_hint(state, hint);
+            }
+            return false;
+        }
+        if !visit(&hint.headers, &hint.body) {
+            return false;
+        }
+        if throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
+            if hint.pending_hits == 0 {
+                hint.batch_started = Some(now);
+            }
+            hint.pending_hits += 1;
+            hint.last_now = Some(now);
+            if hint.pending_hits >= H1_MEMO_BATCH_FLUSH
+                || hint
+                    .batch_started
+                    .is_some_and(|t| now.saturating_duration_since(t) >= H1_MEMO_BATCH_MAX_AGE)
+            {
+                flush_h3_raw_memo_hint(state, hint);
+            }
+        } else {
+            state
+                .metrics
+                .fast_memo_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(page) = hint.page.as_ref() {
+                state
+                    .telemetry
+                    .record_cache_hit_idx(hint.peer_is_loopback, hint.vhost_idx);
+                crate::lscache::record_response_memo_hit_codec(
+                    state,
+                    page.key_hash,
+                    page.variant_codec,
+                );
+            }
+            state.telemetry.record_request(
+                Proto::Http3,
+                200,
+                std::time::Duration::ZERO,
+                hint.vhost_idx,
+            );
+            if let Some(log) = hint.log.as_ref()
+                && let Some(prefix) = hint.log_prefix.as_deref()
+            {
+                let req_id = hj_core::reqid::next().as_u64();
+                record_prefixed_access_line(log, hint.log_chunk_slot, now, prefix, req_id);
+            }
+        }
+        true
+    })
+}
+
 /// Synchronous borrowed fast-memo probe for HTTP/3 requests on-core.
 /// Returns `(hit, probed_miss)` so the caller can skip a redundant second
-/// memo probe inside `fast_serve_uring_local` when the table was already probed.
+/// memo probe inside `fast_serve_uring` when the table was already probed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_borrowed_h3_memo(
     state: &ServerState,
@@ -1038,6 +1347,7 @@ pub(crate) fn probe_borrowed_h3_memo(
     method: &http::Method,
     uri: &http::Uri,
     headers: &http::HeaderMap,
+    raw_qpack: Option<&[u8]>,
 ) -> (Option<(Arc<http::HeaderMap>, bytes::Bytes)>, bool) {
     let mut probed_miss = false;
     let hit = probe_borrowed_memo_inner(
@@ -1054,6 +1364,7 @@ pub(crate) fn probe_borrowed_h3_memo(
         uri,
         headers,
         None,
+        raw_qpack,
         Some(&mut probed_miss),
     );
     (hit, probed_miss)
@@ -1074,6 +1385,7 @@ fn probe_borrowed_memo_inner(
     uri: &http::Uri,
     headers: &http::HeaderMap,
     h1_hint_out: Option<&mut Option<H1MemoHint>>,
+    raw_qpack: Option<&[u8]>,
     probed_miss: Option<&mut bool>,
 ) -> Option<(Arc<http::HeaderMap>, bytes::Bytes)> {
     #[cfg(feature = "otel")]
@@ -1092,6 +1404,9 @@ fn probe_borrowed_memo_inner(
         uri.path().starts_with("/.well-known/acme-challenge/")
             || !is_tls && acme.may_redirect(listener, uri, headers)
     }) {
+        return None;
+    }
+    if state.server.health_path.as_deref() == Some(uri.path()) {
         return None;
     }
     let query = uri.query().unwrap_or("");
@@ -1148,7 +1463,7 @@ fn probe_borrowed_memo_inner(
         } else {
             let (vhost_name, vhost_cfg, _) =
                 state.router.resolve_ref_with_exact(listener, Some(host))?;
-            if vhost_cfg.disabled {
+            if vhost_cfg.disabled || vhost_cfg.has_native_middleware() {
                 return None;
             }
             let (peer_acl, trusted_proxy) = state.acl.classify_peer(peer_ip);
@@ -1311,9 +1626,7 @@ fn probe_borrowed_memo_inner(
         200,
         Some(hit.body.len() as u64),
     );
-    if let Some(slot) = h1_hint_out
-        && page.is_none()
-    {
+    if let Some(slot) = h1_hint_out {
         let log_prefix = log_owned.as_deref().and_then(|logger| {
             build_memo_log_prefix(
                 logger,
@@ -1332,13 +1645,16 @@ fn probe_borrowed_memo_inner(
             access_chunk_slot_for(logger, req_start)
         });
         *slot = Some(H1MemoHint {
+            state_ptr: std::ptr::from_ref(state) as usize,
             generation: state.generation,
             purge_epoch,
             response_epoch: state.response_cache_epoch.clone(),
             vhost_idx,
+            peer_is_loopback: peer_ip.is_loopback(),
             client_ip,
             date_sec,
             expires: hit.expires,
+            page,
             headers: Arc::clone(&hit.headers),
             body: hit.body.clone(),
             log: log_owned,
@@ -1393,6 +1709,72 @@ fn probe_borrowed_memo_inner(
                 });
             }
         });
+    } else if proto == Proto::Http3
+        && method == http::Method::GET
+        && let Some(raw) = raw_qpack
+        && !raw.is_empty()
+        && raw.len() <= H3_RAW_QPACK_MAX
+        && (!client_auth_requested || tls.as_ref().is_some_and(|t| t.client_cert.is_some()))
+    {
+        let log_prefix = log_owned.as_deref().and_then(|logger| {
+            build_memo_log_prefix(
+                logger,
+                client_ip,
+                peer_unix,
+                Proto::Http3,
+                method,
+                uri,
+                headers,
+                date_sec,
+                200,
+                hit.body.len() as u64,
+            )
+        });
+        if log_owned.is_none() || log_prefix.is_some() {
+            let log_chunk_slot = log_owned.as_ref().map_or(usize::MAX, |logger| {
+                access_chunk_slot_for(logger, req_start)
+            });
+            let raw_hash = hash_raw_qpack(raw);
+            let slot_idx = (raw_hash as usize) & (H3_RAW_MEMO_SLOTS - 1);
+            let has_client_cert = tls.as_ref().is_some_and(|t| t.client_cert.is_some());
+            H3_RAW_MEMO_HINTS.with(|cell| {
+                let mut table = cell.borrow_mut();
+                if let Some(slot) = table.get_mut(slot_idx) {
+                    if let Some(prev) = slot.as_mut()
+                        && prev.state_ptr == state_ptr
+                        && prev.pending_hits > 0
+                    {
+                        flush_h3_raw_memo_hint(state, prev);
+                    }
+                    *slot = Some(H3RawMemoHint {
+                        raw_hash,
+                        raw_qpack: raw.to_vec(),
+                        state_ptr,
+                        generation: state.generation,
+                        listener: listener.into(),
+                        peer_ip,
+                        peer_is_loopback: peer_ip.is_loopback(),
+                        client_auth_requested,
+                        has_client_cert,
+                        purge_epoch,
+                        response_epoch: state.response_cache_epoch.clone(),
+                        vhost_idx,
+                        client_ip,
+                        date_sec,
+                        expires: hit.expires,
+                        page,
+                        headers: Arc::clone(&hit.headers),
+                        body: hit.body.clone(),
+                        log: log_owned,
+                        log_chunk_slot,
+                        log_prefix,
+                        pending_hits: 0,
+                        batch_started: None,
+                        last_now: None,
+                    });
+                }
+            });
+        }
     }
     Some((hit.headers, hit.body))
 }
@@ -1915,11 +2297,14 @@ async fn fast_serve_inner(
     let Some((vhost_name, vhost_cfg, route_exact)) = state
         .router
         .resolve_ref_with_match(listener, route_key)
-        .map(|(name, config, kind)| (name, config, kind.is_configured()))
+        .map(|(name, config, kind)| (name, config, kind == hj_core::RouteMatch::Exact))
     else {
         return bridge(state, FastBridge::NoVhost);
     };
-    if vhost_cfg.disabled {
+    if vhost_cfg.disabled
+        || state.server.health_path.as_deref() == Some(req.uri().path())
+        || vhost_cfg.has_native_middleware()
+    {
         return bridge(state, FastBridge::VhostDisabled);
     }
     if esi::enabled(state, vhost_name) {
@@ -2127,10 +2512,7 @@ async fn fast_serve_inner(
     // A script never serves from the static branch either, so a cookied request whose
     // last segment carries a script suffix (`/index.php`, `/css.php`) bridges the same way:
     // its SetEnvIf, access, rewrite and target-policy work is all repeated by dispatch().
-    let cookied_page_cache_active = state
-        .page_cache
-        .as_ref()
-        .is_some_and(|store| store.config().private_enabled);
+    let cookied_page_cache_active = state.page_cache.is_some();
     if has_cookie
         && !cookied_page_cache_active
         && suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path)
@@ -2396,10 +2778,7 @@ async fn fast_serve_inner(
     // can hit on-core without bridging to Tokio. `fast_memo` stays cookieless-only.
     // (#857) `needs_dispatch` above guarantees `chain_with_dirs` is every chain
     // whose rules ran, so it is the whole input set of this request's response.
-    let page_cache_branch = state
-        .page_cache
-        .as_ref()
-        .is_some_and(|store| !has_cookie || store.config().private_enabled)
+    let page_cache_branch = state.page_cache.is_some()
         && !post_oncore
         && !early_script_cache_absent
         && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
@@ -4677,6 +5056,18 @@ async fn handle_inner(
     // (telemetry) Total wall time, recorded at the single response funnel below.
     let req_start = std::time::Instant::now();
 
+    if let Some(health_resp) = native_mw::check_health_endpoint(&state, &req) {
+        return record_unrouted(
+            &state,
+            proto,
+            peer_ip,
+            peer_unix,
+            &req,
+            req_start,
+            health_resp,
+        );
+    }
+
     #[cfg(feature = "acme")]
     if let Some(mut response) = state
         .acme
@@ -4738,10 +5129,9 @@ async fn handle_inner(
 
     let route_key = request_route_key(&req, sni);
 
-    let (resolved, route_exact) = match state
+    let (resolved, route_kind) = match state
         .router
         .resolve_with_match(listener, route_key.as_deref())
-        .map(|(resolved, kind)| (resolved, kind.is_configured()))
     {
         Some(r) => r,
         None => {
@@ -4895,6 +5285,7 @@ async fn handle_inner(
     // Computed ONCE here (B4) and moved into `dispatch`, which reuses it as `cache_host` instead
     // of recomputing the identical value — the comment below already requires the two to agree.
     let req_host = lscache::request_host(&req, &ctx);
+    let route_exact = route_kind == hj_core::RouteMatch::Exact;
     let host_foreign = !route_exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name);
 
     // (Tier 2) Captured only when a context declares a bandwidthLimit — the per-request
@@ -4914,6 +5305,28 @@ async fn handle_inner(
         strip_sub_filter_request(&mut req);
     }
 
+    let native_active = ctx.vhost.has_native_middleware();
+    let canonical_mw_path = if native_active {
+        match decode_request_path(req.uri().path()) {
+            Some(decoded) => Some(normalized_request_path(&decoded)),
+            // Fail closed on invalid percent-encoding or embedded NUL when
+            // prefix-scoped auth, rate-limit, or middleware rules are active.
+            None => {
+                return record_unrouted(
+                    &state,
+                    proto,
+                    peer_ip,
+                    peer_unix,
+                    &req,
+                    req_start,
+                    error_page(StatusCode::BAD_REQUEST),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     // OLS `processNewReqData`: a disabled/suspended vhost answers 403 to every
     // request before any handler or the page cache runs (#1000).
     let esi_input =
@@ -4928,16 +5341,38 @@ async fn handle_inner(
     {
         error_page(StatusCode::FORBIDDEN)
     } else if !state.client_throttle.allow(client_ip) {
-        error_page(StatusCode::TOO_MANY_REQUESTS)
+        let mut r = error_page(StatusCode::TOO_MANY_REQUESTS);
+        let secs = state.server.tuning.per_ip_rate_window.as_secs().max(1);
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            r.headers_mut().insert(http::header::RETRY_AFTER, v);
+        }
+        r
+    } else if let Err(retry_secs) = state.allow_route_rate(
+        &ctx.vhost_name,
+        canonical_mw_path.as_deref().unwrap_or(req.uri().path()),
+        client_ip,
+    ) {
+        let mut r = error_page(StatusCode::TOO_MANY_REQUESTS);
+        if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
+            r.headers_mut().insert(http::header::RETRY_AFTER, v);
+        }
+        r
     } else if !state.geo.allows(client_ip) {
         // (Tier 2) GeoIP/ASN ACL: judged by the resolved client IP, so a
         // CF-fronted visitor is evaluated by their real address.
         error_page(StatusCode::FORBIDDEN)
     } else {
         #[cfg(feature = "acme")]
-        if !effective_https && route_exact
+        if !effective_https
+            && route_kind.is_configured()
             && let Some(location) = state.acme.as_ref().and_then(|acme| {
-                acme.https_location(listener, route_key.as_deref()?, &ctx.vhost_name, req.uri(), &state.router)
+                acme.https_location(
+                    listener,
+                    route_key.as_deref()?,
+                    &ctx.vhost_name,
+                    req.uri(),
+                    &state.router,
+                )
             })
         {
             let mut response = redirect(308, &location);
@@ -4962,27 +5397,78 @@ async fn handle_inner(
             );
         }
         set_redirect_guard(&mut ctx, req.uri(), &req_host);
-        if state.extensions.has_pre_handlers() {
-            match state.extensions.run_pre_handlers(&ctx, &req).await {
-                Ok(hj_extension::PreHandlerDecision::Continue) => {
-                    dispatch(&state, host_foreign, req_host, &mut ctx, req, &mut waf_check).await
-                }
-                Ok(hj_extension::PreHandlerDecision::Respond(response)) => response,
-                Err(error) => {
-                    let status = error.status();
-                    tracing::warn!(
-                        request_id = %ctx.request_id,
-                        vhost = %ctx.vhost_name,
-                        status = status.as_u16(),
-                        error = %error,
-                        "compile-time pre-handler extension failed"
-                    );
-                    error_page(status)
-                }
-            }
+        let (orig_method, req_origin) = if native_active {
+            (
+                Some(req.method().clone()),
+                req.headers()
+                    .get(http::header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            )
         } else {
-            dispatch(&state, host_foreign, req_host, &mut ctx, req, &mut waf_check).await
+            (None, None)
+        };
+        let pre_resp = if let Some(cpath) = canonical_mw_path.as_deref() {
+            native_mw::pre_dispatch(&state, &ctx, &req, cpath, host_foreign).await
+        } else {
+            None
+        };
+        let mut inner_resp = if let Some(response) = pre_resp {
+            response
+        } else {
+            let auth_denied = if (!ctx.vhost.forward_auth.is_empty()
+                || !ctx.vhost.jwt_auth.is_empty())
+                && let Some(cpath) = canonical_mw_path.as_deref()
+            {
+                forward_auth::enforce(&state, &ctx, &mut req, cpath, host_foreign).await
+            } else {
+                None
+            };
+            if let Some(response) = auth_denied {
+                response
+            } else if state.extensions.has_pre_handlers() {
+                match state.extensions.run_pre_handlers(&ctx, &req).await {
+                    Ok(hj_extension::PreHandlerDecision::Continue) => {
+                        dispatch(
+                            &state,
+                            host_foreign,
+                            req_host,
+                            &mut ctx,
+                            req,
+                            &mut waf_check,
+                        )
+                        .await
+                    }
+                    Ok(hj_extension::PreHandlerDecision::Respond(response)) => response,
+                    Err(error) => {
+                        let status = error.status();
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            vhost = %ctx.vhost_name,
+                            status = status.as_u16(),
+                            error = %error,
+                            "compile-time pre-handler extension failed"
+                        );
+                        error_page(status)
+                    }
+                }
+            } else {
+                dispatch(
+                    &state,
+                    host_foreign,
+                    req_host,
+                    &mut ctx,
+                    req,
+                    &mut waf_check,
+                )
+                .await
+            }
+        };
+        if let (Some(m), Some(cpath)) = (orig_method.as_ref(), canonical_mw_path.as_deref()) {
+            inner_resp =
+                native_mw::post_dispatch(&ctx, m, cpath, req_origin.as_deref(), inner_resp).await;
         }
+        inner_resp
     };
 
     if log_method == "CONNECT"
@@ -4999,8 +5485,10 @@ async fn handle_inner(
     }
 
     let response_waf = state.waf.as_ref().filter(|waf| waf.checks_response());
-    let cache_fill = response_waf
-        .and_then(|_| resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>());
+    let cache_fill = response_waf.and_then(|_| {
+        resp.extensions_mut()
+            .remove::<Arc<lscache::InspectedCacheFill>>()
+    });
     esi::mark_if_requested(&state, &ctx.vhost_name, &mut resp);
     if resp.extensions_mut().remove::<esi::Template>().is_some() {
         if let Some(input) = esi_input {
@@ -5060,7 +5548,10 @@ async fn handle_inner(
     }
     if let Some(check) = waf_check {
         let cache_fill = cache_fill.filter(|_| !sub_filtered);
-        Box::pin(finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, true)).await;
+        Box::pin(finish_waf_response(
+            &state, &ctx, &mut resp, check, cache_fill, true,
+        ))
+        .await;
     }
 
     // A foreign Host must never get an edge-cacheable response: Cloudflare caches per
@@ -5070,7 +5561,8 @@ async fn handle_inner(
     // foreign-host static asset can't keep the `public` header `apply_expires` added, and
     // covers EVERY status (the existing redirect-decache only covers 3xx). Inert for
     // canonical hosts. Independent of `--page-cache`.
-    if host_foreign || response_waf.is_some() || ctx.get_env("HJ_REQUEST_HEADER_PRIVATE").is_some() {
+    if host_foreign || response_waf.is_some() || ctx.get_env("HJ_REQUEST_HEADER_PRIVATE").is_some()
+    {
         deny_foreign_host_cdn_caching(&mut resp);
     }
     apply_request_id_header(&state, &ctx, &mut resp);
@@ -6698,7 +7190,9 @@ fn spawn_revalidate(
         let mut check = None;
         let mut resp = dispatch(&state, host_foreign, sub_host, &mut ctx, sub, &mut check).await;
         if let Some(check) = check {
-            let cache_fill = resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>();
+            let cache_fill = resp
+                .extensions_mut()
+                .remove::<Arc<lscache::InspectedCacheFill>>();
             finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, false).await;
         }
         drain_response(resp).await;
@@ -6729,7 +7223,9 @@ fn spawn_capsule_revalidate(
         let mut check = None;
         let mut resp = dispatch(&state, host_foreign, sub_host, &mut ctx, sub, &mut check).await;
         if let Some(check) = check {
-            let cache_fill = resp.extensions_mut().remove::<Arc<lscache::InspectedCacheFill>>();
+            let cache_fill = resp
+                .extensions_mut()
+                .remove::<Arc<lscache::InspectedCacheFill>>();
             finish_waf_response(&state, &ctx, &mut resp, check, cache_fill, false).await;
         }
         drain_response(resp).await;
@@ -6753,8 +7249,10 @@ async fn finish_waf_response(
                 }
             }
             Ok(crate::waf::Verdict::Block(status)) => *resp = error_page(status),
-            Err(error) if error.can_pass_response()
-                && waf.failure_policy() == crate::waf::FailurePolicy::Open => {
+            Err(error)
+                if error.can_pass_response()
+                    && waf.failure_policy() == crate::waf::FailurePolicy::Open =>
+            {
                 tracing::warn!(request_id = %ctx.request_id, %error, "WAF response inspection failure allowed by explicit fail-open policy");
             }
             Err(error) => {
@@ -7765,6 +8263,33 @@ async fn dispatch(
     } else {
         (None, None)
     };
+    // Auth-protected routes (forward_auth / jwt_auth / basic_auth) must never read
+    // from or populate the public page cache, preventing cross-user data leakage
+    // even if a backend omits `Cache-Control: private`. `orig_path` is already
+    // single-decoded and dot-normalized at the top of `dispatch`; match directly
+    // without a second decode.
+    let has_any_auth = !ctx.vhost.forward_auth.is_empty()
+        || !ctx.vhost.jwt_auth.is_empty()
+        || !ctx.vhost.basic_auth.is_empty();
+    let auth_protected = if has_any_auth {
+        ctx.vhost
+            .forward_auth
+            .iter()
+            .any(|r| r.matches_path(&orig_path))
+            || ctx
+                .vhost
+                .jwt_auth
+                .iter()
+                .any(|r| r.matches_path(&orig_path))
+            || ctx
+                .vhost
+                .basic_auth
+                .iter()
+                .any(|r| r.matches_path(&orig_path))
+    } else {
+        false
+    };
+    let cache_on = cache_on && !auth_protected;
     let cc = lscache::CacheCtx {
         enabled: cache_on,
         method: &cache_method,
@@ -7863,6 +8388,14 @@ async fn dispatch(
                 }
                 if ws_relay {
                     return proxy_websocket(state, ctx, req, target).await;
+                }
+                if req
+                    .extensions()
+                    .get::<hj_core::body::StreamingRequest>()
+                    .is_some()
+                    && !target.http2
+                {
+                    return error_page(StatusCode::BAD_GATEWAY);
                 }
                 let h = ProxyHandler {
                     proxy: state.proxy.clone(),
@@ -8138,6 +8671,14 @@ async fn dispatch(
         // (#3) Per-vhost <extProcessorList> takes precedence over the global map
         // so e.g. status.forum.example's `stats_api` resolves locally.
         if let Some(target) = resolve_proxy_target(state, ctx, &handler) {
+            if req
+                .extensions()
+                .get::<hj_core::body::StreamingRequest>()
+                .is_some()
+                && !target.http2
+            {
+                return error_page(StatusCode::BAD_GATEWAY);
+            }
             if let Err(status) = forward_rewritten_uri(
                 &mut req,
                 rewritten,
@@ -8146,6 +8687,9 @@ async fn dispatch(
                 &cur_path,
                 &cur_query,
             ) {
+                return error_page(status);
+            }
+            if let Err(status) = native_mw::strip_prefix_if_configured(&ctx.vhost, &mut req) {
                 return error_page(status);
             }
             let h = ProxyHandler {
@@ -8186,6 +8730,15 @@ async fn dispatch(
     }
 
     // ---- 7. Suffix routing: LSAPI (php/html) or static -------------------
+    // A streaming request body (e.g. HTTP/2 gRPC POST) is only valid on a
+    // gRPC-capable proxy route; refuse it before non-streaming handlers.
+    if req
+        .extensions()
+        .get::<hj_core::body::StreamingRequest>()
+        .is_some()
+    {
+        return error_page(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
     if !scripts_enabled
         && disabled_script_candidate
         && suffix_routing::disabled_path_resolves_to_script(state, ctx, &cur_path, &chain)
@@ -8581,7 +9134,17 @@ async fn dispatch(
     // Static dispatch borrows the request, retaining its headers for final-target
     // auth and ErrorDocument policy without a per-request HeaderMap clone.
     let mut resp = loop {
-        let resp = run_borrowed_handler(&state.static_handler, ctx, &mut req).await;
+        let mut resp = run_borrowed_handler(&state.static_handler, ctx, &mut req).await;
+        // Respect `.htaccess` `Options -Indexes` (last-wins across inherited chain).
+        if resp
+            .extensions()
+            .get::<hj_core::AutoindexCandidate>()
+            .is_some()
+            && chain.iter().filter_map(|h| h.indexes).next_back() == Some(false)
+        {
+            resp.extensions_mut()
+                .remove::<hj_core::AutoindexCandidate>();
+        }
         // StaticFiles never consumes a request body. Drop it as soon as its response
         // head is ready so target auth or a script ErrorDocument cannot retain an
         // attacker-supplied GET body while awaiting backend work.
@@ -9500,7 +10063,11 @@ fn finish_handler_result(
                 // Expected 4xx (403/404/410/…): quiet.
                 tracing::debug!(vhost = %ctx.vhost_name, error = %err, "handler error");
             }
-            error_page(status)
+            let mut resp = error_page(status);
+            if matches!(err, hj_core::HandlerError::DirWithoutIndex) {
+                resp.extensions_mut().insert(hj_core::AutoindexCandidate);
+            }
+            resp
         }
     }
 }
@@ -12333,6 +12900,8 @@ mod tests {
             vhosts: BTreeMap::new(),
             vhost_order: vec![],
             mime: MimeMap::default(),
+            health_path: None,
+            access_log_json: None,
         };
         ReqCtx {
             server: Arc::new(server),
@@ -12454,5 +13023,173 @@ mod tests {
             resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
             "private, no-store"
         );
+    }
+
+    #[test]
+    fn h1_memo_hint_never_served_without_matching_slot() {
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "httpjet-h1-hint-slot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let doc = root.join("doc");
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::create_dir_all(&doc).unwrap();
+        std::fs::write(doc.join("a.txt"), b"ALPHA").unwrap();
+        std::fs::write(doc.join("x.txt"), b"XRAY").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = runtime.block_on(async {
+            let mut config = hj_core::config::ServerConfig::default();
+            config.server_root = root.clone();
+            let mut vh = hj_core::config::VHostConfig::default();
+            vh.doc_root = doc.clone();
+            config.vhosts.insert(
+                "a.test".into(),
+                hj_core::config::VHostDecl {
+                    name: "a.test".into(),
+                    vh_root: doc.clone(),
+                    config_file: root.join("conf/vhosts/a.test.xml"),
+                    allow_symbol_link: None,
+                    restrained: false,
+                    enable_script: false,
+                    config: Some(Arc::new(vh)),
+                },
+            );
+            config.listeners.push(hj_core::config::Listener {
+                name: "Default".into(),
+                address: "*:80".into(),
+                secure: false,
+                tls: None,
+                vhost_map: vec![hj_core::config::VhostMap {
+                    vhost: "a.test".into(),
+                    domains: vec!["a.test".into()],
+                }],
+                uds_path: None,
+                proxy_protocol: false,
+                proxy_protocol_peers: Vec::new(),
+            });
+            crate::state::ServerState::new(
+                Arc::new(config),
+                None,
+                None,
+                None,
+                Arc::new(hj_compress::PageDictRegistry::empty()),
+                1,
+                crate::state::XfCapsuleConfig::disabled(),
+                None,
+                false,
+                None,
+                false,
+                crate::state::RewriteTuning::default(),
+            )
+            .unwrap()
+        });
+
+        // Populate fast_memo via fast_serve_uring_local and probe on the same thread.
+        runtime.block_on(async {
+            for path in ["/a.txt", "/x.txt"] {
+                let mut req = http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri(path)
+                    .header(http::header::HOST, "a.test")
+                    .body(hj_core::empty_incoming())
+                    .unwrap();
+                let mut resume = None;
+                let res = super::fast_serve_uring_local(
+                    &state,
+                    "Default",
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    "127.0.0.1:80".parse().unwrap(),
+                    12345,
+                    false,
+                    false,
+                    false,
+                    Proto::Http1,
+                    None,
+                    &mut req,
+                    false,
+                    &mut resume,
+                )
+                .await;
+                assert!(res.is_some());
+            }
+
+            let mut hdrs = http::HeaderMap::new();
+            hdrs.insert(http::header::HOST, http::HeaderValue::from_static("a.test"));
+            let uri_a: http::Uri = "/a.txt".parse().unwrap();
+            let uri_x: http::Uri = "/x.txt".parse().unwrap();
+
+            // Populate a hint slot for /a.txt.
+            let mut slot_a: Option<super::H1MemoHint> = None;
+            let mut got = bytes::Bytes::new();
+            let outcome = super::probe_borrowed_h1_memo_with_hint(
+                &state,
+                "Default",
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                false,
+                false,
+                false,
+                None,
+                &http::Method::GET,
+                &uri_a,
+                &hdrs,
+                std::time::Instant::now(),
+                Some(&mut slot_a),
+                &mut |_, body| got = body.clone(),
+            );
+            assert!(outcome == super::BorrowedMemoOutcome::Hit);
+            assert_eq!(got.as_ref(), b"ALPHA");
+            assert!(slot_a.is_some());
+
+            // Probing /x.txt with `hint_slot = None` must return /x.txt and leave slot_a untouched.
+            got = bytes::Bytes::new();
+            let outcome = super::probe_borrowed_h1_memo_with_hint(
+                &state,
+                "Default",
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                false,
+                false,
+                false,
+                None,
+                &http::Method::GET,
+                &uri_x,
+                &hdrs,
+                std::time::Instant::now(),
+                None,
+                &mut |_, body| got = body.clone(),
+            );
+            assert!(outcome == super::BorrowedMemoOutcome::Hit);
+            assert_eq!(got.as_ref(), b"XRAY");
+
+            // Re-probing /a.txt with `slot_a` must still return /a.txt from the hint.
+            got = bytes::Bytes::new();
+            let outcome = super::probe_borrowed_h1_memo_with_hint(
+                &state,
+                "Default",
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                false,
+                false,
+                false,
+                None,
+                &http::Method::GET,
+                &uri_a,
+                &hdrs,
+                std::time::Instant::now(),
+                Some(&mut slot_a),
+                &mut |_, body| got = body.clone(),
+            );
+            assert!(outcome == super::BorrowedMemoOutcome::Hit);
+            assert_eq!(got.as_ref(), b"ALPHA");
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

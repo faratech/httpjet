@@ -15,7 +15,7 @@ pub(crate) mod thread;
 #[cfg(feature = "legacy")]
 mod legacy;
 #[cfg(all(target_os = "linux", feature = "iouring"))]
-mod uring;
+pub(crate) mod uring;
 
 #[allow(missing_docs, unreachable_pub, dead_code, unused_imports)]
 #[cfg(all(windows, any(feature = "legacy", feature = "poll-io")))]
@@ -211,6 +211,19 @@ impl Inner {
             _ => {
                 util::feature_panic();
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "iouring"))]
+    fn set_multi_buf_ring(
+        &self,
+        index: usize,
+        ring: std::rc::Rc<uring::buf_ring::ProvidedBufRing>,
+    ) {
+        match self {
+            Inner::Uring(this) => UringInner::set_multi_buf_ring(this, index, ring),
+            #[cfg(feature = "legacy")]
+            Inner::Legacy(_) => {}
         }
     }
 

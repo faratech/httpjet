@@ -748,19 +748,9 @@ pub fn parse_inline_response_head_raw(
                 return Ok(());
             }
             if name.eq_ignore_ascii_case(b"content-length") {
-                match http::header::HeaderValue::from_bytes(value) {
-                    Ok(hv) => match parse_single_content_length_value(&hv, &mut declared_len) {
-                        Ok(()) => return Ok(()),
-                        Err(reason) => {
-                            cl_err = Some(reason);
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                reason,
-                            ));
-                        }
-                    },
-                    Err(_) => {
-                        let reason = "invalid Content-Length bytes";
+                match parse_single_content_length_bytes(value, &mut declared_len) {
+                    Ok(()) => return Ok(()),
+                    Err(reason) => {
                         cl_err = Some(reason);
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, reason));
                     }
@@ -814,11 +804,14 @@ pub fn parse_inline_response_head_raw(
     Ok((response, enforced_len, unbuffered))
 }
 
-fn parse_single_content_length_value(
-    value: &http::HeaderValue,
+fn parse_single_content_length_bytes(
+    value: &[u8],
     declared: &mut Option<u64>,
 ) -> Result<(), &'static str> {
-    let raw = value.to_str().map_err(|_| "non-ascii Content-Length")?;
+    if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err("invalid Content-Length bytes");
+    }
+    let raw = std::str::from_utf8(value).map_err(|_| "non-ascii Content-Length")?;
     let mut saw_part = false;
     for part in raw.split(',') {
         saw_part = true;

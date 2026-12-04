@@ -831,6 +831,7 @@ mod tests {
             vhosts: BTreeMap::new(),
             vhost_order: vec![],
             mime: Default::default(),
+            ..ServerConfig::default()
         };
         ReqCtx {
             server: Arc::new(server),

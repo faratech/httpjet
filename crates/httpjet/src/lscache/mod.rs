@@ -56,20 +56,8 @@ const HDR_VARY: &str = "x-litespeed-vary";
 const HDR_PURGE: &str = "x-litespeed-purge";
 const HDR_XF_CAPSULE: &str = "x-wf-capsule";
 const HDR_XF_CAPSULE_TAGS: &str = "x-wf-capsule-tags";
-const HN_CACHE_CONTROL: HeaderName = HeaderName::from_static(HDR_CACHE_CONTROL);
-const HN_TAG: HeaderName = HeaderName::from_static(HDR_TAG);
-const HN_VARY: HeaderName = HeaderName::from_static(HDR_VARY);
 const HN_PURGE: HeaderName = HeaderName::from_static(HDR_PURGE);
-const HN_XF_CAPSULE: HeaderName = HeaderName::from_static(HDR_XF_CAPSULE);
-const HN_XF_CAPSULE_TAGS: HeaderName = HeaderName::from_static(HDR_XF_CAPSULE_TAGS);
-const CONTROL_HEADER_NAMES: [HeaderName; 6] = [
-    HN_CACHE_CONTROL,
-    HN_TAG,
-    HN_VARY,
-    HN_PURGE,
-    HN_XF_CAPSULE,
-    HN_XF_CAPSULE_TAGS,
-];
+const CONTROL_HEADER_NAMES: [HeaderName; 6] = hj_core::CACHE_CONTROL_HEADER_NAMES;
 const CAPSULE_HYDRATE_TOKEN: &str = "account-nav-v1";
 const CAPSULE_KEY_PREFIX: &str = "/__hj_xf_capsule/account-nav-v1";
 const CAPSULE_MEMBER_COOKIE: &str = "xf_wf_capsule_member";
@@ -763,30 +751,51 @@ impl LookupCounters {
     }
 }
 
+/// True when the raw `Cookie` header carries any configured private or member
+/// cookie (`private_session_cookie`, `private_user_cookie`, or any entry in
+/// `private_cookies`), using PHP's `$_COOKIE` name mangling (#616/#656).
+fn has_any_private_or_member_cookie(raw: &str, cfg: &hj_pagecache::StoreConfig) -> bool {
+    if crate::pipeline::has_member_session_cookie(
+        raw,
+        &cfg.private_session_cookie,
+        &cfg.private_user_cookie,
+    ) {
+        return true;
+    }
+    if cfg.private_cookies.is_empty() {
+        return false;
+    }
+    raw.split(';').any(|kv| {
+        let name = kv.split('=').next().unwrap_or("").trim();
+        let Some(parsed) = hj_pagecache::php_cookie_name(name) else {
+            return false;
+        };
+        cfg.private_cookies
+            .iter()
+            .any(|p| !p.trim().is_empty() && parsed.name().eq_ignore_ascii_case(p.trim()))
+    })
+}
+
 /// Compute the public `cookie_vary` dimension for a cookied GUEST request so
-/// `fast_memo` and `H2_MEMO_HINTS` can safely serve warm public page-cache hits
-/// for guests carrying benign/style/analytics cookies. Returns `None` unless
-/// `private_enabled` and `response_memo` are both active and the `Cookie` header
-/// is valid UTF-8 (`<= 1024 B`) containing neither `private_session_cookie` nor
-/// `private_user_cookie`.
+/// `fast_memo`, `H2_MEMO_HINTS`, and `H3_RAW_MEMO_HINTS` can safely serve warm
+/// public page-cache hits for guests carrying benign/style/analytics cookies.
+/// Returns `None` unless `response_memo` is active and the `Cookie` header is
+/// valid UTF-8 (`<= 1024 B`) containing no `private_session_cookie`,
+/// `private_user_cookie`, or `private_cookies` entry.
 pub(crate) fn guest_cookie_vary_for_memo(
     state: &ServerState,
     cookie: &http::HeaderValue,
 ) -> Option<String> {
     let store = state.page_cache.as_ref()?;
     let cfg = store.config();
-    if !cfg.response_memo || !cfg.private_enabled {
+    if !cfg.response_memo {
         return None;
     }
     let raw = cookie.to_str().ok()?;
     if raw.len() > 1024 {
         return None;
     }
-    if crate::pipeline::has_member_session_cookie(
-        raw,
-        &cfg.private_session_cookie,
-        &cfg.private_user_cookie,
-    ) {
+    if has_any_private_or_member_cookie(raw, cfg) {
         return None;
     }
     Some(compute_vary_value_with_defaults(
@@ -1371,7 +1380,9 @@ fn lookup(
             if let Some(purge_epoch) = memo_epoch
                 && method == Method::GET
                 && varied_base.is_none()
-                && (cc.cookie.is_none() || store.config().private_enabled)
+                && cc.cookie.is_none_or(|raw| {
+                    raw.len() <= 1024 && !has_any_private_or_member_cookie(raw, store.config())
+                })
                 && matches!(route, PrivateRoute::Public)
                 && matches!(entry.scope, hj_pagecache::PageScope::Public)
                 && resp.status() == StatusCode::OK
@@ -2203,10 +2214,11 @@ fn is_capsule_reserved_path(path: &str) -> bool {
 
 /// (#938) The request host when it is an EXACT vhostMap alias of the resolved vhost (not the
 /// vhost's own name, not wildcard-routed): the backend renders the raw Host into og:url /
-/// canonical links, so each alias needs its own entry — OLS LSCache hashes the Host. The alias
-/// set is bounded by the configuration (a wildcard-routed host is foreign and never cached), so
-/// this cannot reopen the #5 Host-cycling eviction. `None` for the canonical host, whose key and
-/// identity bytes must not change (persisted file-tier entries stay valid across a deploy).
+/// canonical links, so each alias needs its own entry — OLS LSCache hashes the Host. Callers
+/// derive `host_foreign` from `RouteMatch::Exact` only, so a `RouteMatch::Wildcard` subdomain
+/// is treated as foreign and never cached, preventing #5 Host-cycling eviction. `None` for the
+/// canonical host, whose key and identity bytes must not change (persisted file-tier entries
+/// stay valid across a deploy).
 pub(crate) fn cache_alias_host<'a>(
     vhost_name: &str,
     host: &'a str,
@@ -4464,13 +4476,19 @@ pub async fn cache_store_leading(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok()),
     };
-    let max_bytes = response_limits.map_or(cfg.max_obj_bytes, |(limit, _)| limit.min(cfg.max_obj_bytes));
-    if matches!(body, Body::File(_) | Body::Stream(_))
-        && known_len.is_some_and(|n| n > max_bytes)
+    let max_bytes =
+        response_limits.map_or(cfg.max_obj_bytes, |(limit, _)| limit.min(cfg.max_obj_bytes));
+    if matches!(body, Body::File(_) | Body::Stream(_)) && known_len.is_some_and(|n| n > max_bytes)
         || response_limits.is_some()
             && (known_len.is_some_and(|n| n > max_bytes)
-                || parts.extensions.get::<hj_core::trailers::ForwardTrailers>().is_some()
-                || parts.headers.get_all(CONTENT_ENCODING).iter()
+                || parts
+                    .extensions
+                    .get::<hj_core::trailers::ForwardTrailers>()
+                    .is_some()
+                || parts
+                    .headers
+                    .get_all(CONTENT_ENCODING)
+                    .iter()
                     .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity")))
     {
         strip_control_headers(&mut parts.headers);
@@ -4711,7 +4729,9 @@ pub async fn cache_store_leading(
                 Ok(bytes) if matches!(replay, Body::Full(_)) => Collected::Buffered(bytes, None),
                 Ok(_) => Collected::Passthrough(replay),
                 Err(error) if error.can_pass_response() => {
-                    parts.extensions.insert(crate::waf::IncompleteResponse(error));
+                    parts
+                        .extensions
+                        .insert(crate::waf::IncompleteResponse(error));
                     Collected::Passthrough(replay)
                 }
                 Err(_) => {
@@ -4979,8 +4999,7 @@ pub async fn cache_store_leading(
                     return headers;
                 }
                 eager_headers.unwrap_or_else(|| {
-                    let (headers, etag) =
-                        stored_headers_with_etag(status, &parts.headers, &bytes);
+                    let (headers, etag) = stored_headers_with_etag(status, &parts.headers, &bytes);
                     stored_etag = etag;
                     headers
                 })
@@ -5142,8 +5161,16 @@ impl InspectedCacheFill {
             AtRest::Background,
             &mut None,
         );
-        if !fill.esi_template && let Some(target) = stored {
-            spawn_store_finalize(state, &ctx.vhost_name, vec![target], &fill.body, &fill.content_type);
+        if !fill.esi_template
+            && let Some(target) = stored
+        {
+            spawn_store_finalize(
+                state,
+                &ctx.vhost_name,
+                vec![target],
+                &fill.body,
+                &fill.content_type,
+            );
         }
     }
 }
@@ -12929,5 +12956,25 @@ mod tests {
             tag_name(&scoped_tag(7, "xf_capsule_shell")),
             "xf_capsule_shell"
         );
+    }
+
+    #[test]
+    fn guest_cookie_vary_allows_benign_cookies_without_private_enabled_and_rejects_private() {
+        let mut cfg = hj_pagecache::StoreConfig::default();
+        cfg.private_enabled = false;
+        cfg.response_memo = true;
+        cfg.private_session_cookie = "xf_session".into();
+        cfg.private_user_cookie = "xf_user".into();
+        cfg.private_cookies = vec!["custom_auth".into()];
+        cfg.vary_cookies = vec!["xf_style_id".into()];
+        assert!(!has_any_private_or_member_cookie(
+            "xf_style_id=3; _ga=GA1.2.123; consent=1",
+            &cfg
+        ));
+        assert!(has_any_private_or_member_cookie("xf_user=1", &cfg));
+        assert!(has_any_private_or_member_cookie("xf.user=1", &cfg));
+        assert!(has_any_private_or_member_cookie("xf_session=abc", &cfg));
+        assert!(has_any_private_or_member_cookie("custom_auth=tok", &cfg));
+        assert!(has_any_private_or_member_cookie("custom.auth=tok", &cfg));
     }
 }

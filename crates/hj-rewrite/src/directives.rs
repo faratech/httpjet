@@ -2535,7 +2535,8 @@ mod directive_tests {
 
     #[test]
     fn direct_header_streaming_matches_staged_order_and_h2_hints_off_flag() {
-        let all_on = Htaccess::parse("H2EarlyHints on\nHeader set X-A 1\nHeader add X-A 2\n").unwrap();
+        let all_on =
+            Htaccess::parse("H2EarlyHints on\nHeader set X-A 1\nHeader add X-A 2\n").unwrap();
         assert!(!all_on.has_h2_early_hints_off());
         assert!(all_on.has_h2_early_hints());
         assert!(all_on.resp_headers_monotonic);
@@ -2548,11 +2549,25 @@ mod directive_tests {
         assert!(scoped_off.has_h2_early_hints_off());
         assert!(scoped_off.resp_headers_monotonic);
         assert_eq!(scoped_off.max_resp_header_phase, 1);
-        assert!(Htaccess::suppress_h2_early_hints([&all_on, &scoped_off], "a.php", "/a.php", "a.php"));
-        assert!(!Htaccess::suppress_h2_early_hints([&all_on, &scoped_off], "a.html", "/a.html", "a.html"));
+        assert!(Htaccess::suppress_h2_early_hints(
+            [&all_on, &scoped_off],
+            "a.php",
+            "/a.php",
+            "a.php"
+        ));
+        assert!(!Htaccess::suppress_h2_early_hints(
+            [&all_on, &scoped_off],
+            "a.html",
+            "/a.html",
+            "a.html"
+        ));
 
         // Verify direct streaming (monotonic / phase-0) and fallback staging both match `chain_response_headers`.
-        for chain in [vec![&all_on], vec![&all_on, &all_on], vec![&all_on, &scoped_off]] {
+        for chain in [
+            vec![&all_on],
+            vec![&all_on, &all_on],
+            vec![&all_on, &scoped_off],
+        ] {
             let expected: Vec<(String, String)> = chain_response_headers(
                 chain.iter().copied(),
                 "a.php",

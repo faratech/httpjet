@@ -493,6 +493,9 @@ impl std::fmt::Debug for EarlyReject {
 pub struct Config {
     /// Advertise and admit RFC 8441 WebSocket extended CONNECT.
     pub websocket_connect: bool,
+    /// Enable streaming request bodies for HTTP/2 POST `application/grpc*`.
+    /// Must be enabled only when at least one configured proxy target supports gRPC.
+    pub rpc_streaming: bool,
     pub header_table_size: u32,
     pub max_concurrent_streams: u32,
     pub initial_window_size: u32,
@@ -579,6 +582,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             websocket_connect: false,
+            rpc_streaming: false,
             header_table_size: 4096,
             max_concurrent_streams: 256,
             initial_window_size: 1 << 21,
@@ -874,6 +878,7 @@ where
     let mut recv = Recv {
         streaming: None,
         websocket_connect: config.websocket_connect,
+        rpc_streaming: config.rpc_streaming,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -1763,7 +1768,7 @@ pub(super) struct OutQueue {
     write_storage: crate::owned_iovec::IoVecStorage,
 }
 
-const SMALL_BODY_INLINE_MAX: usize = 2048;
+const SMALL_BODY_INLINE_MAX: usize = 4096;
 #[cfg(any(target_arch = "aarch64", test))]
 const TLS_FRAMING_HEADROOM: usize = 1024;
 
@@ -2558,6 +2563,7 @@ where
     let mut recv = Recv {
         streaming: None,
         websocket_connect: config.websocket_connect,
+        rpc_streaming: config.rpc_streaming,
         seen_settings: false,
         last_client_stream: 0,
         goaway_last: None,
@@ -2733,6 +2739,10 @@ where
                         if outstreams.len() < recv.max_concurrent {
                             recv.last_client_stream = hdr.stream_id;
                             recv.no_progress_frames = 0;
+                            let backing = *batch
+                                .shared_backing
+                                .get_or_insert_with(|| out.push_body_backing_dedup(shared_body));
+                            let flush_gen = out.flush_gen();
                             out.replay_inline_frame(
                                 batch.resp_start,
                                 batch.resp_end,
@@ -2746,7 +2756,7 @@ where
                                     completion: None,
                                     pending: shared_body.clone(),
                                     pending_off: 0,
-                                    out_backing: None,
+                                    out_backing: Some((flush_gen, backing)),
                                     body: None,
                                     pulling: false,
                                     eof: true,
@@ -4612,6 +4622,7 @@ mod tests {
         Recv {
             streaming: None,
             websocket_connect: false,
+            rpc_streaming: false,
             seen_settings: true,
             last_client_stream,
             goaway_last: None,
@@ -5333,6 +5344,7 @@ mod tests {
         let mut recv = Recv {
             streaming: None,
             websocket_connect: false,
+            rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5429,6 +5441,7 @@ mod tests {
         let mut recv = Recv {
             streaming: None,
             websocket_connect: false,
+            rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,
@@ -5547,6 +5560,7 @@ mod tests {
         let mut recv = Recv {
             streaming: None,
             websocket_connect: false,
+            rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 2 * RESETS - 1,
             goaway_last: None,
@@ -5672,6 +5686,7 @@ mod tests {
         let mut recv = Recv {
             streaming: None,
             websocket_connect: false,
+            rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
             goaway_last: None,

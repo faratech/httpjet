@@ -177,21 +177,12 @@ pub(crate) fn rewrite_request_headers(headers: &mut HeaderMap, ctx: &ReqCtx, kee
 /// the client. `keep_upgrade` is true only for a successful `101` switch.
 pub(crate) fn sanitize_response_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
     strip_hop_by_hop(headers, keep_upgrade);
-    // `x-cache-optimizer` labels drive the CDN redirect-cache allow-list in the
-    // pipeline egress transform. Only the trusted LSAPI origin (the app's
-    // CacheOptimizer addon) may assert them — a proxied upstream must not be
-    // able to mark its redirects edge-cacheable.
-    headers.remove("x-cache-optimizer");
-    // Same trust boundary for the page-cache protocol labels (audit): a proxied
-    // upstream carrying `X-LiteSpeed-Purge: *` would wipe the ENTIRE shared cache
-    // store, and `X-LiteSpeed-Cache-Control` would opt arbitrary responses into
-    // it. Only the LSAPI origin drives the cache.
-    headers.remove("x-litespeed-purge");
-    headers.remove("x-litespeed-cache-control");
-    headers.remove("x-litespeed-tag");
-    headers.remove("x-litespeed-vary");
-    headers.remove("x-wf-capsule");
-    headers.remove("x-wf-capsule-tags");
+    // Strip all internal cache/capsule/optimizer/ESI control headers so a
+    // proxied upstream can never drive httpjet's page cache, purges, CDN
+    // redirect-cache allow-list, or ESI assembly.
+    for name in &hj_core::CONTROL_HEADER_NAMES {
+        headers.remove(name);
+    }
 }
 
 #[cfg(test)]
@@ -224,6 +215,7 @@ mod tests {
             vhosts: Default::default(),
             vhost_order: vec![],
             mime: Default::default(),
+            ..ServerConfig::default()
         };
         ReqCtx {
             server: Arc::new(server),

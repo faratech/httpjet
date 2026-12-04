@@ -448,6 +448,8 @@ pub(super) fn apply_response_headers_for_target(
                         op.field_value,
                         op.edit,
                     ) {
+                        crate::metrics::HEADER_EDIT_SKIPPED
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!(%error, header = %op.name, "response header mutation skipped");
                     }
                 }

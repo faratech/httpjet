@@ -12,6 +12,8 @@ pub enum ConfigError {
     TooLarge { path: PathBuf, len: u64, max: u64 },
     #[error("failed to parse XML in {path}: {msg}")]
     Xml { path: PathBuf, msg: String },
+    #[error("failed to parse TOML in {path}: {msg}")]
+    Toml { path: PathBuf, msg: String },
     #[error("invalid <{directive}> value {value:?} in {path}: {reason}")]
     InvalidValue {
         path: PathBuf,

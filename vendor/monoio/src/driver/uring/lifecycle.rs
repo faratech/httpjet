@@ -50,6 +50,7 @@ enum Lifecycle {
         waker: Option<Waker>,
         done: bool,
         detached: bool,
+        buf_ring: Option<std::rc::Rc<super::buf_ring::ProvidedBufRing>>,
     },
 }
 
@@ -85,6 +86,7 @@ impl MaybeFdLifecycle {
                 waker: None,
                 done: false,
                 detached: false,
+                buf_ring: None,
             },
         }
     }
@@ -110,11 +112,17 @@ impl Ref<'_, MaybeFdLifecycle> {
             waker,
             done,
             detached,
+            buf_ring,
         } = ref_mut
         {
             let result = unsafe { MaybeFd::new_result(result, is_fd) };
             let more = io_uring::cqueue::more(flags);
             if *detached {
+                if let (Some(bid), Some(ring)) =
+                    (io_uring::cqueue::buffer_select(flags), buf_ring.as_ref())
+                {
+                    ring.recycle(bid);
+                }
                 drop(result);
                 if !more {
                     self.remove();
@@ -246,6 +254,15 @@ impl Ref<'_, MaybeFdLifecycle> {
         Poll::Pending
     }
 
+    pub(crate) fn set_multi_buf_ring(
+        mut self,
+        ring: std::rc::Rc<super::buf_ring::ProvidedBufRing>,
+    ) {
+        if let Lifecycle::MultiShot { buf_ring, .. } = &mut self.lifecycle {
+            *buf_ring = Some(ring);
+        }
+    }
+
     /// Return true if the terminal CQE has arrived. Otherwise the driver
     /// cancels the SQE and retains the slot until the terminal CQE arrives.
     pub(crate) fn detach_multi(mut self) -> bool {
@@ -254,12 +271,19 @@ impl Ref<'_, MaybeFdLifecycle> {
             waker,
             done,
             detached,
+            buf_ring,
         } = &mut self.lifecycle
         else {
             unreachable!("multishot lifecycle state mismatch");
         };
         waker.take();
-        results.clear();
+        for (_, flags) in results.drain(..) {
+            if let (Some(bid), Some(ring)) =
+                (io_uring::cqueue::buffer_select(flags), buf_ring.as_ref())
+            {
+                ring.recycle(bid);
+            }
+        }
         *detached = true;
         if *done {
             self.remove();

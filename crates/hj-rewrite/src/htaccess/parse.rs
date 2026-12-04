@@ -773,13 +773,24 @@ impl Htaccess {
                                 .iter()
                                 .any(|o| matches!(o.as_str(), "followsymlinks" | "all")),
                         );
-                    } else if options
-                        .iter()
-                        .any(|o| matches!(o.as_str(), "-followsymlinks" | "+symlinksifownermatch"))
-                    {
-                        h.follow_symlinks = Some(false);
-                    } else if options.iter().any(|o| o == "+followsymlinks") {
-                        h.follow_symlinks = Some(true);
+                        h.indexes = Some(
+                            options
+                                .iter()
+                                .any(|o| matches!(o.as_str(), "indexes" | "all")),
+                        );
+                    } else {
+                        if options.iter().any(|o| {
+                            matches!(o.as_str(), "-followsymlinks" | "+symlinksifownermatch")
+                        }) {
+                            h.follow_symlinks = Some(false);
+                        } else if options.iter().any(|o| o == "+followsymlinks") {
+                            h.follow_symlinks = Some(true);
+                        }
+                        if options.iter().any(|o| o == "-indexes") {
+                            h.indexes = Some(false);
+                        } else if options.iter().any(|o| o == "+indexes") {
+                            h.indexes = Some(true);
+                        }
                     }
                 }
                 // These directives and unsupported forms remain lenient at runtime.
@@ -2036,6 +2047,7 @@ fn fnmatch_to_regex(glob: &str) -> String {
 
 pub fn allowed_echo_header(name: &http::HeaderName) -> bool {
     !protected_request_header(name)
+        && !hj_core::is_control_header(name)
         && !matches!(
             name.as_str(),
             "authorization" | "cookie" | "set-cookie" | "www-authenticate"

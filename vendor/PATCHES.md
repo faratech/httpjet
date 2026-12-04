@@ -55,13 +55,12 @@ into `test/httpjet-upstream-pkey-ctx.pem` in the scratch copy.
 
 Rustls also encrypts a TLS 1.3 AES-GCM record of 2 KiB or more straight from its
 plaintext slices into the record buffer (`crypto/aws_lc_rs/tls13.rs`,
-`PrefixedPayload::with_payload_appended_by`, `OutboundChunks::for_each_slice`),
-which removes one copy of the plaintext. The multi-part AES-GCM lives in the
-workspace crate `crates/hj-gcm`, so rustls stays free of `unsafe`. The sealing key
-aws-lc builds for TLS 1.3 anchors its nonce mask on the first record it seals and
-assumes that record has sequence 0, so the gather path never takes record 0.
-`RUSTLS_HJ_GATHER_SEAL=0` turns it off; `crates/hj-tls/tests/gather_seal.rs` runs a
-real connection through it.
+`PrefixedPayload::with_payload_appended_by`, `OutboundChunks::for_each_slice`), which removes one copy of the plaintext. The multi-part
+AES-GCM lives in the workspace crate `crates/hj-gcm`, so rustls stays free of `unsafe`. The
+sealing key aws-lc builds for TLS 1.3 anchors its nonce mask on the first record it seals
+and assumes that record has sequence 0, so the gather path never takes record 0.
+`RUSTLS_HJ_GATHER_SEAL=0` turns it off; `crates/hj-tls/tests/gather_seal.rs` runs a real
+connection through it.
 
 The Rustls queue transfer and the Monoio Rustls writer are one change. Replay
 them together whenever either upstream base changes. The I/O adapter owns each
@@ -118,3 +117,13 @@ set `O_NONBLOCK` with an `F_GETFL`/`F_SETFL` pair per TLS connection in
 `uring/directio.rs`; that pair is gone (a debug assertion checks the flag), and the raced
 std-accept path in `uring/mod.rs` sets it itself. io_uring socket ops are unaffected by
 `O_NONBLOCK`; TLS connections already ran with it. Carry this hunk through every monoio refresh.
+
+### monoio: provided buffer rings, multishot recv/recvmsg, and sparse fixed files (2026-12-03)
+
+`driver/uring/buf_ring.rs` (re-exported as `monoio::buf_ring` on Linux `iouring`): adds
+`ProvidedBufRing` (`IORING_REGISTER_PBUF_RING` / `IORING_UNREGISTER_PBUF_RING`),
+`RecvMultiStream` (`IORING_OP_RECV` multishot), `RecvMsgMultiStream`
+(`IORING_OP_RECVMSG_MULTI`), and `register_fixed_files` / `FixedFd`
+(`IORING_REGISTER_FILES2` sparse fixed-file table), all built on the existing `MultiOp`
+lifecycle with automatic buffer recycling on lease drop. Carry this module through every
+monoio refresh.

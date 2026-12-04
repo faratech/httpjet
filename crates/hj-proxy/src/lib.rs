@@ -1361,6 +1361,7 @@ mod tests {
             vhosts: Default::default(),
             vhost_order: vec![],
             mime: Default::default(),
+            ..ServerConfig::default()
         };
         ReqCtx {
             server: Arc::new(server),

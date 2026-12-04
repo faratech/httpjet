@@ -951,6 +951,10 @@ pub struct Htaccess {
     /// stricter rule), `Some(true)` when it names it. A withdrawal anywhere in a
     /// chain stands: nothing deeper re-grants it.
     pub follow_symlinks: Option<bool>,
+    /// Top-level `Options` directory-indexing setting: `Some(false)` when
+    /// `-Indexes` (or a replacing list without `Indexes`) forbids directory
+    /// listings, `Some(true)` when `+Indexes`/`Indexes` permits them.
+    pub indexes: Option<bool>,
     /// mod_alias `Redirect` / `RedirectMatch` directives that send the client to a
     /// URL, in source order. See [`Htaccess::alias_redirect`].
     pub(crate) alias_redirects: Vec<AliasRedirect>,

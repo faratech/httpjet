@@ -40,7 +40,7 @@ pub(crate) fn enabled(state: &ServerState, vhost: &str) -> bool {
 
 pub(crate) fn mark_if_requested(state: &ServerState, vhost: &str, response: &mut Response) {
     if enabled(state, vhost)
-        && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+        && response.status() == StatusCode::OK
         && response
             .headers()
             .get_all("x-litespeed-cache-control")

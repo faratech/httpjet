@@ -52,6 +52,13 @@ pub struct ServerConfig {
     pub vhost_order: Vec<String>,
     /// MIME map parsed from `mime.properties`.
     pub mime: MimeMap,
+    /// Optional built-in readiness/liveness endpoint path (e.g. `"/healthz"`).
+    /// When set, `GET`/`HEAD` requests to this exact path answer `200 OK`
+    /// `{"status":"ok"}` immediately before routing/auth/rate-limiting.
+    pub health_path: Option<String>,
+    /// Optional declarative access log format override from `httpjet.toml`
+    /// (`Some(true)` = JSON lines, `Some(false)` = CLF, `None` = CLI/env default).
+    pub access_log_json: Option<bool>,
 }
 
 /// Performance/limits block (`<tuning>` + a few top-level knobs).
@@ -614,6 +621,288 @@ pub struct VHostConfig {
     /// or the name listed in the server `<suspendedVhosts>`. Every request to the
     /// vhost answers 403 (OLS `HttpReq::processNewReqData`).
     pub disabled: bool,
+    /// Native external forward-auth rules (nginx `auth_request` / Caddy `forward_auth`).
+    /// Empty by default (zero overhead when unused).
+    pub forward_auth: Vec<ForwardAuthConfig>,
+    /// Native built-in JWT verification rules (HS256 / RS256 / ES256 / EdDSA).
+    /// Empty by default (zero overhead when unused).
+    pub jwt_auth: Vec<JwtAuthConfig>,
+    /// Native per-route per-IP rate limiting rules (nginx `limit_req_zone` parity).
+    /// Empty by default (zero overhead when unused).
+    pub route_rate_limits: Vec<RouteRateLimit>,
+    /// Redirect cleartext HTTP requests on this vhost to `https://<host><uri>` (308).
+    pub force_https: bool,
+    /// Optional SPA fallback path under `doc_root` (e.g. `"/index.html"`): when a
+    /// static `GET`/`HEAD` request would otherwise 404, serve this file with `200 OK`.
+    pub spa_fallback: Option<String>,
+    /// Declarative redirect rules (`from` → `to` with status 301/302/307/308).
+    pub redirects: Vec<RedirectRule>,
+    /// Proxy route URI prefixes whose matched prefix should be stripped before
+    /// forwarding to the upstream (e.g., `/api/v1/users` → `/users`).
+    pub strip_prefix_routes: Vec<String>,
+    /// Declarative CORS rules (including automatic `204` `OPTIONS` preflight).
+    pub cors: Vec<CorsConfig>,
+    /// Declarative HTTP Basic Auth rules (bcrypt hashes or htpasswd files).
+    pub basic_auth: Vec<BasicAuthConfig>,
+    /// Custom static error pages keyed by HTTP status code (e.g. `404 => "/404.html"`).
+    pub error_pages: BTreeMap<u16, String>,
+    /// Opt-in HTML directory listing when a directory has no index file (default `false`).
+    pub autoindex: bool,
+    /// Pre-computed lowercase identity header names (including `_` spellings) from
+    /// all `forward_auth.copy_headers` and `jwt_auth.claim_headers` on this vhost.
+    /// Stripped unconditionally at the top of `forward_auth::enforce` before any rule matches.
+    pub identity_headers: Vec<String>,
+}
+
+impl VHostConfig {
+    /// Returns `true` when any declarative native middleware (auth, rate-limit,
+    /// CORS, redirects, SPA fallback, strip_prefix, error_pages, autoindex) is
+    /// configured on this vhost, signalling on-core fast paths to defer to `handle_inner`.
+    #[inline]
+    pub fn has_native_middleware(&self) -> bool {
+        !self.forward_auth.is_empty()
+            || !self.jwt_auth.is_empty()
+            || !self.route_rate_limits.is_empty()
+            || self.force_https
+            || self.spa_fallback.is_some()
+            || !self.redirects.is_empty()
+            || !self.strip_prefix_routes.is_empty()
+            || !self.cors.is_empty()
+            || !self.basic_auth.is_empty()
+            || !self.error_pages.is_empty()
+            || self.autoindex
+    }
+}
+
+/// Declarative HTTP redirect rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectRule {
+    /// Exact path or prefix (when ending with `/*`, preserves the remainder).
+    pub from: String,
+    /// Target URL or path (supports `$uri` placeholder).
+    pub to: String,
+    /// HTTP status code (301, 302, 307, or 308; default 301).
+    pub status: u16,
+}
+
+/// Declarative CORS middleware configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorsConfig {
+    pub path_prefix: String,
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    pub allow_headers: Vec<String>,
+    pub expose_headers: Vec<String>,
+    pub allow_credentials: bool,
+    pub max_age_secs: u32,
+}
+
+impl CorsConfig {
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_matches_rule_prefix(path, &self.path_prefix)
+    }
+}
+
+/// Declarative HTTP Basic Auth configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicAuthConfig {
+    pub path_prefix: String,
+    pub exclude_prefixes: Vec<String>,
+    pub realm: String,
+    /// `(username, bcrypt_hash)` pairs.
+    pub users: Vec<(String, String)>,
+    /// Optional Apache-style htpasswd file containing `user:$2y$...` lines.
+    pub htpasswd_file: Option<PathBuf>,
+}
+
+impl BasicAuthConfig {
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
+    }
+}
+
+/// Per-route per-IP request rate limit rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRateLimit {
+    /// URI prefix this limit protects (e.g. `"/api/login"` or `"/api/"`).
+    pub path_prefix: String,
+    /// Maximum requests per client IP within `window_secs`.
+    pub max_requests: u32,
+    /// Sliding window duration in seconds (default 1).
+    pub window_secs: u64,
+}
+
+impl RouteRateLimit {
+    /// Returns true if `path` matches this route's `path_prefix`.
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_matches_rule_prefix(path, &self.path_prefix)
+    }
+}
+
+/// External forward-auth rule (`auth_request` / `forward_auth`).
+///
+/// Before serving a matching request, httpjet sends a bodyless `GET` subrequest
+/// to `upstream` + `uri` carrying `X-Forwarded-Method`, `X-Forwarded-Uri`,
+/// `X-Forwarded-Host`, `X-Forwarded-For`, `Cookie`, and `Authorization`.
+/// - `2xx`: allow the request and copy any allowlisted `copy_headers` from the
+///   auth response onto the downstream request.
+/// - `401`/`403`/`3xx`: short-circuit and return the auth service's response.
+/// - Any other status or upstream error/timeout: fail closed (`502`/`504`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardAuthConfig {
+    /// URI prefix this rule protects (e.g. `"/admin/"` or `"/"` for the whole vhost).
+    pub path_prefix: String,
+    /// Optional URI prefixes excluded from this rule (e.g. `["/admin/login"]`).
+    pub exclude_prefixes: Vec<String>,
+    /// Upstream base URL (`http://127.0.0.1:9091`) or named proxy ext_processor.
+    pub upstream: String,
+    /// Auth verification endpoint path (e.g. `"/api/verify"`).
+    pub uri: String,
+    /// Response headers from the auth service to copy onto the allowed request
+    /// (e.g. `["Remote-User", "Remote-Groups", "Remote-Email"]`).
+    pub copy_headers: Vec<String>,
+    /// Subrequest timeout in milliseconds (default 2000).
+    pub timeout_ms: u64,
+}
+
+impl ForwardAuthConfig {
+    /// Returns true if `path` is matched by `path_prefix` and not excluded.
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
+    }
+}
+
+/// Built-in JWT validation rule (no external auth hop required).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtAuthConfig {
+    /// URI prefix this rule protects (e.g. `"/api/"` or `"/"`).
+    pub path_prefix: String,
+    /// Optional URI prefixes excluded from this rule.
+    pub exclude_prefixes: Vec<String>,
+    /// Optional JWKS JSON endpoint URL (e.g. `"https://auth.example.com/.well-known/jwks.json"`).
+    pub jwks_uri: Option<String>,
+    /// JWKS cache refresh interval in seconds (default 300).
+    pub jwks_refresh_secs: u64,
+    /// Maximum age in seconds that stale JWKS keys may be served on refresh failure (default 3600).
+    pub jwks_max_stale_secs: u64,
+    /// Require the `exp` claim on every JWT (default `true`).
+    pub require_exp: bool,
+    /// Optional inline/static keys (JWK JSON string, HMAC secret, or PEM public key)
+    /// for offline verification and unit tests.
+    pub static_keys: Vec<JwtStaticKey>,
+    /// Expected `iss` claim (optional; verified if set).
+    pub issuer: Option<String>,
+    /// Expected `aud` claim (optional; verified if set).
+    pub audience: Option<String>,
+    /// Allowed clock skew in seconds for `exp`/`nbf` validation (default 60).
+    pub leeway_secs: u64,
+    /// Header name to extract the token from (default `"authorization"`, stripping `"Bearer "`).
+    pub header_name: Option<String>,
+    /// Optional cookie name fallback to extract the token from if header is absent.
+    pub cookie_name: Option<String>,
+    /// Map of `(jwt_claim_name, request_header_name)` to inject on valid tokens
+    /// (e.g. `[("sub", "X-Auth-Sub"), ("email", "X-Auth-Email")]`).
+    pub claim_headers: Vec<(String, String)>,
+}
+
+impl JwtAuthConfig {
+    /// Returns true if `path` is matched by `path_prefix` and not excluded.
+    pub fn matches_path(&self, path: &str) -> bool {
+        path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
+    }
+}
+
+/// Static key material for built-in JWT verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtStaticKey {
+    /// Optional key ID (`kid`) matched against the JWT header `kid`.
+    pub kid: Option<String>,
+    /// Algorithm: `"HS256"`, `"RS256"`, `"ES256"`, or `"EdDSA"`.
+    pub alg: String,
+    /// Key material: raw secret string for HS256, or SubjectPublicKeyInfo DER
+    /// (base64/PEM) for asymmetric algorithms, or a single JWK JSON object.
+    pub key: String,
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        return true;
+    }
+    let norm = prefix.trim_end_matches('/');
+    if norm.is_empty() {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(norm) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+
+/// Strip RFC 3986 / Servlet matrix parameters (`;...`) from each path segment and
+/// collapse any resulting `.` / `..` segments (e.g. `/public/..;/admin/` -> `/admin/`).
+/// Zero-allocation fast path when `path` contains no `;`.
+fn strip_matrix_params(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains(';') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let trailing_slash = path.ends_with('/') && path.len() > 1;
+    let mut stack: Vec<&str> = Vec::new();
+    for raw_seg in path.split('/') {
+        let seg = raw_seg.split_once(';').map_or(raw_seg, |(head, _)| head);
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    out.push('/');
+    for (i, seg) in stack.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if trailing_slash && out.len() > 1 {
+        out.push('/');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn path_matches_rule_prefix(path: &str, prefix: &str) -> bool {
+    if path_matches_prefix(path, prefix) {
+        return true;
+    }
+    let stripped = strip_matrix_params(path);
+    matches!(stripped, std::borrow::Cow::Owned(_)) && path_matches_prefix(&stripped, prefix)
+}
+
+/// A rule applies if EITHER the raw path or the `;`-stripped normalized path matches
+/// `path_prefix`; an exclusion applies ONLY if BOTH forms are excluded.
+fn path_matches_rule(path: &str, prefix: &str, exclude_prefixes: &[String]) -> bool {
+    let stripped = strip_matrix_params(path);
+    let raw_in = path_matches_prefix(path, prefix);
+    let stripped_in = match &stripped {
+        std::borrow::Cow::Borrowed(_) => raw_in,
+        std::borrow::Cow::Owned(s) => path_matches_prefix(s, prefix),
+    };
+    if !raw_in && !stripped_in {
+        return false;
+    }
+    if exclude_prefixes.is_empty() {
+        return true;
+    }
+    let raw_ex = exclude_prefixes
+        .iter()
+        .any(|ex| path_matches_prefix(path, ex));
+    let stripped_ex = match &stripped {
+        std::borrow::Cow::Borrowed(_) => raw_ex,
+        std::borrow::Cow::Owned(s) => exclude_prefixes.iter().any(|ex| path_matches_prefix(s, ex)),
+    };
+    !(raw_ex && stripped_ex)
 }
 
 /// A per-vhost log file declared in `<logging>` (#248), with LiteSpeed rolling

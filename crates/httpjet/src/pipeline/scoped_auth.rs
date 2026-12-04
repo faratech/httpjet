@@ -136,7 +136,7 @@ impl AuthRate {
 
 /// One admitted attempt. However the request ends, dropping it settles the
 /// charge: refunded if it authenticated, kept otherwise.
-struct AuthAttempt {
+pub(super) struct AuthAttempt {
     limiter: Arc<AuthLimiter>,
     ip: std::net::IpAddr,
     slot: Arc<tokio::sync::Semaphore>,
@@ -144,7 +144,7 @@ struct AuthAttempt {
 }
 
 impl AuthAttempt {
-    fn admit(limiter: &Arc<AuthLimiter>, ip: std::net::IpAddr) -> Option<Self> {
+    pub(super) fn admit(limiter: &Arc<AuthLimiter>, ip: std::net::IpAddr) -> Option<Self> {
         let slot = limiter
             .0
             .lock()
@@ -158,11 +158,11 @@ impl AuthAttempt {
         })
     }
 
-    fn authenticated(&mut self) {
+    pub(super) fn authenticated(&mut self) {
         self.verified = true;
     }
 
-    async fn client_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    pub(super) async fn client_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
         tokio::time::timeout(AUTH_CLIENT_SLOT_WAIT, self.slot.clone().acquire_owned())
             .await
             .map_err(|_| auth_busy())?

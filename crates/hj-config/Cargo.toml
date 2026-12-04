@@ -12,6 +12,7 @@ documentation.workspace = true
 [dependencies]
 ipnet = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"] }
+toml = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

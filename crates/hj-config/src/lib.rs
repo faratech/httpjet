@@ -13,7 +13,7 @@ pub mod units;
 
 pub use error::{ConfigError, Result};
 pub use model::*;
-pub use parse::{load, load_report, parse_bundle};
+pub use parse::{load, load_report, load_toml, parse_bundle};
 
 /// Redacted failure for an in-memory configuration submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

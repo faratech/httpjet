@@ -1893,6 +1893,8 @@ mod tests {
             vhosts: BTreeMap::new(),
             vhost_order: vec![],
             mime: MimeMap::default(),
+            health_path: None,
+            access_log_json: None,
         };
         let ctx = ReqCtx {
             server: Arc::new(server),

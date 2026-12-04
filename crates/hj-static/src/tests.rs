@@ -765,6 +765,7 @@ fn make_server() -> ServerConfig {
         vhosts: BTreeMap::new(),
         vhost_order: vec![],
         mime: test_mime(),
+        ..ServerConfig::default()
     }
 }
 
@@ -1312,7 +1313,8 @@ async fn directory_no_index_404() {
     let mut ctx = make_ctx(Arc::new(make_server()), vhost);
 
     let err = expect_err(serve(&mut ctx, req(Method::GET, "/sub/")).await);
-    assert!(matches!(err, HandlerError::NotFound));
+    assert!(matches!(err, HandlerError::DirWithoutIndex));
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
     assert_eq!(err.status(), StatusCode::NOT_FOUND);
     fs::remove_dir_all(&root).ok();
 }
@@ -1949,7 +1951,9 @@ async fn directory_no_slash_no_index_still_redirects() {
     assert_eq!(resp.headers()[LOCATION], "/data/");
     // ...and the slashed form with no index 404s (autoindex off).
     let resp2 = serve(&mut ctx, req(Method::GET, "/data/")).await;
-    assert!(matches!(expect_err(resp2), HandlerError::NotFound));
+    let err = expect_err(resp2);
+    assert!(matches!(err, HandlerError::DirWithoutIndex));
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
     fs::remove_dir_all(&root).ok();
 }
 

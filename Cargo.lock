@@ -952,7 +952,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hj-acl"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "globset",
  "hj-core",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "hj-acme"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "hj-compress"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "brotli",
@@ -1014,18 +1014,19 @@ dependencies = [
 
 [[package]]
 name = "hj-config"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ipnet",
  "quick-xml",
  "serde",
  "thiserror",
+ "toml",
  "tracing",
 ]
 
 [[package]]
 name = "hj-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1041,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "hj-extension"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "hj-core",
@@ -1051,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1066,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "hj-gcm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1074,14 +1075,14 @@ dependencies = [
 
 [[package]]
 name = "hj-geo"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ipnet",
 ]
 
 [[package]]
 name = "hj-h2"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1100,14 +1101,14 @@ dependencies = [
 
 [[package]]
 name = "hj-http"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "hj-core",
 ]
 
 [[package]]
 name = "hj-log"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "libc",
@@ -1118,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1138,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "hj-ocsp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "foreign-types",
@@ -1151,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1172,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "hj-proxy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1198,13 +1199,14 @@ dependencies = [
 
 [[package]]
 name = "hj-rewrite"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
  "dashmap",
  "fancy-regex",
  "hj-compress",
+ "hj-core",
  "http",
  "libc",
  "md-5",
@@ -1218,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "hj-static"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1236,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "hj-tls"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1308,12 +1310,14 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "httpjet"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
+ "bcrypt",
  "brotli",
  "bytes",
  "clap",
@@ -1339,6 +1343,7 @@ dependencies = [
  "hj-rewrite",
  "hj-static",
  "hj-tls",
+ "hmac",
  "http",
  "http-body",
  "http-body-util",
@@ -1377,9 +1382,11 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
  "zstd",
 ]
 
@@ -2185,9 +2192,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2262,7 +2269,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
@@ -2884,6 +2891,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2896,9 +2912,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -3228,6 +3244,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3238,14 +3275,28 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_spanned",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
 version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
- "toml_datetime",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
- "winnow",
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -3254,8 +3305,14 @@ version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow",
+ "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tower"
@@ -3768,6 +3825,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "winnow"

@@ -24,6 +24,7 @@ use super::{
 };
 use crate::utils::slab::Slab;
 
+pub mod buf_ring;
 mod lifecycle;
 #[cfg(feature = "sync")]
 mod waker;
@@ -603,6 +604,17 @@ impl UringInner {
         let inner = unsafe { &mut *this.get() };
         let lifecycle = unsafe { inner.ops.slab.get(index).unwrap_unchecked() };
         lifecycle.poll_multi(cx)
+    }
+
+    pub(crate) fn set_multi_buf_ring(
+        this: &Rc<UnsafeCell<UringInner>>,
+        index: usize,
+        ring: Rc<buf_ring::ProvidedBufRing>,
+    ) {
+        let inner = unsafe { &mut *this.get() };
+        if let Some(lifecycle) = inner.ops.slab.get(index) {
+            lifecycle.set_multi_buf_ring(ring);
+        }
     }
 
     /// httpjet patch (#334): consumer of a multishot op is going away —

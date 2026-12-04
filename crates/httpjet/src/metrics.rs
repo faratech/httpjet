@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hj_pagecache::CacheStats;
@@ -15,6 +15,9 @@ use tokio::net::TcpListener;
 use crate::state::{Metrics, ServerState};
 
 const CACHE_ENTRIES_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// Counter for `.htaccess` `Header edit`/`edit*` mutations skipped (e.g. regex backtrack limit).
+pub(crate) static HEADER_EDIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Local diagnostics and scraping are restricted to loopback binds.
 pub(crate) fn metrics_bind_allowed(addr: &SocketAddr) -> bool {
@@ -503,6 +506,30 @@ fn render(state: &ServerState) -> String {
     body.push_str(&format!(
         "# HELP httpjet_throttle_allowed_total Per-client-IP requests admitted by the request throttle.\n# TYPE httpjet_throttle_allowed_total counter\nhttpjet_throttle_allowed_total {}\n",
         state.client_throttle.allowed_total()
+    ));
+    let na = &state.metrics.native_auth;
+    body.push_str(&format!(
+        "# HELP httpjet_route_throttle_rejected_total Requests rejected (429) by per-route rate limits.\n# TYPE httpjet_route_throttle_rejected_total counter\nhttpjet_route_throttle_rejected_total {}\n\
+# HELP httpjet_forward_auth_total External forward-auth subrequest outcomes.\n# TYPE httpjet_forward_auth_total counter\n\
+httpjet_forward_auth_total{{result=\"allow\"}} {}\n\
+httpjet_forward_auth_total{{result=\"deny\"}} {}\n\
+httpjet_forward_auth_total{{result=\"error\"}} {}\n\
+httpjet_forward_auth_total{{result=\"timeout\"}} {}\n\
+# HELP httpjet_jwt_auth_total Built-in JWT authentication outcomes.\n# TYPE httpjet_jwt_auth_total counter\n\
+httpjet_jwt_auth_total{{result=\"allow\"}} {}\n\
+httpjet_jwt_auth_total{{result=\"deny\"}} {}\n\
+# HELP httpjet_basic_auth_total Declarative Basic Auth outcomes.\n# TYPE httpjet_basic_auth_total counter\n\
+httpjet_basic_auth_total{{result=\"allow\"}} {}\n\
+httpjet_basic_auth_total{{result=\"deny\"}} {}\n",
+        na.route_throttle_rejected.load(Ordering::Relaxed),
+        na.forward_auth_allow.load(Ordering::Relaxed),
+        na.forward_auth_deny.load(Ordering::Relaxed),
+        na.forward_auth_error.load(Ordering::Relaxed),
+        na.forward_auth_timeout.load(Ordering::Relaxed),
+        na.jwt_auth_allow.load(Ordering::Relaxed),
+        na.jwt_auth_deny.load(Ordering::Relaxed),
+        na.basic_auth_allow.load(Ordering::Relaxed),
+        na.basic_auth_deny.load(Ordering::Relaxed),
     ));
     // Per-request telemetry (counters + latency histograms) self-renders.
     state.telemetry.render_into(&mut body);
@@ -1698,6 +1725,12 @@ fn render_metrics(
         "counter",
         "Fast-path GET/HEAD requests with no Cookie header (#343 Step 1).",
         fast_cookie_none.to_string(),
+    );
+    metric(
+        "httpjet_header_edit_skipped_total",
+        "counter",
+        "Response Header edit/edit* mutations skipped due to regex/backtrack or size limits.",
+        HEADER_EDIT_SKIPPED.load(Ordering::Relaxed).to_string(),
     );
     metric(
         "httpjet_fast_cookie_member_session_total",

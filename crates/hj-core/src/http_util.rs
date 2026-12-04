@@ -271,6 +271,36 @@ pub fn http_date_now() -> HeaderValue {
 #[derive(Clone, Debug)]
 pub struct SharedHeaders(pub std::sync::Arc<http::HeaderMap>);
 
+/// Internal page-cache and capsule control-plane headers settled/stripped by `lscache`.
+pub const CACHE_CONTROL_HEADER_NAMES: [http::header::HeaderName; 6] = [
+    http::header::HeaderName::from_static("x-litespeed-cache-control"),
+    http::header::HeaderName::from_static("x-litespeed-tag"),
+    http::header::HeaderName::from_static("x-litespeed-vary"),
+    http::header::HeaderName::from_static("x-litespeed-purge"),
+    http::header::HeaderName::from_static("x-wf-capsule"),
+    http::header::HeaderName::from_static("x-wf-capsule-tags"),
+];
+
+/// All internal cache, capsule, optimizer, and ESI control-plane header names.
+/// Shared by proxy response sanitization and `.htaccess` `Header echo` filtering
+/// so untrusted inputs can never inject or echo server-internal control headers.
+pub const CONTROL_HEADER_NAMES: [http::header::HeaderName; 8] = [
+    http::header::HeaderName::from_static("x-litespeed-cache-control"),
+    http::header::HeaderName::from_static("x-litespeed-tag"),
+    http::header::HeaderName::from_static("x-litespeed-vary"),
+    http::header::HeaderName::from_static("x-litespeed-purge"),
+    http::header::HeaderName::from_static("x-wf-capsule"),
+    http::header::HeaderName::from_static("x-wf-capsule-tags"),
+    http::header::HeaderName::from_static("x-cache-optimizer"),
+    http::header::HeaderName::from_static("x-httpjet-esi-template"),
+];
+
+/// Returns `true` if `name` is an internal httpjet/LiteSpeed control header.
+#[inline]
+pub fn is_control_header(name: &http::header::HeaderName) -> bool {
+    CONTROL_HEADER_NAMES.iter().any(|h| h == name)
+}
+
 #[inline]
 pub fn stamp_date<B>(mut resp: http::Response<B>) -> http::Response<B> {
     if !resp.extensions().is_empty() && resp.extensions().get::<SharedHeaders>().is_some() {

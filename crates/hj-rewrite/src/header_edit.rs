@@ -25,6 +25,8 @@ impl Eq for HeaderEdit {}
 pub enum HeaderMutationError {
     #[error("header substitution exceeds its resource limit")]
     Limit,
+    #[error("header substitution hit regex backtrack limit")]
+    BacktrackLimit,
     #[error("header substitution could not evaluate its pattern")]
     Regex,
     #[error("header substitution produces an invalid field value")]
@@ -99,7 +101,13 @@ pub fn apply_header_mutation(
 
 impl HeaderEdit {
     pub fn matches(&self, name: &str) -> bool {
-        self.regex.is_match(name).unwrap_or(false)
+        match self.regex.is_match(name) {
+            Ok(matched) => matched,
+            Err(error) => {
+                tracing::warn!(%error, header = name, "header match regex skipped");
+                false
+            }
+        }
     }
 
     pub fn compile(pattern: &str, line: usize) -> Result<Self, RewriteError> {
@@ -174,7 +182,13 @@ impl HeaderEdit {
             if index >= MAX_REPLACEMENTS {
                 return Err(HeaderMutationError::Limit);
             }
-            let captures = captures.map_err(|_| HeaderMutationError::Regex)?;
+            let captures = captures.map_err(|err| match err {
+                fancy_regex::Error::RuntimeError(
+                    fancy_regex::RuntimeError::BacktrackLimitExceeded
+                    | fancy_regex::RuntimeError::StackOverflow,
+                ) => HeaderMutationError::BacktrackLimit,
+                _ => HeaderMutationError::Regex,
+            })?;
             let matched = captures.get(0).ok_or(HeaderMutationError::Regex)?;
             append_bounded(&mut output, &input[offset..matched.start()])?;
             let mut chars = replacement.char_indices().peekable();

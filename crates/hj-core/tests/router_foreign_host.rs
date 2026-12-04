@@ -37,6 +37,7 @@ fn make_server(listeners: Vec<Listener>, vhosts: BTreeMap<String, VHostDecl>) ->
             by_suffix: BTreeMap::new(),
             default_type: None,
         },
+        ..ServerConfig::default()
     })
 }
 

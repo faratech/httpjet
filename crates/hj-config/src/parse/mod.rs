@@ -8,6 +8,7 @@
 mod balance;
 mod raw;
 mod scalar;
+mod toml;
 mod vhost;
 mod xmlnorm;
 
@@ -37,11 +38,35 @@ pub fn load(server_root: impl AsRef<Path>) -> Result<ServerConfig> {
 }
 
 /// [`load`], also returning the declared vhosts whose files were skipped.
+///
+/// Accepts either a server root directory (auto-detecting `conf/httpd_config.xml`,
+/// `httpjet.toml`, or `conf/httpjet.toml`) or a direct path to a `.toml` file.
 pub fn load_report(server_root: impl AsRef<Path>) -> Result<(ServerConfig, Vec<SkippedVhost>)> {
-    let server_root = server_root.as_ref().to_path_buf();
-    let main = server_root.join("conf/httpd_config.xml");
-    let text = read_config_file(&main, MAX_CONFIG_FILE_BYTES)?;
-    let (mut cfg, inherit) = parse_server_parts(&server_root, &main, &text, false)?;
+    let path = server_root.as_ref();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    {
+        let cfg = load_toml(path)?;
+        return Ok((cfg, Vec::new()));
+    }
+    let server_root = path.to_path_buf();
+    let main_xml = server_root.join("conf/httpd_config.xml");
+    if !main_xml.exists() {
+        let root_toml = server_root.join("httpjet.toml");
+        if root_toml.is_file() {
+            let cfg = load_toml(&root_toml)?;
+            return Ok((cfg, Vec::new()));
+        }
+        let conf_toml = server_root.join("conf/httpjet.toml");
+        if conf_toml.is_file() {
+            let cfg = load_toml(&conf_toml)?;
+            return Ok((cfg, Vec::new()));
+        }
+    }
+    let text = read_config_file(&main_xml, MAX_CONFIG_FILE_BYTES)?;
+    let (mut cfg, inherit) = parse_server_parts(&server_root, &main_xml, &text, false)?;
     let skipped = load_vhost_files(&mut cfg, &inherit)?;
     // mime.properties (best-effort; absence is not fatal)
     let mime_path = server_root.join("conf/mime.properties");
@@ -49,6 +74,29 @@ pub fn load_report(server_root: impl AsRef<Path>) -> Result<(ServerConfig, Vec<S
         cfg.mime = parse_mime(&text);
     }
     Ok((cfg, skipped))
+}
+
+/// Load a declarative `httpjet.toml` configuration file directly.
+pub fn load_toml(config_path: impl AsRef<Path>) -> Result<ServerConfig> {
+    let config_path = config_path.as_ref();
+    let text = read_config_file(config_path, MAX_CONFIG_FILE_BYTES)?;
+    let server_root = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut cfg = toml::parse_toml_config(server_root, config_path, &text)?;
+    if cfg.mime.by_suffix.is_empty() {
+        for candidate in [
+            server_root.join("mime.properties"),
+            server_root.join("conf/mime.properties"),
+        ] {
+            if let Ok(mime_text) = read_config_file(&candidate, MAX_CONFIG_FILE_BYTES) {
+                cfg.mime = parse_mime(&mime_text);
+                break;
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 /// Parse a complete in-memory configuration without reading config files.
@@ -278,6 +326,8 @@ fn parse_server_parts(
         vhosts,
         vhost_order,
         mime: MimeMap::default(),
+        health_path: None,
+        access_log_json: None,
     };
     Ok((
         cfg,
@@ -1008,7 +1058,11 @@ mod tests {
             Some(std::path::Path::new("/fixture/custom.pem"))
         );
         let error = parse_vhost_config(&xml("ws://localhost:8080"), &ctx).unwrap_err();
-        assert!(error.to_string().contains("requires a URI and an explicit wss:// upstream"));
+        assert!(
+            error
+                .to_string()
+                .contains("requires a URI and an explicit wss:// upstream")
+        );
     }
 
     #[test]

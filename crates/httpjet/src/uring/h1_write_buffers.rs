@@ -9,6 +9,12 @@ use bytes::Bytes;
 // Link preload headers, which commonly run 3-8 KiB) without pinning a giant
 // backend header block for the remaining keep-alive lifetime.
 const RETAIN_HEAD_CAPACITY: usize = 16384;
+const POOLED_RESP_BUFS_MAX: usize = 8;
+
+thread_local! {
+    static POOLED_RESP_BUFS: std::cell::RefCell<Vec<ResponseBuffers>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Default)]
 pub(super) struct ResponseBuffers {
@@ -19,11 +25,57 @@ pub(super) struct ResponseBuffers {
     // whose shared `HeaderMap` and `Bytes` body backing `(ptr, len)` both match.
     wire: Vec<u8>,
     shared_wire: Option<(Weak<http::HeaderMap>, usize, usize)>,
+    date_offset: Option<usize>,
     iovecs: Option<Box<[libc::iovec; 2]>>,
     pub(super) send_slot: super::write_watch::Slot,
 }
 
 impl ResponseBuffers {
+    /// Take a warm `ResponseBuffers` from this monoio core's thread-local freelist
+    /// (zero allocations on short-lived/cold-TLS connections).
+    pub(super) fn take_pooled() -> Self {
+        POOLED_RESP_BUFS
+            .with(|cell| cell.borrow_mut().pop())
+            .unwrap_or_default()
+    }
+
+    /// Return `self` to this monoio core's thread-local freelist, clearing
+    /// connection-specific pointers while retaining warm `head`/`wire`/`iovecs` backing.
+    pub(super) fn return_to_pool(mut self) {
+        self.shared_head = None;
+        self.shared_wire = None;
+        self.date_offset = None;
+        if self.head.capacity() > RETAIN_HEAD_CAPACITY {
+            self.head = Vec::new();
+        } else {
+            self.head.clear();
+        }
+        if self.wire.capacity() > RETAIN_HEAD_CAPACITY {
+            self.wire = Vec::new();
+        } else {
+            self.wire.clear();
+        }
+        POOLED_RESP_BUFS.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() < POOLED_RESP_BUFS_MAX {
+                pool.push(self);
+            }
+        });
+    }
+
+    /// Patch the 29-byte IMF-fixdate value inside `wire` in place when only
+    /// `Date` rolled over by 1 second.
+    #[allow(dead_code)]
+    pub(super) fn patch_wire_date(wire: &mut [u8], date_offset: usize, new_date: &[u8]) -> bool {
+        if new_date.len() == 29
+            && let Some(slot) = wire.get_mut(date_offset..date_offset.saturating_add(29))
+        {
+            slot.copy_from_slice(new_date);
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn take_head(&mut self) -> Vec<u8> {
         self.shared_head = None;
         self.shared_wire = None;
@@ -402,16 +454,16 @@ mod tests {
             assert!(cache.iovecs.is_none(), "small body coalesces into head");
             let head = cache.head.as_ptr();
 
-            // Larger bodies (> 4 KiB combined) use vectored `iovecs` and reuse both allocations.
-            static BODY1: [u8; 4096] = [b'a'; 4096];
-            static BODY2: [u8; 4100] = [b'b'; 4100];
+            // Larger bodies (> 15 KiB combined) use vectored `iovecs` and reuse both allocations.
+            static BODY1: [u8; 16384] = [b'a'; 16384];
+            static BODY2: [u8; 16388] = [b'b'; 16388];
             writer.wire.clear();
             let first = super::super::write_h1_response_reusing(
                 &mut writer, response(&BODY1, http::StatusCode::OK, "one", events.clone()),
                 false, true, false, &mut throttle, None, None, &shutdown, &mut cache,
             ).await;
             assert!(!first.failed && !first.close);
-            assert!(writer.wire.starts_with(b"HTTP/1.1 200 OK\r\nx-test: one\r\ncontent-length: 4096\r\nconnection: keep-alive\r\n\r\n"));
+            assert!(writer.wire.starts_with(b"HTTP/1.1 200 OK\r\nx-test: one\r\ncontent-length: 16384\r\nconnection: keep-alive\r\n\r\n"));
             assert!(writer.wire.ends_with(&BODY1));
             assert_eq!(cache.head.as_ptr(), head);
             let metadata = cache.iovecs.as_ref().unwrap().as_ptr();
@@ -421,7 +473,7 @@ mod tests {
                 false, true, false, &mut throttle, None, None, &shutdown, &mut cache,
             ).await;
             assert!(!second.failed && !second.close);
-            assert!(writer.wire.starts_with(b"HTTP/1.1 404 Not Found\r\nx-test: two\r\ncontent-length: 4100\r\nconnection: keep-alive\r\n\r\n"));
+            assert!(writer.wire.starts_with(b"HTTP/1.1 404 Not Found\r\nx-test: two\r\ncontent-length: 16388\r\nconnection: keep-alive\r\n\r\n"));
             assert!(writer.wire.ends_with(&BODY2));
             assert_eq!(cache.head.as_ptr(), head);
             assert_eq!(cache.iovecs.as_ref().unwrap().as_ptr(), metadata);

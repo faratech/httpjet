@@ -19,6 +19,7 @@ tracing = { workspace = true }
 dashmap = { workspace = true }
 rustc-hash = { workspace = true }
 hj-compress = { workspace = true }
+hj-core = { workspace = true }
 
 # (Tier 1.3) .htaccess Basic auth: AuthUserFile credential verification.
 base64 = "0.23"

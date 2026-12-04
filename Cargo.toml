@@ -26,7 +26,7 @@ panic = "warn"
 unreachable = "warn"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 publish = false
 rust-version = "1.100.0"
@@ -95,6 +95,7 @@ webpki-roots = "1.0"
 
 # config / parsing
 quick-xml = "0.42"
+toml = "0.8"
 serde = { version = "1", features = ["derive"] }
 fancy-regex = "0.20"
 regex = "1"
@@ -164,7 +165,7 @@ rustls = { path = "vendor/rustls" }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 # Strip DWARF debug info but KEEP the .symtab symbol table (~+1.5 MiB) so the

@@ -94,6 +94,7 @@ fn start(
     let address = listener.local_addr().unwrap();
     let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(128 * 1024));
     let config = server::Config {
+        rpc_streaming: true,
         initial_window_size: 16 * 1024,
         max_concurrent_streams: 2,
         body_budget: Some(budget.clone()),

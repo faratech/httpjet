@@ -401,6 +401,8 @@ fn build_state_with_lsapi(
         vhosts,
         vhost_order: vec![VHOST.into()],
         mime: mime(),
+        health_path: None,
+        access_log_json: None,
     };
 
     config_tweak(&mut server);
@@ -779,8 +781,16 @@ async fn disabled_scripts_allow_static_children_of_dotted_directories() {
 async fn only_cache_safe_header_guards_can_populate_the_public_page_cache() {
     for (expression, supported, cacheable) in [
         ("%{HTTP_COOKIE} == ''", false, false),
-        ("%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == invalid", false, false),
-        ("%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == 200", true, false),
+        (
+            "%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == invalid",
+            false,
+            false,
+        ),
+        (
+            "%{REQUEST_URI} =~ m#^/# && %{REQUEST_STATUS} == 200",
+            true,
+            false,
+        ),
         ("%{REQUEST_URI} =~ m#^/public#", true, true),
         ("-z %{req:Cookie}", true, false),
     ] {
@@ -4455,6 +4465,9 @@ async fn fast_serve_runs_rewrite_before_serving_a_cache_hit() {
 
     let mut cfg = hj_pagecache::StoreConfig::default();
     cfg.response_memo = true;
+    cfg.private_enabled = true;
+    cfg.private_user_cookie = "xf_user".into();
+    cfg.private_session_cookie = "xf_session".into();
     cfg.standard_cc_vhosts.push(VHOST.into());
     let store = Arc::new(hj_pagecache::PageStore::new(cfg));
     let state = build_state_full(
@@ -6283,6 +6296,8 @@ fn ctx_for_transform() -> hj_core::ReqCtx {
         vhosts: Default::default(),
         vhost_order: vec![],
         mime: Default::default(),
+        health_path: None,
+        access_log_json: None,
     };
     hj_core::ReqCtx {
         server: Arc::new(server),

@@ -635,6 +635,151 @@ fn reserve_h3_egress(
     }
 }
 
+/// QUIC Connection ID generator that embeds the owning H3 worker index in
+/// DCID byte 0 so Linux `SO_ATTACH_REUSEPORT_CBPF` steers every 1-RTT packet
+/// (including after NAT rebinding / migration) straight to its owning core.
+/// Remaining 7 bytes come from the OS/AWS-LC CSPRNG (RFC 9000 §5.1).
+struct WorkerCidGenerator {
+    worker_idx: u8,
+}
+
+impl WorkerCidGenerator {
+    fn new(worker_idx: u8) -> Self {
+        Self { worker_idx }
+    }
+}
+
+impl quinn_proto::ConnectionIdGenerator for WorkerCidGenerator {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        let mut bytes = [0u8; 8];
+        if aws_lc_rs::rand::fill(&mut bytes).is_err() {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u8(self.worker_idx);
+            bytes = h.finish().to_le_bytes();
+        }
+        bytes[0] = self.worker_idx;
+        quinn_proto::ConnectionId::new(&bytes)
+    }
+
+    fn cid_len(&self) -> usize {
+        8
+    }
+
+    fn cid_lifetime(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// Attach a 9-instruction classic BPF program (`SO_ATTACH_REUSEPORT_CBPF`) to a
+/// `SO_REUSEPORT` UDP socket group so QUIC 1-RTT packets steer by `DCID[0] % workers`
+/// while Long Header (Initial/Handshake) packets steer by kernel `RXHASH % workers`.
+/// Best-effort: returns `false` on kernels or sandboxes that disallow it.
+fn attach_quic_dcid_reuseport_cbpf(sock: &std::net::UdpSocket, workers: usize) -> bool {
+    if workers <= 1
+        || workers > 255
+        || std::env::var_os("HJ_H3_DCID_BPF").as_deref() == Some(std::ffi::OsStr::new("0"))
+    {
+        return false;
+    }
+    use std::os::fd::AsRawFd;
+    const BPF_LD: u16 = 0x00;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_RET: u16 = 0x06;
+    const BPF_W: u16 = 0x00;
+    const BPF_B: u16 = 0x10;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_AND: u16 = 0x50;
+    const BPF_MOD: u16 = 0x90;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_A: u16 = 0x10;
+    const SKF_AD_OFF: u32 = 0xffff_f000;
+    const SKF_AD_RXHASH: u32 = 32;
+    let w = workers as u32;
+    let mut prog = [
+        // 0: A = udp_payload[0] (QUIC header byte)
+        libc::sock_filter {
+            code: BPF_LD | BPF_B | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // 1: A &= 0x80 (Long Header bit)
+        libc::sock_filter {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: 0x80,
+        },
+        // 2: if A == 0 (Short Header / 1-RTT) fall through to [3]; else Long Header -> [6]
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 3,
+            k: 0,
+        },
+        // 3: A = udp_payload[1] (DCID byte 0 = worker_idx)
+        libc::sock_filter {
+            code: BPF_LD | BPF_B | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 1,
+        },
+        // 4: A %= workers
+        libc::sock_filter {
+            code: BPF_ALU | BPF_MOD | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: w,
+        },
+        // 5: return A
+        libc::sock_filter {
+            code: BPF_RET | BPF_A,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // 6: Long Header -> A = skb rxhash
+        libc::sock_filter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SKF_AD_OFF.wrapping_add(SKF_AD_RXHASH),
+        },
+        // 7: A %= workers
+        libc::sock_filter {
+            code: BPF_ALU | BPF_MOD | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: w,
+        },
+        // 8: return A
+        libc::sock_filter {
+            code: BPF_RET | BPF_A,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+    ];
+    let fprog = libc::sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_mut_ptr(),
+    };
+    // SAFETY: `sock` owns a valid UDP fd and `fprog` points to `prog` for the syscall.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_CBPF,
+            (&fprog as *const libc::sock_fprog).cast(),
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
 /// Build a `SO_REUSEPORT` UDP socket (std) for a monoio runtime to adopt — the
 /// per-core QUIC listener, mirroring the TCP reuseport model.
 fn reuseport_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
@@ -672,8 +817,35 @@ pub(crate) fn self_signed_config() -> io::Result<Arc<rustls::ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
-static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
 static MAX_ACK_DELAY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+/// Startup-configured QUIC congestion controller (`0 = cubic`, `1 = bbr`).
+static H3_CC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Set when `SO_ATTACH_REUSEPORT_CBPF` DCID steering is active (or single-worker),
+/// making QUIC connection migration safe across NAT rebinding.
+static H3_DCID_CBPF_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Initial QUIC congestion window in bytes (48 * 1200 B = 57.6 KiB) so medium
+/// responses avoid multi-RTT slow-start stalls without overwhelming WAN links.
+const H3_INITIAL_CWND: u64 = 48 * 1200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum H3CongestionController {
+    #[default]
+    Cubic,
+    Bbr,
+}
+
+/// Startup only: select the QUIC congestion controller (`cubic` or `bbr`).
+pub(crate) fn configure_congestion_controller(cc: H3CongestionController) {
+    H3_CC_MODE.store(
+        match cc {
+            H3CongestionController::Cubic => 0,
+            H3CongestionController::Bbr => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 
 /// Startup only: ask QUIC peers for the ACK_FREQUENCY extension (0 = do not).
 pub(crate) fn configure_ack_frequency(threshold: u32, max_ack_delay_us: u32) {
@@ -703,6 +875,20 @@ fn server_config(rustls_cfg: Arc<rustls::ServerConfig>) -> io::Result<ServerConf
     // budgets) any of it, so they bound what a peer can park per connection.
     transport.stream_receive_window((1024u32 * 1024).into());
     transport.receive_window((8u32 * 1024 * 1024).into());
+    transport.send_window(16 * 1024 * 1024);
+    transport.initial_rtt(std::time::Duration::from_millis(50));
+    match H3_CC_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => {
+            let mut bbr = quinn_proto::congestion::BbrConfig::default();
+            bbr.initial_window(H3_INITIAL_CWND);
+            transport.congestion_controller_factory(Arc::new(bbr));
+        }
+        _ => {
+            let mut cubic = quinn_proto::congestion::CubicConfig::default();
+            cubic.initial_window(H3_INITIAL_CWND);
+            transport.congestion_controller_factory(Arc::new(cubic));
+        }
+    }
     // No RFC 9297 support: the default advertised max_datagram_frame_size and buffered
     // up to 1.25 MB of DATAGRAM frames nothing reads for the connection's life (#1047).
     // Unadvertised, a peer DATAGRAM is a PROTOCOL_VIOLATION (RFC 9221 §3).
@@ -719,11 +905,9 @@ fn server_config(rustls_cfg: Arc<rustls::ServerConfig>) -> io::Result<ServerConf
         transport.ack_frequency_config(Some(ack));
     }
     cfg.transport_config(Arc::new(transport));
-    // Linux SO_REUSEPORT hashes a rebinding tuple independently for every datagram. Each
-    // worker owns a separate sans-I/O endpoint, so a migrated tuple can land on a worker
-    // that has no state for its DCID. Keep migration disabled until the listener steers by
-    // destination connection ID rather than by the kernel's 4-tuple hash.
-    cfg.migration(false);
+    // Enable QUIC connection migration when DCID cBPF steering is active (or single-worker)
+    // so migrated 1-RTT packets still land on their owning core.
+    cfg.migration(H3_DCID_CBPF_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
     Ok(cfg)
 }
 
@@ -737,6 +921,9 @@ struct InflightRequest {
     buf: Vec<u8>,
     frames: H3FrameCounter,
     lease: Option<hj_core::budget::BodyBufferLease>,
+    /// True when the single-shot accept fast path already observed stream FIN
+    /// and buffered the complete request bytes before falling back to dispatch.
+    fin_seen: bool,
 }
 
 /// Per-connection HTTP/3 state.
@@ -842,6 +1029,13 @@ struct H3State {
     epoch: u64,
     /// The serving core's shutdown token (see [`H3RuntimeConfig`]).
     shutdown: Option<CancellationToken>,
+    /// Immutable remote address captured at accept/handshake time. All identity,
+    /// mTLS exemption, ACL, trusted-proxy, throttle, and access-log decisions
+    /// derive from this address rather than an unvalidated migrated source IP.
+    handshake_peer: Option<SocketAddr>,
+    /// Last peer IP checked against peer deny rules; updated on QUIC migration
+    /// so a migrated IP is checked once against ACL deny rules.
+    last_checked_peer_ip: Option<std::net::IpAddr>,
 }
 
 impl H3State {
@@ -2353,6 +2547,27 @@ fn service_conn(
     if !accepting_requests {
         st.draining = true;
     }
+    let handshake_peer = *st
+        .handshake_peer
+        .get_or_insert_with(|| conn.remote_address());
+    let current_ip = conn.remote_address().ip();
+    if st.last_checked_peer_ip.is_none() {
+        st.last_checked_peer_ip = Some(handshake_peer.ip());
+    }
+    if !st.rejected && st.last_checked_peer_ip != Some(current_ip) {
+        st.last_checked_peer_ip = Some(current_ip);
+        if let Some(view) = st.serving_view.as_ref()
+            && !view.load().acl.check_peer(current_ip).is_allowed()
+        {
+            st.rejected = true;
+            conn.close(
+                now,
+                quinn_proto::VarInt::from_u32(0x010b),
+                bytes::Bytes::from_static(b"peer denied"),
+            );
+            return;
+        }
+    }
     let mut writable: Vec<StreamId> = Vec::new();
     let mut readable: Vec<StreamId> = Vec::new();
     let mut stopped: Vec<StreamId> = Vec::new();
@@ -2371,11 +2586,8 @@ fn service_conn(
                     .and_then(|certificates| {
                         certificate_chain_present(&certificates).then(|| certificates[0].clone())
                     });
-                let eligible = h3_client_eligible(
-                    st.client_auth.required(),
-                    leaf.is_some(),
-                    conn.remote_address(),
-                );
+                let eligible =
+                    h3_client_eligible(st.client_auth.required(), leaf.is_some(), handshake_peer);
                 let budget = match st.pending_budget.take() {
                     Some(pending) => {
                         super::ConnectionPermit::try_acquire(pending.active, pending.cap)
@@ -2521,6 +2733,20 @@ fn service_conn(
     let mut accepted_at = None;
     let mut request_snapshot = None;
     let mut accepted_this_drive = 0u32;
+    let inline_listener = if accepting_requests {
+        st.request_engine
+            .as_ref()
+            .filter(|e| e.allows_inline())
+            .map(H3RequestEngine::listener_name_arc)
+    } else {
+        None
+    };
+    let peer_ip = handshake_peer.ip();
+    let has_client_cert = st.client_leaf.is_some();
+    let mtls_inline_ok = !(st.client_auth.required()
+        && !has_client_cert
+        && !hj_core::is_trusted_internal_peer(peer_ip));
+    let peer_max_fields = st.peer_max_field_section_size.get();
     while let Some(id) = conn.streams().accept(Dir::Bi) {
         if let Err(error) = admit_request_stream(st, &mut accepted_this_drive) {
             st.rejected = true;
@@ -2533,18 +2759,144 @@ fn service_conn(
         }
         if accepting_requests {
             st.next_request_stream_index = st.next_request_stream_index.max(id.index() + 1);
-            let accepted_at = *accepted_at.get_or_insert_with(Instant::now);
             if request_snapshot.is_none() {
                 request_snapshot = Some(st.request_snapshot(fallback_request_config));
             }
-            st.track_request_stream(
-                id,
-                accepted_at,
-                request_snapshot
-                    .as_ref()
-                    .expect("accepted request snapshot was initialized")
-                    .clone(),
-            );
+            // F1 zero-map single-shot fast path: when a newly accepted bidi
+            // stream delivers a complete bodiless HEADERS frame in its very
+            // first QUIC chunk and matches `H3_RAW_MEMO_HINTS`, write the
+            // response directly into QUIC without touching `inflight_requests`,
+            // `request_deadlines`, `Vec<u8>` buffers, or `Arc<ServerState>` clones.
+            let mut pre_read: Option<(Bytes, Option<Bytes>, bool)> = None;
+            if let Some(listener_name) = inline_listener.as_deref()
+                && mtls_inline_ok
+                && !stopped.contains(&id)
+                && let Some(snap_ref) = request_snapshot.as_ref()
+                && let Some(req_gen) = snap_ref.generation.as_ref()
+            {
+                let read_out: Option<(Bytes, Option<Bytes>, bool)> = {
+                    let mut stream = conn.recv_stream(id);
+                    if let Ok(mut chunks) = stream.read(true) {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(c1)) => match chunks.next(usize::MAX) {
+                                Ok(None) => {
+                                    let _ = chunks.finalize();
+                                    Some((c1.bytes, None, true))
+                                }
+                                Ok(Some(c2)) => {
+                                    let _ = chunks.finalize();
+                                    Some((c1.bytes, Some(c2.bytes), false))
+                                }
+                                Err(quinn_proto::ReadError::Blocked) => {
+                                    let _ = chunks.finalize();
+                                    Some((c1.bytes, None, false))
+                                }
+                                Err(_) => {
+                                    let _ = chunks.finalize();
+                                    None
+                                }
+                            },
+                            Ok(None) => {
+                                let _ = chunks.finalize();
+                                Some((Bytes::new(), None, true))
+                            }
+                            Err(_) => {
+                                let _ = chunks.finalize();
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((c1, None, true)) = read_out {
+                    if let Some(raw_field) = parse_single_bodiless_h3_headers(
+                        &c1,
+                        snap_ref.config.limits.max_header_bytes,
+                    ) {
+                        let mut served_inline = false;
+                        crate::pipeline::probe_borrowed_h3_raw_memo(
+                            &req_gen.0,
+                            listener_name,
+                            peer_ip,
+                            st.client_auth.requested(),
+                            has_client_cert,
+                            raw_field,
+                            now,
+                            &mut |shared_headers, body| {
+                                if let Some(max_fields) = peer_max_fields
+                                    && cached_h3_shared_field_section_size(shared_headers)
+                                        > max_fields
+                                {
+                                    return false;
+                                }
+                                if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                                    served_inline = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        );
+                        if served_inline {
+                            request_engine::record_on_core_response();
+                            continue;
+                        }
+                    }
+                    pre_read = Some((c1, None, true));
+                } else {
+                    pre_read = read_out;
+                }
+            }
+            let accepted_at = *accepted_at.get_or_insert_with(Instant::now);
+            let snap_clone = request_snapshot
+                .as_ref()
+                .expect("accepted request snapshot was initialized")
+                .clone();
+            let req_limits = snap_clone.config.limits;
+            st.track_request_stream(id, accepted_at, snap_clone);
+            if let Some((c1, c2, fin)) = pre_read {
+                let mut append_err = None;
+                if !c1.is_empty()
+                    && let Err(e) = append_request_bytes(st, id, &c1, req_limits)
+                {
+                    append_err = Some(e);
+                }
+                if append_err.is_none()
+                    && let Some(c2) = c2
+                    && !c2.is_empty()
+                    && let Err(e) = append_request_bytes(st, id, &c2, req_limits)
+                {
+                    append_err = Some(e);
+                }
+                if let Some(error) = append_err {
+                    reclaim_request(st, id);
+                    if matches!(
+                        error,
+                        RequestFrameError::Unexpected | RequestFrameError::ExcessiveLoad
+                    ) {
+                        st.rejected = true;
+                        let (code, reason): (u32, &'static [u8]) =
+                            if error == RequestFrameError::Unexpected {
+                                (
+                                    H3_FRAME_UNEXPECTED,
+                                    b"frame is forbidden on a request stream",
+                                )
+                            } else {
+                                (H3_EXCESSIVE_LOAD, b"request stream frames make no progress")
+                            };
+                        conn.close(
+                            now,
+                            quinn_proto::VarInt::from_u32(code),
+                            Bytes::from_static(reason),
+                        );
+                        break;
+                    }
+                    refuse_request_stream(conn, st, id, error);
+                } else if fin && let Some(req) = st.inflight_requests.get_mut(&id) {
+                    req.fin_seen = true;
+                }
+            }
         } else {
             let code = quinn_proto::VarInt::from_u32(0x010b);
             let _ = conn.recv_stream(id).stop(code);
@@ -2579,6 +2931,40 @@ fn service_conn(
             close_h3_connection(conn, st, now, error);
             return;
         }
+    }
+}
+
+/// Parse a complete single-chunk bodiless HTTP/3 `HEADERS` frame on the stack
+/// (frame type `0x01`, payload filling the rest of `buf` up to `max_header_bytes`).
+#[inline]
+fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    let bytes = buf.get(..len)?;
+    let mut val = u64::from(first & 0x3f);
+    for &b in &bytes[1..] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some((val, len))
+}
+
+#[inline]
+fn parse_single_bodiless_h3_headers(buf: &[u8], max_header_bytes: usize) -> Option<&[u8]> {
+    let (ty, n1) = decode_quic_varint(buf)?;
+    if ty != 0x01 {
+        return None;
+    }
+    let rest = buf.get(n1..)?;
+    let (len, n2) = decode_quic_varint(rest)?;
+    let len = usize::try_from(len).ok()?;
+    if len == 0 || len > max_header_bytes {
+        return None;
+    }
+    let field = rest.get(n2..)?;
+    if field.len() == len {
+        Some(field)
+    } else {
+        None
     }
 }
 
@@ -2672,7 +3058,7 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
-const MAX_TX_DATAGRAMS: usize = 20;
+const MAX_TX_DATAGRAMS: usize = 32;
 
 async fn flush_conn(
     udp: &IoUringDatagram,
@@ -2863,6 +3249,295 @@ fn reclaim_stalled_sends(st: &mut H3State, now: Instant) -> Vec<StreamId> {
 #[allow(clippy::too_many_arguments)]
 /// Direct-write helper for complete single-response completions (`Full` / `Buffered`):
 /// writes parts straight into `conn.send_stream(stream)` without allocating a `VecDeque`
+/// Emit a validated status-200 fast-memo hit directly into QUIC from
+/// `drive_one_conn`, bypassing `Recycled<F>`, `CancellationToken`, and `flume`.
+struct CachedH3CoalescedWire {
+    headers: std::sync::Weak<http::HeaderMap>,
+    body_ref: Bytes,
+    wire: Bytes,
+}
+
+const H3_COALESCED_WIRE_SLOTS: usize = 32;
+
+thread_local! {
+    static H3_COALESCED_WIRE: std::cell::RefCell<[Option<CachedH3CoalescedWire>; H3_COALESCED_WIRE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; H3_COALESCED_WIRE_SLOTS]) };
+}
+
+fn with_cached_h3_coalesced_wire<R>(
+    shared_headers: &Arc<http::HeaderMap>,
+    body: &Bytes,
+    f: impl FnOnce(&Bytes) -> R,
+) -> R {
+    let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
+    let body_ptr = body.as_ptr() as usize;
+    let body_len = body.len();
+    let idx = ((hdr_ptr >> 4) ^ (body_ptr >> 4) ^ body_len) & (H3_COALESCED_WIRE_SLOTS - 1);
+    H3_COALESCED_WIRE.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+            && slot.headers.as_ptr() as usize == hdr_ptr
+            && slot.body_ref.as_ptr() as usize == body_ptr
+            && slot.body_ref.len() == body_len
+        {
+            return f(&slot.wire);
+        }
+        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, body_len + 4);
+        encode_h3_data_frame(&mut data, body);
+        let wire = Bytes::from(data);
+        if let Some(slot) = table.get_mut(idx) {
+            let inserted = slot.insert(CachedH3CoalescedWire {
+                headers: Arc::downgrade(shared_headers),
+                body_ref: body.clone(),
+                wire,
+            });
+            return f(&inserted.wire);
+        }
+        f(&wire)
+    })
+}
+
+fn write_h3_memo_hit_direct(
+    conn: &mut quinn_proto::Connection,
+    st: &mut H3State,
+    stream: StreamId,
+    shared_headers: &Arc<http::HeaderMap>,
+    body: &Bytes,
+) -> bool {
+    const H3_COALESCE_BODY_MAX: usize = 4096;
+    if body.len() <= H3_COALESCE_BODY_MAX {
+        enum SmallWrite {
+            Done,
+            Partial { rem: Bytes, wrote_any: bool },
+            Blocked(Bytes),
+            Stopped,
+            Error,
+        }
+        let outcome = {
+            let mut try_write = |wire: &Bytes| -> SmallWrite {
+                let mut ss = conn.send_stream(stream);
+                match ss.write(wire) {
+                    Ok(n) if n == wire.len() => {
+                        let _ = ss.finish();
+                        SmallWrite::Done
+                    }
+                    Ok(n) => SmallWrite::Partial {
+                        rem: wire.slice(n..),
+                        wrote_any: n > 0,
+                    },
+                    Err(WriteError::Blocked) => SmallWrite::Blocked(wire.clone()),
+                    Err(WriteError::Stopped(_)) => SmallWrite::Stopped,
+                    Err(_) => SmallWrite::Error,
+                }
+            };
+            if body.is_empty() {
+                with_cached_h3_shared_headers_bytes(shared_headers, &mut try_write)
+            } else {
+                with_cached_h3_coalesced_wire(shared_headers, body, &mut try_write)
+            }
+        };
+        match outcome {
+            SmallWrite::Done | SmallWrite::Stopped => true,
+            SmallWrite::Partial { rem, wrote_any } => {
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
+                    if wrote_any {
+                        // Bytes were already written onto `stream`: reset the stream
+                        // instead of falling back (which would emit a second HEADERS frame).
+                        let mut ss = conn.send_stream(stream);
+                        let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                        cancel_dispatched_request(st, stream);
+                        return true;
+                    }
+                    return false;
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(rem, lease),
+                    None,
+                    None,
+                );
+                true
+            }
+            SmallWrite::Blocked(wire) => {
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), wire.len()) else {
+                    return false;
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(wire, lease),
+                    None,
+                    None,
+                );
+                true
+            }
+            SmallWrite::Error => {
+                cancel_dispatched_request(st, stream);
+                true
+            }
+        }
+    } else {
+        // Large memo hit (> 4 KiB, e.g. cache-h3 / big-h3): attempt a direct
+        // synchronous write of HEADERS + DATA frame header + body into QUIC's
+        // initial stream window first. When it fits (common case), this avoids
+        // global egress-budget CAS, Arc::new(lease), 2x Bytes::from_owner allocs,
+        // and PendingPart queue setup. Only the unwritten remainder (if any)
+        // reserves egress budget and queues.
+        let mut data_hdr = [0u8; 16];
+        let mut data_hdr_len = 0usize;
+        write_varint_fixed(&mut data_hdr, &mut data_hdr_len, 0x00);
+        write_varint_fixed(&mut data_hdr, &mut data_hdr_len, body.len() as u64);
+
+        enum LargeWrite {
+            Done,
+            Stopped,
+            Error,
+            /// Blocked/partial during HEADERS (`head_rem` still to write, plus full DATA frame).
+            RemHead {
+                head_rem: Bytes,
+                wrote_any: bool,
+            },
+            /// HEADERS sent; blocked/partial during DATA frame header (`hdr_off..data_hdr_len` + full body).
+            RemDataHdr {
+                hdr_off: usize,
+            },
+            /// HEADERS + DATA frame header sent; blocked/partial during body (`body_off..`).
+            RemBody {
+                body_off: usize,
+            },
+        }
+
+        let outcome = with_cached_h3_shared_headers_bytes(shared_headers, |head| {
+            let mut ss = conn.send_stream(stream);
+            match ss.write(head) {
+                Ok(n) if n == head.len() => {}
+                Ok(n) => {
+                    return LargeWrite::RemHead {
+                        head_rem: head.slice(n..),
+                        wrote_any: n > 0,
+                    };
+                }
+                Err(WriteError::Blocked) => {
+                    return LargeWrite::RemHead {
+                        head_rem: head.clone(),
+                        wrote_any: false,
+                    };
+                }
+                Err(WriteError::Stopped(_)) => return LargeWrite::Stopped,
+                Err(_) => return LargeWrite::Error,
+            }
+            let hdr_slice = data_hdr.get(..data_hdr_len).unwrap_or(&[]);
+            match ss.write(hdr_slice) {
+                Ok(n) if n == hdr_slice.len() => {}
+                Ok(n) => return LargeWrite::RemDataHdr { hdr_off: n },
+                Err(WriteError::Blocked) => return LargeWrite::RemDataHdr { hdr_off: 0 },
+                Err(WriteError::Stopped(_)) => return LargeWrite::Stopped,
+                Err(_) => return LargeWrite::Error,
+            }
+            match ss.write(body) {
+                Ok(n) if n == body.len() => {
+                    let _ = ss.finish();
+                    LargeWrite::Done
+                }
+                Ok(n) => LargeWrite::RemBody { body_off: n },
+                Err(WriteError::Blocked) => LargeWrite::RemBody { body_off: 0 },
+                Err(WriteError::Stopped(_)) => LargeWrite::Stopped,
+                Err(_) => LargeWrite::Error,
+            }
+        });
+
+        match outcome {
+            LargeWrite::Done | LargeWrite::Stopped => true,
+            LargeWrite::Error => {
+                cancel_dispatched_request(st, stream);
+                true
+            }
+            LargeWrite::RemHead {
+                head_rem,
+                wrote_any,
+            } => {
+                let framed_body = body.len().saturating_add(data_hdr_len);
+                let lease = match st.egress_budget.as_ref() {
+                    Some(budget) => match budget.reserve_with_shared(head_rem.len(), framed_body) {
+                        Some(l) => Some(l),
+                        None => {
+                            if wrote_any {
+                                let mut ss = conn.send_stream(stream);
+                                let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                                cancel_dispatched_request(st, stream);
+                                return true;
+                            }
+                            return false;
+                        }
+                    },
+                    None => None,
+                };
+                let (head_rem, body_owned) = match lease {
+                    Some(lease) => {
+                        let lease = Arc::new(lease);
+                        (
+                            h3_bytes_with_lease(head_rem, lease.clone()),
+                            h3_bytes_with_lease(body.clone(), lease),
+                        )
+                    }
+                    None => (head_rem, body.clone()),
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::Contiguous {
+                        data: head_rem,
+                        ack: None,
+                    },
+                    Some(PendingPart::data_frame(body_owned, None, None)),
+                    None,
+                );
+                true
+            }
+            LargeWrite::RemDataHdr { hdr_off } => {
+                let rem_bytes = (data_hdr_len - hdr_off).saturating_add(body.len());
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem_bytes) else {
+                    let mut ss = conn.send_stream(stream);
+                    let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                    cancel_dispatched_request(st, stream);
+                    return true;
+                };
+                let part = PendingPart::DataFrame {
+                    header: data_hdr,
+                    header_len: data_hdr_len,
+                    header_off: hdr_off,
+                    data: leased_h3_bytes(body.clone(), lease),
+                    ack: None,
+                };
+                write_direct_or_queue(conn, st, stream, part, None, None);
+                true
+            }
+            LargeWrite::RemBody { body_off } => {
+                let rem = body.slice(body_off..);
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
+                    let mut ss = conn.send_stream(stream);
+                    let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                    cancel_dispatched_request(st, stream);
+                    return true;
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(rem, lease),
+                    None,
+                    None,
+                );
+                true
+            }
+        }
+    }
+}
+
 /// or inserting/removing an entry in `st.pending` when the entire response fits in the
 /// initial QUIC stream window (the common case for HTML/JSON/CSS/JS/cached pages).
 /// Falls back to `st.pending.insert(...)` only if QUIC blocks mid-response.
@@ -3114,9 +3789,9 @@ fn receive_request_streams(
             // Reclaimed (stopped, expired or refused) since it was queued.
             continue;
         };
-        let Some((request_limits, progress)) = req.snapshot.as_mut().map(|snapshot| {
+        let Some((request_limits, progress, fin_seen)) = req.snapshot.as_mut().map(|snapshot| {
             snapshot.read_queued = false;
-            (snapshot.config.limits, snapshot.progress)
+            (snapshot.config.limits, snapshot.progress, req.fin_seen)
         }) else {
             // Internal invariant failure: never receive under a live-reloaded
             // policy chosen after this stream began. Reclaim and fail closed.
@@ -3124,6 +3799,10 @@ fn receive_request_streams(
             refuse_request_stream(c, st, id, RequestFrameError::Limit);
             continue;
         };
+        if fin_seen {
+            finished.push(id);
+            continue;
+        }
         let mut buffered = None;
         let (end, append) = for_each_stream_chunk(c, id, |bytes| {
             append_request_bytes(st, id, bytes, request_limits).map(|len| buffered = Some(len))
@@ -3317,14 +3996,10 @@ async fn drive_one_conn(
             let _ = conn.send_stream(id).reset(code);
             continue;
         };
-        // Peer + TLS params captured up front (no connection borrow into the task).
-        let peer = conn.remote_address();
-        // SERVER_ADDR is the interface the client reached, not a wildcard bind (the
-        // TCP paths take it from getsockname; QUIC from the datagram's IP_PKTINFO).
-        let local = request_local_addr(local, conn.local_ip());
-        let sni = st.server_name.clone();
+        // Immutable handshake peer address (never an unvalidated migrated IP);
+        // defer cloning `sni`/`tls` until after the inline raw-QPACK memo check.
+        let peer = st.handshake_peer.unwrap_or_else(|| conn.remote_address());
         let has_client_cert = st.client_leaf.is_some();
-        let tls = st.tls.clone();
         if inflight.get() >= MAX_INFLIGHT_PER_CORE {
             // Backpressure: shed inline rather than spawning (bounds RAM under a flood).
             queue_final_response(
@@ -3336,6 +4011,57 @@ async fn drive_one_conn(
             release_request_charge(st, req_charge);
             continue;
         }
+        // B1+B2 fast path: for repeated bodiless GET requests whose raw QPACK
+        // field section matches a previously validated fast-memo entry on this
+        // core, write the response directly into QUIC without QPACK decoding,
+        // `http::Request`/`HeaderMap` allocation, `Recycled<F>` boxing, or
+        // `flume` completion-channel hops.
+        if let Some(raw_field) = req_frames.raw_bodiless_field(req_body.is_empty())
+            && let Some(listener_name) = st
+                .request_engine
+                .as_ref()
+                .filter(|e| e.allows_inline())
+                .map(H3RequestEngine::listener_name_arc)
+            && !(client_auth.required()
+                && !has_client_cert
+                && !hj_core::is_trusted_internal_peer(peer.ip()))
+            && let Some(ref snapshot) = request_snapshot.generation
+        {
+            let peer_max_fields = st.peer_max_field_section_size.get();
+            let mut served_inline = false;
+            crate::pipeline::probe_borrowed_h3_raw_memo(
+                &snapshot.0,
+                &listener_name,
+                peer.ip(),
+                client_auth.requested(),
+                has_client_cert,
+                raw_field,
+                now,
+                &mut |shared_headers, body| {
+                    if let Some(max_fields) = peer_max_fields
+                        && cached_h3_shared_field_section_size(shared_headers) > max_fields
+                    {
+                        return false;
+                    }
+                    if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                        served_inline = true;
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            if served_inline {
+                request_engine::record_on_core_response();
+                release_request_charge(st, req_charge);
+                continue;
+            }
+        }
+        // SERVER_ADDR is the interface the client reached, not a wildcard bind (the
+        // TCP paths take it from getsockname; QUIC from the datagram's IP_PKTINFO).
+        let local = request_local_addr(local, conn.local_ip());
+        let sni = st.server_name.clone();
+        let tls = st.tls.clone();
         inflight.set(inflight.get() + 1);
         let guard = InflightGuard(inflight.clone());
         let charge = RequestChargeGuard {
@@ -3621,6 +4347,106 @@ fn received_segments(message: &[u8], stride: usize) -> impl Iterator<Item = Byte
     message.chunks(stride.max(1)).map(BytesMut::from)
 }
 
+/// Process one received UDP datagram (potentially GRO-coalesced into multiple
+/// QUIC packets separated by `stride`) and merge affected connections into `affected`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_received_datagram(
+    udp: &IoUringDatagram,
+    addr: SocketAddr,
+    dst_ip: Option<std::net::IpAddr>,
+    pecn: Option<quinn_proto::EcnCodepoint>,
+    message: &[u8],
+    stride: usize,
+    scratch: &mut Vec<u8>,
+    endpoint: &mut Endpoint,
+    conns: &mut FxConnMap<quinn_proto::Connection>,
+    h3: &mut FxConnMap<H3State>,
+    epoch_ctr: &mut u64,
+    handshakes: &Arc<AtomicU64>,
+    runtime: &H3RuntimeConfig,
+    policy: &QuicServerPolicy,
+    accepting_connections: bool,
+    now: Instant,
+    affected: &mut FxConnSet,
+) {
+    for seg in received_segments(message, stride) {
+        scratch.clear();
+        if let Some(ev) = endpoint.handle(now, addr, dst_ip, pecn, seg, scratch) {
+            match ev {
+                DatagramEvent::Response(t) => {
+                    send_endpoint_datagram(udp, &scratch[..t.size], t.destination, t.src_ip).await;
+                }
+                DatagramEvent::NewConnection(incoming) => {
+                    scratch.clear();
+                    // Publication can race a worker asleep in the readiness wait.
+                    // Only new admissions need to refresh stale policy; established
+                    // connections keep their original serving and trust snapshots.
+                    let refreshed;
+                    let (policy, replacement_config) =
+                        if accepting_connections && !policy.is_current() {
+                            refreshed = runtime
+                                .policy_reload
+                                .as_ref()
+                                .map(QuicReloadHandle::load_full);
+                            let Some(latest) =
+                                refreshed.as_deref().filter(|latest| latest.is_current())
+                            else {
+                                // The application and TLS policy stores have not both
+                                // reached this worker. Let the client retransmit its Initial.
+                                endpoint.ignore(incoming);
+                                continue;
+                            };
+                            endpoint.set_server_config(Some(latest.config.clone()));
+                            // Quinn captured the former config when it decoded this
+                            // Initial. Apply the matching replacement explicitly.
+                            (latest, Some(latest.config.clone()))
+                        } else {
+                            (policy, None)
+                        };
+                    match admit_incoming(
+                        endpoint,
+                        incoming,
+                        now,
+                        scratch,
+                        accepting_connections,
+                        runtime,
+                        handshakes,
+                        replacement_config,
+                    ) {
+                        Admission::Accepted(handle, conn, slot) => {
+                            *epoch_ctr += 1;
+                            let peer = conn.remote_address();
+                            conns.insert(handle, conn);
+                            let mut state =
+                                runtime.accepted_state_with_policy(slot, now, *epoch_ctr, policy);
+                            state.handshake_peer = Some(peer);
+                            state.last_checked_peer_ip = Some(peer.ip());
+                            h3.insert(handle, state);
+                            affected.insert(handle);
+                        }
+                        Admission::Transmit(transmit) => {
+                            send_endpoint_datagram(
+                                udp,
+                                &scratch[..transmit.size],
+                                transmit.destination,
+                                transmit.src_ip,
+                            )
+                            .await;
+                        }
+                        Admission::Dropped => {}
+                    }
+                }
+                DatagramEvent::ConnectionEvent(handle, cev) => {
+                    if let Some(conn) = conns.get_mut(&handle) {
+                        conn.handle_event(cev);
+                        affected.insert(handle);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Non-blocking GRO drain: pull up to [`MAX_RECV_DRAIN_BATCHES`] batches (recvmmsg into
 /// reused slots, GRO-coalesced, split by `stride`), feed quinn-proto, and merge affected
 /// connections into the caller's pending work. Include absolute request deadlines that
@@ -3663,88 +4489,26 @@ async fn recv_drain(
             let pecn = meta
                 .ecn
                 .and_then(|e| quinn_proto::EcnCodepoint::from_bits(e as u8));
-            for seg in received_segments(message, meta.stride) {
-                scratch.clear();
-                if let Some(ev) = endpoint.handle(now, meta.addr, meta.dst_ip, pecn, seg, scratch) {
-                    match ev {
-                        DatagramEvent::Response(t) => {
-                            send_endpoint_datagram(
-                                udp,
-                                &scratch[..t.size],
-                                t.destination,
-                                t.src_ip,
-                            )
-                            .await;
-                        }
-                        DatagramEvent::NewConnection(incoming) => {
-                            scratch.clear();
-                            // Publication can race a worker asleep in the readiness wait.
-                            // Only new admissions need to refresh stale policy; established
-                            // connections keep their original serving and trust snapshots.
-                            let refreshed;
-                            let (policy, replacement_config) =
-                                if accepting_connections && !policy.is_current() {
-                                    refreshed = runtime
-                                        .policy_reload
-                                        .as_ref()
-                                        .map(QuicReloadHandle::load_full);
-                                    let Some(latest) =
-                                        refreshed.as_deref().filter(|latest| latest.is_current())
-                                    else {
-                                        // The application and TLS policy stores have not both
-                                        // reached this worker. Let the client retransmit its Initial.
-                                        endpoint.ignore(incoming);
-                                        continue;
-                                    };
-                                    endpoint.set_server_config(Some(latest.config.clone()));
-                                    // Quinn captured the former config when it decoded this
-                                    // Initial. Apply the matching replacement explicitly.
-                                    (latest, Some(latest.config.clone()))
-                                } else {
-                                    (policy, None)
-                                };
-                            match admit_incoming(
-                                endpoint,
-                                incoming,
-                                now,
-                                scratch,
-                                accepting_connections,
-                                runtime,
-                                handshakes,
-                                replacement_config,
-                            ) {
-                                Admission::Accepted(handle, conn, slot) => {
-                                    *epoch_ctr += 1;
-                                    conns.insert(handle, conn);
-                                    h3.insert(
-                                        handle,
-                                        runtime.accepted_state_with_policy(
-                                            slot, now, *epoch_ctr, policy,
-                                        ),
-                                    );
-                                    affected.insert(handle);
-                                }
-                                Admission::Transmit(transmit) => {
-                                    send_endpoint_datagram(
-                                        udp,
-                                        &scratch[..transmit.size],
-                                        transmit.destination,
-                                        transmit.src_ip,
-                                    )
-                                    .await;
-                                }
-                                Admission::Dropped => {}
-                            }
-                        }
-                        DatagramEvent::ConnectionEvent(handle, cev) => {
-                            if let Some(conn) = conns.get_mut(&handle) {
-                                conn.handle_event(cev);
-                                affected.insert(handle);
-                            }
-                        }
-                    }
-                }
-            }
+            handle_received_datagram(
+                udp,
+                meta.addr,
+                meta.dst_ip,
+                pecn,
+                message,
+                meta.stride,
+                scratch,
+                endpoint,
+                conns,
+                h3,
+                epoch_ctr,
+                handshakes,
+                runtime,
+                policy,
+                accepting_connections,
+                now,
+                affected,
+            )
+            .await;
         }
         if !recv_drain_should_continue(completed_batches, nmsg) {
             break; // short batch drained the socket; full batches stop at the cooperative cap
@@ -4066,6 +4830,13 @@ async fn endpoint_loop_concurrent(
     // quinn-udp socket state for GSO send (probes UDP_SEGMENT support once per core;
     // flush_conn re-reads the cap it may lower later).
     let udp = IoUringDatagram::new(udp)?;
+    // Prefer direct `io_uring` `IORING_OP_RECVMSG_MULTI` + `ProvidedBufRing`
+    // (eliminates `PollAdd` + `recvmmsg` round-trips per wake), falling back
+    // seamlessly to `PollAdd` + `recvmmsg` on older kernels or `HJ_H3_PBUF_RING=0`.
+    let (pbuf_ring, mut recv_multi) = match udp.try_open_recvmsg_multi() {
+        Some((ring, stream)) => (Some(ring), Some(stream)),
+        None => (None, None),
+    };
     // Retain poll/cancellation futures across losing select branches so busy
     // completions or timers never cancel and re-register UDP readiness or
     // re-subscribe to `CancellationToken` on every loop iteration.
@@ -4090,10 +4861,12 @@ async fn endpoint_loop_concurrent(
     let mut policy = policy_handle.load_full();
     loop {
         crate::memtrim::collect_if_requested_on_thread();
-        let latest = policy_handle.load_full();
-        if !Arc::ptr_eq(&policy, &latest) {
-            endpoint.set_server_config(Some(latest.config.clone()));
-            policy = latest;
+        {
+            let latest = policy_handle.0.load();
+            if !Arc::ptr_eq(&policy, &latest) {
+                endpoint.set_server_config(Some(latest.config.clone()));
+                policy = Arc::clone(&latest);
+            }
         }
         if draining
             && !udp.has_pending_sends()
@@ -4188,9 +4961,60 @@ async fn endpoint_loop_concurrent(
                 }
                 pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
-            // (2) Socket readable: GRO-drain queued datagrams, then pump (drive affected conns
-            // + interleave further ACK processing). `readable()` is pinned across losing branches.
-            _ = &mut readable_wait => {
+            // (2a) Direct io_uring multishot recvmsg over ProvidedBufRing: the
+            // kernel delivers incoming UDP/GRO datagrams directly into ring
+            // buffers with zero PollAdd/recvmmsg round-trip.
+            msg = async {
+                match recv_multi.as_mut() {
+                    Some(stream) => stream.next_msg().await,
+                    None => std::future::pending::<io::Result<Option<monoio::buf_ring::BufRingLease>>>().await,
+                }
+            }, if recv_multi.is_some() => {
+                let now = Instant::now();
+                match msg {
+                    Ok(Some(lease)) => {
+                        let parsed = recv_multi
+                            .as_ref()
+                            .and_then(|s| datagram::parse_recvmsg_multi(&lease, s.msghdr()));
+                        if let Some(p) = parsed {
+                            handle_received_datagram(
+                                &udp,
+                                p.addr,
+                                p.dst_ip,
+                                p.ecn,
+                                p.payload,
+                                p.stride,
+                                &mut scratch,
+                                &mut endpoint,
+                                &mut conns,
+                                &mut h3,
+                                &mut epoch_ctr,
+                                &handshakes,
+                                &runtime,
+                                &policy,
+                                !draining,
+                                now,
+                                &mut pending_work,
+                            )
+                            .await;
+                        }
+                        drop(lease);
+                        recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
+                        pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                    }
+                    Ok(None) | Err(_) => {
+                        // Multishot stream terminated (e.g. ENOBUFS); re-arm on the
+                        // registered ring or fall back cleanly to PollAdd + recvmmsg.
+                        recv_multi = pbuf_ring
+                            .as_ref()
+                            .and_then(|ring| udp.rearm_recvmsg_multi(ring));
+                        recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
+                        pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                    }
+                }
+            }
+            // (2b) Fallback socket readable: GRO-drain queued datagrams, then pump.
+            _ = &mut readable_wait, if recv_multi.is_none() => {
                 readable_wait.set(udp.readable());
                 let now = Instant::now();
                 recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
@@ -4383,22 +5207,33 @@ fn cached_h3_shared_field_section_size(shared: &Arc<http::HeaderMap>) -> u64 {
 }
 
 /// Zero-copy cached status-200 QPACK HEADERS frame `Bytes` (atomic refcount clone only).
-fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes {
+fn with_cached_h3_shared_headers_bytes<R, F: FnOnce(&Bytes) -> R>(
+    shared: &Arc<http::HeaderMap>,
+    f: F,
+) -> R {
     let ptr = Arc::as_ptr(shared) as usize;
     let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
-    let cached = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
+    let res = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
         let table = cell.borrow();
-        let entry = table.get(slot)?.as_ref()?;
-        if entry.ptr == ptr && entry.guard.strong_count() > 0 {
-            Some(entry.wire.clone())
-        } else {
-            None
+        if let Some(entry) = table.get(slot).and_then(Option::as_ref)
+            && entry.ptr == ptr
+            && entry.guard.strong_count() > 0
+        {
+            return Ok(f(&entry.wire));
         }
+        Err(f)
     });
-    if let Some(wire) = cached {
-        return wire;
+    match res {
+        Ok(val) => val,
+        Err(f) => {
+            let wire = populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).1;
+            f(&wire)
+        }
     }
-    populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).1
+}
+
+fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes {
+    with_cached_h3_shared_headers_bytes(shared, Bytes::clone)
 }
 
 /// Cache encoded status-200 QPACK HEADERS frame bytes per `Arc<HeaderMap>`
@@ -4970,6 +5805,7 @@ async fn handle_h3_request(
             .map_err(|n| match n {})
             .boxed()
     };
+    let had_decoded_head = decoded_head.is_some();
     let (mut req, initial_field_size) = if let Some((headers, initial_field_size)) = decoded_head {
         let head = match split_h3_request_headers(headers) {
             Some(h) => h,
@@ -5056,8 +5892,14 @@ async fn handle_h3_request(
     // A HEAD response must carry no DATA (RFC 9114): even if the pipeline streams a body,
     // emit headers only and don't open a streamed body.
     let is_head = req.method() == http::Method::HEAD;
+    let raw_qpack = (body_len == 0 && parsed.trailers.is_none() && !had_decoded_head)
+        .then_some(parsed.field.as_slice());
     let response = match request_engine {
-        Some(engine) => engine.dispatch(bridge, req, ctx).await,
+        Some(engine) => {
+            engine
+                .dispatch_with_raw_qpack(bridge, req, ctx, raw_qpack)
+                .await
+        }
         None => bridge.dispatch(req, ctx).await,
     };
     match response.map(crate::uring::bridge::no_upgrade_final) {
@@ -5299,13 +6141,16 @@ pub(crate) fn serve_h3_pipeline(
     inherited: Option<Vec<std::net::UdpSocket>>,
     shutdown: CancellationToken,
 ) -> io::Result<(super::WorkerGroup, QuicReloadHandle)> {
+    // Bind UDP sockets + attach SO_ATTACH_REUSEPORT_CBPF *before* preparing the
+    // initial QuicServerPolicy so `server_config()` observes the final
+    // `H3_DCID_CBPF_ACTIVE` flag on boot (not only after a SIGHUP reload).
+    let sockets = h3_udp_sockets(inherited, addr, workers)?;
     let serving_view = runtime.serving_view.clone();
     let policy = match serving_view.clone() {
         Some(view) => PreparedQuicPolicy::prepare(view, rustls_cfg, client_auth)?,
         None => PreparedQuicPolicy::prepare_unscoped(rustls_cfg, client_auth)?,
     };
     let policy_handle = QuicReloadHandle::new(policy);
-    let sockets = h3_udp_sockets(inherited, addr, workers)?;
     let worker_count = sockets.len();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let mut group = match serving_view {
@@ -5375,6 +6220,17 @@ fn h3_udp_sockets(
         let _ = r.set_send_buffer_size(8 << 20);
         let _ = r.set_recv_buffer_size(8 << 20);
     }
+    let dcid_active = socks.len() == 1
+        || socks
+            .first()
+            .is_some_and(|first| attach_quic_dcid_reuseport_cbpf(first, socks.len()));
+    H3_DCID_CBPF_ACTIVE.store(dcid_active, std::sync::atomic::Ordering::Relaxed);
+    if dcid_active && socks.len() > 1 {
+        tracing::info!(
+            workers = socks.len(),
+            "H3 SO_REUSEPORT QUIC DCID cBPF steering enabled (migration=true)"
+        );
+    }
     Ok(socks)
 }
 
@@ -5406,8 +6262,11 @@ fn per_core_h3_pipeline(
                 return;
             }
         };
+        let mut ep_cfg = EndpointConfig::default();
+        let worker_cid_idx = (core & 0xff) as u8;
+        ep_cfg.cid_generator(move || Box::new(WorkerCidGenerator::new(worker_cid_idx)));
         let endpoint = Endpoint::new(
-            Arc::new(EndpointConfig::default()),
+            Arc::new(ep_cfg),
             Some(initial_policy.config.clone()),
             true,
             None,
@@ -6262,10 +7121,18 @@ mod h3_codec_tests {
 
     #[test]
     fn reuseport_server_disables_connection_migration() {
-        let config = server_config(self_signed_config().unwrap()).unwrap();
+        let prev = H3_DCID_CBPF_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let config_off = server_config(self_signed_config().unwrap()).unwrap();
         assert!(
-            format!("{config:?}").contains("migration: false"),
-            "per-core reuseport endpoints cannot safely accept tuple migration"
+            format!("{config_off:?}").contains("migration: false"),
+            "per-core reuseport endpoints without DCID cBPF must disable migration"
+        );
+        H3_DCID_CBPF_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let config_on = server_config(self_signed_config().unwrap()).unwrap();
+        H3_DCID_CBPF_ACTIVE.store(prev, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            format!("{config_on:?}").contains("migration: true"),
+            "DCID cBPF steering enables safe QUIC connection migration"
         );
     }
 
@@ -7656,6 +8523,7 @@ mod h3_codec_tests {
                     None,
                 ))),
                 lease: None,
+                fin_seen: false,
             },
         );
         // A second, still-open stream must be untouched.
@@ -7673,6 +8541,7 @@ mod h3_codec_tests {
                     None,
                 ))),
                 lease: None,
+                fin_seen: false,
             },
         );
         st.total_req_bytes
@@ -8767,6 +9636,159 @@ mod admission_tests {
         assert_eq!(h.handshakes.load(Relaxed), 0);
     }
 
+    #[test]
+    fn quic_migration_pins_handshake_peer_and_closes_on_denied_migrated_ip() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut h = Harness::new(8);
+        let mut sc = (*h.server_config).clone();
+        sc.migration(true);
+        h.server_config = Arc::new(sc);
+        h.server.set_server_config(Some(h.server_config.clone()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "httpjet-h3-mig-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let state = rt.block_on(async {
+            let mut cfg = hj_core::config::ServerConfig::default();
+            cfg.server_root = root.clone();
+            cfg.security.access_control = vec![
+                hj_core::config::AccessRule {
+                    spec: "ALL".into(),
+                    trusted: false,
+                    allow: true,
+                },
+                hj_core::config::AccessRule {
+                    spec: "198.51.100.0/24".into(),
+                    trusted: false,
+                    allow: false,
+                },
+            ];
+            crate::state::ServerState::new(
+                Arc::new(cfg),
+                None,
+                None,
+                None,
+                Arc::new(hj_compress::PageDictRegistry::empty()),
+                1,
+                crate::state::XfCapsuleConfig::disabled(),
+                None,
+                false,
+                None,
+                false,
+                crate::state::RewriteTuning::default(),
+            )
+            .unwrap()
+        });
+        let serving_view =
+            crate::serving_generation::ServingView::new(Arc::new(arc_swap::ArcSwap::new(state)));
+
+        let now = Instant::now();
+        let initial_peer: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+        let spoofed_loopback: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let denied_peer: SocketAddr = "198.51.100.99:50002".parse().unwrap();
+
+        let (client_hd, mut client) = h
+            .client
+            .connect(now, h.client_config.clone(), SERVER, "localhost")
+            .unwrap();
+        let mut conns = FxConnMap::default();
+        let mut h3 = FxConnMap::default();
+        let mut policy = h.policy();
+        policy.serving_view = Some(serving_view);
+
+        let mut buf = Vec::new();
+        let transmit = client.poll_transmit(now, 1, &mut buf).unwrap();
+        let incoming = match h.server.handle(
+            now,
+            initial_peer,
+            None,
+            None,
+            BytesMut::from(&buf[..transmit.size]),
+            &mut h.scratch,
+        ) {
+            Some(DatagramEvent::NewConnection(inc)) => inc,
+            _ => panic!("expected NewConnection"),
+        };
+        let (hd, conn, slot) = match admit_incoming(
+            &mut h.server,
+            incoming,
+            now,
+            &mut h.scratch,
+            true,
+            &h.runtime,
+            &h.handshakes,
+            None,
+        ) {
+            Admission::Accepted(hd, conn, slot) => (hd, conn, slot),
+            _ => panic!("expected Accepted"),
+        };
+        let mut st = h.runtime.accepted_state_with_policy(slot, now, 1, &policy);
+        st.handshake_peer = Some(conn.remote_address());
+        st.last_checked_peer_ip = Some(conn.remote_address().ip());
+        conns.insert(hd, conn);
+        h3.insert(hd, st);
+
+        h.drive_handshake(
+            &mut conns,
+            &mut h3,
+            hd,
+            client_hd,
+            &mut client,
+            initial_peer,
+            now,
+        );
+        assert!(h3[&hd].connected);
+        assert!(!h3[&hd].rejected);
+        assert_eq!(h3[&hd].handshake_peer, Some(initial_peer));
+
+        // Client migrates to spoofed loopback address 127.0.0.1:50001.
+        client.ping();
+        h.to_server(&mut conns, &mut client, spoofed_loopback, now);
+        let req_cfg = H3RequestConfig::new(H3RequestLimits::new(1024, 1024), None);
+        service_conn(
+            &mut h.server,
+            conns.get_mut(&hd).unwrap(),
+            h3.get_mut(&hd).unwrap(),
+            hd,
+            now,
+            true,
+            req_cfg,
+        );
+        assert_eq!(conns[&hd].remote_address(), spoofed_loopback);
+        assert_eq!(h3[&hd].handshake_peer, Some(initial_peer));
+        assert!(!h3[&hd].rejected);
+
+        // Client migrates to ACL-denied IP 198.51.100.99:50002 -> connection rejected.
+        client.ping();
+        h.to_server(&mut conns, &mut client, denied_peer, now);
+        service_conn(
+            &mut h.server,
+            conns.get_mut(&hd).unwrap(),
+            h3.get_mut(&hd).unwrap(),
+            hd,
+            now,
+            true,
+            req_cfg,
+        );
+        assert_eq!(conns[&hd].remote_address(), denied_peer);
+        assert!(
+            h3[&hd].rejected,
+            "migrating to an ACL-denied peer IP must reject and close the connection"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// (#1230) A connection that drains outside a service pass still has its `Drained`
     /// event queued; the reap must forward it, or the endpoint keeps the connection's
     /// routing state for good.
@@ -9609,7 +10631,10 @@ mod admission_tests {
                 bytes as u64 <= window + 4 * 1500,
                 "{bytes}bytes exceed cwnd{window} under GSO{cap}"
             );
-            assert!(datagrams <= 20);
+            assert!(
+                datagrams <= (window / 1200) as usize + 8,
+                "{datagrams} datagrams exceed cwnd{window} bound under GSO{cap}"
+            );
         }
     }
 
@@ -10749,5 +11774,21 @@ mod admission_tests {
         let wire = encode_cached_h3_shared_headers_with_extra(&shared, 16);
         assert_eq!(wire, expected_wire);
         assert!(wire.capacity() >= expected_wire.len() + 16);
+    }
+
+    #[test]
+    fn worker_cid_generator_and_dcid_cbpf_attach() {
+        use quinn_proto::ConnectionIdGenerator;
+        let mut gen_core3 = WorkerCidGenerator::new(3);
+        let c1 = gen_core3.generate_cid();
+        let c2 = gen_core3.generate_cid();
+        assert_eq!(c1.len(), 8);
+        assert_eq!(c1[0], 3);
+        assert_eq!(c2[0], 3);
+        assert_ne!(c1, c2);
+        let s1 = reuseport_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = s1.local_addr().unwrap();
+        let _s2 = reuseport_udp(addr).unwrap();
+        assert!(attach_quic_dcid_reuseport_cbpf(&s1, 2));
     }
 }

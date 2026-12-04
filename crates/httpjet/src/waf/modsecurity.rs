@@ -212,6 +212,7 @@ impl Engine {
     fn inspect(
         self: &Arc<Self>,
         request: &Inspection,
+        inspect_body: bool,
     ) -> Result<Result<Transaction, StatusCode>, InspectError> {
         // SAFETY: both owners are live; the per-transaction callback context is unused.
         let transaction = NonNull::new(unsafe {
@@ -222,7 +223,7 @@ impl Engine {
             engine: self.clone(),
             transaction,
         };
-        if let Some(status) = transaction.inspect_request(request)? {
+        if let Some(status) = transaction.inspect_request(request, inspect_body)? {
             transaction.audit(status.as_u16());
             Ok(Err(status))
         } else {
@@ -252,7 +253,11 @@ struct Transaction {
 unsafe impl Send for Transaction {}
 
 impl Transaction {
-    fn inspect_request(&self, request: &Inspection) -> Result<Option<StatusCode>, InspectError> {
+    fn inspect_request(
+        &self,
+        request: &Inspection,
+        inspect_body: bool,
+    ) -> Result<Option<StatusCode>, InspectError> {
         let api = &self.engine.api;
         let tx = self.transaction.as_ptr();
         // SAFETY: tx is unique to this call; the strings and byte slices stay
@@ -289,6 +294,9 @@ impl Transaction {
             }
             if let Some(status) = self.step((api.msc_process_request_headers)(tx))? {
                 return Ok(Some(status));
+            }
+            if !inspect_body {
+                return Err(InspectError::UninspectableBody);
             }
             if !request.body.is_empty()
                 && let Some(status) = self.append_result((api.msc_append_request_body)(
@@ -481,10 +489,7 @@ impl Embedded {
         normalized_path: &str,
         include_body: bool,
     ) -> Result<RequestDecision, InspectError> {
-        if !include_body {
-            return Err(InspectError::UninspectableBody);
-        }
-        let charge = super::serialization_charge(ctx, req, normalized_path, true)?;
+        let charge = super::serialization_charge(ctx, req, normalized_path, include_body)?;
         let charge = charge
             + self
                 .response_body_max
@@ -502,10 +507,16 @@ impl Embedded {
         .await
         .map_err(|_| InspectError::Timeout)?
         .map_err(|_| InspectError::Capacity)?;
-        let body = super::collect_inspection_body(req).await?;
-        if body.len() as u64 > self.body_max {
-            return Err(InspectError::UninspectableBody);
-        }
+        let (body, inspect_body) = if include_body {
+            let body = super::collect_inspection_body(req).await?;
+            if body.len() as u64 > self.body_max {
+                (bytes::Bytes::new(), false)
+            } else {
+                (body, true)
+            }
+        } else {
+            (bytes::Bytes::new(), false)
+        };
         let uri = req
             .uri()
             .path_and_query()
@@ -546,7 +557,7 @@ impl Embedded {
         let mut task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             // A timed-out request cannot release capacity while C is still executing.
-            Ok(match engine.inspect(&inspection)? {
+            Ok(match engine.inspect(&inspection, inspect_body)? {
                 Ok(transaction) => RequestDecision::Allow(Some(Box::new(ResponseCheck {
                     session: Some(Session {
                         transaction,

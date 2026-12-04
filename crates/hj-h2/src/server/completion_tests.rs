@@ -464,12 +464,13 @@ fn adjacent_inline_frames_share_one_segment() {
     let mut out = OutQueue::default();
     out.frames(|b| b.extend_from_slice(b"ab"));
     out.frames(|b| b.extend_from_slice(b"cd"));
-    // Small bodies (<= 2 KiB) coalesce into the trailing inline segment.
+    // Small bodies (<= SMALL_BODY_INLINE_MAX) coalesce into the trailing inline segment.
     out.body(Bytes::from_static(b"tiny"));
     assert_eq!(out.segs.len(), 1);
     assert!(matches!(out.segs[0], Seg::Inline(0, 8)));
     // Bodies larger than the inline threshold remain zero-copy Seg::Body entries.
-    let big = Bytes::from(vec![b'x'; 2049]);
+    let big_len = SMALL_BODY_INLINE_MAX + 1;
+    let big = Bytes::from(vec![b'x'; big_len]);
     out.body(big);
     out.frames(|b| b.extend_from_slice(b"ef"));
     out.frames(|_| {});
@@ -477,7 +478,7 @@ fn adjacent_inline_frames_share_one_segment() {
     assert!(matches!(out.segs[0], Seg::Inline(0, 8)));
     assert!(matches!(out.segs[1], Seg::Body(_)));
     assert!(matches!(out.segs[2], Seg::Inline(8, 2)));
-    assert_eq!(out.total_bytes(), 2059);
+    assert_eq!(out.total_bytes(), 10 + big_len);
 }
 
 #[cfg(feature = "monoio")]

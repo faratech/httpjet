@@ -1521,8 +1521,9 @@ fn resolve_file(
                 }
             }
         }
-        // Directory with no usable index and no autoindex → 404 (OLS parity).
-        return Err(HandlerError::NotFound);
+        // Directory with no usable index and no autoindex → 404 (OLS parity);
+        // distinguish via `DirWithoutIndex` so opt-in `autoindex` only fires here.
+        return Err(HandlerError::DirWithoutIndex);
     }
 
     if !stat.is_file() {

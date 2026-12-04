@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use monoio::net::udp::UdpSocket;
@@ -150,6 +151,7 @@ pub(super) struct IoUringDatagram {
     segment_limit: GsoSegments,
     send_queue: Option<RefCell<SendQueue>>,
     send_blocked: Cell<bool>,
+    fixed_fd: Option<monoio::buf_ring::FixedFd>,
     #[cfg(test)]
     force_batch_would_block: Cell<bool>,
 }
@@ -166,6 +168,13 @@ impl IoUringDatagram {
         // SAFETY: the owned socket outlives the temporary borrowed descriptor.
         let fd = unsafe { BorrowedFd::borrow_raw(socket.as_raw_fd()) };
         let state = UdpSocketState::new(UdpSockRef::from(&fd))?;
+        let fixed_fd =
+            if std::env::var_os("HJ_H3_FIXED_FD").as_deref() == Some(std::ffi::OsStr::new("0")) {
+                None
+            } else {
+                let _ = monoio::buf_ring::register_fixed_files(16);
+                monoio::buf_ring::FixedFd::register(0, socket.as_raw_fd()).ok()
+            };
         Ok(Self {
             socket,
             state,
@@ -175,6 +184,7 @@ impl IoUringDatagram {
                 batch => Some(RefCell::new(SendQueue::new(batch as usize))),
             },
             send_blocked: Cell::new(false),
+            fixed_fd,
             #[cfg(test)]
             force_batch_would_block: Cell::new(false),
         })
@@ -196,6 +206,7 @@ impl IoUringDatagram {
                 batch => Some(RefCell::new(SendQueue::new(batch as usize))),
             },
             send_blocked: Cell::new(false),
+            fixed_fd: None,
             #[cfg(test)]
             force_batch_would_block: Cell::new(false),
         }
@@ -311,6 +322,178 @@ impl IoUringDatagram {
 
     pub(super) async fn readable(&self) -> io::Result<()> {
         self.socket.readable(false).await
+    }
+
+    /// Attempt to register a per-core `IORING_REGISTER_PBUF_RING` and arm
+    /// `IORING_OP_RECVMSG_MULTI` on this UDP socket. Returns `None` if disabled
+    /// via `HJ_H3_PBUF_RING=0` or unsupported by the running kernel, allowing
+    /// seamless fallback to `PollAdd` + `recvmmsg`.
+    pub(super) fn try_open_recvmsg_multi(
+        &self,
+    ) -> Option<(
+        Rc<monoio::buf_ring::ProvidedBufRing>,
+        monoio::buf_ring::RecvMsgMultiStream,
+    )> {
+        if std::env::var_os("HJ_H3_PBUF_RING").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            return None;
+        }
+        // 64 x 64 KiB (4 MiB per H3 worker) accommodates full UDP_GRO super-packets.
+        let ring = monoio::buf_ring::ProvidedBufRing::register(64, 65_536, 1).ok()?;
+        let stream = self.open_recvmsg_multi_on(&ring)?;
+        Some((ring, stream))
+    }
+
+    fn open_recvmsg_multi_on(
+        &self,
+        ring: &Rc<monoio::buf_ring::ProvidedBufRing>,
+    ) -> Option<monoio::buf_ring::RecvMsgMultiStream> {
+        let name_len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+        if let Some(ref fixed) = self.fixed_fd
+            && let Ok(stream) = monoio::buf_ring::RecvMsgMultiStream::new_fixed(
+                fixed.slot(),
+                Rc::clone(ring),
+                name_len,
+                128,
+            )
+        {
+            return Some(stream);
+        }
+        monoio::buf_ring::RecvMsgMultiStream::new(
+            self.socket.as_raw_fd(),
+            Rc::clone(ring),
+            name_len,
+            128,
+        )
+        .ok()
+    }
+
+    /// Re-arm `IORING_OP_RECVMSG_MULTI` against an already-registered buffer ring.
+    pub(super) fn rearm_recvmsg_multi(
+        &self,
+        ring: &Rc<monoio::buf_ring::ProvidedBufRing>,
+    ) -> Option<monoio::buf_ring::RecvMsgMultiStream> {
+        self.open_recvmsg_multi_on(ring)
+    }
+}
+
+/// Parsed metadata and payload slice from one `IORING_OP_RECVMSG_MULTI` completion.
+pub(super) struct ParsedRecvMsg<'a> {
+    pub(super) addr: SocketAddr,
+    pub(super) dst_ip: Option<IpAddr>,
+    pub(super) ecn: Option<quinn_proto::EcnCodepoint>,
+    pub(super) stride: usize,
+    pub(super) payload: &'a [u8],
+}
+
+/// Parse peer sockaddr, `IP_PKTINFO`/`IPV6_PKTINFO`, ECN, and `UDP_GRO` stride
+/// out of a `RecvMsgMulti` completion buffer.
+pub(super) fn parse_recvmsg_multi<'a>(
+    buf: &'a [u8],
+    msghdr: &libc::msghdr,
+) -> Option<ParsedRecvMsg<'a>> {
+    let out = io_uring::types::RecvMsgOut::parse(buf, msghdr).ok()?;
+    let name = out.name_data();
+    let addr = parse_sockaddr(name)?;
+    let payload_slice = out.payload_data();
+    let payload_off = payload_slice.as_ptr() as usize - buf.as_ptr() as usize;
+    let payload = buf.get(payload_off..payload_off + payload_slice.len())?;
+    let mut dst_ip: Option<IpAddr> = None;
+    let mut ecn: Option<quinn_proto::EcnCodepoint> = None;
+    let mut stride: usize = payload.len();
+
+    // Walk packed Linux cmsghdrs inside `out.control_data()`.
+    let ctrl = out.control_data();
+    let hdr_len = std::mem::size_of::<libc::cmsghdr>();
+    let align = std::mem::size_of::<usize>();
+    let align_up = |n: usize| (n + align - 1) & !(align - 1);
+    let mut off = 0usize;
+    while off + hdr_len <= ctrl.len() {
+        // SAFETY: `ctrl[off..off + hdr_len]` is a valid initialized byte slice.
+        let chdr: libc::cmsghdr =
+            unsafe { std::ptr::read_unaligned(ctrl.as_ptr().add(off).cast::<libc::cmsghdr>()) };
+        let cmsg_len = chdr.cmsg_len as usize;
+        if cmsg_len < hdr_len || off + cmsg_len > ctrl.len() {
+            break;
+        }
+        let data = &ctrl[off + hdr_len..off + cmsg_len];
+        match (chdr.cmsg_level, chdr.cmsg_type) {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                if data.len() >= std::mem::size_of::<libc::in_pktinfo>() =>
+            {
+                // SAFETY: length verified above.
+                let info: libc::in_pktinfo =
+                    unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) };
+                dst_ip = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    info.ipi_addr.s_addr,
+                ))));
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                if data.len() >= std::mem::size_of::<libc::in6_pktinfo>() =>
+            {
+                // SAFETY: length verified above.
+                let info: libc::in6_pktinfo =
+                    unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) };
+                dst_ip = Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)));
+            }
+            (libc::IPPROTO_IP, libc::IP_TOS) if !data.is_empty() => {
+                ecn = quinn_proto::EcnCodepoint::from_bits(data[0] & 0x03);
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) if data.len() >= 4 => {
+                let tc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                ecn = quinn_proto::EcnCodepoint::from_bits((tc & 0x03) as u8);
+            }
+            (libc::SOL_UDP, libc::UDP_GRO) if data.len() >= 2 => {
+                let gso = u16::from_ne_bytes([data[0], data[1]]) as usize;
+                if gso > 0 {
+                    stride = gso;
+                }
+            }
+            _ => {}
+        }
+        let step = align_up(cmsg_len);
+        if step == 0 {
+            break;
+        }
+        off = off.saturating_add(step);
+    }
+
+    Some(ParsedRecvMsg {
+        addr,
+        dst_ip,
+        ecn,
+        stride,
+        payload,
+    })
+}
+
+fn parse_sockaddr(bytes: &[u8]) -> Option<SocketAddr> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]) as libc::c_int;
+    match family {
+        libc::AF_INET if bytes.len() >= std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: length checked above.
+            let sin: libc::sockaddr_in =
+                unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::sockaddr_in>()) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 if bytes.len() >= std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: length checked above.
+            let sin6: libc::sockaddr_in6 =
+                unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<libc::sockaddr_in6>()) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => None,
     }
 }
 

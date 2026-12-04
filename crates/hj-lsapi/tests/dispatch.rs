@@ -62,6 +62,7 @@ fn server() -> Arc<ServerConfig> {
         vhosts: BTreeMap::new(),
         vhost_order: vec![],
         mime: Default::default(),
+        ..ServerConfig::default()
     })
 }
 

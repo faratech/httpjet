@@ -20,17 +20,24 @@ pub use completion::{ResponseCompletion, ResponseEnd};
 /// Response policy that suppresses synthesized HTTP/2 103 headers.
 #[derive(Clone, Copy)]
 pub struct SuppressH2EarlyHints;
+
+/// Response marker set on a static 404 produced specifically because a directory
+/// had no index file (`HandlerError::DirWithoutIndex`), so `autoindex` only runs
+/// for genuine index-less static directories rather than arbitrary 404s.
+#[derive(Clone, Copy)]
+pub struct AutoindexCandidate;
 pub use context::{
     ClientCert, CloseDelimitedBody, Http10Request, Proto, ProxiedBody, RedirectGuard, ReqCtx,
     TlsParams,
 };
 pub use handler::{Handler, HandlerError, Request, Response, ResponseTransform, text_response};
 pub use http_util::{
-    SharedHeaders, body_forbidden_status, coalesce_cookie_crumbs, header_value_lossy,
-    http_date_now, http_date_now_with_sec, http_date_sec_if_changed, if_none_match_matches,
-    is_connection_specific_request_header, matched_etag_variant, percent_decode,
-    percent_decode_cow, response_body_forbidden, sanitize_h2_h3_body_headers, stamp_date,
-    stamp_date_at, strip_hop_by_hop_response,
+    CACHE_CONTROL_HEADER_NAMES, CONTROL_HEADER_NAMES, SharedHeaders, body_forbidden_status,
+    coalesce_cookie_crumbs, header_value_lossy, http_date_now, http_date_now_with_sec,
+    http_date_sec_if_changed, if_none_match_matches, is_connection_specific_request_header,
+    is_control_header, matched_etag_variant, percent_decode, percent_decode_cow,
+    response_body_forbidden, sanitize_h2_h3_body_headers, stamp_date, stamp_date_at,
+    strip_hop_by_hop_response,
 };
 pub use net::{
     FORWARDING_AUTHORITY_HEADERS, host_without_port, host_without_port_cow,
