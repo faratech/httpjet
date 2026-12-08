@@ -45,10 +45,10 @@ const DECODED_FIELD_OVERHEAD: usize = 192;
 /// headers does not make every later stream on the connection pre-allocate for them.
 const HEADER_COUNT_HINT_MAX: usize = 64;
 
-// Keep the existing decoded-header eligibility after adding two optional stream
-// owners. Their fixed inline bookkeeping is still charged to the global budget,
-// but must not evict previously eligible ordinary request templates.
-const TEMPLATE_HEADER_CHARGE_MAX: u32 = 2048
+// Bound per-connection RequestHeadTemplate admission while allowing standard
+// multi-header browser / split-Cookie GET heads (up to ~16 small headers);
+// `prepare_borrowed_headers` independently enforces its 2 KiB raw+borrowed cap.
+const TEMPLATE_HEADER_CHARGE_MAX: u32 = 4096
     + (std::mem::size_of::<Option<Box<super::streaming::Input>>>()
         + std::mem::size_of::<Option<Box<http::HeaderMap>>>()) as u32;
 
@@ -1476,7 +1476,7 @@ fn decode_discard_header_block(dec: &mut Decoder, block: &[u8]) -> bool {
 // table always go through the decoder, including inserts and size updates.
 // x86-64 checks consecutive heads. AArch64 spaces probes after a miss.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
-const STABLE_HEAD_BYTES: usize = 128;
+const STABLE_HEAD_BYTES: usize = 256;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) struct StableRequestHead {
@@ -1578,10 +1578,14 @@ impl RequestHeadTemplate {
             return;
         }
         let keys = self.headers.keys().count();
-        // Repeated fields retain the original path rather than relying on
-        // private extra-value growth details. No ordinary admission changes.
-        if self.headers.len() != keys {
-            return;
+        let extras = self.headers.len().saturating_sub(keys);
+        // Allow RFC 7540 §8.1.2.5 split `cookie:` header fields (up to 16) while
+        // keeping non-cookie duplicate fields on the ordinary fallback path.
+        if extras > 0 {
+            let cookie_vals = self.headers.get_all(http::header::COOKIE).iter().count();
+            if cookie_vals > 16 || cookie_vals != extras + 1 {
+                return;
+            }
         }
         let needed = keys
             + usize::from(
@@ -1590,11 +1594,14 @@ impl RequestHeadTemplate {
         if needed == 0 || needed > 16 {
             return;
         }
+        if self.headers.iter().any(|(_, v)| v.len() > 512) {
+            return;
+        }
         let bound_slots = needed.max(6);
         if self
             .retained_raw_bytes()
-            .saturating_add(Self::retained_map_heap(bound_slots, bound_slots, 0))
-            > 2048
+            .saturating_add(Self::retained_map_heap(bound_slots, bound_slots, extras))
+            > 3072
         {
             return;
         }
@@ -1693,7 +1700,7 @@ impl StableRequestHead {
         if repeated
             && st.content_length.is_none()
             && pending_header_charge(st) <= TEMPLATE_HEADER_CHARGE_MAX
-            && st.headers.get_all(http::header::COOKIE).iter().count() <= 1
+            && st.headers.get_all(http::header::COOKIE).iter().count() <= 16
             && !st.headers.contains_key(http::header::AUTHORIZATION)
             && !st.headers.contains_key(http::header::PROXY_AUTHORIZATION)
             && let (Some(method), Some(path)) = (st.method.as_ref(), st.path.as_ref())
@@ -1702,12 +1709,16 @@ impl StableRequestHead {
         {
             wire.copy_from_slice(block);
             self.len = block.len();
+            let mut tpl_headers = st.headers.clone();
+            if st.cookie_count() > 1 {
+                hj_core::coalesce_cookie_crumbs(&mut tpl_headers);
+            }
             self.template = Some(Box::new(RequestHeadTemplate {
                 template_id: next_template_id(),
                 method: method.clone(),
                 path: path.clone(),
                 authority: st.authority.clone(),
-                headers: st.headers.clone(),
+                headers: tpl_headers,
                 borrowed_headers: None,
                 borrowed_prepared: false,
             }));
@@ -1807,7 +1818,6 @@ impl SampledRequestHead {
             && stream.content_length.is_none()
             && let (Some(method), Some(path)) = (stream.method.as_ref(), stream.path.as_ref())
             && (method == http::Method::GET || method == http::Method::HEAD)
-            && path.query().is_none()
         {
             if !had_sample {
                 // One sample for the next candidate stream. Most streams on a
@@ -1819,19 +1829,23 @@ impl SampledRequestHead {
             }
             if matches
                 && pending_header_charge(stream) <= TEMPLATE_HEADER_CHARGE_MAX
-                && !stream.headers.contains_key(http::header::COOKIE)
+                && stream.headers.get_all(http::header::COOKIE).iter().count() <= 16
                 && !stream.headers.contains_key(http::header::AUTHORIZATION)
                 && !stream
                     .headers
                     .contains_key(http::header::PROXY_AUTHORIZATION)
             {
                 self.len = wire.len();
+                let mut tpl_headers = stream.headers.clone();
+                if stream.cookie_count() > 1 {
+                    hj_core::coalesce_cookie_crumbs(&mut tpl_headers);
+                }
                 self.head = Some(Box::new(RequestHeadTemplate {
                     template_id: next_template_id(),
                     method: method.clone(),
                     path: path.clone(),
                     authority: stream.authority.clone(),
-                    headers: stream.headers.clone(),
+                    headers: tpl_headers,
                     borrowed_headers: None,
                     borrowed_prepared: false,
                 }));
@@ -2262,6 +2276,88 @@ mod pseudo_header_tests {
             .decode_octets(b"\x41\x0csecond.local", |_, _| {})
             .unwrap();
         assert!(sampled.borrowed(&decoder, &block, 7).is_none());
+
+        // ARM SampledRequestHead must also admit query-string GETs and assign
+        // distinct template_ids when `:path?query` changes.
+        let mut q_dec = Decoder::new(4096, 8192);
+        let q1 = b"\x82\x87\x41\x0bfirst.local\x04\x0b/api?page=1";
+        let q1_repeat = b"\x82\x87\xbe\x04\x0b/api?page=1";
+        let q2_repeat = b"\x82\x87\xbe\x04\x0b/api?page=2";
+        let _ = q_dec.decode_octets(q1, |_, _| {});
+        let mut q_sampled = SampledRequestHead::default();
+        for sid in [1, 3] {
+            assert!(matches!(
+                q_sampled.decode(&mut q_dec, &mut StreamState::default(), q1_repeat, 4, sid),
+                Decoded::Ok
+            ));
+        }
+        q_sampled
+            .head
+            .as_deref_mut()
+            .unwrap()
+            .prepare_borrowed_headers();
+        let (q_view, _) = q_sampled
+            .borrowed(&q_dec, q1_repeat, 5)
+            .expect("ARM sampled cache must activate for query-string GETs");
+        assert_eq!(q_view.uri.path_and_query().unwrap().as_str(), "/api?page=1");
+        assert!(
+            q_sampled.borrowed(&q_dec, q2_repeat, 5).is_none(),
+            "different query string must never match cached wire template"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn borrowed_h2_head_admits_split_rfc7540_cookies_and_denies_other_duplicates() {
+        let (mut decoder, block) = borrowed_field_fixture(&[
+            (":authority", "first.local"),
+            (
+                "user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+            ),
+            ("accept-encoding", "gzip, deflate, br, zstd"),
+            ("cookie", "xf_style_id=2"),
+            ("cookie", "xf_push_notice_dismiss=1"),
+        ]);
+        let mut cache = StableRequestHead::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.decode(&mut decoder, &mut StreamState::default(), &block, 4),
+                Decoded::Ok
+            ));
+        }
+        cache
+            .template
+            .as_deref_mut()
+            .unwrap()
+            .prepare_borrowed_headers();
+        let (view, _) = cache
+            .borrowed(&decoder, &block)
+            .expect("RFC 7540 split Cookie header fields must activate borrowed_headers");
+        assert_eq!(
+            view.headers[http::header::COOKIE],
+            "xf_style_id=2; xf_push_notice_dismiss=1"
+        );
+
+        let (mut dup_decoder, dup_block) = borrowed_field_fixture(&[
+            (":authority", "first.local"),
+            ("x-dup", "one"),
+            ("x-dup", "two"),
+        ]);
+        let mut dup_cache = StableRequestHead::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                dup_cache.decode(&mut dup_decoder, &mut StreamState::default(), &dup_block, 4),
+                Decoded::Ok
+            ));
+        }
+        if let Some(tpl) = dup_cache.template.as_deref_mut() {
+            tpl.prepare_borrowed_headers();
+        }
+        assert!(
+            dup_cache.borrowed(&dup_decoder, &dup_block).is_none(),
+            "duplicate non-cookie fields must stay off borrowed_headers"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

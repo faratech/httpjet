@@ -37,6 +37,13 @@ pub trait AsyncReadRent {
     /// partially filled. This method should behave equivalently to a single call to `read` with the
     /// buffers concatenated.
     fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>>;
+
+    /// Synchronously drain any already-decrypted / buffered plaintext into `out`
+    /// without performing underlying socket I/O.
+    #[inline]
+    fn drain_staged_read(&mut self, _out: &mut Vec<u8>) -> std::io::Result<usize> {
+        Ok(0)
+    }
 }
 
 /// AsyncReadRentAt: async read with a ownership of a buffer and a position
@@ -69,6 +76,11 @@ impl<A: ?Sized + AsyncReadRent> AsyncReadRent for &mut A {
     #[inline]
     fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
         (**self).readv(buf)
+    }
+
+    #[inline]
+    fn drain_staged_read(&mut self, out: &mut Vec<u8>) -> std::io::Result<usize> {
+        (**self).drain_staged_read(out)
     }
 }
 
@@ -228,5 +240,10 @@ impl<T: ?Sized + AsyncReadRent> AsyncReadRent for Box<T> {
     #[inline]
     fn readv<B: IoVecBufMut>(&mut self, buf: B) -> impl Future<Output = BufResult<usize, B>> {
         (**self).readv(buf)
+    }
+
+    #[inline]
+    fn drain_staged_read(&mut self, out: &mut Vec<u8>) -> std::io::Result<usize> {
+        (**self).drain_staged_read(out)
     }
 }

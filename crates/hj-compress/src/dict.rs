@@ -207,6 +207,40 @@ impl PageDict {
         out.shrink_to_fit();
         Some(out)
     }
+
+    /// Like [`Self::decode`] for a transient egress/re-encode buffer: decodes into a
+    /// pre-faulted [`hj_core::BODY_BUFS`] buffer that returns to the thread-local pool
+    /// when the returned [`bytes::Bytes`] drops, avoiding minor page faults under
+    /// `MIMALLOC_PURGE_DELAY=0`. Never store the returned `Bytes` in long-lived caches.
+    pub fn decode_transient(&self, input: &[u8], max: usize) -> Option<bytes::Bytes> {
+        let Some(bound) = zstd::bulk::Decompressor::upper_bound(input) else {
+            return self.decode(input, max).map(bytes::Bytes::from);
+        };
+        let capacity = bound.min(max);
+        let pool = &hj_core::BODY_BUFS;
+        let mut out = pool.take_buf(capacity, hj_core::BODY_BUF_CAP);
+        let ok = DECODE_CTX
+            .try_with(|cell| {
+                let mut slot = cell.try_borrow_mut().ok()?;
+                let dctx = match &mut *slot {
+                    Some(dctx) => dctx,
+                    None => slot.insert(DCtx::try_create()?),
+                };
+                match &self.dec {
+                    Some(dec) => dctx.decompress_using_ddict(&mut out, input, dec.as_ddict()),
+                    None => dctx.decompress(&mut out, input),
+                }
+                .ok()
+            })
+            .ok()
+            .flatten()
+            .is_some();
+        if !ok || out.len() > max {
+            pool.give_buf(out, hj_core::BODY_BUF_CAP);
+            return None;
+        }
+        Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
+    }
 }
 
 thread_local! {
@@ -225,9 +259,45 @@ pub(crate) fn decompress_plain_tls(
     cap: usize,
     expected: usize,
 ) -> Result<Option<Vec<u8>>, ()> {
-    let Some(bound) = zstd::bulk::Decompressor::upper_bound(input) else {
+    let Some(capacity) = plain_tls_capacity(input, cap, expected) else {
         return Ok(None);
     };
+    let mut out = Vec::with_capacity(capacity);
+    match decompress_plain_tls_into(input, cap, &mut out) {
+        Ok(true) => Ok(Some(out)),
+        Ok(false) => Ok(None),
+        Err(()) => Err(()),
+    }
+}
+
+/// [`decompress_plain_tls`] backed by [`hj_core::BODY_BUFS`] so transient decode
+/// buffers (e.g., cross-encoding page-cache hits) reuse pre-faulted thread-local
+/// pages instead of faulting and purging on every request.
+pub(crate) fn decompress_plain_tls_pooled(
+    input: &[u8],
+    cap: usize,
+    expected: usize,
+) -> Result<Option<bytes::Bytes>, ()> {
+    let Some(capacity) = plain_tls_capacity(input, cap, expected) else {
+        return Ok(None);
+    };
+    let pool = &hj_core::BODY_BUFS;
+    let mut out = pool.take_buf(capacity, hj_core::BODY_BUF_CAP);
+    match decompress_plain_tls_into(input, cap, &mut out) {
+        Ok(true) => Ok(Some(pool.freeze(out, hj_core::BODY_BUF_CAP))),
+        Ok(false) => {
+            pool.give_buf(out, hj_core::BODY_BUF_CAP);
+            Ok(None)
+        }
+        Err(()) => {
+            pool.give_buf(out, hj_core::BODY_BUF_CAP);
+            Err(())
+        }
+    }
+}
+
+fn plain_tls_capacity(input: &[u8], cap: usize, expected: usize) -> Option<usize> {
+    let bound = zstd::bulk::Decompressor::upper_bound(input)?;
     // Guard against untrusted frames declaring a huge Frame_Content_Size (up to `cap`)
     // in a tiny payload: only use the one-shot pre-allocated fast path when the declared
     // size is bounded proportionally to the compressed input and <= 1 MiB. Larger valid
@@ -239,10 +309,12 @@ pub(crate) fn decompress_plain_tls(
         .min(1024 * 1024)
         .min(cap);
     if bound > one_shot_limit {
-        return Ok(None);
+        return None;
     }
-    let capacity = bound.max(expected.min(one_shot_limit)).min(one_shot_limit);
-    let mut out = Vec::with_capacity(capacity);
+    Some(bound.max(expected.min(one_shot_limit)).min(one_shot_limit))
+}
+
+fn decompress_plain_tls_into(input: &[u8], cap: usize, out: &mut Vec<u8>) -> Result<bool, ()> {
     let res = DECODE_CTX.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return Ok(false);
@@ -258,7 +330,7 @@ pub(crate) fn decompress_plain_tls(
             }
         };
         let _ = dctx.set_parameter(DParameter::WindowLogMax(24));
-        match dctx.decompress(&mut out, input) {
+        match dctx.decompress(out, input) {
             Ok(_) => Ok(true),
             Err(_) => Err(()),
         }
@@ -268,10 +340,10 @@ pub(crate) fn decompress_plain_tls(
             if out.len() > cap {
                 Err(())
             } else {
-                Ok(Some(out))
+                Ok(true)
             }
         }
-        Ok(Ok(false)) | Err(_) => Ok(None),
+        Ok(Ok(false)) | Err(_) => Ok(false),
         Ok(Err(())) => Err(()),
     }
 }

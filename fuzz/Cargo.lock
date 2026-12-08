@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "hj-config"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ipnet",
  "quick-xml",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "hj-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "hj-h2"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "dashmap",

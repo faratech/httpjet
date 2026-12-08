@@ -1064,11 +1064,17 @@ pub struct LsapiPool {
     breaker: Option<Arc<DialBreaker>>,
     /// Peak checked-out connections since the last [`Self::take_inflight_max`].
     inflight_max: AtomicU64,
-    /// Shared LIFO idle UDS connections for on-core monoio LSAPI dispatch,
-    /// governed by the same `sem` (`max_conns`) permit cap so idle sockets on
-    /// one worker can never pin `lsphp` children and starve another worker (#896).
-    monoio_idle: Mutex<Vec<(std::os::unix::net::UnixStream, u64, Instant)>>,
+    /// Cache-line-sharded LIFO idle UDS connections for on-core monoio LSAPI
+    /// dispatch, governed by the same `sem` (`max_conns`) permit cap so each
+    /// worker core pops/pushes its own cache line without cross-core mutex
+    /// ping-pong while remaining stealable by other workers and Tokio (#896).
+    monoio_idle: [MonoioIdleShard; MONOIO_IDLE_SHARDS],
 }
+
+const MONOIO_IDLE_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct MonoioIdleShard(Mutex<Vec<(std::os::unix::net::UnixStream, u64, Instant)>>);
 
 /// Default idle TTL when the config carries no `pc_keep_alive_timeout`.
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -1106,7 +1112,11 @@ impl LsapiPool {
             retry_timeout: Duration::ZERO,
             breaker: None,
             inflight_max: AtomicU64::new(0),
-            monoio_idle: Mutex::new(Vec::with_capacity(max_conns)),
+            monoio_idle: std::array::from_fn(|_| {
+                MonoioIdleShard(Mutex::new(Vec::with_capacity(
+                    (max_conns / MONOIO_IDLE_SHARDS).max(2),
+                )))
+            }),
         }
     }
 
@@ -1243,23 +1253,27 @@ impl LsapiPool {
         })
     }
 
-    /// Pop the newest live idle UDS socket for `generation` (LIFO), discarding
-    /// stale or expired entries.
-    pub fn pop_monoio_idle(
+    /// Pop the newest live idle UDS socket for `generation` (LIFO), checking the
+    /// caller's local `shard` first before stealing across sibling shards or Tokio.
+    pub fn pop_monoio_idle_sharded(
         &self,
+        shard: usize,
         generation: u64,
         now: Instant,
     ) -> Option<std::os::unix::net::UnixStream> {
         if self.idle_ttl.is_zero() {
             return None;
         }
-        let mut idle = self.monoio_idle.lock();
-        while let Some((stream, entry_gen, since)) = idle.pop() {
-            if entry_gen == generation && now.saturating_duration_since(since) < self.idle_ttl {
-                return Some(stream);
+        let base = shard & (MONOIO_IDLE_SHARDS - 1);
+        for offset in 0..MONOIO_IDLE_SHARDS {
+            let idx = (base + offset) & (MONOIO_IDLE_SHARDS - 1);
+            let mut idle = self.monoio_idle[idx].0.lock();
+            while let Some((stream, entry_gen, since)) = idle.pop() {
+                if entry_gen == generation && now.saturating_duration_since(since) < self.idle_ttl {
+                    return Some(stream);
+                }
             }
         }
-        drop(idle);
         // If Tokio's idle pool holds a live socket (e.g. from cache priming),
         // transfer its fd to monoio so the two idle lists never pin lsphp
         // children against each other (#896).
@@ -1275,14 +1289,25 @@ impl LsapiPool {
         None
     }
 
-    /// [`Self::push_monoio_idle`] for a socket a request body was written on: it is
+    /// Pop the newest live idle UDS socket for `generation` (LIFO), discarding
+    /// stale or expired entries.
+    pub fn pop_monoio_idle(
+        &self,
+        generation: u64,
+        now: Instant,
+    ) -> Option<std::os::unix::net::UnixStream> {
+        self.pop_monoio_idle_sharded(0, generation, now)
+    }
+
+    /// [`Self::push_monoio_idle_sharded`] for a socket a request body was written on: it is
     /// re-pooled only once the kernel shows lsphp dequeued every byte (#596/#833), the
     /// same test the Tokio path makes for a pre-read body, and closed otherwise. Like
     /// that test it cannot see a body lsphp has already started reading as its next
     /// request: a php.ini that turns post reading off must not be deployed with either
     /// path (see `php_prereads_post`). Returns whether the socket was kept.
-    pub fn push_monoio_idle_after_body(
+    pub fn push_monoio_idle_after_body_sharded(
         &self,
+        shard: usize,
         stream: std::os::unix::net::UnixStream,
         generation: u64,
         now: Instant,
@@ -1300,8 +1325,37 @@ impl LsapiPool {
             );
             return false;
         }
-        self.push_monoio_idle(stream, generation, now);
+        self.push_monoio_idle_sharded(shard, stream, generation, now);
         true
+    }
+
+    pub fn push_monoio_idle_after_body(
+        &self,
+        stream: std::os::unix::net::UnixStream,
+        generation: u64,
+        now: Instant,
+    ) -> bool {
+        self.push_monoio_idle_after_body_sharded(0, stream, generation, now)
+    }
+
+    /// Return a clean UDS socket to `shard` of the monoio idle pool for `generation`.
+    pub fn push_monoio_idle_sharded(
+        &self,
+        shard: usize,
+        stream: std::os::unix::net::UnixStream,
+        generation: u64,
+        now: Instant,
+    ) {
+        if self.idle_ttl.is_zero() {
+            return;
+        }
+        let mut idle = self.monoio_idle[shard & (MONOIO_IDLE_SHARDS - 1)].0.lock();
+        if idle.first().is_some_and(|(_, g, _)| *g != generation) {
+            idle.retain(|(_, entry_gen, _)| *entry_gen == generation);
+        }
+        if idle.len() < self.max_conns {
+            idle.push((stream, generation, now));
+        }
     }
 
     /// Return a clean UDS socket to the shared monoio idle pool for `generation`.
@@ -1311,16 +1365,7 @@ impl LsapiPool {
         generation: u64,
         now: Instant,
     ) {
-        if self.idle_ttl.is_zero() {
-            return;
-        }
-        let mut idle = self.monoio_idle.lock();
-        if idle.first().is_some_and(|(_, g, _)| *g != generation) {
-            idle.retain(|(_, entry_gen, _)| *entry_gen == generation);
-        }
-        if idle.len() < self.max_conns {
-            idle.push((stream, generation, now));
-        }
+        self.push_monoio_idle_sharded(0, stream, generation, now);
     }
 
     /// Number of currently-idle pooled connections (does not prune).
@@ -1414,7 +1459,9 @@ impl LsapiPool {
                 let mut idle = self.idle.lock();
                 idle.drain(..).collect::<Vec<_>>()
             };
-            self.monoio_idle.lock().clear();
+            for shard in &self.monoio_idle {
+                shard.0.lock().clear();
+            }
             let dropped = stale.len();
             discard_stale_entries(stale, self.external_generation.as_ref(), &self.counters);
             self.counters
@@ -1446,7 +1493,9 @@ impl LsapiPool {
     /// refuse to re-pool once the generation advances.
     pub fn clear(&self) {
         self.idle.lock().clear();
-        self.monoio_idle.lock().clear();
+        for shard in &self.monoio_idle {
+            shard.0.lock().clear();
+        }
     }
 
     /// Discard idle entries older than `ttl` or stamped against a stale
@@ -1466,9 +1515,11 @@ impl LsapiPool {
         }
         *idle = retained;
         drop(idle);
-        self.monoio_idle.lock().retain(|(_, entry_gen, since)| {
-            *entry_gen == cur && now.saturating_duration_since(*since) < ttl
-        });
+        for shard in &self.monoio_idle {
+            shard.0.lock().retain(|(_, entry_gen, since)| {
+                *entry_gen == cur && now.saturating_duration_since(*since) < ttl
+            });
+        }
         self.counters
             .stale_idle_drops
             .fetch_add(stale.len() as u64, Ordering::Relaxed);
@@ -1571,24 +1622,26 @@ impl LsapiPool {
                     }
                 }
                 .or_else(|| {
-                    // Symmetric with `pop_monoio_idle`: if monoio workers parked
+                    // Symmetric with `pop_monoio_idle_sharded`: if monoio workers parked
                     // live UDS sockets in `monoio_idle`, transfer one back to the
                     // Tokio pool so POST/streaming/bridged PHP requests never
                     // starve waiting for lsphp children pinned in `monoio_idle` (#896).
-                    let mut monoio_idle = self.monoio_idle.lock();
-                    while let Some((std_stream, entry_gen, since)) = monoio_idle.pop() {
-                        if entry_gen == acquire_gen
-                            && now.saturating_duration_since(since) < ttl
-                            && std_stream.set_nonblocking(true).is_ok()
-                            && let Ok(stream) = UnixStream::from_std(std_stream)
-                        {
-                            return Some(IdleEntry {
-                                stream,
-                                since,
-                                generation: entry_gen,
-                                worker: None,
-                                worker_pid_hint: None,
-                            });
+                    for shard in &self.monoio_idle {
+                        let mut monoio_idle = shard.0.lock();
+                        while let Some((std_stream, entry_gen, since)) = monoio_idle.pop() {
+                            if entry_gen == acquire_gen
+                                && now.saturating_duration_since(since) < ttl
+                                && std_stream.set_nonblocking(true).is_ok()
+                                && let Ok(stream) = UnixStream::from_std(std_stream)
+                            {
+                                return Some(IdleEntry {
+                                    stream,
+                                    since,
+                                    generation: entry_gen,
+                                    worker: None,
+                                    worker_pid_hint: None,
+                                });
+                            }
                         }
                     }
                     None

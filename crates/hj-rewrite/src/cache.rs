@@ -218,6 +218,15 @@ const PARSE_LOCK_STRIPES: usize = 64;
 /// Hand a freshly parsed access file to the thread that builds deferred rewrite
 /// prefilters, one at a time and off the request path. The job holds only a weak
 /// reference, so an entry replaced before its turn is skipped.
+static PREFILTER_THREAD_INIT: OnceLock<fn()> = OnceLock::new();
+
+/// Register an optional hook invoked once on the background `hj-prefilter` thread
+/// before it compiles regex prefilters (e.g. lowering its OS scheduling priority to
+/// `SCHED_IDLE` without adding `unsafe` to `hj-rewrite`).
+pub fn set_prefilter_thread_init(init: fn()) {
+    let _ = PREFILTER_THREAD_INIT.set(init);
+}
+
 fn queue_prefilter_build(parsed: &Arc<Htaccess>) {
     static BUILDER: OnceLock<Option<mpsc::Sender<Weak<Htaccess>>>> = OnceLock::new();
     if !parsed.prefilter_pending() {
@@ -228,6 +237,9 @@ fn queue_prefilter_build(parsed: &Arc<Htaccess>) {
         std::thread::Builder::new()
             .name("hj-prefilter".into())
             .spawn(move || {
+                if let Some(init) = PREFILTER_THREAD_INIT.get() {
+                    init();
+                }
                 for job in queue {
                     if let Some(parsed) = job.upgrade() {
                         parsed.build_prefilter();

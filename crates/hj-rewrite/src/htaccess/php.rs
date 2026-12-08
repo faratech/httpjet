@@ -662,14 +662,14 @@ mod tests {
         };
         let root = parse("AddType application/manifest+json .webmanifest\nAddType video/webm webm");
         assert_eq!(
-            ct(&[root.clone()], "/site.webmanifest", "site.webmanifest").as_deref(),
+            ct(std::slice::from_ref(&root), "/site.webmanifest", "site.webmanifest").as_deref(),
             Some("application/manifest+json")
         );
         assert_eq!(
-            ct(&[root.clone()], "/a/CLIP.WEBM", "CLIP.WEBM").as_deref(),
+            ct(std::slice::from_ref(&root), "/a/CLIP.WEBM", "CLIP.WEBM").as_deref(),
             Some("video/webm")
         );
-        assert_eq!(ct(&[root.clone()], "/x.css", "x.css"), None);
+        assert_eq!(ct(std::slice::from_ref(&root), "/x.css", "x.css"), None);
         // A deeper RemoveType / AddType re-maps; PHP types are routing, not MIME.
         let child = parse("RemoveType .webm");
         assert_eq!(ct(&[root.clone(), child], "/a/x.webm", "x.webm"), None);
@@ -678,10 +678,10 @@ mod tests {
         // ForceType outranks the extension mapping; `ForceType None` clears it.
         let force = parse("<Files feed>\n  ForceType application/rss+xml\n</Files>");
         assert_eq!(
-            ct(&[force.clone()], "/feed", "feed").as_deref(),
+            ct(std::slice::from_ref(&force), "/feed", "feed").as_deref(),
             Some("application/rss+xml")
         );
-        assert_eq!(ct(&[force.clone()], "/other", "other"), None);
+        assert_eq!(ct(std::slice::from_ref(&force), "/other", "other"), None);
         let all = parse("ForceType text/plain");
         assert_eq!(
             ct(&[root.clone(), all.clone()], "/x.webm", "x.webm").as_deref(),

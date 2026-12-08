@@ -267,7 +267,7 @@ mod record_pool {
     const SMALL_SLAB_CAP: usize = 4096;
     const LARGE_SLAB_CAP: usize = 16448;
     const LARGE_MAX_CAP: usize = 20 * 1024;
-    const BUCKET_LIMIT: usize = 32;
+    const BUCKET_LIMIT: usize = 128;
 
     struct Pool {
         small: Vec<Vec<u8>>,

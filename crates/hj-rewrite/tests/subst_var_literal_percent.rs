@@ -8,6 +8,9 @@
 
 use hj_rewrite::{RewriteInput, RewriteOutcome, RuleSet, evaluate};
 
+mod common;
+use common::rewritten;
+
 fn eval(rules: &str, input: RewriteInput<'_>) -> RewriteOutcome {
     let rs = RuleSet::parse(rules).unwrap();
     let mut input = input;
@@ -17,15 +20,6 @@ fn eval(rules: &str, input: RewriteInput<'_>) -> RewriteOutcome {
 
 fn req(uri: &str) -> RewriteInput<'static> {
     RewriteInput::new(uri.to_string(), "/nonexistent")
-}
-
-fn rewritten(out: RewriteOutcome) -> (String, Option<String>) {
-    match out {
-        RewriteOutcome::Rewritten {
-            new_uri, new_query, ..
-        } => (new_uri, new_query),
-        other => panic!("expected Rewritten, got {other:?}"),
-    }
 }
 
 fn path(out: RewriteOutcome) -> String {

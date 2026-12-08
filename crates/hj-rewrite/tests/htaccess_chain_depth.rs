@@ -12,18 +12,10 @@ use std::time::Duration;
 
 use hj_rewrite::HtaccessCache;
 
+mod common;
+
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hj-chain-depth-{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    common::temp_dir("hj-chain-depth", tag)
 }
 
 fn deep_path(segments: usize) -> String {

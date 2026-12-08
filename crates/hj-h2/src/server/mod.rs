@@ -341,7 +341,7 @@ const H2_INBUF_SHRINK_TRIGGER: usize = 64 * 1024;
 /// open ones. A pool rather than free/alloc: with eager purging a freed 8 KiB block is
 /// returned to the OS and faulted back in on the next request.
 #[cfg(feature = "monoio")]
-const INBUF_POOL_CAP: usize = 16;
+const INBUF_POOL_CAP: usize = 64;
 
 #[cfg(feature = "monoio")]
 thread_local! {
@@ -1748,7 +1748,7 @@ enum Seg {
 /// TLS record directly.
 #[derive(Default)]
 pub(super) struct OutQueue {
-    inline: Vec<u8>,
+    inline: PooledInlineBuf,
     segs: Vec<Seg>,
     body_backings: Vec<Bytes>,
     flush_gen: u64,
@@ -1769,6 +1769,60 @@ pub(super) struct OutQueue {
 }
 
 const SMALL_BODY_INLINE_MAX: usize = 4096;
+/// Thread-local pool for `OutQueue::inline` backing buffers: each H2 connection
+/// otherwise grows `inline` from `0 → 64 KiB → 256 KiB` via realloc/memmove and
+/// decommits it on close under `MIMALLOC_PURGE_DELAY=0`.
+const OUT_INLINE_INIT_CAP: usize = 16 * 1024;
+const OUT_INLINE_MAX_RETAIN: usize = 256 * 1024;
+const OUT_INLINE_POOL_MAX: usize = 32;
+
+thread_local! {
+    static OUT_INLINE_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct PooledInlineBuf(Vec<u8>);
+
+impl PooledInlineBuf {
+    pub(super) fn take_pooled() -> Self {
+        Self(
+            OUT_INLINE_POOL
+                .with(|cell| cell.borrow_mut().pop())
+                .unwrap_or_else(|| Vec::with_capacity(OUT_INLINE_INIT_CAP)),
+        )
+    }
+}
+
+impl std::ops::Deref for PooledInlineBuf {
+    type Target = Vec<u8>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledInlineBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledInlineBuf {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() >= OUT_INLINE_INIT_CAP && buf.capacity() <= OUT_INLINE_MAX_RETAIN {
+            buf.clear();
+            let _ = OUT_INLINE_POOL.try_with(|cell| {
+                let mut pool = cell.borrow_mut();
+                if pool.len() < OUT_INLINE_POOL_MAX {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 #[cfg(any(target_arch = "aarch64", test))]
 const TLS_FRAMING_HEADROOM: usize = 1024;
 
@@ -2240,7 +2294,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
     if q.segs.len() == 1
         && matches!(q.segs.first(), Some(Seg::Inline(0, len)) if *len == q.inline.len())
     {
-        let buf = std::mem::take(&mut q.inline);
+        let buf = std::mem::take(&mut q.inline.0);
         q.segs.clear();
         q.body_backings.clear();
         q.flush_gen = q.flush_gen.wrapping_add(1);
@@ -2249,11 +2303,128 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
         if buf.capacity() > 256 * 1024 {
             buf.shrink_to(64 * 1024);
         }
-        q.inline = buf;
+        q.inline.0 = buf;
         if q.segs.capacity() > RETAINED_FLUSH_METADATA {
             q.segs = Vec::new();
         }
         res?;
+        return Ok(());
+    }
+    // Zero-alloc borrowed-slice TLS fast path: `monoio_rustls::WriteHalf`
+    // encrypts plaintext synchronously into pooled owned TLS record buffers
+    // before any `.await`, so no borrowed pointer ever enters `io_uring`.
+    // Only `(seg_idx, seg_off)` (16 B) lives across `.await`, keeping `[IoSlice]`
+    // off the H2 connection task's async state machine.
+    #[cfg(feature = "monoio")]
+    if stream.stages_borrowed_slices() && q.segs.len() <= 1024 {
+        fn stage_from_outqueue<S: monoio::io::AsyncWriteRent>(
+            stream: &mut S,
+            q: &OutQueue,
+            seg_idx: &mut usize,
+            seg_off: &mut usize,
+        ) -> std::io::Result<bool> {
+            const CHUNK_SLICES: usize = 64;
+            let mut slices = [std::io::IoSlice::new(&[]); CHUNK_SLICES];
+            let mut lens = [0usize; CHUNK_SLICES];
+            let mut idxs = [0usize; CHUNK_SLICES];
+            let mut count = 0usize;
+            let mut cur_idx = *seg_idx;
+            let mut cur_off = *seg_off;
+            while cur_idx < q.segs.len() && count < CHUNK_SLICES {
+                let raw: &[u8] = match &q.segs[cur_idx] {
+                    Seg::Inline(off, len) => &q.inline[*off..*off + *len],
+                    Seg::Body(b) => &b[..],
+                    Seg::BodySlice {
+                        backing,
+                        offset,
+                        len,
+                    } => q
+                        .body_backings
+                        .get(*backing)
+                        .and_then(|b| b.get(*offset..*offset + *len))
+                        .unwrap_or(&[]),
+                };
+                let rem_bytes = raw.get(cur_off..).unwrap_or(&[]);
+                if !rem_bytes.is_empty() {
+                    slices[count] = std::io::IoSlice::new(rem_bytes);
+                    lens[count] = rem_bytes.len();
+                    idxs[count] = cur_idx;
+                    count += 1;
+                }
+                cur_idx += 1;
+                cur_off = 0;
+            }
+            if count == 0 {
+                *seg_idx = q.segs.len();
+                *seg_off = 0;
+                return Ok(true);
+            }
+            let mut staged = stream.stage_borrowed_slices(&slices[..count])?;
+            if staged == 0 {
+                return Ok(false);
+            }
+            for i in 0..count {
+                let slen = lens[i];
+                let sidx = idxs[i];
+                let base_off = if sidx == *seg_idx { *seg_off } else { 0 };
+                if staged < slen {
+                    *seg_idx = sidx;
+                    *seg_off = base_off + staged;
+                    return Ok(false);
+                }
+                staged -= slen;
+            }
+            *seg_idx = cur_idx;
+            *seg_off = 0;
+            Ok(*seg_idx >= q.segs.len())
+        }
+
+        let mut seg_idx = 0usize;
+        let mut seg_off = 0usize;
+        let mut flush_err: Option<std::io::Error> = None;
+        while seg_idx < q.segs.len() {
+            let prev_idx = seg_idx;
+            let prev_off = seg_off;
+            match stage_from_outqueue(stream, q, &mut seg_idx, &mut seg_off) {
+                Ok(_) => {}
+                Err(e) => {
+                    flush_err = Some(e);
+                    break;
+                }
+            }
+            if let Err(e) = stream.flush_staged().await {
+                flush_err = Some(e);
+                break;
+            }
+            if seg_idx == prev_idx && seg_off == prev_off && seg_idx < q.segs.len() {
+                match stage_from_outqueue(stream, q, &mut seg_idx, &mut seg_off) {
+                    Ok(_) if seg_idx != prev_idx || seg_off != prev_off => {
+                        if let Err(e) = stream.flush_staged().await {
+                            flush_err = Some(e);
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        flush_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "tls stage_borrowed_slices made no progress",
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        flush_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        q.clear();
+        if q.segs.capacity() > RETAINED_FLUSH_METADATA {
+            q.segs = Vec::new();
+        }
+        if let Some(e) = flush_err {
+            return Err(e);
+        }
         return Ok(());
     }
     // Non-kTLS writev: move the queue's allocations into the submitted IoVecBuf. Monoio
@@ -2264,7 +2435,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
     if q.segs.len() <= 1024 {
         use crate::owned_iovec::{IoVecSpan, OwnedIoVec, write_all_owned};
 
-        let inline = Bytes::from(std::mem::take(&mut q.inline));
+        let inline = Bytes::from(std::mem::take(&mut q.inline.0));
         let mut backings = std::mem::take(&mut q.write_backings);
         let mut spans = std::mem::take(&mut q.write_spans);
         backings.reserve(q.body_backings.len() + q.segs.len() + 1);
@@ -2293,7 +2464,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
             OwnedIoVec::with_storage(backings, &spans, std::mem::take(&mut q.write_storage))?;
         let buffer = write_all_owned(stream, buffer).await?;
         let (mut backings, mut storage) = buffer.into_reusable_parts();
-        q.inline = backings
+        q.inline.0 = backings
             .first_mut()
             .map(std::mem::take)
             .map(Vec::from)
@@ -2528,6 +2699,7 @@ where
         .get_or_init(|| !std::env::var_os("HJ_H2_DATA_BATCH_64K").is_some_and(|v| v == "0")))
     .then_some(batch);
     let mut out = OutQueue {
+        inline: PooledInlineBuf::take_pooled(),
         data_remaining: data_limit,
         #[cfg(any(target_arch = "aarch64", test))]
         reserve_headroom_on_bulk: bulk_headroom && data_limit.is_some(),
@@ -2639,6 +2811,7 @@ where
     // returned Vec straight into the next read.
     // The rental uses the Vec's capacity and initializes only the bytes read.
     let mut read_fut = Box::pin(monoio_read_once(rh, inbuf_pool_take()));
+    let mut pending_reader: Option<IO::OwnedRead> = None;
     // A completed `read_fut` must never be polled again; only EOF leaves it so.
     let mut read_eof = false;
     // Lazy pinned idle timer: armed once per idle window instead of inserting
@@ -2647,6 +2820,19 @@ where
     let mut idle_sleep = config
         .conn_idle_timeout
         .map(|d| Box::pin(monoio::time::sleep(d)));
+    // Single reusable pinned timer for all non-idle deadlines (frame, body,
+    // stall, drain-idle, peer-goaway): avoids per-turn `Instant::now()` and
+    // timer-wheel insert/cancel churn on active streams.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveDeadlineKind {
+        Frame,
+        Body,
+        Stall,
+        DrainIdle,
+        PeerGoaway,
+    }
+    let mut deadline_sleep: Option<(std::time::Instant, std::pin::Pin<Box<monoio::time::Sleep>>)> =
+        None;
 
     loop {
         // 1) Process every complete buffered frame (mirrors serve()).
@@ -3071,9 +3257,19 @@ where
         if inbuf.is_empty() && inbuf.capacity() > H2_INBUF_SHRINK_TRIGGER {
             inbuf.shrink_to(H2_INBUF_IDLE);
         }
-        // Nothing open and nothing buffered: the connection is between requests, which
-        // behind a pooling proxy is where it spends nearly all of its life.
-        if inbuf.capacity() != 0
+        if let Some(reader) = pending_reader.take() {
+            // Common case: Step 1 consumed every buffered frame, so hand the exact
+            // same L1/L2-warm `inbuf` straight back into `read_fut` with zero
+            // `INBUF_POOL` TLS borrows and zero second-buffer allocations.
+            let mut b = if inbuf.is_empty() {
+                std::mem::take(&mut inbuf)
+            } else {
+                inbuf_pool_take()
+            };
+            b.clear();
+            b.reserve(H2_READ_CHUNK);
+            read_fut.as_mut().set(monoio_read_once(reader, b));
+        } else if inbuf.capacity() != 0
             && inbuf.is_empty()
             && streams.is_empty()
             && inflight.is_empty()
@@ -3253,57 +3449,102 @@ where
         // On shutdown: GOAWAY + stop accepting new streams, but keep reading so in-flight
         // response bodies still receive flow-control credit and finish (matches `serve`).
         let mut read_done: Option<(std::io::Result<usize>, Vec<u8>, IO::OwnedRead)> = None;
-        let frame_wait = earliest(partial_frame_deadline, header_block_deadline)
-            .map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
-        let body_wait = if streams.is_empty() {
-            None
+        let frame_dl = if reading {
+            earliest(partial_frame_deadline, header_block_deadline)
         } else {
-            streams
-                .values()
-                .filter_map(|st| st.body_deadline)
-                .map(|dl| dl.into_std())
-                .min()
-                .map(|dl| dl.saturating_duration_since(std::time::Instant::now()))
+            None
         };
-        let body_wait = earliest(
-            body_wait,
-            rpc_deadline
-                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now())),
-        );
+        let body_dl = if reading || rpc_deadline.is_some() {
+            let stream_body_dl = if streams.is_empty() {
+                None
+            } else {
+                streams
+                    .values()
+                    .filter_map(|st| st.body_deadline)
+                    .map(|dl| dl.into_std())
+                    .min()
+            };
+            earliest(stream_body_dl, rpc_deadline)
+        } else {
+            None
+        };
+        let peer_goaway_dl = if reading { peer_goaway_deadline } else { None };
+        let mut nearest_deadline: Option<(std::time::Instant, ActiveDeadlineKind)> = None;
+        let mut consider = |dl: Option<std::time::Instant>, kind: ActiveDeadlineKind| {
+            if let Some(d) = dl
+                && nearest_deadline.is_none_or(|(cur, _)| d < cur)
+            {
+                nearest_deadline = Some((d, kind));
+            }
+        };
+        consider(frame_dl, ActiveDeadlineKind::Frame);
+        consider(body_dl, ActiveDeadlineKind::Body);
+        consider(stall_deadline, ActiveDeadlineKind::Stall);
+        consider(drain_idle_deadline, ActiveDeadlineKind::DrainIdle);
+        consider(peer_goaway_dl, ActiveDeadlineKind::PeerGoaway);
+        if let Some((target_dl, _)) = nearest_deadline {
+            let needs_rearm = match &deadline_sleep {
+                None => true,
+                Some((armed_dl, _)) => target_dl < *armed_dl,
+            };
+            if needs_rearm {
+                let wait = target_dl.saturating_duration_since(std::time::Instant::now());
+                match deadline_sleep.as_mut() {
+                    Some((armed_dl, sleep)) => {
+                        *armed_dl = target_dl;
+                        sleep.as_mut().set(monoio::time::sleep(wait));
+                    }
+                    None => {
+                        deadline_sleep = Some((target_dl, Box::pin(monoio::time::sleep(wait))));
+                    }
+                }
+            }
+        }
         let stream_notify = recv
             .streaming
             .as_ref()
             .map(|connection| connection.shared.clone());
-        let stall_wait =
-            stall_deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
-        let peer_goaway_wait =
-            peer_goaway_deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
-        let drain_idle_wait =
-            drain_idle_deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
         monoio::select! {
             biased;
             rb = read_fut.as_mut(), if reading => { read_done = Some(rb); }
-            // (c03e287 parity) A partially-received frame or an unfinished header block
-            // (#1012) that outlives `frame_read_timeout` is a slowloris: GOAWAY
-            // PROTOCOL_ERROR, stop reading.
-            _ = async { match frame_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if reading && frame_wait.is_some() => {
-                let last = recv.goaway_last_stream_id();
-                end.note(ConnEnd::ProtocolError);
-                    out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
-                reading = false;
-                accepting = false;
+            _ = async {
+                match deadline_sleep.as_mut() {
+                    Some((_, sleep)) => sleep.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if nearest_deadline.is_some() => {
+                if let Some((target_dl, kind)) = nearest_deadline {
+                    let now = std::time::Instant::now();
+                    if now < target_dl {
+                        if let Some((armed_dl, sleep)) = deadline_sleep.as_mut() {
+                            *armed_dl = target_dl;
+                            sleep
+                                .as_mut()
+                                .set(monoio::time::sleep(target_dl.saturating_duration_since(now)));
+                        }
+                    } else {
+                        deadline_sleep = None;
+                        match kind {
+                            ActiveDeadlineKind::Frame => {
+                                let last = recv.goaway_last_stream_id();
+                                end.note(ConnEnd::ProtocolError);
+                                out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
+                                reading = false;
+                                accepting = false;
+                            }
+                            ActiveDeadlineKind::PeerGoaway => {
+                                abandon_drain(&mut recv, &mut streams, &mut outstreams, &mut inflight_sids, &mut cancelled, &mut pending_window, &mut out);
+                                reading = false;
+                                accepting = false;
+                            }
+                            ActiveDeadlineKind::Body
+                            | ActiveDeadlineKind::Stall
+                            | ActiveDeadlineKind::DrainIdle => {}
+                        }
+                    }
+                }
             }
-            // Wake the loop when the nearest request-body deadline elapses; the
-            // centralized expiry pass at the loop top releases the accounting.
-            _ = async { match body_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if (reading || rpc_deadline.is_some()) && body_wait.is_some() => {}
             _ = async { if let Some(shared) = &stream_notify { shared.changed.notified().await; } }, if stream_notify.is_some() => {}
-            _ = async { match stall_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if stall_wait.is_some() => {}
-            _ = async { match drain_idle_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if drain_idle_wait.is_some() => {}
-            _ = async { match peer_goaway_wait { Some(d) => monoio::time::sleep(d).await, None => std::future::pending::<()>().await } }, if reading && peer_goaway_wait.is_some() => {
-                abandon_drain(&mut recv, &mut streams, &mut outstreams, &mut inflight_sids, &mut cancelled, &mut pending_window, &mut out);
-                reading = false;
-                accepting = false;
-            }
             Some((sid, is_head, resp)) = inflight.next(), if !inflight.is_empty() => {
                 inflight_sids.remove(&sid);
                 if let Some(resp) = resp && !cancelled.remove(&sid) {
@@ -3383,17 +3624,24 @@ where
                     reading = false;
                     accepting = false;
                     read_eof = true;
+                    inbuf_pool_put(b);
                 }
                 Ok(n) => {
                     if inbuf.is_empty() && cursor == 0 {
                         b.truncate(n);
-                        std::mem::swap(&mut inbuf, &mut b);
-                        if b.capacity() == 0 {
-                            b = inbuf_pool_take();
-                        }
-                        b.reserve(H2_READ_CHUNK);
+                        inbuf = b;
+                        pending_reader = Some(reader);
                     } else {
-                        inbuf.extend_from_slice(&b[..n]);
+                        if let Some(prefix) = b.get(..n) {
+                            inbuf.extend_from_slice(prefix);
+                        }
+                        if reading {
+                            b.clear();
+                            b.reserve(H2_READ_CHUNK);
+                            read_fut.as_mut().set(monoio_read_once(reader, b));
+                        } else {
+                            inbuf_pool_put(b);
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -3404,11 +3652,12 @@ where
                     reading = false;
                     accepting = false;
                     read_eof = true;
+                    inbuf_pool_put(b);
                 }
-                Err(e) => return Err(e),
-            }
-            if reading {
-                read_fut.as_mut().set(monoio_read_once(reader, b));
+                Err(e) => {
+                    inbuf_pool_put(b);
+                    return Err(e);
+                }
             }
         }
     }
@@ -3434,6 +3683,7 @@ where
             loop {
                 let (res, b, reader) = read_fut.as_mut().await;
                 if !matches!(res, Ok(n) if n > 0) {
+                    inbuf_pool_put(b);
                     break;
                 }
                 read_fut.as_mut().set(monoio_read_once(reader, b));
@@ -7082,5 +7332,34 @@ mod peer_goaway_monoio_tests {
         assert!(ended && body == BODY_LEN, "truncated: {body}/{BODY_LEN}");
         assert_eq!(refused, vec![3]);
         assert!(closed);
+    }
+
+    #[test]
+    fn out_queue_recycles_bounded_inline_buffers_and_drops_oversized() {
+        OUT_INLINE_POOL.with(|cell| cell.borrow_mut().clear());
+        let q = OutQueue {
+            inline: PooledInlineBuf::take_pooled(),
+            ..OutQueue::default()
+        };
+        let ptr = q.inline.as_ptr();
+        assert!(q.inline.capacity() >= OUT_INLINE_INIT_CAP);
+        drop(q);
+
+        let reused = PooledInlineBuf::take_pooled();
+        assert_eq!(reused.as_ptr(), ptr);
+        drop(reused);
+
+        let big = OutQueue {
+            inline: PooledInlineBuf(Vec::with_capacity(OUT_INLINE_MAX_RETAIN + 4096)),
+            ..OutQueue::default()
+        };
+        drop(big);
+        OUT_INLINE_POOL.with(|cell| {
+            assert!(
+                cell.borrow()
+                    .iter()
+                    .all(|b| b.capacity() <= OUT_INLINE_MAX_RETAIN)
+            );
+        });
     }
 }

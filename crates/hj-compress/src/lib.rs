@@ -68,8 +68,8 @@ use hj_core::{Body, ReqCtx, Response, ResponseTransform};
 pub use dict::{DEFAULT_DICT_LEVEL, PLAIN_GENERATION, PageDict, PageDictRegistry};
 pub use encoding::{
     AcceptEncoding, DEFAULT_PRIORITY, Encoding, Levels, MAX_DECODE, decode_bytes,
-    decode_bytes_bounded, decode_bytes_sized, encode_bytes, encode_bytes_transient,
-    encode_compact_zstd_short_search, negotiate_with,
+    decode_bytes_bounded, decode_bytes_sized, decode_bytes_transient, encode_bytes,
+    encode_bytes_transient, encode_compact_zstd_short_search, negotiate_with, prewarm_gzip_ctx,
 };
 pub use expires::{ExpiresBase, ExpiresHeaders, ExpiresRule, ExpiresRules};
 pub(crate) use stream::CompressStream;
@@ -1040,30 +1040,35 @@ impl CompressibleSet {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
+pub(crate) mod test_util {
     use flate2::read::GzDecoder;
     use std::io::Read;
 
-    fn gunzip(data: &[u8]) -> Vec<u8> {
+    pub(crate) fn gunzip(data: &[u8]) -> Vec<u8> {
         let mut d = GzDecoder::new(data);
         let mut out = Vec::new();
         d.read_to_end(&mut out).unwrap();
         out
     }
 
-    fn unzstd(data: &[u8]) -> Vec<u8> {
+    pub(crate) fn unzstd(data: &[u8]) -> Vec<u8> {
         zstd::decode_all(data).unwrap()
     }
 
-    fn unbrotli(data: &[u8]) -> Vec<u8> {
+    pub(crate) fn unbrotli(data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         brotli::Decompressor::new(data, 4096)
             .read_to_end(&mut out)
             .unwrap();
         out
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{gunzip, unbrotli, unzstd};
+    use bytes::Bytes;
 
     fn resp_with(ct: &str, body: Vec<u8>) -> Response {
         let mut r = http::Response::new(Body::Full(Bytes::from(body)));

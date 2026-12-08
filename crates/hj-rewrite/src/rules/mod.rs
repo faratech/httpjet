@@ -784,7 +784,10 @@ thread_local! {
     /// shared across regexes. No locking: a thread only ever touches its own map.
     static FAST_REGEX_CACHES: std::cell::RefCell<
         rustc_hash::FxHashMap<usize, (meta::Cache, Captures)>,
-    > = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    > = std::cell::RefCell::new(rustc_hash::FxHashMap::with_capacity_and_hasher(
+        256,
+        rustc_hash::FxBuildHasher,
+    ));
 }
 
 impl FastRegex {

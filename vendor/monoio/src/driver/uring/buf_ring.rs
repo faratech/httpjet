@@ -93,7 +93,12 @@ impl ProvidedBufRing {
         let total_backing = usize::from(ring_entries)
             .checked_mul(buf_size)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "backing size overflow"))?;
-        let backing = vec![0u8; total_backing].into_boxed_slice();
+        let mut backing = vec![0u8; total_backing].into_boxed_slice();
+        // Pre-touch every 4 KiB page once at worker startup so kernel `io_recvmsg_multishot`
+        // (`_copy_to_iter`) never triggers minor page faults on live QUIC RX bursts.
+        for off in (0..backing.len()).step_by(4096) {
+            backing[off] = 0;
+        }
         let ring = Rc::new(Self {
             ring_ptr,
             ring_layout,
@@ -224,12 +229,16 @@ impl Drop for BufRingLease {
 
 struct RecvMultiOp {
     fd: RawFd,
+    fixed_slot: Option<u32>,
     bgid: u16,
 }
 
 impl OpAble for RecvMultiOp {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        opcode::RecvMulti::new(types::Fd(self.fd), self.bgid).build()
+        match self.fixed_slot {
+            Some(slot) => opcode::RecvMulti::new(types::Fixed(slot), self.bgid).build(),
+            None => opcode::RecvMulti::new(types::Fd(self.fd), self.bgid).build(),
+        }
     }
 
     #[cfg(any(feature = "legacy", feature = "poll-io"))]
@@ -253,12 +262,25 @@ pub struct RecvMultiStream {
     ring: Rc<ProvidedBufRing>,
 }
 
+/// Event returned by [`RecvMultiStream::next_event`], distinguishing real peer
+/// EOF (`n == 0`) from multishot SQE termination (`Rearm`, e.g. when the kernel
+/// cleared `IORING_CQE_F_MORE` under buffer-ring pressure).
+pub enum RecvMultiEvent {
+    /// Received non-empty payload bytes from the provided buffer ring.
+    Data(BufRingLease),
+    /// Peer closed the stream (`recv` returned `0` bytes).
+    Eof,
+    /// Multishot SQE terminated without `IORING_CQE_F_MORE`; caller should re-arm.
+    Rearm,
+}
+
 impl RecvMultiStream {
     /// Arm a multishot receive operation on `fd` using `ring`.
     pub fn new(fd: RawFd, ring: Rc<ProvidedBufRing>) -> io::Result<Self> {
         let op = MultiOp::submit_with(
             RecvMultiOp {
                 fd,
+                fixed_slot: None,
                 bgid: ring.bgid(),
             },
             false,
@@ -267,10 +289,26 @@ impl RecvMultiStream {
         Ok(Self { op, ring })
     }
 
-    /// Await the next received chunk. Returns `Ok(None)` on EOF or stream end.
-    pub async fn next_chunk(&mut self) -> io::Result<Option<BufRingLease>> {
+    /// Arm a multishot receive operation against a registered [`FixedFd`] slot
+    /// using `ring`, avoiding per-SQE kernel `fdget`/`fdput` atomic refcounts.
+    pub fn new_fixed(fixed_slot: u32, ring: Rc<ProvidedBufRing>) -> io::Result<Self> {
+        let op = MultiOp::submit_with(
+            RecvMultiOp {
+                fd: -1,
+                fixed_slot: Some(fixed_slot),
+                bgid: ring.bgid(),
+            },
+            false,
+        )?;
+        op.attach_buf_ring(Rc::clone(&ring));
+        Ok(Self { op, ring })
+    }
+
+    /// Await the next multishot receive event, distinguishing real EOF from
+    /// multishot termination requiring a re-arm.
+    pub async fn next_event(&mut self) -> io::Result<RecvMultiEvent> {
         let Some(meta) = poll_fn(|cx| self.op.poll_next_completion(cx)).await else {
-            return Ok(None);
+            return Ok(RecvMultiEvent::Rearm);
         };
         let bid = cqueue::buffer_select(meta.flags);
         let n = match meta.result {
@@ -286,7 +324,7 @@ impl RecvMultiStream {
             if let Some(bid) = bid {
                 self.ring.recycle(bid);
             }
-            return Ok(None);
+            return Ok(RecvMultiEvent::Eof);
         }
         let bid = bid.ok_or_else(|| {
             io::Error::new(
@@ -294,11 +332,19 @@ impl RecvMultiStream {
                 "multishot recv completion missing IORING_CQE_F_BUFFER",
             )
         })?;
-        Ok(Some(BufRingLease {
+        Ok(RecvMultiEvent::Data(BufRingLease {
             ring: Rc::clone(&self.ring),
             bid,
             len: n,
         }))
+    }
+
+    /// Await the next received chunk. Returns `Ok(None)` on EOF or stream end.
+    pub async fn next_chunk(&mut self) -> io::Result<Option<BufRingLease>> {
+        match self.next_event().await? {
+            RecvMultiEvent::Data(lease) => Ok(Some(lease)),
+            RecvMultiEvent::Eof | RecvMultiEvent::Rearm => Ok(None),
+        }
     }
 }
 
@@ -397,9 +443,11 @@ impl RecvMsgMultiStream {
         self.op.data().msghdr.as_ref()
     }
 
-    /// Await the next received datagram buffer.
-    pub async fn next_msg(&mut self) -> io::Result<Option<BufRingLease>> {
-        let Some(meta) = poll_fn(|cx| self.op.poll_next_completion(cx)).await else {
+    fn finish_msg(
+        &mut self,
+        meta: Option<crate::driver::op::CompletionMeta>,
+    ) -> io::Result<Option<BufRingLease>> {
+        let Some(meta) = meta else {
             return Ok(None);
         };
         let bid = cqueue::buffer_select(meta.flags);
@@ -430,6 +478,40 @@ impl RecvMsgMultiStream {
             len: n,
         }))
     }
+
+    /// Pop the next already-reaped datagram buffer without parking or issuing a syscall.
+    pub fn try_next_msg(&mut self) -> Option<io::Result<Option<BufRingLease>>> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.op.poll_next_completion(&mut cx) {
+            std::task::Poll::Ready(meta) => Some(self.finish_msg(meta)),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Await the next received datagram buffer.
+    pub async fn next_msg(&mut self) -> io::Result<Option<BufRingLease>> {
+        let meta = poll_fn(|cx| self.op.poll_next_completion(cx)).await;
+        self.finish_msg(meta)
+    }
+}
+
+/// Reap any newly-posted CQEs from the current core's shared-memory `io_uring`
+/// completion ring in userspace without issuing an `io_uring_enter` syscall.
+/// Returns `true` if at least one CQE was pending in the ring.
+#[inline]
+pub fn reap_completions() -> bool {
+    CURRENT.with(|inner| match inner {
+        Inner::Uring(u) => {
+            let u = unsafe { &mut *u.get() };
+            if u.uring.completion().is_empty() {
+                return false;
+            }
+            let _ = u.tick();
+            true
+        }
+        #[cfg(feature = "legacy")]
+        Inner::Legacy(_) => false,
+    })
 }
 
 /// Register a sparse fixed-file table of `capacity` slots on the current core's

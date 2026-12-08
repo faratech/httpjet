@@ -459,21 +459,12 @@ impl CachedResponse {
     /// How long the store must retain the entry: `ttl` plus the longer stale window,
     /// so a stale serve / error fallback is possible after `ttl`.
     pub fn retention(&self) -> Duration {
-        self.ttl + self.swr.max(self.sie)
+        retention_duration(self.ttl, self.swr, self.sie)
     }
 
     /// Lookup-time freshness classification (single `now` read — no double-eval race).
     pub fn freshness(&self, now: Instant) -> Freshness {
-        let age = now.duration_since(self.stored_at);
-        if age < self.ttl {
-            Freshness::Fresh
-        } else if age < self.ttl + self.swr {
-            Freshness::Stale
-        } else if age < self.ttl + self.sie {
-            Freshness::ErrorOnly
-        } else {
-            Freshness::Gone
-        }
+        eval_freshness(self.stored_at, self.ttl, self.swr, self.sie, now)
     }
 
     /// Whole seconds since the entry was stored (the HTTP `Age`).
@@ -828,20 +819,11 @@ impl Node {
     }
 
     fn retention(&self) -> Duration {
-        self.ttl + self.swr.max(self.sie)
+        retention_duration(self.ttl, self.swr, self.sie)
     }
 
     fn freshness(&self, now: Instant) -> Freshness {
-        let age = now.duration_since(self.stored_at);
-        if age < self.ttl {
-            Freshness::Fresh
-        } else if age < self.ttl + self.swr {
-            Freshness::Stale
-        } else if age < self.ttl + self.sie {
-            Freshness::ErrorOnly
-        } else {
-            Freshness::Gone
-        }
+        eval_freshness(self.stored_at, self.ttl, self.swr, self.sie, now)
     }
 
     /// Inspect the decoded metadata WITHOUT memoizing it. Guard checks on the store, finalize,
@@ -850,6 +832,31 @@ impl Node {
     /// for its whole life, although most entries are never served.
     fn with_decoded<R>(&self, inspect: impl FnOnce(&DecodedMeta) -> R) -> Result<R, MetaError> {
         self.meta.decode().map(|decoded| inspect(&decoded))
+    }
+}
+
+#[inline]
+fn retention_duration(ttl: Duration, swr: Duration, sie: Duration) -> Duration {
+    ttl + swr.max(sie)
+}
+
+#[inline]
+fn eval_freshness(
+    stored_at: Instant,
+    ttl: Duration,
+    swr: Duration,
+    sie: Duration,
+    now: Instant,
+) -> Freshness {
+    let age = now.duration_since(stored_at);
+    if age < ttl {
+        Freshness::Fresh
+    } else if age < ttl + swr {
+        Freshness::Stale
+    } else if age < ttl + sie {
+        Freshness::ErrorOnly
+    } else {
+        Freshness::Gone
     }
 }
 
@@ -1799,48 +1806,6 @@ enum BodyReadOp {
 pub struct BodyReadFailures(std::cell::RefCell<Vec<(BodyReadOp, Arc<Path>, ReadError)>>);
 
 /// Unified page-response and static-file body store.
-/// 16-way cache-line-padded sharded counter for `PageStore::hits` — eliminates
-/// cross-core MESI RFO contention across worker threads on hot cache hits.
-struct ShardedHits([CachePaddedAtomic; 16]);
-
-impl ShardedHits {
-    fn new() -> Self {
-        Self(std::array::from_fn(|_| CachePaddedAtomic::new(0)))
-    }
-
-    #[inline]
-    fn shard_slot() -> usize {
-        static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
-        thread_local! {
-            static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-        }
-        SHARD.with(|c| {
-            let s = c.get();
-            if s != usize::MAX {
-                return s;
-            }
-            let assigned = (NEXT_SHARD.fetch_add(1, Ordering::Relaxed) as usize) & 15;
-            c.set(assigned);
-            assigned
-        })
-    }
-
-    #[inline]
-    fn fetch_add(&self, v: u64, ord: Ordering) -> u64 {
-        let slot = Self::shard_slot();
-        if let Some(c) = self.0.get(slot) {
-            c.fetch_add(v, ord)
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    fn load(&self, ord: Ordering) -> u64 {
-        self.0.iter().map(|c| c.load(ord)).sum()
-    }
-}
-
 pub struct PageStore {
     /// The shared sharded byte-weighted LRU index (`hj_cache::sharded`) for page and static entries.
     inner: ShardedCache<CacheKeyId, CacheEntry, StoreEvict>,
@@ -1934,15 +1899,15 @@ pub struct PageStore {
     // The four per-request counters are cache-line padded: packed together they
     // shared one 64-byte line, so every worker's increment invalidated it across
     // cores on EVERY request (true ping-pong under load).
-    hits: ShardedHits,
-    misses: CachePaddedAtomic,
-    stores: CachePaddedAtomic,
-    purges: CachePaddedAtomic,
+    hits: hj_cache::ShardedCounter,
+    misses: hj_cache::ShardedCounter,
+    stores: hj_cache::ShardedCounter,
+    purges: hj_cache::ShardedCounter,
     /// Cumulative `page_commit` hold time on the STORE path (µs) + call count.
     /// Measure-first telemetry for the store-vs-purge serialization: optimize the
     /// critical section only if real hold times justify cutting into it.
-    store_commit_hold_us: CachePaddedAtomic,
-    store_commit_calls: CachePaddedAtomic,
+    store_commit_hold_us: hj_cache::ShardedCounter,
+    store_commit_calls: hj_cache::ShardedCounter,
     store_purge_rejections: AtomicU64,
     /// `Arc`-shared with [`StoreEvict`] (bumped on a disk-budget eviction).
     disk_evictions: Arc<AtomicU64>,
@@ -2010,48 +1975,6 @@ impl PathPresence {
 
 /// 2^22 bits (512 KiB): about 1.5% false positives at 64k resident paths, 4% at 160k.
 const PATH_PRESENCE_LOG2_BITS: u32 = 22;
-
-const COUNTER_SHARDS: usize = 64;
-
-#[repr(align(128))]
-#[derive(Default)]
-struct CounterShard(AtomicU64);
-
-#[inline]
-fn counter_shard_index() -> usize {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    thread_local! {
-        static IDX: usize = (NEXT.fetch_add(1, Ordering::Relaxed) as usize) & (COUNTER_SHARDS - 1);
-    }
-    IDX.with(|&i| i)
-}
-
-/// Sharded per-thread counter (64 × 128 B lines) so hot per-request counters
-/// (`hits`, `misses`, `stores`, `purges`) never bounce cache lines across cores.
-struct CachePaddedAtomic(Box<[CounterShard; COUNTER_SHARDS]>);
-
-impl CachePaddedAtomic {
-    fn new(val: u64) -> Self {
-        let shards: Box<[CounterShard; COUNTER_SHARDS]> =
-            Box::new(std::array::from_fn(|_| CounterShard::default()));
-        if val != 0 {
-            shards[0].0.store(val, Ordering::Relaxed);
-        }
-        Self(shards)
-    }
-
-    #[inline]
-    fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
-        self.0[counter_shard_index()].0.fetch_add(val, order)
-    }
-
-    #[inline]
-    fn load(&self, order: Ordering) -> u64 {
-        self.0
-            .iter()
-            .fold(0u64, |acc, s| acc.wrapping_add(s.0.load(order)))
-    }
-}
 
 impl PageStore {
     /// Build a store with the given limits.
@@ -2212,12 +2135,12 @@ impl PageStore {
             scan_loaded: AtomicU64::new(0),
             scan_dir_errors: AtomicU64::new(0),
             body_id_seq: AtomicU64::new(1),
-            hits: ShardedHits::new(),
-            misses: CachePaddedAtomic::new(0),
-            stores: CachePaddedAtomic::new(0),
-            purges: CachePaddedAtomic::new(0),
-            store_commit_hold_us: CachePaddedAtomic::new(0),
-            store_commit_calls: CachePaddedAtomic::new(0),
+            hits: hj_cache::ShardedCounter::new(0),
+            misses: hj_cache::ShardedCounter::new(0),
+            stores: hj_cache::ShardedCounter::new(0),
+            purges: hj_cache::ShardedCounter::new(0),
+            store_commit_hold_us: hj_cache::ShardedCounter::new(0),
+            store_commit_calls: hj_cache::ShardedCounter::new(0),
             store_purge_rejections: AtomicU64::new(0),
             disk_evictions,
             evictions,

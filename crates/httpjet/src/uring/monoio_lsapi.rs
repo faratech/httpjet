@@ -73,15 +73,34 @@ const VERSION_B0: u8 = b'L';
 const VERSION_B1: u8 = b'S';
 const ENDIAN_BIT: u8 = 1;
 
-#[derive(Default)]
+static NEXT_WORKER_LSAPI_SHARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 struct WorkerLsapiState {
+    shard: usize,
     begin_bufs: Vec<BytesMut>,
     read_bufs: Vec<Vec<u8>>,
     slots: Vec<Slot>,
 }
 
+impl Default for WorkerLsapiState {
+    fn default() -> Self {
+        Self {
+            shard: NEXT_WORKER_LSAPI_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            begin_bufs: Vec::new(),
+            read_bufs: Vec::new(),
+            slots: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
     static WORKER_LSAPI: RefCell<WorkerLsapiState> = RefCell::new(WorkerLsapiState::default());
+}
+
+#[inline]
+fn worker_lsapi_shard() -> usize {
+    WORKER_LSAPI.with(|s| s.borrow().shard)
 }
 
 fn take_begin_buf() -> BytesMut {
@@ -439,9 +458,10 @@ async fn dispatch_inline(
             (p, now, now.saturating_duration_since(acq_start))
         }
     };
+    let shard = worker_lsapi_shard();
     for attempt in 0..2u8 {
         let (stream, reused) = if attempt == 0 {
-            if let Some(std_s) = target.pool.pop_monoio_idle(generation, now)
+            if let Some(std_s) = target.pool.pop_monoio_idle_sharded(shard, generation, now)
                 && let Ok(s) = UnixStream::from_std(std_s)
             {
                 (s, true)
@@ -464,6 +484,7 @@ async fn dispatch_inline(
             }
         };
         let (result, returned_buf) = run_once(
+            shard,
             stream,
             reused,
             begin,
@@ -517,6 +538,7 @@ fn finish_executed(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_once(
+    shard: usize,
     mut stream: UnixStream,
     reused: bool,
     begin_buf: BytesMut,
@@ -686,13 +708,16 @@ async fn run_once(
     let mut head_end: usize = 0;
 
     // Helper: read more bytes directly into `acc`'s spare capacity without
-    // allocating a fresh 64 KiB `Vec` on partial packet reads.
+    // allocating a fresh 64 KiB `Vec` on partial packet reads. When `try_nonblocking`
+    // is true (subsequent frames after the first packet arrived), try a direct
+    // `recv(MSG_DONTWAIT)` before submitting an `io_uring` read SQE.
     async fn read_more(
         stream: &mut UnixStream,
         acc: &mut Vec<u8>,
         pos: &mut usize,
         head_from: &mut usize,
         head_end: &mut usize,
+        try_nonblocking: bool,
         deadline: Instant,
         slot: &mut Slot,
     ) -> Result<io::Result<usize>, ()> {
@@ -714,6 +739,39 @@ async fn run_once(
         }
         if acc.capacity().saturating_sub(acc.len()) < 4096 {
             acc.reserve(READ_BUF_SIZE);
+        }
+        if try_nonblocking {
+            use std::os::fd::AsRawFd;
+            let spare = acc.capacity().saturating_sub(acc.len());
+            if spare > 0 {
+                // SAFETY: `stream` owns an open UDS fd, and `acc.as_mut_ptr().add(acc.len())`
+                // points to `spare` writable bytes within `acc`'s allocation.
+                let rc = unsafe {
+                    libc::recv(
+                        stream.as_raw_fd(),
+                        acc.as_mut_ptr().add(acc.len()).cast(),
+                        spare,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if rc > 0 {
+                    let n = rc as usize;
+                    // SAFETY: `recv` initialized `n <= spare` bytes starting at `acc.len()`.
+                    unsafe {
+                        acc.set_len(acc.len() + n);
+                    }
+                    return Ok(Ok(n));
+                }
+                if rc == 0 {
+                    return Ok(Ok(0));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock
+                    && err.kind() != io::ErrorKind::Interrupted
+                {
+                    return Ok(Err(err));
+                }
+            }
         }
         let buf = AppendVecBuf(std::mem::take(acc));
         let res = with_slot(slot, deadline, stream.read(buf)).await;
@@ -779,6 +837,7 @@ async fn run_once(
                     &mut pos,
                     &mut head_from,
                     &mut head_end,
+                    saw_packet,
                     next_deadline(),
                     slot,
                 )
@@ -948,6 +1007,7 @@ async fn run_once(
                     &mut pos,
                     &mut head_from,
                     &mut head_end,
+                    true,
                     next_deadline(),
                     slot,
                 )
@@ -1009,9 +1069,11 @@ async fn run_once(
             // would be read as the next request on this socket.
             target
                 .pool
-                .push_monoio_idle_after_body(std_stream, generation, now);
+                .push_monoio_idle_after_body_sharded(shard, std_stream, generation, now);
         } else {
-            target.pool.push_monoio_idle(std_stream, generation, now);
+            target
+                .pool
+                .push_monoio_idle_sharded(shard, std_stream, generation, now);
         }
     }
 

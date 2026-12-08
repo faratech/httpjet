@@ -9,14 +9,8 @@ use hj_h2::server::{Config, serve};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> Option<(FrameHeader, Vec<u8>)> {
-    let mut h = [0u8; FrameHeader::LEN];
-    r.read_exact(&mut h).await.ok()?;
-    let hdr = FrameHeader::parse(&h).unwrap();
-    let mut p = vec![0u8; hdr.length as usize];
-    r.read_exact(&mut p).await.ok()?;
-    Some((hdr, p))
-}
+mod common;
+use common::read_frame;
 
 async fn collect_frames<R: AsyncReadExt + Unpin>(r: &mut R) -> Vec<(FrameHeader, Vec<u8>)> {
     let mut seen = Vec::new();

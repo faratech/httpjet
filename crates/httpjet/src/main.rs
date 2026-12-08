@@ -187,8 +187,8 @@ fn h3_udp_settings(
     use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
 
     let defaults = match (engine, std::env::consts::ARCH) {
-        (Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "x86_64" | "aarch64") => {
-            (GsoSegments::Twenty, SendBatch::Four)
+        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "x86_64" | "aarch64") => {
+            (GsoSegments::ThirtyTwo, SendBatch::Four)
         }
         _ => (GsoSegments::Ten, SendBatch::One),
     };
@@ -199,15 +199,15 @@ fn h3_udp_settings(
 fn h3_udp_settings_keep_legacy_and_independent_operator_overrides() {
     use uring::h3::{GsoSegments as G, H3EngineMode as Mode, SendBatch as B};
 
-    assert_eq!(h3_udp_settings(None, None, None), (G::Ten, B::One));
+    let defaults = match std::env::consts::ARCH {
+        "x86_64" | "aarch64" => (G::ThirtyTwo, B::Four),
+        _ => (G::Ten, B::One),
+    };
+    assert_eq!(h3_udp_settings(None, None, None), defaults);
     assert_eq!(
         h3_udp_settings(Some(Mode::Legacy), None, None),
         (G::Ten, B::One)
     );
-    let defaults = match std::env::consts::ARCH {
-        "x86_64" | "aarch64" => (G::Twenty, B::Four),
-        _ => (G::Ten, B::One),
-    };
     for mode in [Mode::Auto, Mode::Accelerated] {
         assert_eq!(h3_udp_settings(Some(mode), None, None), defaults);
         assert_eq!(
@@ -289,11 +289,11 @@ struct ServeArgs {
     #[arg(long, value_enum)]
     h3_send_batch: Option<uring::h3::SendBatch>,
     /// Request an ACK from supporting HTTP/3 peers after more than N
-    /// ack-eliciting packets (7 requests an ACK on the eighth). 0 disables the request.
-    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(0..=255))]
+    /// ack-eliciting packets (2 requests an ACK on the third, matching standard QUIC). 0 disables the request.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=255))]
     h3_ack_eliciting_threshold: u32,
     /// The max_ack_delay requested along with --h3-ack-eliciting-threshold.
-    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=25_000))]
+    #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..=25_000))]
     h3_max_ack_delay_us: u32,
     /// HTTP/3 QUIC congestion controller (default: cubic).
     #[arg(long, value_enum, default_value_t = uring::h3::H3CongestionController::Cubic)]
@@ -4802,9 +4802,17 @@ mod tests {
     fn h3_cli_defaults_to_auto_without_udp_tuning_and_accepts_legacy() {
         use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
 
-        for (flags, expected_mode) in [
-            (None, None),
-            (Some("--h3-engine=legacy"), Some(H3EngineMode::Legacy)),
+        let auto_defaults = match std::env::consts::ARCH {
+            "x86_64" | "aarch64" => (GsoSegments::ThirtyTwo, SendBatch::Four),
+            _ => (GsoSegments::Ten, SendBatch::One),
+        };
+        for (flags, expected_mode, expected_udp) in [
+            (None, None, auto_defaults),
+            (
+                Some("--h3-engine=legacy"),
+                Some(H3EngineMode::Legacy),
+                (GsoSegments::Ten, SendBatch::One),
+            ),
         ] {
             let cli = Cli::try_parse_from(["httpjet", "serve"].into_iter().chain(flags)).unwrap();
             let Some(Command::Serve(args)) = cli.command else {
@@ -4817,7 +4825,7 @@ mod tests {
             );
             assert_eq!(
                 h3_udp_settings(args.h3_engine, args.h3_gso_segments, args.h3_send_batch),
-                (GsoSegments::Ten, SendBatch::One),
+                expected_udp,
             );
         }
     }

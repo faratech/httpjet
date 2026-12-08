@@ -3,11 +3,12 @@
 //! domain mapped twice keeps its FIRST vhost.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 use hj_core::Router;
-use hj_core::config::{Listener, MimeMap, ServerConfig, Tuning, VHostConfig, VHostDecl, VhostMap};
+use hj_core::config::{Listener, VhostMap};
+
+mod common;
+use common::{make_server, make_vhost_decl};
 
 fn router(maps: &[(&str, &[&str])]) -> Router {
     let listener = Listener {
@@ -28,43 +29,9 @@ fn router(maps: &[(&str, &[&str])]) -> Router {
     };
     let mut vhosts = BTreeMap::new();
     for (vhost, _) in maps {
-        vhosts.insert(
-            (*vhost).to_string(),
-            VHostDecl {
-                name: (*vhost).into(),
-                vh_root: PathBuf::from("/tmp"),
-                config_file: PathBuf::from("/tmp/vhost.xml"),
-                allow_symbol_link: None,
-                restrained: false,
-                enable_script: false,
-                config: Some(Arc::new(VHostConfig::default())),
-            },
-        );
+        vhosts.insert((*vhost).to_string(), make_vhost_decl(vhost));
     }
-    Router::build(Arc::new(ServerConfig {
-        server_root: PathBuf::from("/tmp"),
-        server_name: "test".into(),
-        user: "nobody".into(),
-        group: "nobody".into(),
-        index_files: vec![],
-        tuning: Tuning::default(),
-        quic_enable: false,
-        use_ip_in_proxy_header: 0,
-        expires: Default::default(),
-        cache: Default::default(),
-        security: Default::default(),
-        suexec: Default::default(),
-        ext_processors: vec![],
-        php_config: None,
-        listeners: vec![listener],
-        vhosts,
-        vhost_order: vec![],
-        mime: MimeMap {
-            by_suffix: BTreeMap::new(),
-            default_type: None,
-        },
-        ..ServerConfig::default()
-    }))
+    Router::build(make_server(vec![listener], vhosts))
 }
 
 fn resolved(r: &Router, host: &str) -> String {

@@ -307,12 +307,23 @@ enum DynMatch {
 /// to a single index byte after their first appearance. Per-message-varying headers
 /// (`date`, `content-length`, validators, … — see `indexable`) and oversized values are
 /// intentionally NOT indexed so they don't churn the table.
+#[inline]
+fn fnv1a_value_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 pub struct Encoder {
     /// Values are raw octets: HPACK string literals are byte strings (RFC 7541 §5.2),
     /// and `http::HeaderValue` already guarantees no NUL/CR/LF — so the encoder never
     /// needs the per-byte `to_str` text validation a `str` value type would force on
-    /// every response header.
-    dynamic: VecDeque<(Box<str>, Box<[u8]>)>,
+    /// every response header. The third tuple element stores a 64-bit hash of the value
+    /// bytes so multi-value header lookups reject non-matches in one integer compare.
+    dynamic: VecDeque<(Box<str>, Box<[u8]>, u64)>,
     /// Seqno of each `dynamic` entry, parallel to `dynamic` (front = newest). The
     /// monotonic seqno lets the lookup maps compute an entry's current 1-based index
     /// (`hpack_index`) without rescanning, even though every insert/evict shifts
@@ -365,6 +376,7 @@ pub(crate) struct TablePosition {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct SharedHeaderBlock {
+    status: http::StatusCode,
     headers: Weak<http::HeaderMap>,
     position: TablePosition,
     /// The 103 Early Hints block sent before `wire`; empty when the response has none.
@@ -415,7 +427,17 @@ impl Encoder {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn replay_shared_response(&self, headers: &Arc<http::HeaderMap>) -> Option<&[u8]> {
-        self.replay_shared_response_with_hints(headers)
+        self.replay_shared_response_with_status(http::StatusCode::OK, headers)
+            .and_then(|(hints, wire)| hints.is_empty().then_some(wire))
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn replay_shared_response_for_status(
+        &self,
+        status: http::StatusCode,
+        headers: &Arc<http::HeaderMap>,
+    ) -> Option<&[u8]> {
+        self.replay_shared_response_with_status(status, headers)
             .and_then(|(hints, wire)| hints.is_empty().then_some(wire))
     }
 
@@ -426,10 +448,20 @@ impl Encoder {
         &self,
         headers: &Arc<http::HeaderMap>,
     ) -> Option<(&[u8], &[u8])> {
+        self.replay_shared_response_with_status(http::StatusCode::OK, headers)
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn replay_shared_response_with_status(
+        &self,
+        status: http::StatusCode,
+        headers: &Arc<http::HeaderMap>,
+    ) -> Option<(&[u8], &[u8])> {
         let pos = self.table_position()?;
         let ptr = Arc::as_ptr(headers);
         // Fast-path slot 0 before scanning the remaining slots.
         if let Some(cached) = self.shared_responses[0].as_ref()
+            && cached.status == status
             && cached.position == pos
             && std::ptr::eq(cached.headers.as_ptr(), ptr)
         {
@@ -437,6 +469,7 @@ impl Encoder {
         }
         for slot in &self.shared_responses[1..] {
             if let Some(cached) = slot.as_ref()
+                && cached.status == status
                 && cached.position == pos
                 && std::ptr::eq(cached.headers.as_ptr(), ptr)
             {
@@ -456,12 +489,31 @@ impl Encoder {
         hints: &[u8],
         wire: &[u8],
     ) {
+        self.remember_shared_response_with_status(
+            http::StatusCode::OK,
+            headers,
+            before,
+            hints,
+            wire,
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn remember_shared_response_with_status(
+        &mut self,
+        status: http::StatusCode,
+        headers: &Arc<http::HeaderMap>,
+        before: Option<TablePosition>,
+        hints: &[u8],
+        wire: &[u8],
+    ) {
         let Some(position) = before else { return };
-        if self.table_position() != Some(position) || hints.len() + wire.len() > 2048 {
+        if self.table_position() != Some(position) || hints.len() + wire.len() > 4096 {
             return;
         }
         let ptr = Arc::as_ptr(headers);
         let entry = SharedHeaderBlock {
+            status,
             headers: Arc::downgrade(headers),
             position,
             hints: hints.to_vec(),
@@ -469,6 +521,7 @@ impl Encoder {
         };
         for slot in &mut self.shared_responses {
             if let Some(existing) = slot.as_ref()
+                && existing.status == status
                 && std::ptr::eq(existing.headers.as_ptr(), ptr)
             {
                 *slot = Some(entry);
@@ -529,10 +582,17 @@ impl Encoder {
             return DynMatch::None;
         };
         if check_value {
+            let slice = list.as_slice();
+            let val_hash = if slice.len() > 1 {
+                Some(fnv1a_value_hash(value))
+            } else {
+                None
+            };
             // Ascending seqno order, so reverse = newest-first = front-most.
-            for &seqno in list.as_slice().iter().rev() {
+            for &seqno in slice.iter().rev() {
                 let pos = (self.ins_count - 1 - seqno) as usize;
-                if let Some((_, v)) = self.dynamic.get(pos)
+                if let Some((_, v, h)) = self.dynamic.get(pos)
+                    && val_hash.is_none_or(|want| want == *h)
                     && v.as_ref() == value
                 {
                     return DynMatch::Exact(self.hpack_index(seqno));
@@ -567,7 +627,8 @@ impl Encoder {
     /// (its front), so an evicted *older* duplicate never removes the key still holding
     /// the newer copy — the per-name list holds every live copy, keyed by exact seqno.
     fn evict_back(&mut self) -> bool {
-        let (Some((n, v)), Some(seqno)) = (self.dynamic.pop_back(), self.seqnos.pop_back()) else {
+        let (Some((n, v, _)), Some(seqno)) = (self.dynamic.pop_back(), self.seqnos.pop_back())
+        else {
             return false;
         };
         self.size -= n.len() + v.len() + ENTRY_OVERHEAD;
@@ -594,7 +655,8 @@ impl Encoder {
             self.size += entry_size;
             let seqno = self.ins_count;
             self.ins_count += 1;
-            self.dynamic.push_front((name.into(), value.into()));
+            self.dynamic
+                .push_front((name.into(), value.into(), fnv1a_value_hash(value)));
             self.seqnos.push_front(seqno);
             // Borrow-lookup first so an existing name doesn't allocate a throwaway key.
             match self.name_index.get_mut(name) {
@@ -1238,13 +1300,13 @@ mod tests {
     fn fd_linear(enc: &Encoder, name: &str, value: &[u8]) -> Option<usize> {
         enc.dynamic
             .iter()
-            .position(|(n, v)| &**n == name && &**v == value)
+            .position(|(n, v, _)| &**n == name && &**v == value)
             .map(|p| STATIC_LEN + 1 + p)
     }
     fn fdn_linear(enc: &Encoder, name: &str) -> Option<usize> {
         enc.dynamic
             .iter()
-            .position(|(n, _)| &**n == name)
+            .position(|(n, _, _)| &**n == name)
             .map(|p| STATIC_LEN + 1 + p)
     }
 

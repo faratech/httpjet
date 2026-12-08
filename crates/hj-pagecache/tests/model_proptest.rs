@@ -121,23 +121,8 @@ fn make_entry(k: usize, body: &[u8], tag: Option<usize>, ttl: Duration) -> Cache
     }
 }
 
-fn all_pc_files(root: &Path) -> Vec<PathBuf> {
-    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "pc") {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, &mut out);
-    out
-}
+mod common;
+use common::all_pc_files;
 
 /// The structural invariant on the real store, plus a model cross-check. The model predicts which
 /// keys are present and what each resolves to; the store must agree, and must hold the index ↔ files

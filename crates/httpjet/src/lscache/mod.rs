@@ -46,6 +46,8 @@ use crate::state::{DictSkip, ServerState, XfCapsuleSafeGetMode};
 mod hit;
 mod singleflight;
 
+pub(crate) use hit::PageHitSharedKey;
+
 pub use singleflight::{
     Enter, InflightLeader, InflightRegistry, RefreshRegistry, RefreshStart, identity_tag,
 };
@@ -315,9 +317,11 @@ fn shared_path_canary_allows(cc: &CacheCtx<'_>, store: &hj_pagecache::PageStore)
 /// logged-in / AJAX / api / 5xx paths).
 fn no_cache_env(ctx: &ReqCtx) -> bool {
     ctx.get_env("no-cache").is_some()
-        || ctx
-            .get_env("Cache-Control")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("no-cache"))
+        || ctx.get_env("Cache-Control").is_some_and(|v| {
+            v.as_bytes()
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"no-cache"))
+        })
 }
 
 /// Whether this vhost may serve/store PUBLIC cache entries. An explicit per-vhost
@@ -800,6 +804,46 @@ pub(crate) fn guest_cookie_vary_for_memo(
     }
     Some(compute_vary_value_with_defaults(
         Some(raw),
+        &cfg.vary_cookies,
+        &cfg.vary_defaults,
+    ))
+}
+
+/// Multi-header counterpart to [`guest_cookie_vary_for_memo`] for RFC 7540 §8.1.2.5 /
+/// RFC 9114 §4.2.1 split `Cookie:` fields (used by `nghttp2`/`h2load` and browsers).
+/// Fails closed (`None`) if any header is non-UTF-8, total length exceeds 1024 bytes,
+/// or *any* header contains a configured private or member cookie.
+pub(crate) fn guest_cookie_vary_for_memo_headers(
+    state: &ServerState,
+    headers: &http::HeaderMap,
+) -> Option<String> {
+    let store = state.page_cache.as_ref()?;
+    let cfg = store.config();
+    if !cfg.response_memo {
+        return None;
+    }
+    let mut joined = String::new();
+    let mut count = 0usize;
+    for val in headers.get_all(http::header::COOKIE) {
+        let raw = val.to_str().ok()?;
+        let added = raw.len() + if count > 0 { 2 } else { 0 };
+        if joined.len().saturating_add(added) > 1024 {
+            return None;
+        }
+        if has_any_private_or_member_cookie(raw, cfg) {
+            return None;
+        }
+        if count > 0 {
+            joined.push_str("; ");
+        }
+        joined.push_str(raw);
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(compute_vary_value_with_defaults(
+        Some(&joined),
         &cfg.vary_cookies,
         &cfg.vary_defaults,
     ))
@@ -3871,14 +3915,7 @@ fn split_host_pathq(host_and_rest: &str) -> (String, String) {
     }
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+use hj_core::http_util::hex_val;
 
 fn hex_upper(n: u8) -> u8 {
     match n {
@@ -5314,7 +5351,7 @@ fn store_admitted(
         store.invalidate_key(&entry.key);
         return None;
     }
-    stored.then(|| FinalizeTarget {
+    stored.then_some(FinalizeTarget {
         key: entry.key,
         key_hash: entry.key_hash,
         identity: entry.identity,
@@ -12976,5 +13013,62 @@ mod tests {
         assert!(has_any_private_or_member_cookie("xf_session=abc", &cfg));
         assert!(has_any_private_or_member_cookie("custom_auth=tok", &cfg));
         assert!(has_any_private_or_member_cookie("custom.auth=tok", &cfg));
+    }
+
+    #[test]
+    fn guest_cookie_vary_headers_handles_h2_split_cookies_and_fails_closed_on_member() {
+        let mut cfg = hj_pagecache::StoreConfig::default();
+        cfg.response_memo = true;
+        cfg.private_session_cookie = "xf_session".into();
+        cfg.private_user_cookie = "xf_user".into();
+        cfg.vary_cookies = vec!["xf_style_id".into()];
+        let store = hj_pagecache::PageStore::new(cfg.clone());
+
+        let mut benign = HeaderMap::new();
+        benign.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("xf_style_id=50"),
+        );
+        benign.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("xf_csrf=bench123"),
+        );
+        let joined_benign = {
+            let mut s = String::new();
+            for (i, v) in benign.get_all(http::header::COOKIE).iter().enumerate() {
+                let raw = v.to_str().unwrap();
+                assert!(!has_any_private_or_member_cookie(raw, store.config()));
+                if i > 0 {
+                    s.push_str("; ");
+                }
+                s.push_str(raw);
+            }
+            s
+        };
+        assert_eq!(
+            compute_vary_value_with_defaults(
+                Some(&joined_benign),
+                &store.config().vary_cookies,
+                &store.config().vary_defaults
+            ),
+            compute_vary_value_with_defaults(
+                Some("xf_style_id=50; xf_csrf=bench123"),
+                &store.config().vary_cookies,
+                &store.config().vary_defaults
+            )
+        );
+
+        let mut member = HeaderMap::new();
+        member.append(
+            http::header::COOKIE,
+            HeaderValue::from_static("xf_style_id=50"),
+        );
+        member.append(http::header::COOKIE, HeaderValue::from_static("xf_user=42"));
+        assert!(
+            member
+                .get_all(http::header::COOKIE)
+                .iter()
+                .any(|v| has_any_private_or_member_cookie(v.to_str().unwrap(), store.config()))
+        );
     }
 }

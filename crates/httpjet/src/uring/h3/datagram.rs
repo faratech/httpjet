@@ -16,6 +16,10 @@ pub(crate) enum GsoSegments {
     Ten = 10,
     #[value(name = "20")]
     Twenty = 20,
+    #[value(name = "32")]
+    ThirtyTwo = 32,
+    #[value(name = "48")]
+    FortyEight = 48,
 }
 
 /// Maximum messages per sendmmsg call; GSO datagrams still count individually
@@ -137,6 +141,8 @@ pub(crate) fn configure_gso_segments(value: GsoSegments) {
 fn configured_segments() -> GsoSegments {
     match CONFIGURED_SEGMENTS.load(Ordering::Relaxed) {
         20 => GsoSegments::Twenty,
+        32 => GsoSegments::ThirtyTwo,
+        48 => GsoSegments::FortyEight,
         _ => GsoSegments::Ten,
     }
 }
@@ -337,8 +343,9 @@ impl IoUringDatagram {
         if std::env::var_os("HJ_H3_PBUF_RING").as_deref() == Some(std::ffi::OsStr::new("0")) {
             return None;
         }
-        // 64 x 64 KiB (4 MiB per H3 worker) accommodates full UDP_GRO super-packets.
-        let ring = monoio::buf_ring::ProvidedBufRing::register(64, 65_536, 1).ok()?;
+        // 128 x 64 KiB (8 MiB per H3 worker) accommodates concurrent UDP_GRO
+        // super-packet bursts without triggering ENOBUFS multishot termination.
+        let ring = monoio::buf_ring::ProvidedBufRing::register(128, 65_536, 1).ok()?;
         let stream = self.open_recvmsg_multi_on(&ring)?;
         Some((ring, stream))
     }

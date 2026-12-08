@@ -39,7 +39,7 @@ impl CertificateValidator {
             if pem.len() > 64 * 1024 {
                 return Err(ManagerError::State);
             }
-            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&pem[..]) {
+            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem) {
                 roots
                     .add(cert.map_err(|_| ManagerError::State)?)
                     .map_err(|_| ManagerError::State)?;

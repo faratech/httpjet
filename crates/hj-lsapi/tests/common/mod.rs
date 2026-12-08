@@ -61,3 +61,29 @@ while True:
     std::fs::set_permissions(&path, perms).unwrap();
     path
 }
+
+#[allow(dead_code)]
+pub fn php_config(command: PathBuf) -> hj_core::config::PhpConfig {
+    hj_core::config::PhpConfig {
+        handler_id: "lsphp".into(),
+        command,
+        suffixes: vec!["php".into()],
+        env: vec![],
+        max_conns: 2,
+        init_timeout: std::time::Duration::from_secs(5),
+        retry_timeout: std::time::Duration::from_secs(0),
+        pc_keep_alive_timeout: std::time::Duration::from_secs(0),
+        backlog: 1024,
+        run_on_startup: 1,
+        mem_soft_limit: None,
+        mem_hard_limit: None,
+        detached_mode: false,
+        max_process_time: None,
+        cpu_limit_secs: None,
+        proc_soft_limit: None,
+        proc_hard_limit: None,
+        max_idle_time: None,
+        min_restart_interval: std::time::Duration::from_secs(10),
+        max_restart_backoff: std::time::Duration::from_secs(30),
+    }
+}

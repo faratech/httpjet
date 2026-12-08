@@ -22,31 +22,6 @@ fn write_sigterm_ignoring_worker() -> PathBuf {
     common::write_accepting_worker("grace", true)
 }
 
-fn php_config(command: PathBuf) -> hj_core::config::PhpConfig {
-    hj_core::config::PhpConfig {
-        handler_id: "lsphp".into(),
-        command,
-        suffixes: vec!["php".into()],
-        env: vec![],
-        max_conns: 2,
-        init_timeout: Duration::from_secs(5),
-        retry_timeout: Duration::from_secs(0),
-        pc_keep_alive_timeout: Duration::from_secs(0),
-        backlog: 1024,
-        run_on_startup: 1,
-        mem_soft_limit: None,
-        mem_hard_limit: None,
-        detached_mode: false,
-        max_process_time: None,
-        cpu_limit_secs: None,
-        proc_soft_limit: None,
-        proc_hard_limit: None,
-        max_idle_time: None,
-        min_restart_interval: Duration::from_secs(10),
-        max_restart_backoff: Duration::from_secs(30),
-    }
-}
-
 fn rustix_pid(raw: u32) -> Option<rustix::process::Pid> {
     rustix::process::Pid::from_raw(raw as i32)
 }
@@ -58,7 +33,7 @@ async fn drain_graceful_honors_grace_despite_fired_token() {
     let sock = std::env::temp_dir().join(format!("php8-hj-grace-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
 
-    let cfg = SupervisorConfig::from_php_config(&php_config(worker.clone()), &sock, "", "");
+    let cfg = SupervisorConfig::from_php_config(&common::php_config(worker.clone()), &sock, "", "");
     let sup = Arc::new(LsphpSupervisor::new(cfg));
     sup.start()
         .await

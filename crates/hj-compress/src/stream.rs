@@ -715,28 +715,9 @@ mod tests {
             );
         }
     }
-    use flate2::read::GzDecoder;
+    use crate::test_util::{gunzip, unbrotli, unzstd};
     use http_body_util::{BodyExt, Full};
     use std::io::Read;
-
-    fn gunzip(data: &[u8]) -> Vec<u8> {
-        let mut d = GzDecoder::new(data);
-        let mut out = Vec::new();
-        d.read_to_end(&mut out).unwrap();
-        out
-    }
-
-    fn unzstd(data: &[u8]) -> Vec<u8> {
-        zstd::decode_all(data).unwrap()
-    }
-
-    fn unbrotli(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        brotli::Decompressor::new(data, 4096)
-            .read_to_end(&mut out)
-            .unwrap();
-        out
-    }
 
     fn decode(enc: Encoding, data: &[u8]) -> Vec<u8> {
         match enc {

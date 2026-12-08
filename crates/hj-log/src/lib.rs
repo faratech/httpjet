@@ -85,7 +85,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 pub use fmt::clf_time;
 pub use syslog::{SyslogConfig, SyslogFacility, SyslogSeverity, SyslogTap, SyslogTarget};
@@ -106,6 +106,10 @@ const MAX_QUEUED_LINES: u64 = 65_536;
 /// record, so ordinary traffic still sheds on the line cap first.
 const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
+pub(crate) const RECYCLED_CHUNK_MIN_CAP: usize = 64 * 1024;
+pub(crate) const RECYCLED_CHUNK_MAX_CAP: usize = 256 * 1024;
+const CHUNK_POOL_SLOTS: usize = 128;
+
 /// Per-logger state shared between the logger handle and any supervisory code:
 /// the in-flight line depth counter and a gone-flag that fires exactly once when
 /// the writer task disappears. Stored per-logger (not process-wide) so that two
@@ -117,15 +121,20 @@ pub(crate) struct LoggerStateInner {
     pub queued_bytes: AtomicU64,
     pub gone: AtomicBool,
     pub dropped: AtomicU64,
+    pub chunk_tx: flume::Sender<Vec<u8>>,
+    pub chunk_rx: flume::Receiver<Vec<u8>>,
 }
 
 impl LoggerStateInner {
     pub(crate) fn new() -> Self {
+        let (chunk_tx, chunk_rx) = flume::bounded(CHUNK_POOL_SLOTS);
         LoggerStateInner {
             depth: AtomicU64::new(0),
             queued_bytes: AtomicU64::new(0),
             gone: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            chunk_tx,
+            chunk_rx,
         }
     }
 
@@ -141,6 +150,15 @@ impl LoggerStateInner {
         self.depth.fetch_add(lines, Ordering::Relaxed);
         self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
         true
+    }
+
+    /// Return a pre-faulted chunk buffer to the logger's pool when its capacity
+    /// is within the reusable chunk window.
+    pub(crate) fn recycle_chunk_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() >= RECYCLED_CHUNK_MIN_CAP && buf.capacity() <= RECYCLED_CHUNK_MAX_CAP {
+            buf.clear();
+            let _ = self.chunk_tx.try_send(buf);
+        }
     }
 
     /// Undo an [`admit`](Self::admit) whose send failed because the writer is
@@ -171,7 +189,7 @@ pub(crate) type LoggerState = Arc<LoggerStateInner>;
 /// The backlog is charged BEFORE sending (so the writer's release can never
 /// underflow it) and shed past `MAX_QUEUED_LINES` lines or `MAX_QUEUED_BYTES`
 /// bytes, so a stalled writer can't grow the queue without bound.
-fn send_or_warn(tx: &mpsc::UnboundedSender<Msg>, state: &LoggerState, msg: Msg, what: &str) {
+fn send_or_warn(tx: &flume::Sender<Msg>, state: &LoggerState, msg: Msg, what: &str) {
     let bytes = msg.queued_bytes();
     if !state.admit(1, bytes) {
         return; // shed: writer backlogged at a cap — drop rather than risk OOM
@@ -181,22 +199,34 @@ fn send_or_warn(tx: &mpsc::UnboundedSender<Msg>, state: &LoggerState, msg: Msg, 
     }
 }
 
-/// Watch a writer task: if it ends by PANIC (not a clean `Shutdown`), shout to
-/// stderr (→ the prod log) so the loss of logging is visible and names which file
-/// died. The panic hook also catches it; this adds the "which logger" context. A
-/// clean shutdown returns `Ok(())` and stays silent.
-fn supervise_writer(handle: tokio::task::JoinHandle<()>, what: &'static str) {
-    tokio::spawn(async move {
-        if let Err(e) = handle.await {
-            if e.is_panic() {
-                eprintln!(
-                    "hj-log: {what} writer task PANICKED ({e}); this log has STOPPED writing"
-                );
-            } else {
-                eprintln!("hj-log: {what} writer task ended unexpectedly ({e})");
+/// Spawn a dedicated OS writer thread and catch panics so a fatal bug in logging
+/// shouts to stderr with the logger name instead of silently vanishing. Running
+/// file I/O on a dedicated OS thread avoids Tokio's per-flush `spawn_blocking`
+/// cross-thread hop and keeps `tokio-rt-worker` from preempting pinned serving cores.
+fn spawn_writer_thread(f: impl FnOnce() + Send + 'static, what: &'static str) {
+    let res = std::thread::Builder::new()
+        .name(format!("hj-{what}"))
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `pid = 0` lowers only this background writer thread's nice value
+            // so log flushing never preempts active io_uring serving cores.
+            unsafe {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
-        }
-    });
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("panic");
+                eprintln!(
+                    "hj-log: {what} writer task PANICKED ({msg}); this log has STOPPED writing"
+                );
+            }
+        });
+    if let Err(e) = res {
+        eprintln!("hj-log: {what} writer thread failed to spawn ({e})");
+    }
 }
 
 /// Access-log line format.
@@ -900,7 +930,7 @@ impl Msg {
 /// same writer task.
 #[derive(Clone)]
 pub struct AccessLogger {
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: flume::Sender<Msg>,
     format: LogFormat,
     /// Per-logger state: `(depth, gone)`. `depth` bounds the in-flight line
     /// queue; `gone` fires once when the writer task disappears.
@@ -994,10 +1024,11 @@ impl AccessLogger {
             keep_days,
             compress_archive,
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         let state: LoggerState = Arc::new(LoggerStateInner::new());
-        supervise_writer(
-            tokio::spawn(writer::run_access(cfg, rx, state.clone(), syslog, coalesce)),
+        let writer_state = state.clone();
+        spawn_writer_thread(
+            move || writer::run_access(cfg, rx, writer_state, syslog, coalesce),
             "access-log",
         );
         AccessLogger { tx, format, state }
@@ -1030,21 +1061,63 @@ impl AccessLogger {
         send_or_warn(&self.tx, &self.state, Msg::Line(line.into()), "access-log");
     }
 
+    /// Take a recycled pre-faulted chunk buffer from this logger's pool, or
+    /// allocate a fresh `Vec::with_capacity(min_cap)` when empty. Eliminates
+    /// cross-thread 64.5 KiB `mimalloc` allocations and minor page faults on
+    /// serving cores.
+    pub fn take_chunk_buf(&self, min_cap: usize) -> Vec<u8> {
+        while let Ok(mut buf) = self.state.chunk_rx.try_recv() {
+            buf.clear();
+            if buf.capacity() >= min_cap {
+                return buf;
+            }
+        }
+        Vec::with_capacity(min_cap)
+    }
+
+    /// Admit a chunk before swapping the caller's warm buffer. Returns `false`
+    /// (after incrementing `dropped`) when the writer queue is full, allowing the
+    /// caller to clear its existing buffer in-place with zero allocation and zero
+    /// minor page faults.
+    pub fn try_admit_chunk(&self, lines: u32, chunk_cap: usize) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        self.state.admit(u64::from(lines), chunk_cap as u64)
+    }
+
+    /// Queue a chunk already admitted via [`AccessLogger::try_admit_chunk`].
+    /// `chunk.capacity()` MUST equal the `chunk_cap` passed to `try_admit_chunk`.
+    pub fn log_admitted_chunk(&self, chunk: Vec<u8>, lines: u32) {
+        let lines64 = u64::from(lines);
+        let bytes = chunk.capacity() as u64;
+        if let Err(flume::SendError(Msg::Chunk(returned, _))) =
+            self.tx.send(Msg::Chunk(chunk, lines))
+        {
+            self.state.writer_gone(lines64, bytes, "access-log");
+            self.state.recycle_chunk_buf(returned);
+        }
+    }
+
     /// (#349) Queue a block of pre-rendered newline-terminated lines (built
     /// with [`render_access_line_into`]) as ONE message. Sheds the whole
     /// chunk, line-accurately, when the writer queue is at its bound.
     pub fn log_chunk(&self, chunk: Vec<u8>, lines: u32) {
         if lines == 0 || chunk.is_empty() {
+            self.state.recycle_chunk_buf(chunk);
             return;
         }
         let lines64 = u64::from(lines);
-        let msg = Msg::Chunk(chunk, lines);
-        let bytes = msg.queued_bytes();
+        let bytes = chunk.capacity() as u64;
         if !self.state.admit(lines64, bytes) {
+            self.state.recycle_chunk_buf(chunk);
             return;
         }
-        if self.tx.send(msg).is_err() {
+        if let Err(flume::SendError(Msg::Chunk(returned, _))) =
+            self.tx.send(Msg::Chunk(chunk, lines))
+        {
             self.state.writer_gone(lines64, bytes, "access-log");
+            self.state.recycle_chunk_buf(returned);
         }
     }
 
@@ -1102,7 +1175,7 @@ impl LogLevel {
 #[derive(Clone)]
 pub struct ErrorLogger {
     format: ErrorLogFormat,
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: flume::Sender<Msg>,
     /// Per-logger state: `(depth, gone)` (see [`AccessLogger`]).
     state: LoggerState,
 }
@@ -1150,10 +1223,11 @@ impl ErrorLogger {
             keep_days,
             compress_archive,
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         let state: LoggerState = Arc::new(LoggerStateInner::new());
-        supervise_writer(
-            tokio::spawn(writer::run(cfg, rx, state.clone(), None)),
+        let writer_state = state.clone();
+        spawn_writer_thread(
+            move || writer::run(cfg, rx, writer_state, None),
             "error-log",
         );
         ErrorLogger { tx, state, format }
@@ -1413,7 +1487,7 @@ mod tests {
 
     #[test]
     fn shed_lines_increment_drop_counter() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         let state = Arc::new(LoggerStateInner::new());
         state.depth.store(MAX_QUEUED_LINES, Ordering::Relaxed);
         send_or_warn(&tx, &state, Msg::Line("dropped".into()), "access-log");
@@ -1429,7 +1503,7 @@ mod tests {
     /// cap, and every shed record is counted.
     #[test]
     fn byte_budget_sheds_oversized_backlog() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = flume::unbounded();
         let state = Arc::new(LoggerStateInner::new());
         // An 8 KiB URI and 16 KiB of logged headers, as a hostile request can send.
         let big = || {
@@ -1489,6 +1563,33 @@ mod tests {
         assert_eq!(state.queued_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(state.depth.load(Ordering::Relaxed), 0);
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn recycles_chunk_buffers_across_threads() {
+        let dir = std::env::temp_dir().join(format!("hj-log-recycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = AccessLogger::spawn(dir.join("access.log"), LogFormat::Common, 0, 0, false);
+        let mut buf = Vec::with_capacity(64 * 1024 + 512);
+        buf.extend_from_slice(b"127.0.0.1 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/2\" 200 1\n");
+        let orig_ptr = buf.as_ptr() as usize;
+        logger.log_chunk(buf, 1);
+
+        let reused = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let candidate = logger.take_chunk_buf(64 * 1024 + 512);
+                if candidate.as_ptr() as usize == orig_ptr {
+                    break candidate;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("writer thread must return the 64.5 KiB chunk buffer to the pool");
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 64 * 1024 + 512);
+        logger.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1894,5 +1995,29 @@ mod tests {
             json.contains(r#""reqid":"id\"\\line\nnext""#),
             "request_id must be JSON-escaped, got: {json}"
         );
+    }
+
+    #[test]
+    fn shed_chunk_recycles_buffer_and_counts_dropped_lines() {
+        let (tx, _rx) = flume::unbounded();
+        let state: LoggerState = Arc::new(LoggerStateInner::new());
+        state.depth.store(MAX_QUEUED_LINES, Ordering::Relaxed);
+        let logger = AccessLogger {
+            tx,
+            format: LogFormat::Combined,
+            state,
+        };
+        assert!(!logger.try_admit_chunk(7, 72 * 1024));
+        assert_eq!(logger.dropped_lines(), 7);
+
+        let mut buf = Vec::with_capacity(72 * 1024);
+        buf.extend_from_slice(b"line\n");
+        let ptr = buf.as_ptr();
+        logger.log_chunk(buf, 3);
+        assert_eq!(logger.dropped_lines(), 10);
+
+        let recycled = logger.take_chunk_buf(72 * 1024);
+        assert_eq!(recycled.as_ptr(), ptr);
+        assert!(recycled.is_empty());
     }
 }

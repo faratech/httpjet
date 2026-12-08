@@ -74,6 +74,31 @@ pub trait AsyncWriteRent {
     /// Similar to [`flush`], all buffered data is written to the underlying stream. After this
     /// operation completes, the caller should no longer attempt to write to the stream.
     fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>>;
+
+    /// True when this writer synchronously copies/encrypts input slices into owned
+    /// internal storage inside [`Self::stage_borrowed_slices`], so borrowed slices
+    /// never enter `io_uring` across an `.await` point (`monoio_rustls`).
+    #[inline]
+    fn stages_borrowed_slices(&self) -> bool {
+        false
+    }
+
+    /// Synchronously stage borrowed slices into owned internal buffers (e.g. TLS
+    /// record encryption). Follow with [`Self::flush_staged`] to send to the peer.
+    #[inline]
+    fn stage_borrowed_slices(&mut self, _slices: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "borrowed slice staging unsupported",
+        ))
+    }
+
+    /// Flush bytes previously queued via [`Self::stage_borrowed_slices`] without
+    /// retaining any reference to the caller's input slices.
+    #[inline]
+    fn flush_staged(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        self.flush()
+    }
 }
 
 /// AsyncWriteRentAt: async write with a ownership of a buffer and a position
@@ -116,6 +141,21 @@ impl<A: ?Sized + AsyncWriteRent> AsyncWriteRent for &mut A {
     #[inline]
     fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
         (**self).shutdown()
+    }
+
+    #[inline]
+    fn stages_borrowed_slices(&self) -> bool {
+        (**self).stages_borrowed_slices()
+    }
+
+    #[inline]
+    fn stage_borrowed_slices(&mut self, slices: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        (**self).stage_borrowed_slices(slices)
+    }
+
+    #[inline]
+    fn flush_staged(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        (**self).flush_staged()
     }
 }
 
@@ -280,5 +320,20 @@ impl<T: ?Sized + AsyncWriteRent + Unpin> AsyncWriteRent for Box<T> {
     #[inline]
     fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
         (**self).shutdown()
+    }
+
+    #[inline]
+    fn stages_borrowed_slices(&self) -> bool {
+        (**self).stages_borrowed_slices()
+    }
+
+    #[inline]
+    fn stage_borrowed_slices(&mut self, slices: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        (**self).stage_borrowed_slices(slices)
+    }
+
+    #[inline]
+    fn flush_staged(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        (**self).flush_staged()
     }
 }

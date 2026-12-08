@@ -112,6 +112,57 @@ impl CacheCaps {
     }
 }
 
+/// Sharded per-thread counter (64 × 128 B cache lines) so hot per-request
+/// counters never bounce cache lines across cores.
+pub struct ShardedCounter(Box<[CounterShard; 64]>);
+
+#[repr(align(128))]
+#[derive(Default)]
+struct CounterShard(std::sync::atomic::AtomicU64);
+
+#[inline]
+fn counter_shard_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static IDX: usize = (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize) & 63;
+    }
+    IDX.with(|&i| i)
+}
+
+impl Default for ShardedCounter {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl ShardedCounter {
+    /// Create a new sharded counter initialized to `val`.
+    pub fn new(val: u64) -> Self {
+        let shards: Box<[CounterShard; 64]> =
+            Box::new(std::array::from_fn(|_| CounterShard::default()));
+        if val != 0 {
+            shards[0]
+                .0
+                .store(val, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self(shards)
+    }
+
+    /// Add `val` to the calling thread's shard, returning its previous value.
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.0[counter_shard_index()].0.fetch_add(val, order)
+    }
+
+    /// Sum all shards using `order`.
+    #[inline]
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.0
+            .iter()
+            .fold(0u64, |acc, s| acc.wrapping_add(s.0.load(order)))
+    }
+}
+
 #[cfg(test)]
 mod caps_tests {
     use super::*;

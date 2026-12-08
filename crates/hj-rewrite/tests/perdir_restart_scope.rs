@@ -6,6 +6,9 @@
 
 use hj_rewrite::{RewriteInput, RewriteOutcome, RuleSet, evaluate};
 
+mod common;
+use common::rewritten;
+
 fn eval_in(prefix: Option<&str>, rules: &str, uri: &str) -> RewriteOutcome {
     let rs = RuleSet::parse(rules).expect("parse");
     let mut input = RewriteInput::new(uri.to_string(), "/web/docroot")
@@ -13,15 +16,6 @@ fn eval_in(prefix: Option<&str>, rules: &str, uri: &str) -> RewriteOutcome {
         .host("h.test");
     input.per_directory_prefix = prefix.map(str::to_string);
     evaluate(&rs, &input)
-}
-
-fn rewritten(outcome: RewriteOutcome) -> (String, Option<String>) {
-    match outcome {
-        RewriteOutcome::Rewritten {
-            new_uri, new_query, ..
-        } => (new_uri, new_query),
-        other => panic!("expected a rewrite, got {other:?}"),
-    }
 }
 
 #[test]

@@ -149,6 +149,63 @@ pub fn pin_size_classes(min: usize, max: usize) -> Vec<Vec<u8>> {
     pins
 }
 
+/// Pin `pages_per_class` distinct 64 KiB mimalloc pages per size class in `min..=max`
+/// on the calling thread. Under `MIMALLOC_PURGE_DELAY=0`, high-concurrency H1/H2/H3
+/// bursts span multiple `mi_page`s of small/medium classes (`64..=4096 B`); holding
+/// one sentinel block per distinct 64 KiB page keeps secondary burst pages resident
+/// across drain troughs with minimal retained memory.
+pub fn pin_burst_pages(min: usize, max: usize, pages_per_class: usize) -> Vec<Vec<u8>> {
+    const MI_PAGE_BYTES: usize = 64 * 1024;
+    let mut pins = Vec::new();
+    if pages_per_class == 0 {
+        return pins;
+    }
+    let mut size = min.max(1);
+    while size <= max {
+        // SAFETY: `mi_good_size` computes mimalloc's rounded block size without memory access.
+        let block = unsafe { libmimalloc_sys::mi_good_size(size) }.max(size);
+        let max_probes = (MI_PAGE_BYTES / block.max(1))
+            .saturating_add(1)
+            .saturating_mul(pages_per_class)
+            .min(8192);
+        let mut seen_pages: Vec<usize> = Vec::with_capacity(pages_per_class);
+        let mut temp: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..max_probes {
+            let buf = Vec::<u8>::with_capacity(size);
+            let page_id = (buf.as_ptr() as usize) / MI_PAGE_BYTES;
+            if !seen_pages.contains(&page_id) {
+                seen_pages.push(page_id);
+                pins.push(buf);
+                if seen_pages.len() >= pages_per_class {
+                    break;
+                }
+            } else {
+                temp.push(buf);
+            }
+        }
+        drop(temp);
+        size = block + 1;
+    }
+    pins
+}
+
+/// Lower the calling background helper thread to `SCHED_IDLE` (fallback `nice(19)`)
+/// on Linux so startup/reload maintenance never preempts active serving workers.
+#[cfg(target_os = "linux")]
+pub fn lower_background_thread_priority() {
+    // SAFETY: zeroed `sched_param` (`sched_priority = 0`) is required by `SCHED_IDLE`,
+    // and `pid = 0` applies exclusively to the calling thread.
+    unsafe {
+        let param: libc::sched_param = std::mem::zeroed();
+        if libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) != 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn lower_background_thread_priority() {}
+
 /// Force a full mimalloc reclaim on the current thread.
 pub fn force_collect() {
     // SAFETY: `mi_collect` is mimalloc's documented, thread-safe public entry point.

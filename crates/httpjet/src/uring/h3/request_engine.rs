@@ -103,54 +103,60 @@ impl H3RequestEngine {
             if telemetry_active {
                 TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             } else if let Some(snapshot) = context.request_generation.as_ref() {
-                let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
-                    let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
-                        &snapshot.0,
-                        &self.listener_name,
-                        context.peer.ip(),
-                        context.is_tls,
-                        context.client_auth_requested,
-                        context.peer_unix,
-                        context.tls.as_ref(),
-                        request.method(),
-                        request.uri(),
-                        request.headers(),
-                        raw_qpack,
-                    );
-                    if let Some((shared_headers, body)) = memo_hit {
-                        ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
-                        return Some(BridgeResp {
-                            suppress_h2_hints: false,
-                            completion: None,
-                            status: http::StatusCode::OK,
-                            headers: http::HeaderMap::new(),
-                            shared_headers: Some(shared_headers),
-                            body: crate::uring::bridge::BridgeBody::Full(body),
-                            bw_rate: None,
-                        });
-                    }
-                    probed_miss
-                } else {
-                    false
-                };
-                // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
-                // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
-                // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
-                // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
-                // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
-                if let Some(response) = super::super::CoreHandler::fast_for_listener(
-                    &self.listener_name,
+                if !crate::pipeline::h3_should_early_bridge_script(
                     &snapshot.0,
-                    &context,
+                    &self.listener_name,
                     &request,
-                    skip_memo_probe,
-                )
-                .await
-                {
-                    ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
-                    return bridge
-                        .forward_fast_response(response, context.response_budget)
-                        .await;
+                ) {
+                    let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
+                        let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
+                            &snapshot.0,
+                            &self.listener_name,
+                            context.peer.ip(),
+                            context.is_tls,
+                            context.client_auth_requested,
+                            context.peer_unix,
+                            context.tls.as_ref(),
+                            request.method(),
+                            request.uri(),
+                            request.headers(),
+                            raw_qpack,
+                        );
+                        if let Some((shared_headers, body)) = memo_hit {
+                            ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                            return Some(BridgeResp {
+                                suppress_h2_hints: false,
+                                completion: None,
+                                status: http::StatusCode::OK,
+                                headers: http::HeaderMap::new(),
+                                shared_headers: Some(shared_headers),
+                                body: crate::uring::bridge::BridgeBody::Full(body),
+                                bw_rate: None,
+                            });
+                        }
+                        probed_miss
+                    } else {
+                        false
+                    };
+                    // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
+                    // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
+                    // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
+                    // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
+                    // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
+                    if let Some(response) = super::super::CoreHandler::fast_for_listener(
+                        &self.listener_name,
+                        &snapshot.0,
+                        &context,
+                        &request,
+                        skip_memo_probe,
+                    )
+                    .await
+                    {
+                        ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                        return bridge
+                            .forward_fast_response(response, context.response_budget)
+                            .await;
+                    }
                 }
             }
             // A fast-path decline leaves the driver's inline poll before acquiring
@@ -449,5 +455,28 @@ mod tests {
             now,
             &mut |_, _| false,
         ));
+    }
+
+    #[test]
+    fn h3_early_bridge_script_skips_uncached_php_and_keeps_static_on_core() {
+        let fixture = Fixture::new(b"static-body");
+        fixture
+            .state
+            .early_bridge
+            .set_mode(crate::pipeline::early_bridge::Mode::Scripts);
+        let php_req = http::Request::builder()
+            .version(http::Version::HTTP_3)
+            .uri("/bench.php?n=50")
+            .header(http::header::HOST, "canon.test")
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        assert!(
+            crate::pipeline::h3_should_early_bridge_script(&fixture.state, "http", &php_req),
+            "uncached H3 .php request must early-bridge before on-core rewrite"
+        );
+        assert!(
+            !crate::pipeline::h3_should_early_bridge_script(&fixture.state, "http", &request()),
+            "static asset request must stay on the on-core H3 fast path"
+        );
     }
 }

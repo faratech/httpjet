@@ -1269,18 +1269,6 @@ impl LsphpSupervisor {
         Ok(())
     }
 
-    /// Restart: drain then start again. Prefer [`Self::restart_debounced`] for
-    /// liveness-driven recovery; this is the unconditional variant.
-    pub async fn restart(&self) -> io::Result<()> {
-        let _lifecycle = self.lifecycle.lock().await;
-        if self.can_hot_reload() {
-            self.hot_reload_locked(|_| {}).await.map(|_| ())
-        } else {
-            self.drain_inner_locked(true).await?;
-            self.start_locked().await
-        }
-    }
-
     /// Debounced restart, mirroring OLS `tryRestart`/`restart` (localworker.cpp):
     ///
     /// - If a (re)start is already in flight (`Starting`) or a drain is running

@@ -376,6 +376,7 @@ type SpawnFn = dyn Fn(BridgeReq, &tokio::runtime::Handle) -> JoinHandle<()> + Se
 /// Clonable handle the monoio cores use to dispatch a request to the side-runtime.
 #[derive(Clone)]
 pub(crate) struct Bridge {
+    worker_tx: Option<flume::Sender<BridgeReq>>,
     spawn_req: Arc<SpawnFn>,
     admission: Arc<AdmissionGate>,
     timer: tokio::runtime::Handle,
@@ -454,16 +455,22 @@ impl Bridge {
             }
         };
         let (rtx, rrx) = oneshot::channel();
-        let mut task = AbortRequestOnDrop(Some((self.spawn_req)(
-            BridgeReq {
-                req,
-                ctx,
-                resp: rtx,
-                permit,
-                body_budget: self.body_budget.clone(),
-            },
-            &self.timer,
-        )));
+        let bridge_req = BridgeReq {
+            req,
+            ctx,
+            resp: rtx,
+            permit,
+            body_budget: self.body_budget.clone(),
+        };
+        let bridge_req = if let Some(tx) = self.worker_tx.as_ref() {
+            match tx.try_send(bridge_req) {
+                Ok(()) => return rrx.await.ok(),
+                Err(flume::TrySendError::Full(req) | flume::TrySendError::Disconnected(req)) => req,
+            }
+        } else {
+            bridge_req
+        };
+        let mut task = AbortRequestOnDrop(Some((self.spawn_req)(bridge_req, &self.timer)));
         let response = rrx.await.ok();
         if response.is_some() {
             // Detach the task so an accepted streaming body can finish.
@@ -1561,6 +1568,7 @@ where
         .build()?;
     let (keepalive_tx, mut keepalive_rx) = mpsc::channel::<()>(1);
     let bridge = Bridge {
+        worker_tx: None,
         spawn_req: make_spawner(handler),
         admission: BridgeAdmission::fixed(max_in_flight).gate,
         timer: rt.handle().clone(),
@@ -1610,6 +1618,8 @@ where
     )
 }
 
+const PERSISTENT_BRIDGE_WORKERS: usize = 96;
+
 pub(crate) fn spawn_on_current_with_budget<F, Fut>(
     admission: BridgeAdmission,
     body_budget: Arc<hj_core::budget::BodyBufferBudget>,
@@ -1620,9 +1630,93 @@ where
     Fut: Future<Output = Response> + Send + 'static,
 {
     Bridge {
+        worker_tx: None,
         spawn_req: make_spawner(handler),
         admission: admission.gate,
         timer: tokio::runtime::Handle::current(),
+        body_budget,
+        #[cfg(test)]
+        _keepalive: None,
+    }
+}
+
+/// Spawn a [`Bridge`] backed by a persistent rendezvous (`flume::bounded(0)`)
+/// pool of Tokio worker tasks so bridged `php-h3` requests hand off directly to
+/// an already-parked worker task without per-request `tokio::spawn` allocation,
+/// falling back to `make_spawner` seamlessly whenever all persistent workers are
+/// active.
+pub(crate) fn spawn_pooled_on_current_with_budget<F, Fut>(
+    admission: BridgeAdmission,
+    body_budget: Arc<hj_core::budget::BodyBufferBudget>,
+    handler: F,
+) -> Bridge
+where
+    F: Fn(Request, BridgeCtx) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let handler = Arc::new(handler);
+    let worker_count = admission
+        .gate
+        .current_limit()
+        .clamp(1, PERSISTENT_BRIDGE_WORKERS);
+    let (tx, rx) = flume::bounded::<BridgeReq>(0);
+    let timer = tokio::runtime::Handle::current();
+    for _ in 0..worker_count {
+        let rx = rx.clone();
+        let handler = Arc::clone(&handler);
+        timer.spawn(async move {
+            while let Ok(BridgeReq {
+                req,
+                ctx,
+                mut resp,
+                permit,
+                body_budget,
+            }) = rx.recv_async().await
+            {
+                let direct_file = ctx.direct_file_egress;
+                let budget = ResponseBudget {
+                    global: body_budget,
+                    connection: ctx.response_budget.clone(),
+                };
+                let response = tokio::select! {
+                    biased;
+                    res = handler(req, ctx) => res,
+                    () = resp.closed() => {
+                        drop(permit);
+                        continue;
+                    }
+                };
+                forward_response_with_budget(response, resp, direct_file, &budget).await;
+                drop(permit);
+            }
+        });
+    }
+    let fallback_handler = handler;
+    let spawn_req: Arc<SpawnFn> = Arc::new(move |req: BridgeReq, rt: &tokio::runtime::Handle| {
+        let handler = Arc::clone(&fallback_handler);
+        rt.spawn(hj_core::Recycled::new(async move {
+            let BridgeReq {
+                req,
+                ctx,
+                resp,
+                permit,
+                body_budget,
+            } = req;
+            let direct_file = ctx.direct_file_egress;
+            let budget = ResponseBudget {
+                global: body_budget,
+                connection: ctx.response_budget.clone(),
+            };
+            let response = handler(req, ctx).await;
+            forward_response_with_budget(response, resp, direct_file, &budget).await;
+            drop(permit);
+        }))
+    });
+    Bridge {
+        worker_tx: Some(tx),
+        spawn_req,
+        admission: admission.gate,
+        timer,
         body_budget,
         #[cfg(test)]
         _keepalive: None,
@@ -3825,5 +3919,63 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pooled_bridge_handles_requests_cancels_on_drop_and_releases_admission() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let bridge = spawn_pooled_on_current_with_budget(
+            BridgeAdmission::fixed(4),
+            Arc::new(hj_core::budget::BodyBufferBudget::new(
+                hj_core::budget::DEFAULT_BODY_BUFFER_MEM,
+            )),
+            {
+                let entered = entered.clone();
+                let hold = hold.clone();
+                let active = active.clone();
+                move |req: Request, _ctx: BridgeCtx| {
+                    let entered = entered.clone();
+                    let hold = hold.clone();
+                    let active = active.clone();
+                    async move {
+                        if req.uri().path() == "/hang" {
+                            active.fetch_add(1, Ordering::SeqCst);
+                            let _guard = ActiveGuard(active);
+                            entered.notify_one();
+                            hold.notified().await;
+                        }
+                        hj_core::text_response(http::StatusCode::OK, "pooled-ok")
+                    }
+                }
+            },
+        );
+        // Allow persistent workers to park on flume rendezvous recv_async.
+        tokio::task::yield_now().await;
+
+        for seq in 0..8 {
+            let resp = bridge
+                .dispatch(test_request(seq), test_ctx())
+                .await
+                .unwrap();
+            assert_eq!(resp.status, http::StatusCode::OK);
+        }
+        assert_eq!(bridge.admission.active.load(Ordering::SeqCst), 0);
+
+        // Cancelling an in-flight pooled request via drop must release the worker and admission slot.
+        let hang_req = http::Request::get("/hang")
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        let fut = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.dispatch(hang_req, test_ctx()).await }
+        });
+        entered.notified().await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        fut.abort();
+        let _ = fut.await;
+        wait_for_count(&active, 0).await;
+        wait_for_count(&bridge.admission.active, 0).await;
     }
 }

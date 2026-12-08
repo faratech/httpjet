@@ -274,6 +274,7 @@ struct MemoRequestFacts<'a> {
     ae_bytes: &'a [u8],
     cookie_hdr: Option<&'a http::HeaderValue>,
     multi_cookie: bool,
+    inm_only: Option<&'a str>,
     has_conditional_or_auth: bool,
     has_cc_or_pragma: bool,
     has_disqualifying_borrowed_hdr: bool,
@@ -286,6 +287,9 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
     let mut ae_bytes: &[u8] = b"";
     let mut cookie_hdr: Option<&http::HeaderValue> = None;
     let mut multi_cookie = false;
+    let mut seen_inm = false;
+    let mut inm_hdr: Option<&str> = None;
+    let mut has_other_conditional_or_auth = false;
     let mut has_conditional_or_auth = false;
     let mut has_cc_or_pragma = false;
     let mut has_disqualifying_borrowed_hdr = false;
@@ -306,14 +310,25 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
             } else {
                 multi_cookie = true;
             }
-        } else if name == http::header::IF_NONE_MATCH
-            || name == http::header::IF_MODIFIED_SINCE
+        } else if name == http::header::IF_NONE_MATCH {
+            has_conditional_or_auth = true;
+            if !seen_inm {
+                seen_inm = true;
+                inm_hdr = val.to_str().ok();
+                if inm_hdr.is_none() {
+                    has_other_conditional_or_auth = true;
+                }
+            } else {
+                has_other_conditional_or_auth = true;
+            }
+        } else if name == http::header::IF_MODIFIED_SINCE
             || name == http::header::IF_MATCH
             || name == http::header::IF_RANGE
             || name == http::header::IF_UNMODIFIED_SINCE
             || name == http::header::AUTHORIZATION
         {
             has_conditional_or_auth = true;
+            has_other_conditional_or_auth = true;
         } else if name == http::header::CACHE_CONTROL || name == http::header::PRAGMA {
             has_cc_or_pragma = true;
         } else if name == http::header::RANGE
@@ -325,12 +340,16 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
             has_disqualifying_borrowed_hdr = true;
         }
     }
+    let inm_only = (!has_other_conditional_or_auth && !has_disqualifying_borrowed_hdr)
+        .then_some(inm_hdr)
+        .flatten();
     MemoRequestFacts {
         host_hdr,
         seen_ae,
         ae_bytes,
         cookie_hdr,
         multi_cookie,
+        inm_only,
         has_conditional_or_auth,
         has_cc_or_pragma,
         has_disqualifying_borrowed_hdr,
@@ -512,7 +531,7 @@ fn record_prefixed_access_lines_batch(
                         key,
                         PendingChunk {
                             logger: log.clone(),
-                            buf: Vec::with_capacity(ACCESS_CHUNK_CAPACITY),
+                            buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
                             lines: 0,
                             first: now,
                         },
@@ -524,20 +543,55 @@ fn record_prefixed_access_lines_batch(
                 }
             }
         };
+        let line_len = prefix.len().saturating_add(17);
+        let needed = count_usize.saturating_mul(line_len);
+        // Ship a nearly-full chunk before appending a multi-line batch rather than
+        // doubling `entry.buf` on the serving core.
+        if entry.lines > 0 && entry.buf.len().saturating_add(needed) > entry.buf.capacity() {
+            entry.ship();
+            entry.first = now;
+        }
         let started = entry.lines == 0;
         if started {
             entry.first = now;
         }
-        entry
-            .buf
-            .reserve(count_usize.saturating_mul(prefix.len() + 17));
+        entry.buf.reserve(needed);
         let mut req_ids = hj_core::reqid::next_batch(count);
-        let mut tail = [b'\n'; 17];
-        for _ in 0..count_usize {
-            let req_id = req_ids.next_u64();
-            entry.buf.extend_from_slice(prefix);
-            write_hex_u64_nl(&mut tail, req_id);
-            entry.buf.extend_from_slice(&tail);
+        // For multi-line batches (>= 4), assemble the full CLF line once in a stack
+        // template and patch only the trailing 2 hex chars whenever sequential IDs
+        // share their upper 56 bits; single/tiny counts avoid template setup.
+        if count_usize >= 4 && line_len <= 256 {
+            let mut tpl = [b'\n'; 256];
+            if let Some(p_dst) = tpl.get_mut(..prefix.len()) {
+                p_dst.copy_from_slice(prefix);
+            }
+            let hex_off = prefix.len();
+            let mut prev_id = 0u64;
+            for idx in 0..count_usize {
+                let req_id = req_ids.next_u64();
+                if idx != 0 && (req_id ^ prev_id) <= 0xff {
+                    let lo = (req_id & 0xff) as u8;
+                    if let Some(lo_dst) = tpl.get_mut(hex_off + 14..hex_off + 16) {
+                        lo_dst.copy_from_slice(&[hex_nibble(lo >> 4), hex_nibble(lo & 0x0f)]);
+                    }
+                } else if let Some(tail_slice) = tpl.get_mut(hex_off..line_len)
+                    && let Ok(tail_arr) = <&mut [u8; 17]>::try_from(tail_slice)
+                {
+                    write_hex_u64_nl(tail_arr, req_id);
+                }
+                prev_id = req_id;
+                if let Some(line_slice) = tpl.get(..line_len) {
+                    entry.buf.extend_from_slice(line_slice);
+                }
+            }
+        } else {
+            let mut tail = [b'\n'; 17];
+            for _ in 0..count_usize {
+                let req_id = req_ids.next_u64();
+                entry.buf.extend_from_slice(prefix);
+                write_hex_u64_nl(&mut tail, req_id);
+                entry.buf.extend_from_slice(&tail);
+            }
         }
         entry.lines = entry.lines.saturating_add(count as u32);
         if entry.buf.len() >= ACCESS_CHUNK_FLUSH_BYTES
@@ -568,6 +622,7 @@ struct H2MemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
@@ -582,6 +637,44 @@ const H2_MEMO_HINT_SLOTS: usize = 512;
 thread_local! {
     static H2_MEMO_HINTS: std::cell::RefCell<[Option<H2MemoHint>; H2_MEMO_HINT_SLOTS]> =
         const { std::cell::RefCell::new([const { None }; H2_MEMO_HINT_SLOTS]) };
+}
+
+#[inline]
+fn compute_expires_delta_secs(headers: &http::HeaderMap, date_sec: u64) -> Option<u64> {
+    let raw = headers.get(http::header::EXPIRES)?.to_str().ok()?;
+    let exp = httpdate::parse_http_date(raw).ok()?;
+    let exp_sec = exp.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    exp_sec.checked_sub(date_sec)
+}
+
+#[inline]
+fn refresh_date_and_expires_in_place(
+    headers: &mut Arc<http::HeaderMap>,
+    date_sec: u64,
+    new_date: http::HeaderValue,
+    expires_delta_secs: Option<u64>,
+) -> bool {
+    if headers.contains_key(http::header::EXPIRES) {
+        let Some(delta) = expires_delta_secs else {
+            return false;
+        };
+        let Some(exp_sec) = date_sec.checked_add(delta) else {
+            return false;
+        };
+        let exp_str = httpdate::fmt_http_date(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(exp_sec),
+        );
+        let Ok(exp_val) = http::HeaderValue::from_str(&exp_str) else {
+            return false;
+        };
+        let map = Arc::make_mut(headers);
+        map.insert(http::header::DATE, new_date);
+        map.insert(http::header::EXPIRES, exp_val);
+        true
+    } else {
+        Arc::make_mut(headers).insert(http::header::DATE, new_date);
+        true
+    }
 }
 
 #[inline]
@@ -670,23 +763,26 @@ pub(crate) fn probe_borrowed_h2_memo(
                 }
                 let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
                 if let Some(new_date) = changed {
-                    if hint.headers.contains_key(http::header::EXPIRES) {
+                    if !refresh_date_and_expires_in_place(
+                        &mut hint.headers,
+                        date_sec,
+                        new_date,
+                        hint.expires_delta_secs,
+                    ) {
                         return false;
                     }
-                    // Second rolled over while the memo entry itself is still valid:
-                    // refresh only `Date` + `date_sec` in place instead of dropping
-                    // the warm hint and triggering a 100-connection memo stampede.
                     hint.date_sec = date_sec;
-                    Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
                 }
-                if !state
-                    .client_throttle
-                    .allow_deferring_rejection_at(hint.client_ip, now)
+                let throttle_disabled = state.client_throttle.is_disabled();
+                if !throttle_disabled
+                    && !state
+                        .client_throttle
+                        .allow_deferring_rejection_at(hint.client_ip, now)
                 {
                     return false;
                 }
-                let batch_eligible = state.client_throttle.is_disabled()
-                    && (hint.log.is_none() || hint.log_prefix.is_some());
+                let batch_eligible =
+                    throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some());
                 let batch_seeded = visit(&hint.headers, &hint.body, batch_eligible);
                 if !(batch_eligible && batch_seeded) {
                     state
@@ -849,6 +945,7 @@ pub(crate) struct H1MemoHint {
     peer_is_loopback: bool,
     client_ip: IpAddr,
     date_sec: u64,
+    date_override: Option<http::HeaderValue>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
@@ -918,9 +1015,19 @@ struct BorrowedRouteEntry {
     log: Option<Arc<hj_log::AccessLogger>>,
 }
 
+const BORROWED_ROUTE_CACHE_SLOTS: usize = 16;
+
+#[inline]
+fn borrowed_route_slot(host: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    host.hash(&mut h);
+    (h.finish() as usize) & (BORROWED_ROUTE_CACHE_SLOTS - 1)
+}
+
 thread_local! {
-    static BORROWED_ROUTE_CACHE: std::cell::RefCell<Option<BorrowedRouteEntry>> =
-        const { std::cell::RefCell::new(None) };
+    static BORROWED_ROUTE_CACHE: std::cell::RefCell<[Option<BorrowedRouteEntry>; BORROWED_ROUTE_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; BORROWED_ROUTE_CACHE_SLOTS]) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -944,7 +1051,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
     headers: &http::HeaderMap,
     now: std::time::Instant,
     mut hint_slot: Option<&mut Option<H1MemoHint>>,
-    visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes),
+    visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes, Option<&http::HeaderValue>),
 ) -> BorrowedMemoOutcome {
     let state_ptr = std::ptr::from_ref(state) as usize;
     if let Some(slot) = hint_slot.as_deref_mut()
@@ -972,7 +1079,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                 false
             } else {
                 hint.date_sec = date_sec;
-                Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
+                hint.date_override = Some(new_date);
                 true
             }
         } else {
@@ -1073,7 +1180,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     }
                 }
             }
-            visit(&hint.headers, &hint.body);
+            visit(&hint.headers, &hint.body, hint.date_override.as_ref());
             return BorrowedMemoOutcome::Hit;
         }
     }
@@ -1101,7 +1208,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         None,
         Some(&mut probed_miss),
     ) {
-        visit(&hdrs, &body);
+        visit(&hdrs, &body, None);
         BorrowedMemoOutcome::Hit
     } else if probed_miss {
         BorrowedMemoOutcome::Missed
@@ -1110,7 +1217,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
     }
 }
 
-const H3_RAW_MEMO_SLOTS: usize = 64;
+const H3_RAW_MEMO_SLOTS: usize = 256;
 const H3_RAW_QPACK_MAX: usize = 512;
 
 /// Thread-local 64-slot direct-mapped H3 memo hint keyed by exact validated raw
@@ -1134,6 +1241,7 @@ struct H3RawMemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
@@ -1264,14 +1372,18 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         if let Some(new_date) = changed {
-            if hint.headers.contains_key(http::header::EXPIRES) {
+            if !refresh_date_and_expires_in_place(
+                &mut hint.headers,
+                date_sec,
+                new_date,
+                hint.expires_delta_secs,
+            ) {
                 if hint.pending_hits > 0 {
                     flush_h3_raw_memo_hint(state, hint);
                 }
                 return false;
             }
             hint.date_sec = date_sec;
-            Arc::make_mut(&mut hint.headers).insert(http::header::DATE, new_date);
         }
         let throttle_disabled = state.client_throttle.is_disabled();
         if !throttle_disabled
@@ -1416,7 +1528,7 @@ fn probe_borrowed_memo_inner(
     }
     let facts = memo_request_facts(headers);
     let guest_cookie_vary = if facts.multi_cookie {
-        None
+        lscache::guest_cookie_vary_for_memo_headers(state, headers)
     } else {
         facts
             .cookie_hdr
@@ -1435,12 +1547,13 @@ fn probe_borrowed_memo_inner(
     }
     let req_start = std::time::Instant::now();
     let host = facts.host_hdr?;
-    // Thread-local 1-slot route/ACL/logger cache: skips 6 hash/CIDR lookups on
-    // repeated streams for the same `(generation, listener, host, peer_ip)`.
+    // Thread-local 16-slot route/ACL/logger cache: skips 6 hash/CIDR lookups on
+    // repeated streams across up to 16 active vhosts on the same worker core.
     let state_ptr = std::ptr::from_ref(state) as usize;
+    let route_slot = borrowed_route_slot(host);
     let cached_route = BORROWED_ROUTE_CACHE.with(|cell| {
         let borrow = cell.borrow();
-        let entry = borrow.as_ref()?;
+        let entry = borrow.get(route_slot).and_then(Option::as_ref)?;
         if entry.state_ptr == state_ptr
             && entry.generation == state.generation
             && entry.peer_ip == peer_ip
@@ -1481,17 +1594,19 @@ fn probe_borrowed_memo_inner(
             let log = state.access_logger_for(vhost_name).cloned();
             let vhost_arc: Arc<str> = Arc::from(vhost_name);
             BORROWED_ROUTE_CACHE.with(|cell| {
-                *cell.borrow_mut() = Some(BorrowedRouteEntry {
-                    state_ptr,
-                    generation: state.generation,
-                    listener: listener.to_owned(),
-                    host: host.to_owned(),
-                    peer_ip,
-                    vhost_name: Arc::clone(&vhost_arc),
-                    vhost_idx,
-                    trusted_proxy,
-                    log: log.clone(),
-                });
+                if let Some(slot) = cell.borrow_mut().get_mut(route_slot) {
+                    *slot = Some(BorrowedRouteEntry {
+                        state_ptr,
+                        generation: state.generation,
+                        listener: listener.to_owned(),
+                        host: host.to_owned(),
+                        peer_ip,
+                        vhost_name: Arc::clone(&vhost_arc),
+                        vhost_idx,
+                        trusted_proxy,
+                        log: log.clone(),
+                    });
+                }
             });
             (vhost_arc, Some(vhost_idx), trusted_proxy, Some(log))
         };
@@ -1653,6 +1768,7 @@ fn probe_borrowed_memo_inner(
             peer_is_loopback: peer_ip.is_loopback(),
             client_ip,
             date_sec,
+            date_override: None,
             expires: hit.expires,
             page,
             headers: Arc::clone(&hit.headers),
@@ -1699,6 +1815,7 @@ fn probe_borrowed_memo_inner(
                     vhost_idx,
                     client_ip,
                     date_sec,
+                    expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                     expires: hit.expires,
                     page,
                     headers: Arc::clone(&hit.headers),
@@ -1761,6 +1878,7 @@ fn probe_borrowed_memo_inner(
                         vhost_idx,
                         client_ip,
                         date_sec,
+                        expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                         expires: hit.expires,
                         page,
                         headers: Arc::clone(&hit.headers),
@@ -1784,10 +1902,158 @@ struct PreparedFastLsapi {
     ctx: ReqCtx,
     proto: Proto,
     req_start: std::time::Instant,
-    chain: Vec<Arc<Htaccess>>,
+    chain: Arc<[Arc<Htaccess>]>,
     orig_path_override: Option<String>,
     vhost_idx: usize,
     script: Arc<LsapiScript>,
+}
+
+const VIRTUAL_PREFIX_CHAIN_SLOTS: usize = 32;
+const REWRITE_TARGET_OK_SLOTS: usize = 32;
+
+enum ChainWithDirs {
+    Owned(Vec<(PathBuf, Arc<Htaccess>)>),
+    Shared(Arc<[(PathBuf, Arc<Htaccess>)]>),
+}
+
+impl std::ops::Deref for ChainWithDirs {
+    type Target = [(PathBuf, Arc<Htaccess>)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(a) => a,
+        }
+    }
+}
+
+struct VirtualPrefixChainEntry {
+    state_ptr: usize,
+    generation: u64,
+    expires: std::time::Instant,
+    key_hash: u64,
+    vhost_name: Box<str>,
+    first_seg: Box<str>,
+    chain_with_dirs: Arc<[(PathBuf, Arc<Htaccess>)]>,
+    chain: Arc<[Arc<Htaccess>]>,
+}
+
+struct RewriteTargetOkEntry {
+    state_ptr: usize,
+    generation: u64,
+    expires: std::time::Instant,
+    key_hash: u64,
+    vhost_name: Box<str>,
+    method: http::Method,
+    route_path: Box<str>,
+    rewritten: bool,
+    chain_sig: u64,
+}
+
+thread_local! {
+    static VHOST_VIRTUAL_PREFIX_CHAIN: std::cell::RefCell<[Option<VirtualPrefixChainEntry>; VIRTUAL_PREFIX_CHAIN_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; VIRTUAL_PREFIX_CHAIN_SLOTS]) };
+    static VHOST_REWRITE_TARGET_OK: std::cell::RefCell<[Option<RewriteTargetOkEntry>; REWRITE_TARGET_OK_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; REWRITE_TARGET_OK_SLOTS]) };
+}
+
+fn virtual_prefix_chain_hash(generation: u64, vhost_name: &str, first_seg: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    generation.hash(&mut h);
+    vhost_name.hash(&mut h);
+    first_seg.hash(&mut h);
+    h.finish()
+}
+
+fn chain_ptr_signature(chain: &[Arc<Htaccess>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    chain.len().hash(&mut h);
+    for item in chain {
+        (Arc::as_ptr(item) as usize).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn rewrite_target_ok_hash(
+    generation: u64,
+    vhost_name: &str,
+    method: &http::Method,
+    route_path: &str,
+    rewritten: bool,
+    chain_sig: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    generation.hash(&mut h);
+    vhost_name.hash(&mut h);
+    method.as_str().hash(&mut h);
+    route_path.hash(&mut h);
+    rewritten.hash(&mut h);
+    chain_sig.hash(&mut h);
+    h.finish()
+}
+
+const FAST_SCRIPT_ROUTE_SLOTS: usize = 64;
+
+struct FastScriptRouteEntry {
+    state_ptr: usize,
+    generation: u64,
+    expires: std::time::Instant,
+    key_hash: u64,
+    https: bool,
+    trusted_proxy: bool,
+    listener: Box<str>,
+    vhost_name: Arc<str>,
+    vhost_cfg: Arc<hj_core::config::VHostConfig>,
+    host_src: fast_memo::HostSource,
+    host: Box<[u8]>,
+    method: http::Method,
+    raw_path: Box<str>,
+    raw_query: Box<str>,
+    orig_path: Box<str>,
+    has_cache_policy: bool,
+    vary: Vec<fast_memo::VaryItem>,
+    extra_env: Arc<[(String, String)]>,
+    target: Arc<hj_lsapi::MonoioPoolTarget>,
+    chain: Arc<[Arc<Htaccess>]>,
+    script: Arc<LsapiScript>,
+    vhost_idx: usize,
+}
+
+thread_local! {
+    static FAST_SCRIPT_ROUTE_MEMO: std::cell::RefCell<[Option<FastScriptRouteEntry>; FAST_SCRIPT_ROUTE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; FAST_SCRIPT_ROUTE_SLOTS]) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fast_script_route_hash(
+    generation: u64,
+    https: bool,
+    trusted_proxy: bool,
+    listener: &str,
+    vhost_name: &str,
+    host_src: fast_memo::HostSource,
+    host: &[u8],
+    method: &http::Method,
+    raw_path: &str,
+    raw_query: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    generation.hash(&mut h);
+    https.hash(&mut h);
+    trusted_proxy.hash(&mut h);
+    listener.hash(&mut h);
+    vhost_name.hash(&mut h);
+    host_src.hash(&mut h);
+    host.hash(&mut h);
+    method.as_str().hash(&mut h);
+    raw_path.hash(&mut h);
+    raw_query.hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
@@ -2280,6 +2546,7 @@ async fn fast_serve_inner(
         ae_bytes,
         cookie_hdr,
         multi_cookie,
+        inm_only,
         has_conditional_or_auth,
         has_cc_or_pragma,
         has_disqualifying_borrowed_hdr: _,
@@ -2342,7 +2609,7 @@ async fn fast_serve_inner(
     // A compile-time response transform sees the whole request context, which the
     // memo key does not cover, so its output is never memoized.
     let guest_cookie_vary = if multi_cookie {
-        None
+        lscache::guest_cookie_vary_for_memo_headers(state, req.headers())
     } else {
         cookie_hdr.and_then(|c| lscache::guest_cookie_vary_for_memo(state, c))
     };
@@ -2352,6 +2619,12 @@ async fn fast_serve_inner(
         has_cookie && guest_cookie_vary.is_none(),
         has_conditional_or_auth,
     );
+    let memo_inm_probe_req = inm_only.filter(|_| {
+        fast_memo::enabled()
+            && state.extensions.is_empty()
+            && method == http::Method::GET
+            && !(has_cookie && guest_cookie_vary.is_none())
+    });
     // A `path_cacheable: false` inline set means stores are impossible; skip
     // the probe entirely. Its keyable vars become vary items at the store site.
     let memo_inline = state.inline_rules.get(vhost_name);
@@ -2362,7 +2635,7 @@ async fn fast_serve_inner(
         .is_some_and(|store| store.config().response_memo)
         && !has_cc_or_pragma;
     if !skip_memo_probe
-        && memo_eligible_req
+        && (memo_eligible_req || memo_inm_probe_req.is_some())
         && memo_inline_ok
         && (state.page_cache.is_some()
             || !suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, req.uri().path()))
@@ -2385,9 +2658,10 @@ async fn fast_serve_inner(
             has_cookie,
             cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
         };
-        if let Some(probed) = fast_memo::probe_serve(
+        if let Some(probed) = fast_memo::probe_serve_with_inm(
             &mk,
             req,
+            memo_inm_probe_req,
             &state.ua_classify,
             req_start,
             use_shared_headers,
@@ -2436,6 +2710,160 @@ async fn fast_serve_inner(
                 state, vhost_name, vhost_idx, client_ip, peer_unix, proto, req, req_start,
                 date_sec, resp,
             ));
+        }
+    }
+    // Pre-rewrite 1-second route/policy memo for bodyless GET/HEAD PHP scripts:
+    // skips `.htaccess` chain cloning, `SetEnvIf`, and 806-line rewrite regex
+    // evaluation on repeated hits to `memo.eligible` script endpoints (`php-h1`,
+    // `php-h2`) while keeping ACL/geo, client-IP throttling, and `memo_script_get`
+    // page-cache presence checks live on every request.
+    if lsapi_out.is_some()
+        && matches!(method, http::Method::GET | http::Method::HEAD)
+        && !has_conditional_or_auth
+        && memo_inline_ok
+        && state.extensions.is_empty()
+        && oncore_lsapi_enabled()
+        && hj_core::body::is_empty_incoming(req.body())
+        && !req.headers().contains_key(http::header::CONTENT_LENGTH)
+        && !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+    {
+        let raw_path = req.uri().path();
+        let raw_query = req.uri().query().unwrap_or("");
+        let host_bytes = route_key.unwrap_or("").as_bytes();
+        let state_ptr = std::ptr::from_ref(&**state) as usize;
+        let key_hash = fast_script_route_hash(
+            state.generation,
+            effective_https,
+            trusted_proxy,
+            listener,
+            vhost_name,
+            host_src,
+            host_bytes,
+            &method,
+            raw_path,
+            raw_query,
+        );
+        let slot_idx = (key_hash as usize) & (FAST_SCRIPT_ROUTE_SLOTS - 1);
+        enum ScriptRouteProbe {
+            Miss,
+            AclBridge,
+            Hit(Box<PreparedFastLsapi>),
+        }
+        let probed = FAST_SCRIPT_ROUTE_MEMO.with(|cell| {
+            let table = cell.borrow();
+            let Some(entry) = table.get(slot_idx).and_then(Option::as_ref) else {
+                return ScriptRouteProbe::Miss;
+            };
+            if entry.state_ptr != state_ptr
+                || entry.generation != state.generation
+                || req_start >= entry.expires
+                || entry.key_hash != key_hash
+                || entry.https != effective_https
+                || entry.trusted_proxy != trusted_proxy
+                || entry.host_src != host_src
+                || entry.method != method
+                || entry.listener.as_ref() != listener
+                || entry.vhost_name.as_ref() != vhost_name
+                || entry.host.as_ref() != host_bytes
+                || entry.raw_path.as_ref() != raw_path
+                || entry.raw_query.as_ref() != raw_query
+                || !entry
+                    .vary
+                    .iter()
+                    .all(|v| v.matches_headers_cookieless(req.headers(), &state.ua_classify))
+            {
+                return ScriptRouteProbe::Miss;
+            }
+            if entry.has_cache_policy {
+                let member = has_cookie
+                    && state.page_cache.as_ref().is_some_and(|store| {
+                        let cfg = store.config();
+                        cookie_header_joined(req.headers()).is_some_and(|c| {
+                            has_member_session_cookie(
+                                &c,
+                                &cfg.private_session_cookie,
+                                &cfg.private_user_cookie,
+                            )
+                        })
+                    });
+                if !memo_script_get(state, vhost_name, &entry.orig_path, raw_query, member) {
+                    return ScriptRouteProbe::Miss;
+                }
+            }
+            let mtls_ok = mtls_ok(client_auth_requested, is_tls, tls);
+            let client_ip = state.acl.resolve_client_ip_with_trust(
+                peer_ip,
+                trusted_proxy,
+                req.headers(),
+                state.server.use_ip_in_proxy_header,
+                mtls_ok,
+            );
+            if !state
+                .acl
+                .check_client_after_peer(peer_ip, true, client_ip)
+                .is_allowed()
+                || !state.geo.allows(client_ip)
+            {
+                return ScriptRouteProbe::AclBridge;
+            }
+            if !state.client_throttle.would_allow(client_ip) {
+                return ScriptRouteProbe::Miss;
+            }
+            let env_cap =
+                usize::from(seen_ae) + usize::from(effective_https) + entry.extra_env.len();
+            let mut env = if env_cap > 0 {
+                Vec::with_capacity(env_cap)
+            } else {
+                Vec::new()
+            };
+            if seen_ae && let Ok(ae) = std::str::from_utf8(ae_bytes) {
+                env.push(("HTTP_ACCEPT_ENCODING".to_string(), ae.to_string()));
+            }
+            let mut ctx = ReqCtx {
+                server: state.server.clone(),
+                vhost_name: entry.vhost_name.as_ref().to_owned(),
+                vhost: Arc::clone(&entry.vhost_cfg),
+                peer_ip,
+                client_ip,
+                is_tls: effective_https,
+                peer_unix,
+                protocol: proto,
+                forwarding_trusted: forwarding_trusted(trusted_proxy, client_auth_requested, tls),
+                trusted_proxy,
+                env,
+                local_addr,
+                peer_port,
+                tls: tls.cloned(),
+                request_time: std::time::SystemTime::now(),
+                request_id: hj_core::reqid::next(),
+                redirect_guard: None,
+            };
+            seed_server_env(&mut ctx);
+            for (k, v) in entry.extra_env.iter() {
+                ctx.set_env(k.clone(), v.clone());
+            }
+            let orig_path_override =
+                (entry.orig_path.as_ref() != raw_path).then(|| entry.orig_path.to_string());
+            ScriptRouteProbe::Hit(Box::new(PreparedFastLsapi {
+                target: Arc::clone(&entry.target),
+                ctx,
+                proto,
+                req_start,
+                chain: Arc::clone(&entry.chain),
+                orig_path_override,
+                vhost_idx: entry.vhost_idx,
+                script: Arc::clone(&entry.script),
+            }))
+        });
+        match probed {
+            ScriptRouteProbe::Hit(prep) => {
+                if let Some(slot) = lsapi_out {
+                    *slot = Some(prep);
+                    return None;
+                }
+            }
+            ScriptRouteProbe::AclBridge => return bridge(state, FastBridge::Acl),
+            ScriptRouteProbe::Miss => {}
         }
     }
     let orig_path_decoded = match decode_request_path(req.uri().path()) {
@@ -2571,18 +2999,95 @@ async fn fast_serve_inner(
     let htaccess_enabled = ctx
         .vhost
         .overrides_enabled(ctx.vhost.rewrite.auto_load_htaccess);
-    let (chain_with_dirs, mut policy_deadline) = if htaccess_enabled {
-        state.rewrite_cache.load_chain_with_dirs_and_deadline_at(
-            &ctx.vhost.doc_root,
-            &orig_path,
-            ctx.vhost.access_file_name_or_default(),
-            req_start,
-        )
+    let mut orig_virtual_prefix = false;
+    let (chain_with_dirs, chain, mut policy_deadline) = if htaccess_enabled {
+        let virtual_first_seg = orig_path
+            .strip_prefix('/')
+            .and_then(|s| s.split_once('/'))
+            .map(|(seg, _)| seg)
+            .filter(|seg| {
+                !seg.is_empty()
+                    && matching_static_context_vhost(&ctx.vhost, &orig_path).is_none()
+                    && !docroot_target_may_exist(state, &ctx.vhost.doc_root, seg)
+            });
+        if let Some(first_seg) = virtual_first_seg {
+            let state_ptr = std::ptr::from_ref(&**state) as usize;
+            let key_hash = virtual_prefix_chain_hash(state.generation, &ctx.vhost_name, first_seg);
+            let slot_idx = (key_hash as usize) & (VIRTUAL_PREFIX_CHAIN_SLOTS - 1);
+            let cached = VHOST_VIRTUAL_PREFIX_CHAIN.with(|cell| {
+                let table = cell.borrow();
+                let entry = table.get(slot_idx).and_then(Option::as_ref)?;
+                if entry.state_ptr == state_ptr
+                    && entry.generation == state.generation
+                    && req_start < entry.expires
+                    && entry.key_hash == key_hash
+                    && entry.vhost_name.as_ref() == ctx.vhost_name
+                    && entry.first_seg.as_ref() == first_seg
+                {
+                    Some((
+                        Arc::clone(&entry.chain_with_dirs),
+                        Arc::clone(&entry.chain),
+                        entry.expires,
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((cwd, ch, deadline)) = cached {
+                orig_virtual_prefix = true;
+                (ChainWithDirs::Shared(cwd), ch, deadline)
+            } else {
+                let (cwd_vec, deadline) = state.rewrite_cache.load_chain_with_dirs_and_deadline_at(
+                    &ctx.vhost.doc_root,
+                    &orig_path,
+                    ctx.vhost.access_file_name_or_default(),
+                    req_start,
+                );
+                let ch: Arc<[std::sync::Arc<Htaccess>]> =
+                    cwd_vec.iter().map(|(_, h)| h.clone()).collect();
+                if cwd_vec.len() <= 1 {
+                    let cwd_arc: Arc<[(PathBuf, Arc<Htaccess>)]> = cwd_vec.into();
+                    let expires = deadline.min(req_start + std::time::Duration::from_secs(1));
+                    if expires > req_start {
+                        VHOST_VIRTUAL_PREFIX_CHAIN.with(|cell| {
+                            if let Some(slot) = cell.borrow_mut().get_mut(slot_idx) {
+                                *slot = Some(VirtualPrefixChainEntry {
+                                    state_ptr,
+                                    generation: state.generation,
+                                    expires,
+                                    key_hash,
+                                    vhost_name: ctx.vhost_name.as_str().into(),
+                                    first_seg: first_seg.into(),
+                                    chain_with_dirs: Arc::clone(&cwd_arc),
+                                    chain: Arc::clone(&ch),
+                                });
+                            }
+                        });
+                    }
+                    orig_virtual_prefix = true;
+                    (ChainWithDirs::Shared(cwd_arc), ch, deadline)
+                } else {
+                    (ChainWithDirs::Owned(cwd_vec), ch, deadline)
+                }
+            }
+        } else {
+            let (cwd_vec, deadline) = state.rewrite_cache.load_chain_with_dirs_and_deadline_at(
+                &ctx.vhost.doc_root,
+                &orig_path,
+                ctx.vhost.access_file_name_or_default(),
+                req_start,
+            );
+            let ch: Arc<[std::sync::Arc<Htaccess>]> =
+                cwd_vec.iter().map(|(_, h)| h.clone()).collect();
+            (ChainWithDirs::Owned(cwd_vec), ch, deadline)
+        }
     } else {
-        (Vec::new(), req_start + std::time::Duration::from_secs(1))
+        (
+            ChainWithDirs::Owned(Vec::new()),
+            Arc::from([]),
+            req_start + std::time::Duration::from_secs(1),
+        )
     };
-    let chain: Vec<std::sync::Arc<Htaccess>> =
-        chain_with_dirs.iter().map(|(_, h)| h.clone()).collect();
     // (Tier 1.3) An auth-protected tree never serves on-core: dispatch() enforces
     // the 401 challenge / credential verification before anything else.
     if chain.iter().any(|h| h.has_auth()) {
@@ -2754,6 +3259,118 @@ async fn fast_serve_inner(
             let rel = resolved_rel_path(&path);
             (Cow::Owned(path), Cow::Owned(rel))
         }
+        RwResult::Redirect {
+            code,
+            location,
+            env,
+        } if !post_oncore
+            && !early_predicted
+            && !host_foreign
+            && state.waf.is_none()
+            && env.is_empty()
+            && matches!(code, 301 | 302 | 303 | 307 | 308) =>
+        {
+            let source = scoped_auth::target_policy(
+                state,
+                &ctx,
+                ResourceRequest::new(req, orig_query),
+                &orig_path,
+                &chain,
+                true,
+            );
+            if source.protected {
+                return bridge(state, FastBridge::Auth);
+            }
+            memo_store_ok &= source.memo_ok;
+            if let Some(deadline) = source.deadline {
+                policy_deadline = policy_deadline.min(deadline);
+            }
+            set_redirect_guard(&mut ctx, req.uri(), &req_host);
+            let mut resp = response_util::redirect(code, &location);
+            let rel = resolved_rel_path(&orig_path);
+            htaccess_apply::apply_response_headers_for_request(
+                &ctx,
+                &chain,
+                &rel,
+                &orig_path,
+                Some(req.headers()),
+                &mut resp,
+            );
+            if lscache::has_control_header(resp.headers()) {
+                if lscache::has_purge_header(resp.headers()) {
+                    return bridge(state, FastBridge::PurgeHeader);
+                }
+                lscache::strip_static_control_headers(resp.headers_mut());
+            }
+            stamp_sub_filter(&ctx, &orig_path, &mut resp);
+            mark_auth_sensitive(
+                req.headers().contains_key(http::header::AUTHORIZATION),
+                &ctx,
+                &mut resp,
+            );
+            if method == http::Method::HEAD {
+                resp.extensions_mut().insert(hj_compress::HeadResponse);
+            }
+            apply_response_transforms(state, &ctx, &mut resp, false).await;
+            stamp_bandwidth(
+                &ctx,
+                &orig_path,
+                state.serve_config.bandwidth_limit,
+                &mut resp,
+            );
+            if memo_store_ok
+                && !has_cookie
+                && method == http::Method::GET
+                && matches!(
+                    resp.status(),
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                )
+                && resp.headers().contains_key(http::header::LOCATION)
+                && !resp.headers().contains_key(http::header::SET_COOKIE)
+                && let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
+                && fast_memo::store_until_opts(
+                    &fast_memo::MemoKey {
+                        generation: state.generation,
+                        allow_page_responses,
+                        response_epoch: state.response_cache_epoch.as_deref(),
+                        purge_epoch: memo_purge_epoch,
+                        listener,
+                        https: effective_https,
+                        h3: proto == Proto::Http3,
+                        trusted_proxy,
+                        vhost: &ctx.vhost_name,
+                        host_src,
+                        host: route_key.as_deref().unwrap_or("").as_bytes(),
+                        path: req.uri().path(),
+                        query: req.uri().query().unwrap_or(""),
+                        ae: ae_bytes,
+                        has_cookie: false,
+                        cookie_vary: "",
+                    },
+                    vary,
+                    &resp,
+                    req_start,
+                    policy_deadline,
+                    false,
+                    false,
+                )
+            {
+                state
+                    .metrics
+                    .fast_memo_stores
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !state
+                .client_throttle
+                .allow_deferring_rejection(ctx.client_ip)
+            {
+                return bridge(state, FastBridge::Throttle);
+            }
+            return Some(record_fast_serve(state, &ctx, proto, req, req_start, resp));
+        }
         RwResult::Failed { .. }
         | RwResult::Redirect { .. }
         | RwResult::Status { .. }
@@ -2808,7 +3425,7 @@ async fn fast_serve_inner(
             req,
             proto,
             req_start,
-            chain,
+            Arc::clone(&chain),
             &orig_path,
             orig_query,
             &orig_rel,
@@ -2819,6 +3436,21 @@ async fn fast_serve_inner(
             None,
             Some(cached_script),
         ) {
+            maybe_store_fast_script_route(
+                state,
+                listener,
+                effective_https,
+                trusted_proxy,
+                host_src,
+                route_key.unwrap_or("").as_bytes(),
+                req,
+                &orig_path,
+                memo_chain_ok,
+                memo_inline,
+                &chain_with_dirs,
+                policy_deadline,
+                &prep,
+            );
             *slot = Some(Box::new(prep));
             return None;
         }
@@ -2848,7 +3480,7 @@ async fn fast_serve_inner(
                 req,
                 proto,
                 req_start,
-                chain,
+                Arc::clone(&chain),
                 &orig_path,
                 orig_query,
                 &orig_rel,
@@ -2860,6 +3492,21 @@ async fn fast_serve_inner(
                 None,
             )
         {
+            maybe_store_fast_script_route(
+                state,
+                listener,
+                effective_https,
+                trusted_proxy,
+                host_src,
+                route_key.unwrap_or("").as_bytes(),
+                req,
+                &orig_path,
+                memo_chain_ok,
+                memo_inline,
+                &chain_with_dirs,
+                policy_deadline,
+                &prep,
+            );
             *slot = Some(Box::new(prep));
             return None;
         }
@@ -2872,14 +3519,21 @@ async fn fast_serve_inner(
 
     // A symlinked target's own chain may deny by env or client IP, so it is judged
     // only once both are final (SetEnvIf AND the rewrite's [E=] env, #747), exactly as dispatch()'s target enforcer sees them.
-    let target_policy = scoped_auth::target_policy(
-        state,
-        &ctx,
-        ResourceRequest::new(req, &orig_query),
-        &orig_path,
-        &chain,
-        rewrite_env_empty,
-    );
+    let target_policy = if orig_virtual_prefix {
+        scoped_auth::TargetPolicy {
+            memo_ok: true,
+            ..Default::default()
+        }
+    } else {
+        scoped_auth::target_policy(
+            state,
+            &ctx,
+            ResourceRequest::new(req, &orig_query),
+            &orig_path,
+            &chain,
+            rewrite_env_empty,
+        )
+    };
     if let Some(deadline) = target_policy.deadline {
         policy_deadline = policy_deadline.min(deadline);
     }
@@ -2891,17 +3545,89 @@ async fn fast_serve_inner(
     // ---- Branch 1: GUEST cookieless page-cache HIT (B1) ----
     if page_cache_branch {
         set_redirect_guard(&mut ctx, req.uri(), &req_host);
-        if fast_post_rewrite_bridges(
-            state,
-            &ctx,
-            &chain,
-            &route_path,
-            &route_rel,
-            ResourceRequest::new(req, route_query),
-            *route_path != *orig_path,
-            rewrite_env_empty,
-            target_policy.script.as_ref(),
-        ) {
+        let rewritten = *route_path != *orig_path;
+        let post_rewrite_ok = if rewrite_env_empty && memo_chain_ok {
+            let state_ptr = std::ptr::from_ref(&**state) as usize;
+            let chain_sig = chain_ptr_signature(&chain);
+            let key_hash = rewrite_target_ok_hash(
+                state.generation,
+                &ctx.vhost_name,
+                &method,
+                &route_path,
+                rewritten,
+                chain_sig,
+            );
+            let slot_idx = (key_hash as usize) & (REWRITE_TARGET_OK_SLOTS - 1);
+            let cached_ok = VHOST_REWRITE_TARGET_OK.with(|cell| {
+                let table = cell.borrow();
+                let entry = table.get(slot_idx).and_then(Option::as_ref)?;
+                Some(
+                    entry.state_ptr == state_ptr
+                        && entry.generation == state.generation
+                        && req_start < entry.expires
+                        && entry.key_hash == key_hash
+                        && entry.chain_sig == chain_sig
+                        && entry.rewritten == rewritten
+                        && entry.method == method
+                        && entry.vhost_name.as_ref() == ctx.vhost_name
+                        && entry.route_path.as_ref() == &*route_path,
+                )
+            });
+            if cached_ok == Some(true) {
+                true
+            } else {
+                let bridges = fast_post_rewrite_bridges(
+                    state,
+                    &ctx,
+                    &chain,
+                    &route_path,
+                    &route_rel,
+                    ResourceRequest::new(req, route_query),
+                    rewritten,
+                    rewrite_env_empty,
+                    target_policy.script.as_ref(),
+                );
+                if !bridges {
+                    let lexical = ctx.vhost.doc_root.join(route_path.trim_start_matches('/'));
+                    let unaliased = opened_target_path(&lexical)
+                        .ok()
+                        .is_some_and(|opened| opened == lexical);
+                    let expires =
+                        policy_deadline.min(req_start + std::time::Duration::from_secs(1));
+                    if unaliased && expires > req_start {
+                        VHOST_REWRITE_TARGET_OK.with(|cell| {
+                            if let Some(slot) = cell.borrow_mut().get_mut(slot_idx) {
+                                *slot = Some(RewriteTargetOkEntry {
+                                    state_ptr,
+                                    generation: state.generation,
+                                    expires,
+                                    key_hash,
+                                    vhost_name: ctx.vhost_name.as_str().into(),
+                                    method: method.clone(),
+                                    route_path: route_path.as_ref().into(),
+                                    rewritten,
+                                    chain_sig,
+                                });
+                            }
+                        });
+                    }
+                }
+                !bridges
+            }
+        } else {
+            !fast_post_rewrite_bridges(
+                state,
+                &ctx,
+                &chain,
+                &route_path,
+                &route_rel,
+                ResourceRequest::new(req, route_query),
+                rewritten,
+                rewrite_env_empty,
+                target_policy.script.as_ref(),
+            )
+        };
+        if !post_rewrite_ok {
             return bridge(state, FastBridge::PostRewrite);
         }
         let identity = cache_identity_for(
@@ -2991,10 +3717,25 @@ async fn fast_serve_inner(
                 state.early_bridge.forfeit(early_bridge::Branch::PageCache);
             }
             // A public cookieless or guest-cookied page-cache hit may be memoized while its memo lease holds.
+            let inm_synth_ok = resp.status() == StatusCode::OK
+                && resp.headers().contains_key(http::header::ETAG)
+                && !chain
+                    .iter()
+                    .any(|h| h.response_headers_have_status_guards());
             if allow_page_responses
                 && memo_store_ok
                 && (!has_cookie || guest_cookie_vary.is_some())
-                && resp.status() == StatusCode::OK
+                && matches!(
+                    resp.status(),
+                    StatusCode::OK
+                        | StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                        | StatusCode::NOT_FOUND
+                        | StatusCode::GONE
+                )
                 && !resp.headers().contains_key(http::header::SET_COOKIE)
                 && !lscache::has_purge_header(resp.headers())
                 && resp
@@ -3015,7 +3756,7 @@ async fn fast_serve_inner(
                 )
                 && let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
                 && let Some(vary) = page_memo_vary(req, resp.headers(), vary)
-                && fast_memo::store_until(
+                && fast_memo::store_until_opts(
                     &fast_memo::MemoKey {
                         generation: state.generation,
                         allow_page_responses,
@@ -3038,6 +3779,8 @@ async fn fast_serve_inner(
                     &resp,
                     req_start,
                     policy_deadline,
+                    inm_synth_ok,
+                    false,
                 )
             {
                 state
@@ -3045,7 +3788,19 @@ async fn fast_serve_inner(
                     .fast_memo_stores
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            return Some(record_fast_serve(state, &ctx, proto, req, req_start, resp));
+            let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
+            if proto == Proto::Http2
+                && !state.request_id_header
+                && method == http::Method::GET
+                && rewrite_env_empty
+                && !has_cookie
+                && resp.status() == StatusCode::OK
+                && matches!(resp.body(), Body::Empty | Body::Full(_))
+                && resp.extensions().get::<hj_core::SharedHeaders>().is_none()
+            {
+                promote_page_hit_shared_headers(state.generation, &mut resp);
+            }
+            return Some(resp);
         }
     }
 
@@ -3079,7 +3834,7 @@ async fn fast_serve_inner(
             req,
             proto,
             req_start,
-            chain,
+            Arc::clone(&chain),
             &orig_path,
             orig_query,
             &orig_rel,
@@ -3090,6 +3845,21 @@ async fn fast_serve_inner(
             None,
             Some(cached_script),
         ) {
+            maybe_store_fast_script_route(
+                state,
+                listener,
+                effective_https,
+                trusted_proxy,
+                host_src,
+                route_key.unwrap_or("").as_bytes(),
+                req,
+                &orig_path,
+                memo_chain_ok,
+                memo_inline,
+                &chain_with_dirs,
+                policy_deadline,
+                &prep,
+            );
             *slot = Some(Box::new(prep));
             return None;
         }
@@ -3119,7 +3889,7 @@ async fn fast_serve_inner(
                 req,
                 proto,
                 req_start,
-                chain,
+                Arc::clone(&chain),
                 &orig_path,
                 orig_query,
                 &orig_rel,
@@ -3131,6 +3901,21 @@ async fn fast_serve_inner(
                 None,
             )
         {
+            maybe_store_fast_script_route(
+                state,
+                listener,
+                effective_https,
+                trusted_proxy,
+                host_src,
+                route_key.unwrap_or("").as_bytes(),
+                req,
+                &orig_path,
+                memo_chain_ok,
+                memo_inline,
+                &chain_with_dirs,
+                policy_deadline,
+                &prep,
+            );
             *slot = Some(Box::new(prep));
             return None;
         }
@@ -3267,6 +4052,10 @@ async fn fast_serve_inner(
         apply_static_context_headers(extra, &mut resp);
     }
     let index_basename = served_index_basename(&route_path, &resp);
+    let served_precompressed_sibling = resp
+        .extensions()
+        .get::<hj_static::PrecompressedSiblingSelected>()
+        .is_some();
     // Rewritten files reuse the bytes filled by full dispatch. Keep cold
     // reads on that pipeline so a series of new aliases cannot add blocking
     // body reads to the connection worker.
@@ -3331,8 +4120,12 @@ async fn fast_serve_inner(
     );
     if resp.status() == StatusCode::OK && !resp.headers().contains_key(http::header::SET_COOKIE) {
         if memo_store_ok && !has_cookie {
+            let inm_synth_ok = resp.headers().contains_key(http::header::ETAG)
+                && !chain
+                    .iter()
+                    .any(|h| h.response_headers_have_status_guards());
             if let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
-                && fast_memo::store_until(
+                && fast_memo::store_until_opts(
                     &fast_memo::MemoKey {
                         generation: state.generation,
                         allow_page_responses,
@@ -3359,6 +4152,8 @@ async fn fast_serve_inner(
                     &resp,
                     req_start,
                     policy_deadline,
+                    inm_synth_ok,
+                    served_precompressed_sibling,
                 )
             {
                 state
@@ -3419,6 +4214,76 @@ fn early_cache_decline(
         }
         Some(_) => None,
     }
+}
+
+/// Fast synchronous pre-check for `H3RequestEngine::execute`: H3 never runs
+/// `monoio_lsapi` on-core (`lsapi_out` is always `None`), so an uncached `.php`
+/// script or `POST` would otherwise run `probe_borrowed_h3_memo` + `fast_serve_uring`
+/// on the single-threaded QUIC core only to decline and re-run the entire
+/// `.htaccess` + rewrite pipeline on Tokio.
+pub(crate) fn h3_should_early_bridge_script(
+    state: &ServerState,
+    listener: &str,
+    req: &Request,
+) -> bool {
+    let path = req.uri().path();
+    if path.starts_with("/__hj_cache_")
+        || state.server.health_path.as_deref() == Some(path)
+        || path.contains('%')
+        || path.contains("/.")
+        || path.contains("//")
+    {
+        return false;
+    }
+    let method = req.method();
+    if method == http::Method::POST {
+        state.metrics.fast_bridge.bump(FastBridge::Method);
+        return true;
+    }
+    if method != http::Method::GET && method != http::Method::HEAD {
+        return false;
+    }
+    if !matches!(
+        state.early_bridge.mode(),
+        early_bridge::Mode::Scripts | early_bridge::Mode::On
+    ) {
+        return false;
+    }
+    // Quick lexical tail filter: skip router/ACL work when the final path segment
+    // has no extension at all (e.g. `/threads/123/` or `/`).
+    if !path.rsplit('/').next().is_some_and(|seg| seg.contains('.')) {
+        return false;
+    }
+    let route_key = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.host()));
+    let Some((vhost_name, vhost_cfg, _)) = state.router.resolve_ref_with_match(listener, route_key)
+    else {
+        return false;
+    };
+    if vhost_cfg.disabled || !suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, path) {
+        return false;
+    }
+    if req.headers().contains_key(http::header::COOKIE) {
+        let Some(store) = state.page_cache.as_ref() else {
+            state.metrics.fast_bridge.bump(FastBridge::CookiedScript);
+            return true;
+        };
+        let cfg = store.config();
+        let member = cookie_header_joined(req.headers()).is_some_and(|c| {
+            has_member_session_cookie(&c, &cfg.private_session_cookie, &cfg.private_user_cookie)
+        });
+        if member {
+            return false;
+        }
+    }
+    if let Some(why) = early_cache_decline(state, vhost_name, path, false) {
+        state.metrics.fast_bridge.bump(why);
+        return true;
+    }
+    false
 }
 
 /// (#349) The vary-set a memo entry for this request must carry: the raw value
@@ -3633,13 +4498,96 @@ fn probe_script_target_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn maybe_store_fast_script_route(
+    state: &Arc<ServerState>,
+    listener: &str,
+    https: bool,
+    trusted_proxy: bool,
+    host_src: fast_memo::HostSource,
+    host: &[u8],
+    req: &Request,
+    orig_path: &str,
+    memo_chain_ok: bool,
+    memo_inline: Option<&Arc<hj_rewrite::RuleSet>>,
+    chain_with_dirs: &[(PathBuf, Arc<Htaccess>)],
+    policy_deadline: std::time::Instant,
+    prep: &PreparedFastLsapi,
+) {
+    if !memo_chain_ok
+        || !matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+        || req.headers().contains_key(http::header::AUTHORIZATION)
+    {
+        return;
+    }
+    let Some(vary) = memo_vary_set(state, &prep.ctx, req, memo_inline, chain_with_dirs) else {
+        return;
+    };
+    let expires = policy_deadline.min(prep.req_start + SCRIPT_TARGET_CACHE_TTL);
+    if expires <= prep.req_start {
+        return;
+    }
+    let raw_path = req.uri().path();
+    let raw_query = req.uri().query().unwrap_or("");
+    let key_hash = fast_script_route_hash(
+        state.generation,
+        https,
+        trusted_proxy,
+        listener,
+        &prep.ctx.vhost_name,
+        host_src,
+        host,
+        req.method(),
+        raw_path,
+        raw_query,
+    );
+    let extra_env: Arc<[(String, String)]> = prep
+        .ctx
+        .env
+        .iter()
+        .filter(|(k, _)| k != "HTTP_ACCEPT_ENCODING" && k != "HTTPS")
+        .cloned()
+        .collect();
+    let has_cache_policy = vhost_has_cache_policy(state, &prep.ctx.vhost_name, &prep.ctx.vhost);
+    let slot_idx = (key_hash as usize) & (FAST_SCRIPT_ROUTE_SLOTS - 1);
+    let state_ptr = std::ptr::from_ref(&**state) as usize;
+    FAST_SCRIPT_ROUTE_MEMO.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().get_mut(slot_idx) {
+            *slot = Some(FastScriptRouteEntry {
+                state_ptr,
+                generation: state.generation,
+                expires,
+                key_hash,
+                https,
+                trusted_proxy,
+                listener: listener.into(),
+                vhost_name: Arc::from(prep.ctx.vhost_name.as_str()),
+                vhost_cfg: Arc::clone(&prep.ctx.vhost),
+                host_src,
+                host: host.into(),
+                method: req.method().clone(),
+                raw_path: raw_path.into(),
+                raw_query: raw_query.into(),
+                orig_path: orig_path.into(),
+                has_cache_policy,
+                vary,
+                extra_env,
+                target: Arc::clone(&prep.target),
+                chain: Arc::clone(&prep.chain),
+                script: Arc::clone(&prep.script),
+                vhost_idx: prep.vhost_idx,
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_fast_lsapi(
     state: &Arc<ServerState>,
     ctx: ReqCtx,
     req: &Request,
     proto: Proto,
     req_start: std::time::Instant,
-    chain: Vec<Arc<Htaccess>>,
+    chain: Arc<[Arc<Htaccess>]>,
     orig_path: &str,
     orig_query: &str,
     orig_rel: &str,
@@ -4268,6 +5216,9 @@ fn finish_fast_lsapi(
     // an extra `SystemTime::now()` vDSO call on every PHP response.
     resp = hj_core::stamp_date_at(resp, prep.ctx.request_time);
     apply_request_id_header(state, &prep.ctx, &mut resp);
+    if prep.proto == Proto::Http2 && !state.request_id_header {
+        maybe_attach_lsapi_shared_headers(state.generation, &prep.script, &mut resp);
+    }
     if let Some(t0) = finalize_sample {
         state
             .telemetry
@@ -4567,6 +5518,179 @@ fn record_fast_memo_log_only(
             peer_unix,
         );
     });
+}
+
+/// Thread-local 16-slot direct-mapped cache of finalized, hop-by-hop-stripped
+/// `Arc<HeaderMap>` values for on-core HTTP/2 page-cache hits (`PC_zstd`, `PC_gzip`,
+/// etc.). Sharing the same `Arc<HeaderMap>` pointer across hits within the same second
+/// lets `hj-h2::server::send::begin_ready_response` take its 1-`memcpy` HPACK + 103
+/// Early Hints wire-replay path instead of re-scanning `Link` headers and re-encoding
+/// ~25–40 headers per response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageHitSharedCacheKey {
+    generation: u64,
+    entry_ptr: usize,
+    age_sec: u64,
+    date_bytes: [u8; 29],
+    ce_tag: u8,
+    body_len: usize,
+    headers_len: usize,
+}
+
+struct PageHitSharedCacheEntry {
+    key: PageHitSharedCacheKey,
+    headers: Arc<http::HeaderMap>,
+}
+
+thread_local! {
+    static PAGE_HIT_SHARED_HEADERS: std::cell::RefCell<[Option<PageHitSharedCacheEntry>; 16]> =
+        const { std::cell::RefCell::new([const { None }; 16]) };
+}
+
+fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
+    let Some(meta) = resp.extensions_mut().remove::<lscache::PageHitSharedKey>() else {
+        return;
+    };
+    if resp.headers().contains_key(http::header::SET_COOKIE) {
+        return;
+    }
+    let Some(date_raw) = resp
+        .headers()
+        .get(http::header::DATE)
+        .map(http::HeaderValue::as_bytes)
+    else {
+        return;
+    };
+    let Ok(date_bytes) = <[u8; 29]>::try_from(date_raw) else {
+        return;
+    };
+    let ce_tag = match resp
+        .headers()
+        .get(http::header::CONTENT_ENCODING)
+        .map(http::HeaderValue::as_bytes)
+    {
+        None => 0,
+        Some(b"zstd") => 1,
+        Some(b"br") => 2,
+        Some(b"gzip") => 3,
+        Some(_) => return,
+    };
+    let body_len = match resp.body() {
+        Body::Empty => 0,
+        Body::Full(b) => b.len(),
+        _ => return,
+    };
+    let key = PageHitSharedCacheKey {
+        generation,
+        entry_ptr: meta.entry_ptr,
+        age_sec: meta.age_sec,
+        date_bytes,
+        ce_tag,
+        body_len,
+        headers_len: resp.headers().len(),
+    };
+    let slot_idx = ((meta.entry_ptr >> 6) ^ (ce_tag as usize)) & 15;
+    let shared = PAGE_HIT_SHARED_HEADERS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(Some(hit)) = cache.get(slot_idx)
+            && hit.key == key
+        {
+            let _ = std::mem::take(resp.headers_mut());
+            return Arc::clone(&hit.headers);
+        }
+        let mut owned = std::mem::take(resp.headers_mut());
+        hj_core::strip_hop_by_hop_response(&mut owned);
+        let arc = Arc::new(owned);
+        if let Some(slot) = cache.get_mut(slot_idx) {
+            *slot = Some(PageHitSharedCacheEntry {
+                key,
+                headers: Arc::clone(&arc),
+            });
+        }
+        arc
+    });
+    resp.extensions_mut().insert(hj_core::SharedHeaders(shared));
+}
+
+struct LsapiSharedCacheEntry {
+    generation: u64,
+    script_ptr: usize,
+    fingerprint: u64,
+    headers: Arc<http::HeaderMap>,
+}
+
+thread_local! {
+    static LSAPI_SHARED_HEADERS: std::cell::RefCell<[Option<LsapiSharedCacheEntry>; 16]> =
+        const { std::cell::RefCell::new([const { None }; 16]) };
+}
+
+fn header_maps_exact_eq(a: &http::HeaderMap, b: &http::HeaderMap) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((na, va), (nb, vb))| na == nb && va.as_bytes() == vb.as_bytes())
+}
+
+/// Promote deterministic 200 OK H2 PHP responses (without `Set-Cookie`) into a
+/// 16-slot thread-local `SharedHeaders` cache verified by exact byte-for-byte
+/// `HeaderMap` equality so `hj-h2` replays the pre-encoded HPACK wire block
+/// within each 1-second `Date` tick without re-running Huffman HPACK encoding.
+fn maybe_attach_lsapi_shared_headers(
+    generation: u64,
+    script: &Arc<hj_lsapi::LsapiScript>,
+    resp: &mut Response,
+) {
+    if resp.status() != StatusCode::OK
+        || !matches!(resp.body(), Body::Empty | Body::Full(_))
+        || resp.headers().len() > 32
+        || resp.headers().contains_key(http::header::SET_COOKIE)
+        || !resp.extensions().is_empty()
+    {
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let script_ptr = Arc::as_ptr(script) as usize;
+    let mut hasher = rustc_hash::FxHasher::default();
+    generation.hash(&mut hasher);
+    script_ptr.hash(&mut hasher);
+    resp.headers().len().hash(&mut hasher);
+    for (name, val) in resp.headers() {
+        name.as_str().hash(&mut hasher);
+        val.as_bytes().hash(&mut hasher);
+    }
+    let fingerprint = hasher.finish();
+    let slot_idx = (fingerprint as usize) & 15;
+    let shared = LSAPI_SHARED_HEADERS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(Some(hit)) = cache.get(slot_idx)
+            && hit.generation == generation
+            && hit.script_ptr == script_ptr
+            && hit.fingerprint == fingerprint
+            && header_maps_exact_eq(&hit.headers, resp.headers())
+        {
+            resp.headers_mut().clear();
+            return Some(Arc::clone(&hit.headers));
+        }
+        let mut candidate = resp.headers().clone();
+        hj_core::strip_hop_by_hop_response(&mut candidate);
+        if candidate.len() != resp.headers().len() {
+            // Hop-by-hop fields needed stripping; leave on ordinary path.
+            return None;
+        }
+        let arc = Arc::new(std::mem::take(resp.headers_mut()));
+        if let Some(slot) = cache.get_mut(slot_idx) {
+            *slot = Some(LsapiSharedCacheEntry {
+                generation,
+                script_ptr,
+                fingerprint,
+                headers: Arc::clone(&arc),
+            });
+        }
+        Some(arc)
+    });
+    if let Some(shared) = shared {
+        resp.extensions_mut().insert(hj_core::SharedHeaders(shared));
+    }
 }
 
 fn record_fast_serve(
@@ -5630,10 +6754,14 @@ async fn handle_inner(
 /// header time — which is how Apache/LiteSpeed already behave. Returns the response
 /// (body rewrapped in the streaming case).
 const ACCESS_CHUNK_FLUSH_BYTES: usize = 64 * 1024;
+/// Minimum buffered bytes for `PendingChunk::take()` to swap the pre-faulted chunk
+/// buffer directly (zero `memcpy`, zero minor fault, recycled by the writer thread)
+/// instead of shipping an exact-size copy for tiny idle-vhost ticker flushes.
+const ACCESS_CHUNK_SWAP_MIN_BYTES: usize = 4096;
 /// Each thread's chunk buffer is reserved once and reused: regrowing it from empty was
 /// ~a dozen reallocs per chunk, and under `MIMALLOC_PURGE_DELAY=0` its larger steps
 /// re-faulted fresh pages on every chunk (~0.4 minor faults/request on a busy vhost).
-const ACCESS_CHUNK_CAPACITY: usize = ACCESS_CHUNK_FLUSH_BYTES + 512;
+const ACCESS_CHUNK_CAPACITY: usize = ACCESS_CHUNK_FLUSH_BYTES + 8 * 1024;
 const ACCESS_CHUNK_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct PendingChunk {
@@ -5644,19 +6772,22 @@ struct PendingChunk {
 }
 
 impl PendingChunk {
-    /// Full chunks (`>= ACCESS_CHUNK_FLUSH_BYTES`) transfer their buffer with
-    /// zero copy (`mem::replace`), avoiding a 16 KiB `memcpy` every ~120–150
-    /// requests; small aged-out chunks still ship an exact-size copy so the
-    /// writer's capacity budget isn't charged ~16.9 KiB for 1–2 lines.
+    /// Non-tiny chunks (`>= ACCESS_CHUNK_SWAP_MIN_BYTES`) transfer their pre-faulted
+    /// buffer with zero copy (`mem::replace`), avoiding `memcpy` and minor faults on
+    /// 250 ms ticker flushes; tiny aged-out chunks (< 4 KiB) still ship an exact-size
+    /// copy so idle vhosts never charge 72 KiB for 1–2 lines.
     fn take(&mut self) -> (Vec<u8>, u32) {
-        let buf = if self.buf.len() >= ACCESS_CHUNK_FLUSH_BYTES
+        let buf = if self.buf.len() >= ACCESS_CHUNK_SWAP_MIN_BYTES
             && self.buf.capacity() <= 2 * ACCESS_CHUNK_CAPACITY
         {
-            std::mem::replace(&mut self.buf, Vec::with_capacity(ACCESS_CHUNK_CAPACITY))
+            std::mem::replace(
+                &mut self.buf,
+                self.logger.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
+            )
         } else {
             let copied = self.buf.as_slice().to_vec();
             if self.buf.capacity() > 2 * ACCESS_CHUNK_CAPACITY {
-                self.buf = Vec::with_capacity(ACCESS_CHUNK_CAPACITY);
+                self.buf = self.logger.take_chunk_buf(ACCESS_CHUNK_CAPACITY);
             } else {
                 self.buf.clear();
             }
@@ -5666,6 +6797,31 @@ impl PendingChunk {
     }
 
     fn ship(&mut self) {
+        if self.lines == 0 || self.buf.is_empty() {
+            self.buf.clear();
+            self.lines = 0;
+            return;
+        }
+        // On the zero-copy swap path, check writer-queue admission *before*
+        // swapping `self.buf`: when shedding under burst load we clear our warm
+        // pre-faulted buffer in-place instead of allocating a fresh 72 KiB Vec
+        // and faulting 18 pages only to drop the old one.
+        if self.buf.len() >= ACCESS_CHUNK_SWAP_MIN_BYTES
+            && self.buf.capacity() <= 2 * ACCESS_CHUNK_CAPACITY
+        {
+            if !self.logger.try_admit_chunk(self.lines, self.buf.capacity()) {
+                self.buf.clear();
+                self.lines = 0;
+                return;
+            }
+            let buf = std::mem::replace(
+                &mut self.buf,
+                self.logger.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
+            );
+            let lines = std::mem::replace(&mut self.lines, 0);
+            self.logger.log_admitted_chunk(buf, lines);
+            return;
+        }
         let (buf, lines) = self.take();
         self.logger.log_chunk(buf, lines);
     }
@@ -5721,7 +6877,7 @@ fn access_chunk_slot_for(log: &Arc<hj_log::AccessLogger>, now: std::time::Instan
             key,
             PendingChunk {
                 logger: log.clone(),
-                buf: Vec::with_capacity(ACCESS_CHUNK_CAPACITY),
+                buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
                 lines: 0,
                 first: now,
             },
@@ -5753,7 +6909,7 @@ fn chunk_access_line_at(
                 key,
                 PendingChunk {
                     logger: log.clone(),
-                    buf: Vec::with_capacity(ACCESS_CHUNK_CAPACITY),
+                    buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
                     lines: 0,
                     first: now,
                 },
@@ -5799,7 +6955,7 @@ fn chunk_access_line_slotted(
                         key,
                         PendingChunk {
                             logger: log.clone(),
-                            buf: Vec::with_capacity(ACCESS_CHUNK_CAPACITY),
+                            buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
                             lines: 0,
                             first: now,
                         },
@@ -13144,7 +14300,7 @@ mod tests {
                 &hdrs,
                 std::time::Instant::now(),
                 Some(&mut slot_a),
-                &mut |_, body| got = body.clone(),
+                &mut |_, body, _| got = body.clone(),
             );
             assert!(outcome == super::BorrowedMemoOutcome::Hit);
             assert_eq!(got.as_ref(), b"ALPHA");
@@ -13165,7 +14321,7 @@ mod tests {
                 &hdrs,
                 std::time::Instant::now(),
                 None,
-                &mut |_, body| got = body.clone(),
+                &mut |_, body, _| got = body.clone(),
             );
             assert!(outcome == super::BorrowedMemoOutcome::Hit);
             assert_eq!(got.as_ref(), b"XRAY");
@@ -13185,7 +14341,7 @@ mod tests {
                 &hdrs,
                 std::time::Instant::now(),
                 Some(&mut slot_a),
-                &mut |_, body| got = body.clone(),
+                &mut |_, body, _| got = body.clone(),
             );
             assert!(outcome == super::BorrowedMemoOutcome::Hit);
             assert_eq!(got.as_ref(), b"ALPHA");

@@ -406,6 +406,8 @@ https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
             self.check_error()?;
             let payload_owner: Vec<&[u8]>;
             let pair;
+            let mut small: [&[u8]; 8];
+            let mut medium: [&[u8]; 64];
             let payload = match bufs {
                 [] => return Ok(0),
                 [only] => OutboundChunks::Single(only.deref()),
@@ -414,6 +416,20 @@ https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
                     // slice descriptors on the stack for this synchronous call.
                     pair = [first.deref(), second.deref()];
                     OutboundChunks::new(&pair)
+                }
+                _ if bufs.len() <= 8 => {
+                    small = [&[]; 8];
+                    for (dst, src) in small.iter_mut().zip(bufs.iter()) {
+                        *dst = src.deref();
+                    }
+                    OutboundChunks::new(&small[..bufs.len()])
+                }
+                _ if bufs.len() <= 64 => {
+                    medium = [&[]; 64];
+                    for (dst, src) in medium.iter_mut().zip(bufs.iter()) {
+                        *dst = src.deref();
+                    }
+                    OutboundChunks::new(&medium[..bufs.len()])
                 }
                 _ => {
                     payload_owner = bufs.iter().map(|io_slice| io_slice.deref()).collect();

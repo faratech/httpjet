@@ -192,7 +192,7 @@ impl VaryItem {
         }
     }
 
-    fn matches_headers_cookieless(
+    pub(super) fn matches_headers_cookieless(
         &self,
         headers: &http::HeaderMap,
         ua_cache: &UaClassifyCache,
@@ -300,6 +300,9 @@ struct MemoEntry {
     /// refresh `Age` in place on each second tick instead of expiring the memo every 1 s.
     stamp_age: bool,
     stamped_age_sec: u64,
+    inm_synthesizable: bool,
+    precompressed_sibling: bool,
+    not_modified_headers: Option<Arc<http::HeaderMap>>,
     body: Bytes,
     expires: Instant,
 }
@@ -509,9 +512,35 @@ pub(super) fn probe_serve<E>(
     purge_epoch_current: impl Fn(u64) -> bool,
     memo_changed_err: E,
 ) -> Option<Result<(Response, std::net::IpAddr, Option<PageMemoServe>, u64), E>> {
-    probe_shared_serve(
+    probe_serve_with_inm(
+        k,
+        req,
+        None,
+        ua_cache,
+        now,
+        use_shared_headers,
+        check_acl,
+        purge_epoch_current,
+        memo_changed_err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_serve_with_inm<E>(
+    k: &MemoKey,
+    req: &Request,
+    inm: Option<&str>,
+    ua_cache: &UaClassifyCache,
+    now: Instant,
+    use_shared_headers: bool,
+    check_acl: impl FnOnce() -> Result<std::net::IpAddr, E>,
+    purge_epoch_current: impl Fn(u64) -> bool,
+    memo_changed_err: E,
+) -> Option<Result<(Response, std::net::IpAddr, Option<PageMemoServe>, u64), E>> {
+    probe_shared_serve_with_inm(
         k,
         req.headers(),
+        inm,
         ua_cache,
         now,
         check_acl,
@@ -520,7 +549,12 @@ pub(super) fn probe_serve<E>(
     )
     .map(|result| {
         result.map(|(hit, client_ip, page_serve, date_sec)| {
-            let mut response = http::Response::new(Body::Full(hit.body));
+            let body = if hit.status == http::StatusCode::NOT_MODIFIED {
+                Body::Empty
+            } else {
+                Body::Full(hit.body)
+            };
+            let mut response = http::Response::new(body);
             *response.status_mut() = hit.status;
             if hit.suppress_h2_hints {
                 response
@@ -557,6 +591,39 @@ pub(super) struct SharedMemoServe {
 pub(super) fn probe_shared_serve<E>(
     k: &MemoKey,
     headers: &http::HeaderMap,
+    ua_cache: &UaClassifyCache,
+    now: Instant,
+    check_acl: impl FnOnce() -> Result<std::net::IpAddr, E>,
+    purge_epoch_current: impl Fn(u64) -> bool,
+    memo_changed_err: E,
+) -> Option<
+    Result<
+        (
+            SharedMemoServe,
+            std::net::IpAddr,
+            Option<PageMemoServe>,
+            u64,
+        ),
+        E,
+    >,
+> {
+    probe_shared_serve_with_inm(
+        k,
+        headers,
+        None,
+        ua_cache,
+        now,
+        check_acl,
+        purge_epoch_current,
+        memo_changed_err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_shared_serve_with_inm<E>(
+    k: &MemoKey,
+    headers: &http::HeaderMap,
+    inm: Option<&str>,
     ua_cache: &UaClassifyCache,
     now: Instant,
     check_acl: impl FnOnce() -> Result<std::net::IpAddr, E>,
@@ -618,6 +685,25 @@ pub(super) fn probe_shared_serve<E>(
                                 .all(|v| v.matches_headers_cookieless(headers, ua_cache))
                     })
                     .and_then(|e| {
+                        if let Some(inm_val) = inm {
+                            if e.status != http::StatusCode::OK || !e.inm_synthesizable {
+                                return None;
+                            }
+                            let etag_ok = e
+                                .headers
+                                .get(http::header::ETAG)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|etag_str| {
+                                    if hj_core::if_none_match_matches(inm_val, etag_str) {
+                                        hj_core::matched_etag_variant(inm_val, etag_str).is_none()
+                                    } else {
+                                        hj_compress::etag_variant(etag_str.as_bytes()).is_none()
+                                    }
+                                });
+                            if !etag_ok {
+                                return None;
+                            }
+                        }
                         if !purge_epoch_current(k.purge_epoch) {
                             return None;
                         }
@@ -638,10 +724,12 @@ pub(super) fn probe_shared_serve<E>(
                                 let age_sec =
                                     now.saturating_duration_since(page.stored_at).as_secs();
                                 if age_sec != e.stamped_age_sec {
-                                    Arc::make_mut(&mut e.headers).insert(
-                                        http::header::AGE,
-                                        http::HeaderValue::from(age_sec),
-                                    );
+                                    let age_val = http::HeaderValue::from(age_sec);
+                                    Arc::make_mut(&mut e.headers)
+                                        .insert(http::header::AGE, age_val.clone());
+                                    if let Some(nm) = e.not_modified_headers.as_mut() {
+                                        Arc::make_mut(nm).insert(http::header::AGE, age_val);
+                                    }
                                     e.stamped_age_sec = age_sec;
                                 }
                             }
@@ -661,9 +749,47 @@ pub(super) fn probe_shared_serve<E>(
                             hj_core::http_date_sec_if_changed(now, e.stamped_date_sec);
                         if let Some(date_val) = changed_date {
                             if e.stamp_date {
+                                if let Some(nm) = e.not_modified_headers.as_mut() {
+                                    Arc::make_mut(nm).insert(http::header::DATE, date_val.clone());
+                                }
                                 Arc::make_mut(&mut e.headers).insert(http::header::DATE, date_val);
                             }
                             e.stamped_date_sec = date_sec;
+                        }
+                        if let Some(inm_val) = inm
+                            && let Some(etag_str) = e
+                                .headers
+                                .get(http::header::ETAG)
+                                .and_then(|v| v.to_str().ok())
+                            && hj_core::if_none_match_matches(inm_val, etag_str)
+                        {
+                            let nm_headers = match e.not_modified_headers.as_ref() {
+                                Some(arc) => Arc::clone(arc),
+                                None => {
+                                    let mut nm = (*e.headers).clone();
+                                    nm.remove(http::header::CONTENT_LENGTH);
+                                    if e.page.is_some() {
+                                        nm.remove(http::header::CONTENT_TYPE);
+                                        nm.remove(http::header::CONTENT_ENCODING);
+                                        nm.remove(http::header::ACCEPT_RANGES);
+                                        nm.remove(http::header::LINK);
+                                    } else if !e.precompressed_sibling {
+                                        nm.remove(http::header::CONTENT_ENCODING);
+                                    }
+                                    let arc = Arc::new(nm);
+                                    e.not_modified_headers = Some(Arc::clone(&arc));
+                                    arc
+                                }
+                            };
+                            let response = SharedMemoServe {
+                                suppress_h2_hints: false,
+                                status: http::StatusCode::NOT_MODIFIED,
+                                headers: nm_headers,
+                                body: Bytes::new(),
+                                bandwidth: None,
+                                expires: e.expires,
+                            };
+                            return Some(Ok((response, client_ip, page_serve, date_sec)));
                         }
                         let response = SharedMemoServe {
                             suppress_h2_hints: e.suppress_h2_hints,
@@ -751,6 +877,19 @@ pub(super) fn store_until(
     now: Instant,
     policy_deadline: Instant,
 ) -> bool {
+    store_until_opts(k, vary, resp, now, policy_deadline, false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_until_opts(
+    k: &MemoKey,
+    vary: Vec<VaryItem>,
+    resp: &Response,
+    now: Instant,
+    policy_deadline: Instant,
+    inm_synthesizable: bool,
+    precompressed_sibling: bool,
+) -> bool {
     let page = resp
         .extensions()
         .get::<crate::lscache::PublicResponseMemo>()
@@ -758,8 +897,17 @@ pub(super) fn store_until(
     if page.as_ref().is_some_and(|page| {
         !k.allow_page_responses || page.purge_epoch != k.purge_epoch || !page.lease.is_current()
     }) || (page.is_some()
-        && (resp.status() != http::StatusCode::OK
-            || resp.headers().contains_key(http::header::SET_COOKIE)))
+        && (!matches!(
+            resp.status(),
+            http::StatusCode::OK
+                | http::StatusCode::MOVED_PERMANENTLY
+                | http::StatusCode::FOUND
+                | http::StatusCode::SEE_OTHER
+                | http::StatusCode::TEMPORARY_REDIRECT
+                | http::StatusCode::PERMANENT_REDIRECT
+                | http::StatusCode::NOT_FOUND
+                | http::StatusCode::GONE
+        ) || resp.headers().contains_key(http::header::SET_COOKIE)))
     {
         return false;
     }
@@ -830,7 +978,7 @@ pub(super) fn store_until(
     // Pre-strip hop-by-hop headers and duplicate Content-Length once at store
     // time so H2/H3 writers can serialize directly from `SharedHeaders` (#1296).
     hj_core::strip_hop_by_hop_response(&mut headers);
-    hj_core::sanitize_h2_h3_body_headers(&mut headers, false, http::StatusCode::OK, false);
+    hj_core::sanitize_h2_h3_body_headers(&mut headers, false, resp.status(), false);
     let stamp_date = !headers.contains_key(http::header::DATE);
     let stamped_date_sec = if stamp_date {
         let (sec, date_val) = hj_core::http_date_now_with_sec();
@@ -876,6 +1024,9 @@ pub(super) fn store_until(
         stamped_date_sec,
         stamp_age,
         stamped_age_sec,
+        inm_synthesizable,
+        precompressed_sibling,
+        not_modified_headers: None,
         // Held for the memo's TTL. A pooled egress buffer (marked `FreshBody` by its producer)
         // is copied out, or the entry would pin it whole while the byte budget counted only
         // its length; any other body (static cache or shrink_to_fit page-cache variants) is shared.
@@ -1861,6 +2012,135 @@ mod tests {
         assert!(
             !item.matches_headers_cookieless(&h, &ua_cache()),
             "second Cookie header must disqualify VaryItem::Header(COOKIE)"
+        );
+    }
+
+    #[test]
+    fn inm_probe_synthesizes_304_on_match_and_serves_200_on_mismatch() {
+        let t0 = Instant::now();
+        let k = key("/inm-asset.js", b"gzip");
+        let mut r200 = resp(b"console.log(1);");
+        r200.headers_mut().insert(
+            http::header::ETAG,
+            http::HeaderValue::from_static("\"etag-v1\""),
+        );
+        r200.headers_mut().insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+        r200.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("public, max-age=3600"),
+        );
+        assert!(store_until_opts(
+            &k,
+            Vec::new(),
+            &r200,
+            t0,
+            t0 + TTL,
+            true,
+            false
+        ));
+
+        let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let probe_inm = |inm_val: &str| {
+            probe_serve_with_inm(
+                &k,
+                &req(&[("if-none-match", inm_val)]),
+                Some(inm_val),
+                &ua_cache(),
+                t0,
+                false,
+                || Ok::<_, ()>(client_ip),
+                |_| true,
+                (),
+            )
+            .map(Result::unwrap)
+        };
+
+        for matching in ["\"etag-v1\"", "W/\"etag-v1\"", "*"] {
+            let (hit, _, _, _) = probe_inm(matching).expect("matching ETag must hit memo");
+            assert_eq!(hit.status(), http::StatusCode::NOT_MODIFIED);
+            assert!(matches!(hit.body(), Body::Empty));
+            assert_eq!(hit.headers()[http::header::ETAG], "\"etag-v1\"");
+            assert_eq!(
+                hit.headers()[http::header::CACHE_CONTROL],
+                "public, max-age=3600"
+            );
+            assert!(
+                !hit.headers().contains_key(http::header::CONTENT_ENCODING),
+                "dynamic compression encoding must be stripped on synthesized 304"
+            );
+        }
+
+        let (mismatch, _, _, _) =
+            probe_inm("\"etag-old\"").expect("non-variant mismatch serves 200");
+        assert_eq!(mismatch.status(), http::StatusCode::OK);
+        assert!(matches!(mismatch.body(), Body::Full(b) if b.as_ref() == b"console.log(1);"));
+
+        // When status-guarded headers disqualify synthesis, INM probe declines so full pipeline runs.
+        let k_guarded = key("/inm-guarded.js", b"");
+        assert!(store_until_opts(
+            &k_guarded,
+            Vec::new(),
+            &r200,
+            t0,
+            t0 + TTL,
+            false,
+            false
+        ));
+        assert!(
+            probe_serve_with_inm(
+                &k_guarded,
+                &req(&[("if-none-match", "\"etag-v1\"")]),
+                Some("\"etag-v1\""),
+                &ua_cache(),
+                t0,
+                false,
+                || Ok::<_, ()>(client_ip),
+                |_| true,
+                (),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn store_until_opts_replays_deterministic_redirects() {
+        let t0 = Instant::now();
+        let k = key("/old-route", b"");
+        let mut r301 = http::Response::new(Body::Full(Bytes::from_static(b"moved")));
+        *r301.status_mut() = http::StatusCode::MOVED_PERMANENTLY;
+        r301.headers_mut().insert(
+            http::header::LOCATION,
+            http::HeaderValue::from_static("https://canon.test/new-route"),
+        );
+        assert!(store_until_opts(
+            &k,
+            Vec::new(),
+            &r301,
+            t0,
+            t0 + TTL,
+            false,
+            false
+        ));
+        let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let (hit, _, _, _) = probe_serve(
+            &k,
+            &req(&[]),
+            &ua_cache(),
+            t0,
+            false,
+            || Ok::<_, ()>(client_ip),
+            |_| true,
+            (),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.status(), http::StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            hit.headers()[http::header::LOCATION],
+            "https://canon.test/new-route"
         );
     }
 }

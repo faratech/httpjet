@@ -340,6 +340,61 @@ pub fn decode_bytes_bounded(enc: Encoding, input: &[u8], max: u64) -> Option<Vec
     decode_bytes_sized(enc, input, max, input.len().saturating_mul(3).max(64))
 }
 
+/// [`decode_bytes_sized`] for a transient egress or re-encode buffer: decodes into a
+/// pre-faulted [`hj_core::BODY_BUFS`] buffer that returns to the thread-local pool when
+/// the returned [`Bytes`] drops, eliminating minor page faults under `MIMALLOC_PURGE_DELAY=0`.
+/// Never store the returned `Bytes` in a long-lived cache.
+pub fn decode_bytes_transient(
+    enc: Encoding,
+    input: &[u8],
+    max: u64,
+    expected: usize,
+) -> Option<Bytes> {
+    use std::io::Read;
+    let cap = usize::try_from(max).unwrap_or(usize::MAX);
+    let read_cap = cap.saturating_add(1);
+    let pool = &hj_core::BODY_BUFS;
+    match enc {
+        Encoding::Zstd => {
+            match crate::dict::decompress_plain_tls_pooled(input, cap, expected) {
+                Ok(Some(decoded)) => return Some(decoded),
+                Err(()) => return None,
+                Ok(None) => {}
+            }
+            let mut out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
+            let mut reader = match zstd::stream::read::Decoder::new(input) {
+                Ok(r) => r,
+                Err(_) => {
+                    pool.give_buf(out, hj_core::BODY_BUF_CAP);
+                    return None;
+                }
+            };
+            if reader.window_log_max(24).is_err()
+                || reader.take(read_cap as u64).read_to_end(&mut out).is_err()
+                || out.len() > cap
+            {
+                pool.give_buf(out, hj_core::BODY_BUF_CAP);
+                return None;
+            }
+            Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
+        }
+        Encoding::Gzip => {
+            let mut out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
+            let mut decoder = flate2::read::MultiGzDecoder::new(input).take(read_cap as u64);
+            if decoder.read_to_end(&mut out).is_err() || out.len() > cap {
+                pool.give_buf(out, hj_core::BODY_BUF_CAP);
+                return None;
+            }
+            Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
+        }
+        Encoding::Brotli => {
+            let out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
+            let decoded = brotli_decode_exact(input, cap, out)?;
+            Some(pool.freeze(decoded, hj_core::BODY_BUF_CAP))
+        }
+    }
+}
+
 /// [`decode_bytes_bounded`] for an output whose length is already known (`expected`):
 /// the buffer is sized once instead of growing by doubling from a guess, which on a
 /// large body faulted in and copied several intermediate buffers. A wrong `expected`
@@ -455,6 +510,19 @@ pub(crate) fn gzip_bytes_level(input: &[u8], level: u32) -> Vec<u8> {
         Some(())
     })
     .unwrap_or_default()
+}
+
+/// Pre-initialize and touch the calling thread's pooled raw-deflate workspace for
+/// `level` so worker startup pays the one-time ~256 KiB `zlib-rs` state page faults
+/// instead of the first live gzip request.
+pub fn prewarm_gzip_ctx(level: u32) {
+    use flate2::{Compress, Compression};
+    GZIP_CCTX.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if !pool.iter().any(|(l, _)| *l == level) {
+            pool.push((level, Compress::new(Compression::new(level), false)));
+        }
+    });
 }
 
 fn gzip_into(input: &[u8], level: u32, out: &mut Vec<u8>) {
@@ -662,7 +730,6 @@ fn brotli_into(input: &[u8], quality: u32, lgwin: u32, out: Vec<u8>) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::read::GzDecoder;
     use std::io::Read;
 
     #[test]
@@ -694,6 +761,9 @@ mod tests {
         let z = zstd_bytes_level(&identity, 3).unwrap();
         let out = decode_bytes_sized(Encoding::Zstd, &z, MAX_DECODE, identity.len()).unwrap();
         assert_eq!(out, identity);
+        let pooled =
+            decode_bytes_transient(Encoding::Zstd, &z, MAX_DECODE, identity.len()).unwrap();
+        assert_eq!(pooled.as_ref(), identity.as_slice());
         assert_eq!(out.capacity(), identity.len());
         // A wrong guess only changes the growth; the bound is still enforced.
         let small = decode_bytes_sized(Encoding::Zstd, &z, MAX_DECODE, 16).unwrap();
@@ -1013,24 +1083,7 @@ mod tests {
         assert_eq!(Encoding::from_token("gzip, br"), None);
     }
 
-    fn gunzip(data: &[u8]) -> Vec<u8> {
-        let mut d = GzDecoder::new(data);
-        let mut out = Vec::new();
-        d.read_to_end(&mut out).unwrap();
-        out
-    }
-
-    fn unzstd(data: &[u8]) -> Vec<u8> {
-        zstd::decode_all(data).unwrap()
-    }
-
-    fn unbrotli(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        brotli::Decompressor::new(data, 4096)
-            .read_to_end(&mut out)
-            .unwrap();
-        out
-    }
+    use crate::test_util::{gunzip, unbrotli, unzstd};
 
     #[test]
     fn token_strings() {

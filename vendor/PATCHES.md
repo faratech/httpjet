@@ -122,8 +122,22 @@ std-accept path in `uring/mod.rs` sets it itself. io_uring socket ops are unaffe
 
 `driver/uring/buf_ring.rs` (re-exported as `monoio::buf_ring` on Linux `iouring`): adds
 `ProvidedBufRing` (`IORING_REGISTER_PBUF_RING` / `IORING_UNREGISTER_PBUF_RING`),
-`RecvMultiStream` (`IORING_OP_RECV` multishot), `RecvMsgMultiStream`
-(`IORING_OP_RECVMSG_MULTI`), and `register_fixed_files` / `FixedFd`
+`RecvMultiStream` (`IORING_OP_RECV` multishot, including `RecvMultiEvent::{Data, Eof, Rearm}`
+distinguishing peer EOF from `ENOBUFS`/missing-`F_MORE` re-arms), `RecvMsgMultiStream`
+(`IORING_OP_RECVMSG_MULTI`), `reap_completions()` (zero-syscall userspace CQ ring harvest for
+in-pump multishot UDP ACK draining), and `register_fixed_files` / `FixedFd`
 (`IORING_REGISTER_FILES2` sparse fixed-file table), all built on the existing `MultiOp`
 lifecycle with automatic buffer recycling on lease drop. Carry this module through every
 monoio refresh.
+
+### monoio + monoio-rustls + rustls: synchronous borrowed-slice staging & decrypted plaintext drain (2026-12-07)
+
+`monoio/src/io/async_write_rent.rs`, `monoio/src/io/async_read_rent.rs`,
+`monoio-rustls/src/stream.rs`, and `rustls/src/conn.rs`: adds opt-in `stages_borrowed_slices`,
+`stage_borrowed_slices(&[IoSlice<'_>])`, `flush_staged`, and `drain_staged_read(&mut Vec<u8>)`
+hooks (plus stack `[&[u8]; 8]` / `[&[u8]; 64]` slice staging inside
+`ConnectionCommon::write_vectored`) so `monoio_rustls::Stream` and `WriteHalf` encrypt borrowed
+H1/H2 plaintext slices synchronously into pooled owned TLS record buffers before `.await`
+(eliminating `OwnedIoVec`, `Vec<&[u8]>`, and `Vec<u8>` ownership copies without ever passing
+borrowed pointers to `io_uring`) and drain buffered decrypted `rustls` plaintext in one turn.
+Carry these hunks through refreshes.

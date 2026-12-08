@@ -12,7 +12,7 @@ mod scheduling;
 use request_engine::H3RequestEngine;
 pub(crate) use request_engine::{H3EngineMode, configure_engine_mode, engine_counts};
 pub(crate) use scheduling::counts as scheduling_counts;
-use scheduling::{InlineBudget, dispatch_work, sleep_until_opt};
+use scheduling::{InlineBudget, dispatch_work};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
@@ -74,11 +74,10 @@ const MAX_RECV_DRAIN_BATCHES: usize = 8;
 /// included in this total.
 const MAX_COMPLETION_DRAIN_BATCH: usize = 64;
 const MAX_PUMP_ROUNDS: usize = 64;
-const MAX_PUMP_TIME: Duration = Duration::from_micros(if cfg!(target_arch = "aarch64") {
-    1000
-} else {
-    250
-});
+#[cfg(target_arch = "x86_64")]
+const MAX_PUMP_TIME: Duration = Duration::from_micros(250);
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_PUMP_TIME: Duration = Duration::from_micros(1000);
 const MAX_PEER_UNI_STREAMS: usize = 16;
 /// Advertised MAX_STREAMS for client request streams, and the admission bound the
 /// accept loop enforces itself so a transport bug that over-reports peer streams
@@ -380,7 +379,7 @@ impl H3RequestConfig {
 struct H3RequestSnapshot {
     config: H3RequestConfig,
     generation: Option<crate::serving_generation::RequestGeneration>,
-    deadline: Option<H3RequestDeadlineKey>,
+    deadline: Option<DeadlineKey<StreamId>>,
     /// Extension state for `deadline`, armed with it (#1035).
     progress: Option<BodyProgress<Instant>>,
     /// Queued in `H3State::readable_requests`.
@@ -404,27 +403,27 @@ impl H3RequestSnapshot {
 /// StreamId, is the tie-breaker because a whole accept batch commonly shares
 /// one deadline.
 #[derive(Clone, Copy, Debug)]
-struct H3RequestDeadlineKey {
+struct DeadlineKey<T> {
     when: Instant,
     sequence: u64,
-    stream: StreamId,
+    id: T,
 }
 
-impl PartialEq for H3RequestDeadlineKey {
+impl<T> PartialEq for DeadlineKey<T> {
     fn eq(&self, other: &Self) -> bool {
         self.when == other.when && self.sequence == other.sequence
     }
 }
 
-impl Eq for H3RequestDeadlineKey {}
+impl<T> Eq for DeadlineKey<T> {}
 
-impl PartialOrd for H3RequestDeadlineKey {
+impl<T> PartialOrd for DeadlineKey<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for H3RequestDeadlineKey {
+impl<T> Ord for DeadlineKey<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.when
             .cmp(&other.when)
@@ -817,17 +816,18 @@ pub(crate) fn self_signed_config() -> io::Result<Arc<rustls::ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
-static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
-static MAX_ACK_DELAY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+static MAX_ACK_DELAY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
 /// Startup-configured QUIC congestion controller (`0 = cubic`, `1 = bbr`).
 static H3_CC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Set when `SO_ATTACH_REUSEPORT_CBPF` DCID steering is active (or single-worker),
 /// making QUIC connection migration safe across NAT rebinding.
 static H3_DCID_CBPF_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// Initial QUIC congestion window in bytes (48 * 1200 B = 57.6 KiB) so medium
-/// responses avoid multi-RTT slow-start stalls without overwhelming WAN links.
-const H3_INITIAL_CWND: u64 = 48 * 1200;
+/// Initial QUIC congestion window in bytes (64 * 1200 B = 76.8 KiB): fits a full
+/// 64 KiB response in initial cwnd while keeping 96-connection bursts within
+/// default 208 KiB peer OS `rmem_max` buffers to avoid 25 ms PTO tail cliffs.
+const H3_INITIAL_CWND: u64 = 64 * 1200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum H3CongestionController {
@@ -876,7 +876,10 @@ fn server_config(rustls_cfg: Arc<rustls::ServerConfig>) -> io::Result<ServerConf
     transport.stream_receive_window((1024u32 * 1024).into());
     transport.receive_window((8u32 * 1024 * 1024).into());
     transport.send_window(16 * 1024 * 1024);
-    transport.initial_rtt(std::time::Duration::from_millis(50));
+    let mut mtu = quinn_proto::MtuDiscoveryConfig::default();
+    mtu.upper_bound(1452);
+    transport.mtu_discovery_config(Some(mtu));
+    transport.initial_rtt(std::time::Duration::from_millis(20));
     match H3_CC_MODE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => {
             let mut bbr = quinn_proto::congestion::BbrConfig::default();
@@ -964,7 +967,7 @@ struct H3State {
     /// Receive deadlines for unfinished request streams. The same key is held
     /// in `inflight_requests[id].snapshot`, so completion removes it directly in
     /// O(log N). Equal batch deadlines never trigger a scan of remaining streams.
-    request_deadlines: BTreeSet<H3RequestDeadlineKey>,
+    request_deadlines: BTreeSet<DeadlineKey<StreamId>>,
     next_request_deadline_sequence: u64,
     /// Unfinished request streams with data, FIN or a reset to read: each newly
     /// accepted stream and each `StreamEvent::Readable`, at most once per stream
@@ -1078,10 +1081,10 @@ impl H3State {
         if let std::collections::hash_map::Entry::Vacant(slot) = self.inflight_requests.entry(id) {
             if let Some(timeout) = snapshot.config.timeout {
                 let deadline = accepted_at + timeout;
-                let key = H3RequestDeadlineKey {
+                let key = DeadlineKey {
                     when: deadline,
                     sequence: self.next_request_deadline_sequence,
-                    stream: id,
+                    id,
                 };
                 snapshot.deadline = Some(key);
                 snapshot.progress = Some(BodyProgress::new(
@@ -1186,7 +1189,7 @@ impl H3State {
         self.request_deadlines
             .first()
             .filter(|key| key.when <= now)
-            .map(|key| key.stream)
+            .map(|key| key.id)
     }
 }
 
@@ -1202,35 +1205,6 @@ fn recv_drain_should_continue(completed_batches: usize, received_messages: usize
     received_messages == GRO_BATCH && completed_batches < MAX_RECV_DRAIN_BATCHES
 }
 
-#[derive(Clone, Copy)]
-struct ConnectionDeadlineKey {
-    when: Instant,
-    sequence: u64,
-    handle: ConnectionHandle,
-}
-
-impl PartialEq for ConnectionDeadlineKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.when == other.when && self.sequence == other.sequence
-    }
-}
-
-impl Eq for ConnectionDeadlineKey {}
-
-impl PartialOrd for ConnectionDeadlineKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ConnectionDeadlineKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.when
-            .cmp(&other.when)
-            .then_with(|| self.sequence.cmp(&other.sequence))
-    }
-}
-
 /// Per-core index of each connection's next deadline: its QUIC timer or an HTTP/3
 /// handshake, request or send-stall deadline ([`connection_deadline`]). There is
 /// exactly one node per connection, so neither packet processing nor the timer wait
@@ -1238,8 +1212,8 @@ impl Ord for ConnectionDeadlineKey {
 /// path that touches a connection drives it, and every drive re-syncs its node.
 #[derive(Default)]
 struct ConnectionDeadlineIndex {
-    ordered: BTreeSet<ConnectionDeadlineKey>,
-    by_connection: FxConnMap<ConnectionDeadlineKey>,
+    ordered: BTreeSet<DeadlineKey<ConnectionHandle>>,
+    by_connection: FxConnMap<DeadlineKey<ConnectionHandle>>,
     next_sequence: u64,
 }
 
@@ -1262,10 +1236,10 @@ impl ConnectionDeadlineIndex {
                 self.ordered.insert(*key);
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                self.ordered.insert(*entry.insert(ConnectionDeadlineKey {
+                self.ordered.insert(*entry.insert(DeadlineKey {
                     when,
                     sequence,
-                    handle,
+                    id: handle,
                 }));
             }
         }
@@ -1288,8 +1262,8 @@ impl ConnectionDeadlineIndex {
                 break;
             }
             self.ordered.remove(&key);
-            self.by_connection.remove(&key.handle);
-            affected.insert(key.handle);
+            self.by_connection.remove(&key.id);
+            affected.insert(key.id);
         }
     }
 }
@@ -3058,7 +3032,7 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
-const MAX_TX_DATAGRAMS: usize = 32;
+const MAX_TX_DATAGRAMS: usize = 48;
 
 async fn flush_conn(
     udp: &IoUringDatagram,
@@ -3297,6 +3271,50 @@ fn with_cached_h3_coalesced_wire<R>(
     })
 }
 
+struct CachedH3FramedHead {
+    headers: std::sync::Weak<http::HeaderMap>,
+    body_len: usize,
+    framed_head: Bytes,
+}
+
+const H3_FRAMED_HEAD_SLOTS: usize = 32;
+
+thread_local! {
+    static H3_FRAMED_HEAD: std::cell::RefCell<[Option<CachedH3FramedHead>; H3_FRAMED_HEAD_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; H3_FRAMED_HEAD_SLOTS]) };
+}
+
+fn with_cached_h3_framed_head_bytes<R>(
+    shared_headers: &Arc<http::HeaderMap>,
+    body_len: usize,
+    f: impl FnOnce(&Bytes) -> R,
+) -> R {
+    let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
+    let idx = ((hdr_ptr >> 4) ^ body_len) & (H3_FRAMED_HEAD_SLOTS - 1);
+    H3_FRAMED_HEAD.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+            && slot.headers.as_ptr() as usize == hdr_ptr
+            && slot.body_len == body_len
+        {
+            return f(&slot.framed_head);
+        }
+        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, 16);
+        write_varint(&mut data, 0x00);
+        write_varint(&mut data, body_len as u64);
+        let framed_head = Bytes::from(data);
+        if let Some(slot) = table.get_mut(idx) {
+            let inserted = slot.insert(CachedH3FramedHead {
+                headers: Arc::downgrade(shared_headers),
+                body_len,
+                framed_head,
+            });
+            return f(&inserted.framed_head);
+        }
+        f(&framed_head)
+    })
+}
+
 fn write_h3_memo_hit_direct(
     conn: &mut quinn_proto::Connection,
     st: &mut H3State,
@@ -3316,16 +3334,19 @@ fn write_h3_memo_hit_direct(
         let outcome = {
             let mut try_write = |wire: &Bytes| -> SmallWrite {
                 let mut ss = conn.send_stream(stream);
-                match ss.write(wire) {
-                    Ok(n) if n == wire.len() => {
+                let mut chunk = [wire.clone()];
+                let res = ss.write_chunks(&mut chunk);
+                let [rem] = chunk;
+                match res {
+                    Ok(_) if rem.is_empty() => {
                         let _ = ss.finish();
                         SmallWrite::Done
                     }
-                    Ok(n) => SmallWrite::Partial {
-                        rem: wire.slice(n..),
-                        wrote_any: n > 0,
+                    Ok(written) => SmallWrite::Partial {
+                        rem,
+                        wrote_any: written.bytes > 0,
                     },
-                    Err(WriteError::Blocked) => SmallWrite::Blocked(wire.clone()),
+                    Err(WriteError::Blocked) => SmallWrite::Blocked(rem),
                     Err(WriteError::Stopped(_)) => SmallWrite::Stopped,
                     Err(_) => SmallWrite::Error,
                 }
@@ -3380,70 +3401,42 @@ fn write_h3_memo_hit_direct(
             }
         }
     } else {
-        // Large memo hit (> 4 KiB, e.g. cache-h3 / big-h3): attempt a direct
-        // synchronous write of HEADERS + DATA frame header + body into QUIC's
-        // initial stream window first. When it fits (common case), this avoids
-        // global egress-budget CAS, Arc::new(lease), 2x Bytes::from_owner allocs,
-        // and PendingPart queue setup. Only the unwritten remainder (if any)
-        // reserves egress budget and queues.
-        let mut data_hdr = [0u8; 16];
-        let mut data_hdr_len = 0usize;
-        write_varint_fixed(&mut data_hdr, &mut data_hdr_len, 0x00);
-        write_varint_fixed(&mut data_hdr, &mut data_hdr_len, body.len() as u64);
-
+        // Large memo hit (> 4 KiB, e.g. cache-h3 / big-h3): write cached
+        // `[HEADERS + DATA frame header]` + shared `body` in a SINGLE zero-copy
+        // `ss.write_chunks` call. Avoids `SendStream::write(&[u8])` allocating
+        // and `memcpy`ing a fresh 64 KiB `Vec<u8>` per hit while reducing stream
+        // map lookups from 3 to 1.
         enum LargeWrite {
             Done,
             Stopped,
             Error,
-            /// Blocked/partial during HEADERS (`head_rem` still to write, plus full DATA frame).
-            RemHead {
+            Remaining {
                 head_rem: Bytes,
+                body_rem: Bytes,
                 wrote_any: bool,
-            },
-            /// HEADERS sent; blocked/partial during DATA frame header (`hdr_off..data_hdr_len` + full body).
-            RemDataHdr {
-                hdr_off: usize,
-            },
-            /// HEADERS + DATA frame header sent; blocked/partial during body (`body_off..`).
-            RemBody {
-                body_off: usize,
             },
         }
 
-        let outcome = with_cached_h3_shared_headers_bytes(shared_headers, |head| {
+        let outcome = with_cached_h3_framed_head_bytes(shared_headers, body.len(), |framed_head| {
             let mut ss = conn.send_stream(stream);
-            match ss.write(head) {
-                Ok(n) if n == head.len() => {}
-                Ok(n) => {
-                    return LargeWrite::RemHead {
-                        head_rem: head.slice(n..),
-                        wrote_any: n > 0,
-                    };
-                }
-                Err(WriteError::Blocked) => {
-                    return LargeWrite::RemHead {
-                        head_rem: head.clone(),
-                        wrote_any: false,
-                    };
-                }
-                Err(WriteError::Stopped(_)) => return LargeWrite::Stopped,
-                Err(_) => return LargeWrite::Error,
-            }
-            let hdr_slice = data_hdr.get(..data_hdr_len).unwrap_or(&[]);
-            match ss.write(hdr_slice) {
-                Ok(n) if n == hdr_slice.len() => {}
-                Ok(n) => return LargeWrite::RemDataHdr { hdr_off: n },
-                Err(WriteError::Blocked) => return LargeWrite::RemDataHdr { hdr_off: 0 },
-                Err(WriteError::Stopped(_)) => return LargeWrite::Stopped,
-                Err(_) => return LargeWrite::Error,
-            }
-            match ss.write(body) {
-                Ok(n) if n == body.len() => {
+            let mut chunks = [framed_head.clone(), body.clone()];
+            let res = ss.write_chunks(&mut chunks);
+            let [head_rem, body_rem] = chunks;
+            match res {
+                Ok(_) if head_rem.is_empty() && body_rem.is_empty() => {
                     let _ = ss.finish();
                     LargeWrite::Done
                 }
-                Ok(n) => LargeWrite::RemBody { body_off: n },
-                Err(WriteError::Blocked) => LargeWrite::RemBody { body_off: 0 },
+                Ok(written) => LargeWrite::Remaining {
+                    head_rem,
+                    body_rem,
+                    wrote_any: written.bytes > 0,
+                },
+                Err(WriteError::Blocked) => LargeWrite::Remaining {
+                    head_rem,
+                    body_rem,
+                    wrote_any: false,
+                },
                 Err(WriteError::Stopped(_)) => LargeWrite::Stopped,
                 Err(_) => LargeWrite::Error,
             }
@@ -3455,84 +3448,79 @@ fn write_h3_memo_hit_direct(
                 cancel_dispatched_request(st, stream);
                 true
             }
-            LargeWrite::RemHead {
+            LargeWrite::Remaining {
                 head_rem,
+                body_rem,
                 wrote_any,
             } => {
-                let framed_body = body.len().saturating_add(data_hdr_len);
-                let lease = match st.egress_budget.as_ref() {
-                    Some(budget) => match budget.reserve_with_shared(head_rem.len(), framed_body) {
-                        Some(l) => Some(l),
-                        None => {
-                            if wrote_any {
+                if head_rem.is_empty() {
+                    let lease = match st.egress_budget.as_ref() {
+                        Some(budget) => match budget.reserve_with_shared(0, body_rem.len()) {
+                            Some(l) => Some(l),
+                            None => {
                                 let mut ss = conn.send_stream(stream);
                                 let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
                                 cancel_dispatched_request(st, stream);
                                 return true;
                             }
-                            return false;
+                        },
+                        None => None,
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::contiguous(body_rem, lease),
+                        None,
+                        None,
+                    );
+                    true
+                } else {
+                    let lease = match st.egress_budget.as_ref() {
+                        Some(budget) => {
+                            match budget.reserve_with_shared(head_rem.len(), body_rem.len()) {
+                                Some(l) => Some(l),
+                                None => {
+                                    if wrote_any {
+                                        let mut ss = conn.send_stream(stream);
+                                        let _ = ss.reset(quinn_proto::VarInt::from_u32(
+                                            H3_INTERNAL_ERROR,
+                                        ));
+                                        cancel_dispatched_request(st, stream);
+                                        return true;
+                                    }
+                                    return false;
+                                }
+                            }
                         }
-                    },
-                    None => None,
-                };
-                let (head_rem, body_owned) = match lease {
-                    Some(lease) => {
-                        let lease = Arc::new(lease);
-                        (
-                            h3_bytes_with_lease(head_rem, lease.clone()),
-                            h3_bytes_with_lease(body.clone(), lease),
-                        )
-                    }
-                    None => (head_rem, body.clone()),
-                };
-                write_direct_or_queue(
-                    conn,
-                    st,
-                    stream,
-                    PendingPart::Contiguous {
-                        data: head_rem,
-                        ack: None,
-                    },
-                    Some(PendingPart::data_frame(body_owned, None, None)),
-                    None,
-                );
-                true
-            }
-            LargeWrite::RemDataHdr { hdr_off } => {
-                let rem_bytes = (data_hdr_len - hdr_off).saturating_add(body.len());
-                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem_bytes) else {
-                    let mut ss = conn.send_stream(stream);
-                    let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
-                    cancel_dispatched_request(st, stream);
-                    return true;
-                };
-                let part = PendingPart::DataFrame {
-                    header: data_hdr,
-                    header_len: data_hdr_len,
-                    header_off: hdr_off,
-                    data: leased_h3_bytes(body.clone(), lease),
-                    ack: None,
-                };
-                write_direct_or_queue(conn, st, stream, part, None, None);
-                true
-            }
-            LargeWrite::RemBody { body_off } => {
-                let rem = body.slice(body_off..);
-                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
-                    let mut ss = conn.send_stream(stream);
-                    let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
-                    cancel_dispatched_request(st, stream);
-                    return true;
-                };
-                write_direct_or_queue(
-                    conn,
-                    st,
-                    stream,
-                    PendingPart::contiguous(rem, lease),
-                    None,
-                    None,
-                );
-                true
+                        None => None,
+                    };
+                    let (head_rem, body_rem) = match lease {
+                        Some(lease) => {
+                            let lease = Arc::new(lease);
+                            (
+                                h3_bytes_with_lease(head_rem, lease.clone()),
+                                h3_bytes_with_lease(body_rem, lease),
+                            )
+                        }
+                        None => (head_rem, body_rem),
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::Contiguous {
+                            data: head_rem,
+                            ack: None,
+                        },
+                        Some(PendingPart::Contiguous {
+                            data: body_rem,
+                            ack: None,
+                        }),
+                        None,
+                    );
+                    true
+                }
             }
         }
     }
@@ -4517,6 +4505,116 @@ async fn recv_drain(
     deadlines.extend_due(affected, Instant::now());
 }
 
+/// Drain incoming UDP datagrams: prefers already-reaped `IORING_OP_RECVMSG_MULTI`
+/// completions from the `ProvidedBufRing` with zero `recvmmsg` syscalls, falling
+/// back to `recv_drain` only when multishot is inactive or terminates (e.g. ENOBUFS).
+#[allow(clippy::too_many_arguments)]
+async fn drain_rx(
+    udp: &IoUringDatagram,
+    pbuf_ring: Option<&std::rc::Rc<monoio::buf_ring::ProvidedBufRing>>,
+    recv_multi: &mut Option<monoio::buf_ring::RecvMsgMultiStream>,
+    max_multi: usize,
+    recv_bufs: &mut RecvSlots,
+    recv_metas: &mut [quinn_udp::RecvMeta; GRO_BATCH],
+    scratch: &mut Vec<u8>,
+    endpoint: &mut Endpoint,
+    conns: &mut FxConnMap<quinn_proto::Connection>,
+    h3: &mut FxConnMap<H3State>,
+    deadlines: &mut ConnectionDeadlineIndex,
+    epoch_ctr: &mut u64,
+    handshakes: &Arc<AtomicU64>,
+    runtime: &H3RuntimeConfig,
+    policy: &QuicServerPolicy,
+    accepting_connections: bool,
+    now: Instant,
+    affected: &mut FxConnSet,
+) {
+    if recv_multi.is_some() {
+        let mut rearm_needed = false;
+        for _ in 0..max_multi {
+            let Some(next) = recv_multi.as_mut().and_then(|s| s.try_next_msg()) else {
+                break;
+            };
+            match next {
+                Ok(Some(lease)) => {
+                    let parsed = recv_multi
+                        .as_ref()
+                        .and_then(|s| datagram::parse_recvmsg_multi(&lease, s.msghdr()));
+                    if let Some(p) = parsed {
+                        handle_received_datagram(
+                            udp,
+                            p.addr,
+                            p.dst_ip,
+                            p.ecn,
+                            p.payload,
+                            p.stride,
+                            scratch,
+                            endpoint,
+                            conns,
+                            h3,
+                            epoch_ctr,
+                            handshakes,
+                            runtime,
+                            policy,
+                            accepting_connections,
+                            now,
+                            affected,
+                        )
+                        .await;
+                    }
+                    drop(lease);
+                }
+                Ok(None) | Err(_) => {
+                    rearm_needed = true;
+                    break;
+                }
+            }
+        }
+        if rearm_needed {
+            *recv_multi = pbuf_ring.and_then(|ring| udp.rearm_recvmsg_multi(ring));
+            recv_drain(
+                udp,
+                recv_bufs,
+                recv_metas,
+                scratch,
+                endpoint,
+                conns,
+                h3,
+                deadlines,
+                epoch_ctr,
+                handshakes,
+                runtime,
+                policy,
+                accepting_connections,
+                now,
+                affected,
+            )
+            .await;
+        } else {
+            deadlines.extend_due(affected, now);
+        }
+        return;
+    }
+    recv_drain(
+        udp,
+        recv_bufs,
+        recv_metas,
+        scratch,
+        endpoint,
+        conns,
+        h3,
+        deadlines,
+        epoch_ctr,
+        handshakes,
+        runtime,
+        policy,
+        accepting_connections,
+        now,
+        affected,
+    )
+    .await;
+}
+
 /// Cooperative send/recv pump (mirrors quinn's drive_transmit + wake_by_ref interleave):
 /// drive the `to_drive` connections (each sends a bounded ≤20-datagram chunk), then process
 /// any ACKs those sends elicited, and repeat — so a connection streams its whole
@@ -4527,6 +4625,8 @@ async fn recv_drain(
 #[allow(clippy::too_many_arguments)]
 async fn pump<const ROUND_LIMIT: usize>(
     udp: &IoUringDatagram,
+    pbuf_ring: Option<&std::rc::Rc<monoio::buf_ring::ProvidedBufRing>>,
+    recv_multi: &mut Option<monoio::buf_ring::RecvMsgMultiStream>,
     recv_bufs: &mut RecvSlots,
     recv_metas: &mut [quinn_udp::RecvMeta; GRO_BATCH],
     scratch: &mut Vec<u8>,
@@ -4572,15 +4672,16 @@ async fn pump<const ROUND_LIMIT: usize>(
             .is_some_and(H3RequestEngine::allows_inline);
     let pump_started = (bound_pump_time && !to_drive.is_empty()).then(Instant::now);
     let mut rounds = 0;
+    let batch_enabled = udp.batch_enabled();
     while !to_drive.is_empty() && rounds < ROUND_LIMIT {
         rounds += 1;
         next.clear();
+        let round_now = batch_enabled.then(Instant::now);
         for hd in to_drive.drain() {
             touched.push(hd);
-            // Earlier handles can await UDP writability. Refresh the clock per
-            // handle so QUIC timers and request deadlines never use a stale round
-            // timestamp under load.
-            let now = Instant::now();
+            // Batched sends enqueue synchronously without awaiting UDP writability,
+            // so one timestamp per round suffices; scalar sends refresh per handle.
+            let now = round_now.unwrap_or_else(Instant::now);
             let more_to_send = drive_one_conn(
                 udp,
                 endpoint,
@@ -4610,12 +4711,43 @@ async fn pump<const ROUND_LIMIT: usize>(
             udp.flush_pending();
         }
         // Process ACKs our sends elicited so cwnd/loss-detection stay current.
-        let now = Instant::now();
-        recv_drain(
-            udp, recv_bufs, recv_metas, scratch, endpoint, conns, h3, deadlines, epoch_ctr,
-            handshakes, runtime, policy, accepting, now, &mut next,
-        )
-        .await;
+        // When `IORING_OP_RECVMSG_MULTI` is armed (`recv_multi.is_some()`), kernel
+        // softirq posts incoming UDP packets directly into the mmap'd CQ ring:
+        // reap CQEs in userspace (`reap_completions`, zero syscalls!) and drain via
+        // `drain_rx` instead of issuing a redundant `recvmmsg` (`EAGAIN`) syscall
+        // on every single-packet flush.
+        if recv_multi.is_some() {
+            monoio::buf_ring::reap_completions();
+            let now = round_now.unwrap_or_else(Instant::now);
+            drain_rx(
+                udp,
+                pbuf_ring,
+                recv_multi,
+                MAX_RECV_DRAIN_BATCHES * GRO_BATCH,
+                recv_bufs,
+                recv_metas,
+                scratch,
+                endpoint,
+                conns,
+                h3,
+                deadlines,
+                epoch_ctr,
+                handshakes,
+                runtime,
+                policy,
+                accepting,
+                now,
+                &mut next,
+            )
+            .await;
+        } else {
+            let now = Instant::now();
+            recv_drain(
+                udp, recv_bufs, recv_metas, scratch, endpoint, conns, h3, deadlines, epoch_ctr,
+                handshakes, runtime, policy, accepting, now, &mut next,
+            )
+            .await;
+        }
         std::mem::swap(to_drive, &mut next);
         if udp.send_blocked() {
             // Pending work and payloads survive until the socket-writable arm;
@@ -4853,6 +4985,7 @@ async fn endpoint_loop_concurrent(
     let mut pending_work = FxConnSet::default();
     let mut draining = false;
     let mut drain_deadline: Option<Instant> = None;
+    let mut timeout_sleep: Option<(Instant, std::pin::Pin<Box<monoio::time::Sleep>>)> = None;
     // Socket capability probing and driver allocations belong to preparation,
     // not the published serving lifetime. No packet is consumed before release.
     if ready.send(Ok(())).is_err() || !activation.wait().await {
@@ -4887,6 +5020,8 @@ async fn endpoint_loop_concurrent(
             deadlines.extend_due(&mut pending_work, now);
             complete_overdue_pump(pump::<MAX_PUMP_ROUNDS>(
                 &udp,
+                pbuf_ring.as_ref(),
+                &mut recv_multi,
                 &mut recv_bufs,
                 &mut recv_metas,
                 &mut scratch,
@@ -4911,6 +5046,24 @@ async fn endpoint_loop_concurrent(
             continue;
         }
         let next_timeout = deadlines.next().into_iter().chain(drain_deadline).min();
+        if let Some(target_dl) = next_timeout {
+            let needs_rearm = match &timeout_sleep {
+                None => true,
+                Some((armed_dl, _)) => target_dl < *armed_dl,
+            };
+            if needs_rearm {
+                let wait = target_dl.saturating_duration_since(now);
+                match timeout_sleep.as_mut() {
+                    Some((armed_dl, sleep)) => {
+                        *armed_dl = target_dl;
+                        sleep.as_mut().set(monoio::time::sleep(wait));
+                    }
+                    None => {
+                        timeout_sleep = Some((target_dl, Box::pin(monoio::time::sleep(wait))));
+                    }
+                }
+            }
+        }
         let has_pending_work = !pending_work.is_empty() && !udp.send_blocked();
         monoio::select! {
             biased;
@@ -4921,7 +5074,7 @@ async fn endpoint_loop_concurrent(
                 let now = Instant::now();
                 drain_deadline = Some(now + super::URING_DRAIN_GRACE);
                 pending_work.extend(conns.keys().copied());
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, false, &mut pending_work).await;
+                pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, false, &mut pending_work).await;
             }
             // Queued sendmmsg payloads wait here instead of monopolizing the
             // actor in an async send. Readiness waits carry no payload pointers.
@@ -4938,11 +5091,13 @@ async fn endpoint_loop_concurrent(
                 writable_wait.as_mut().expect("a queued batch has a readiness waiter")
                     .as_mut().set(udp.writable());
                 udp.flush_pending();
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
             // (1) Finished request(s): write each response into its stream, then pump the
             // sends (the response streams out cooperatively, interleaved with ACK processing).
-            comp = comp_rx.recv_async() => {
+            // Gated when `inflight == 0 && comp_rx.is_empty()` so F1 on-core memo hits
+            // never acquire/release `flume`'s cross-thread spinlock on every UDP wakeup.
+            comp = comp_rx.recv_async(), if inflight.get() > 0 || !comp_rx.is_empty() => {
                 let mut completed = 0;
                 if let Ok(c) = comp {
                     let hd = c.conn;
@@ -4959,7 +5114,7 @@ async fn endpoint_loop_concurrent(
                     pending_work.insert(hd);
                     completed += 1;
                 }
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
             // (2a) Direct io_uring multishot recvmsg over ProvidedBufRing: the
             // kernel delivers incoming UDP/GRO datagrams directly into ring
@@ -4999,8 +5154,8 @@ async fn endpoint_loop_concurrent(
                             .await;
                         }
                         drop(lease);
-                        recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
-                        pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                        drain_rx(&udp, pbuf_ring.as_ref(), &mut recv_multi, MAX_RECV_DRAIN_BATCHES * GRO_BATCH - 1, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
+                        pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
                     }
                     Ok(None) | Err(_) => {
                         // Multishot stream terminated (e.g. ENOBUFS); re-arm on the
@@ -5009,7 +5164,7 @@ async fn endpoint_loop_concurrent(
                             .as_ref()
                             .and_then(|ring| udp.rearm_recvmsg_multi(ring));
                         recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
-                        pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                        pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
                     }
                 }
             }
@@ -5018,19 +5173,36 @@ async fn endpoint_loop_concurrent(
                 readable_wait.set(udp.readable());
                 let now = Instant::now();
                 recv_drain(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
             // (3) A QUIC timer (handshake retransmit / idle / pacing) or absolute
             // HTTP/3 deadline fired — pump every connection the index holds as due.
-            _ = sleep_until_opt(next_timeout) => {
+            // Reuses one pinned `Sleep` across wakeups and lazily extends when a
+            // deadline moved later, avoiding per-packet monoio timer-wheel churn.
+            _ = async {
+                match timeout_sleep.as_mut() {
+                    Some((_, sleep)) => sleep.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if next_timeout.is_some() => {
                 let now = Instant::now();
-                deadlines.extend_due(&mut pending_work, now);
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                if let Some(target_dl) = next_timeout
+                    && now < target_dl
+                {
+                    if let Some((armed_dl, sleep)) = timeout_sleep.as_mut() {
+                        *armed_dl = target_dl;
+                        sleep.as_mut().set(monoio::time::sleep(target_dl - now));
+                    }
+                } else {
+                    timeout_sleep = None;
+                    deadlines.extend_due(&mut pending_work, now);
+                    pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                }
             }
             // (4) Locally runnable work left by the cooperative round cap. It
             // does not depend on a fresh packet or an unrelated QUIC timeout.
             _ = pending_work_wait(has_pending_work) => {
-                pump::<MAX_PUMP_ROUNDS>(&udp, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
+                pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
         }
     }
@@ -6245,6 +6417,9 @@ fn per_core_h3_pipeline(
     ready: super::WorkerReadyTx,
     activation: super::worker_group::ActivationGate,
 ) {
+    let _pinned_classes =
+        crate::memtrim::pin_size_classes(super::WORKER_PIN_MIN_CLASS, super::WORKER_PIN_MAX_CLASS);
+    let _pinned_h3_burst = crate::memtrim::pin_burst_pages(64, 8192, 8);
     let initial_policy = policy_handle.load_full();
     let mut rt = match super::build_core_runtime() {
         Ok(runtime) => runtime,
@@ -10094,8 +10269,11 @@ mod admission_tests {
                 assert!(deadlines.next().is_some_and(|deadline| deadline <= now));
                 deadlines.extend_due(&mut work, now);
                 assert!(work.contains(&hd));
+                let mut no_recv_multi = None;
                 let pump = pump::<MAX_PUMP_ROUNDS>(
                     &udp,
+                    None,
+                    &mut no_recv_multi,
                     &mut slots,
                     &mut metas,
                     &mut scratch,
@@ -10219,8 +10397,11 @@ mod admission_tests {
             let udp = IoUringDatagram::new(UdpSocket::from_std(socket).unwrap()).unwrap();
             // The final drain of a capped pump already consumed the credit
             // datagram. No rounds remain, but its queued Writable must survive.
+            let mut no_recv_multi = None;
             pump::<0>(
                 &udp,
+                None,
+                &mut no_recv_multi,
                 &mut slots,
                 &mut metas,
                 &mut scratch,
@@ -10247,6 +10428,8 @@ mod admission_tests {
             pending_work_wait(!work.is_empty()).await;
             pump::<1>(
                 &udp,
+                None,
+                &mut no_recv_multi,
                 &mut slots,
                 &mut metas,
                 &mut scratch,
@@ -10598,13 +10781,13 @@ mod admission_tests {
 
     #[test]
     fn either_gso_cap_stops_at_quinn_congestion_or_pacing_without_acks() {
-        for cap in [10, 20] {
+        for cap in [10, 20, 32, 48] {
             let mut h = Harness::new(65_000);
             let now = Instant::now();
             let mut e = h.establish(spoofed(99), now);
             let conn = e.conns.get_mut(&e.hd).unwrap();
             let id = conn.streams().open(Dir::Uni).unwrap();
-            let body = vec![0x5a; 256 * 1024];
+            let body = vec![0x5a; 512 * 1024];
             assert_eq!(conn.send_stream(id).write(&body).unwrap(), body.len());
             let window = conn.stats().path.cwnd;
             let mut bytes = 0usize;
@@ -10853,9 +11036,9 @@ mod admission_tests {
         let wire = encode_h3_response(
             http::StatusCode::OK,
             &http::HeaderMap::new(),
-            &vec![0x6b; 64 * 1024],
+            &vec![0x6b; 192 * 1024],
         );
-        let global = Arc::new(hj_core::budget::BodyBufferBudget::new(128 * 1024));
+        let global = Arc::new(hj_core::budget::BodyBufferBudget::new(256 * 1024));
         let lease = H3EgressBudget::new(global.clone())
             .reserve(wire.len())
             .unwrap();

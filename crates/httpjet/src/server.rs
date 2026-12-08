@@ -11,8 +11,6 @@ use std::io;
 use std::os::fd::FromRawFd;
 
 use socket2::{Socket, Type};
-#[cfg(test)]
-use tokio::net::TcpListener;
 
 pub(crate) fn set_cloexec(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
     let flags =
@@ -199,83 +197,6 @@ fn adopt_planned_sockets(
 /// fd by introspection (`getsockname`/`SO_TYPE`), NOT by `LISTEN_FDNAMES` (systemd
 /// collapses duplicate names), so fd order does not matter. Does NOT re-bind/re-listen.
 
-/// One inherited activation fd, classified by family/type/address.
-#[cfg(test)]
-#[allow(dead_code)]
-enum Adopted {
-    Http(tokio::net::TcpListener),
-    Https(tokio::net::TcpListener),
-    Quic(std::net::UdpSocket),
-    Unix(std::os::unix::net::UnixListener),
-    /// Nothing httpjet serves on — the caller closes the fd (loud in the logs).
-    Unknown,
-}
-
-/// (Tier 2) Classify ONE socket-activated fd by family/type/address: TCP STREAM
-/// (http/https) and UDP DGRAM (quic) against the configured addresses, and AF_UNIX
-/// STREAM by exact pathname match against the configured UDS path. Everything else
-/// is `Unknown` and gets closed.
-///
-/// The two roles normally use different ports, and then the port alone decides, so a
-/// `.socket` unit may bind any address for it (wildcard, dual-stack, one interface).
-/// When both roles share a port only the full address can tell them apart: matching
-/// on the port there adopted the TLS listener's fds as plain HTTP.
-#[cfg(test)]
-fn classify_activated(
-    sock: Socket,
-    http: std::net::SocketAddr,
-    https: std::net::SocketAddr,
-    uds_path: Option<&std::path::Path>,
-) -> io::Result<Adopted> {
-    let ty = sock.r#type()?;
-    let local = sock.local_addr()?;
-    if local.is_unix() {
-        // Adopt only the EXACT configured path; an unmatched AF_UNIX fd is a
-        // misconfigured .socket unit — close it rather than serve on a mystery socket.
-        if ty == Type::STREAM && local.as_pathname().is_some_and(|p| Some(p) == uds_path) {
-            // Every peer of this listener is trusted as loopback (purge and ready
-            // endpoints, mTLS exemption), so the socket file's mode is the access
-            // boundary. systemd's default SocketMode is 0666: refuse to serve on it.
-            if let Some(path) = local.as_pathname() {
-                use std::os::unix::fs::PermissionsExt;
-                if std::fs::symlink_metadata(path)?.permissions().mode() & 0o002 != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "inherited unix listener {} is world-writable; set SocketMode=0660 (its peers are trusted as loopback)",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            // socket2 hands the fd over as an OwnedFd; std adopts it by value.
-            let owned: std::os::fd::OwnedFd = sock.into();
-            return Ok(Adopted::Unix(std::os::unix::net::UnixListener::from(owned)));
-        }
-        return Ok(Adopted::Unknown);
-    }
-    let Some(local) = local.as_socket() else {
-        return Ok(Adopted::Unknown);
-    };
-    let serves = |role: std::net::SocketAddr| {
-        if http.port() == https.port() {
-            local == role
-        } else {
-            local.port() == role.port()
-        }
-    };
-    if ty == Type::STREAM && serves(http) {
-        return Ok(Adopted::Http(TcpListener::from_std(sock.into())?));
-    }
-    if ty == Type::STREAM && serves(https) {
-        return Ok(Adopted::Https(TcpListener::from_std(sock.into())?));
-    }
-    if ty == Type::DGRAM && serves(https) {
-        return Ok(Adopted::Quic(sock.into()));
-    }
-    Ok(Adopted::Unknown)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,17 +248,6 @@ mod classify_tests {
         s
     }
 
-    fn unix(path: &std::path::Path) -> Socket {
-        // Dropping a bound UnixListener does NOT unlink its file — clear any
-        // leftover from an earlier bind in this test.
-        let _ = std::fs::remove_file(path);
-        let s = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
-        s.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
-        s.set_nonblocking(true).unwrap();
-        s.listen(8).unwrap();
-        s
-    }
-
     fn port_of(s: &Socket) -> u16 {
         s.local_addr().unwrap().as_socket().unwrap().port()
     }
@@ -345,16 +255,6 @@ mod classify_tests {
     /// The configured address of a role: the wildcard, as the shipped units pass it.
     fn at(port: u16) -> std::net::SocketAddr {
         std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), port)
-    }
-
-    fn tcp_on(address: &str) -> Socket {
-        let s = Socket::new(Domain::IPV4, Type::STREAM, Some(S2Protocol::TCP)).unwrap();
-        s.set_reuse_address(true).unwrap();
-        s.bind(&address.parse::<std::net::SocketAddr>().unwrap().into())
-            .unwrap();
-        s.set_nonblocking(true).unwrap();
-        s.listen(8).unwrap();
-        s
     }
 
     fn target(
@@ -445,105 +345,5 @@ mod classify_tests {
             .is_err()
         );
         assert!(adopt_planned_sockets(vec![one], &plan, ListenerMode::Legacy, false).is_ok());
-    }
-
-    /// (#1198) Two roles on one port: the port cannot tell the TLS listener's fd from
-    /// the plain one, so each is matched by its full address.
-    #[tokio::test]
-    async fn roles_sharing_a_port_classify_by_full_address() {
-        let plain = tcp();
-        let port = port_of(&plain);
-        let http: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let https: std::net::SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
-        let secure = tcp_on(&https.to_string());
-        let other = tcp_on(&format!("127.0.0.3:{port}"));
-
-        assert!(matches!(
-            classify_activated(secure, http, https, None).unwrap(),
-            Adopted::Https(_)
-        ));
-        assert!(matches!(
-            classify_activated(plain, http, https, None).unwrap(),
-            Adopted::Http(_)
-        ));
-        assert!(matches!(
-            classify_activated(other, http, https, None).unwrap(),
-            Adopted::Unknown
-        ));
-    }
-
-    #[tokio::test]
-    async fn tcp_and_udp_fds_classify_by_port_and_type() {
-        let http = tcp();
-        let http_port = port_of(&http);
-        let https = tcp();
-        let https_port = port_of(&https);
-
-        match classify_activated(http, at(http_port), at(https_port), None).unwrap() {
-            Adopted::Http(_) => {}
-            _ => panic!("a TCP stream on the http port must classify as Http"),
-        }
-        match classify_activated(https, at(http_port), at(https_port), None).unwrap() {
-            Adopted::Https(_) => {}
-            _ => panic!("a TCP stream on the https port must classify as Https"),
-        }
-        // A UDP socket on the https port is the QUIC listener — but a UDP fd on
-        // some third port is Unknown, not a listener we serve.
-        let quic = udp(https_port);
-        match classify_activated(quic, at(http_port), at(https_port), None).unwrap() {
-            Adopted::Quic(_) => {}
-            _ => panic!("UDP on the https port must classify as Quic"),
-        }
-        let stray_udp = udp(0);
-        let stray_port = port_of(&stray_udp);
-        assert!(matches!(
-            classify_activated(stray_udp, at(http_port), at(https_port), None).unwrap(),
-            Adopted::Unknown
-        ));
-        let _ = stray_port;
-    }
-
-    #[tokio::test]
-    async fn unix_fds_adopt_only_on_exact_path_match() {
-        let dir = std::env::temp_dir().join(format!(
-            "hj-classify-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let configured = dir.join("http.sock");
-        let other = dir.join("other.sock");
-
-        // Exact pathname match adopts.
-        let mine = unix(&configured);
-        match classify_activated(mine, at(80), at(443), Some(&configured)).unwrap() {
-            Adopted::Unix(_) => {}
-            _ => panic!("the configured UDS path must classify as Unix"),
-        }
-        // The configured path with a world-writable socket file is refused.
-        let open_path = dir.join("open.sock");
-        let open = unix(&open_path);
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        }
-        assert!(classify_activated(open, at(80), at(443), Some(&open_path)).is_err());
-        // A DIFFERENT unix path is Unknown even when a UDS path is configured.
-        let stranger = unix(&other);
-        assert!(matches!(
-            classify_activated(stranger, at(80), at(443), Some(&configured)).unwrap(),
-            Adopted::Unknown
-        ));
-        // No UDS configured at all: every AF_UNIX fd is Unknown.
-        let unconfigured = unix(&configured);
-        assert!(matches!(
-            classify_activated(unconfigured, at(80), at(443), None).unwrap(),
-            Adopted::Unknown
-        ));
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

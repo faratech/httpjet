@@ -7,38 +7,9 @@
 //! and every visitor resolved to the Cloudflare edge IP. This pins the contract that
 //! `resolve_client_ip` mode 2 honors the header exactly when `mtls_ok` is true.
 
-use hj_acl::AccessControl;
-use hj_core::config::{AccessRule, Security};
+mod common;
+use common::{acl_with_cf_trusted, ip};
 use http::HeaderMap;
-use std::net::IpAddr;
-
-fn ip(s: &str) -> IpAddr {
-    s.parse().unwrap()
-}
-
-/// allow-ALL + a trusted CF range (173.245.48.0/20).
-fn acl_with_cf_trusted() -> AccessControl {
-    let rules = vec![
-        AccessRule {
-            spec: "ALL".into(),
-            trusted: false,
-            allow: true,
-        },
-        AccessRule {
-            spec: "173.245.48.0/20".into(),
-            trusted: true,
-            allow: true,
-        },
-    ];
-    AccessControl::from_security(&Security {
-        follow_symlink: false,
-        access_deny_dir: vec![],
-        access_control: rules,
-        cgi_cpu_limit_secs: None,
-        ..Default::default()
-    })
-    .unwrap()
-}
 
 /// Mode 2, trusted CF peer, mtls_ok=true (the --no-mtls / network-boundary-trust case):
 /// the authoritative CF-Connecting-IP is honored — the visitor's real IP, not the CF edge IP.

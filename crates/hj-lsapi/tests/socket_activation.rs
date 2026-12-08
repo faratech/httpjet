@@ -11,7 +11,6 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use hj_lsapi::{LsphpSupervisor, SocketSource, SupervisorConfig};
 
@@ -41,31 +40,6 @@ fn live_socket_backlog(path: &std::path::Path) -> u32 {
         .expect("live listener Send-Q/backlog")
 }
 
-fn php_config(command: PathBuf) -> hj_core::config::PhpConfig {
-    hj_core::config::PhpConfig {
-        handler_id: "lsphp".into(),
-        command,
-        suffixes: vec!["php".into()],
-        env: vec![],
-        max_conns: 2,
-        init_timeout: Duration::from_secs(5),
-        retry_timeout: Duration::from_secs(0),
-        pc_keep_alive_timeout: Duration::from_secs(0),
-        backlog: 1024,
-        run_on_startup: 1,
-        mem_soft_limit: None,
-        mem_hard_limit: None,
-        detached_mode: false,
-        max_process_time: None,
-        cpu_limit_secs: None,
-        proc_soft_limit: None,
-        proc_hard_limit: None,
-        max_idle_time: None,
-        min_restart_interval: Duration::from_secs(10),
-        max_restart_backoff: Duration::from_secs(30),
-    }
-}
-
 #[tokio::test]
 #[ignore = "spawns a process + binds a socket; run manually on an R&D box"]
 async fn inherited_fd_socket_survives_restart_and_is_never_unlinked() {
@@ -81,7 +55,7 @@ async fn inherited_fd_socket_survives_restart_and_is_never_unlinked() {
     let fd: OwnedFd = listener.into();
     let inode0 = std::fs::metadata(&sock).unwrap().ino();
 
-    let cfg = SupervisorConfig::from_php_config(&php_config(worker.clone()), &sock, "", "");
+    let cfg = SupervisorConfig::from_php_config(&common::php_config(worker.clone()), &sock, "", "");
     let sup = Arc::new(LsphpSupervisor::new(cfg).with_listen_fd(fd));
     assert_eq!(sup.config().socket_source, SocketSource::Inherited);
 

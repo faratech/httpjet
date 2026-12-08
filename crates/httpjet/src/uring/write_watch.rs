@@ -31,19 +31,19 @@ struct Table {
     free: Vec<usize>,
     live: usize,
     sweeping: bool,
-    coarse_now: Option<Instant>,
 }
 
 thread_local! {
+    static COARSE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static TABLE: RefCell<Table> = RefCell::new(Table::default());
 }
 
 /// Coarse monotonic timestamp refreshed every `SWEEP_EVERY` (100 ms) while the
-/// core's sweeper is active; falls back to `Instant::now()` when idle. Suitable
-/// for multi-second idle/send-progress deadlines without a per-request vDSO call.
+/// core's sweeper is active; falls back to `Instant::now()` when idle. Stored in
+/// a `Cell` so per-request reads incur zero `RefCell` borrow-flag traffic.
 #[inline]
 pub(crate) fn coarse_now() -> Instant {
-    TABLE.with(|t| t.borrow().coarse_now.unwrap_or_else(Instant::now))
+    COARSE_NOW.with(|c| c.get().unwrap_or_else(Instant::now))
 }
 
 /// Reusable per-connection deadline slot: allocated once on first pending poll
@@ -52,11 +52,16 @@ pub(crate) fn coarse_now() -> Instant {
 #[derive(Default)]
 pub(crate) struct Slot {
     index: Option<usize>,
+    active: bool,
+    armed_deadline: Option<Instant>,
 }
 
 impl Slot {
     #[inline]
     pub(crate) fn expired(&self) -> bool {
+        if !self.active {
+            return false;
+        }
         self.index.is_some_and(|slot| {
             TABLE.with(|t| {
                 t.borrow()
@@ -70,6 +75,8 @@ impl Slot {
 
     #[inline]
     pub(crate) fn arm(&mut self, deadline: Instant, waker: &Waker) {
+        self.active = true;
+        self.armed_deadline = Some(deadline);
         TABLE.with(|t| {
             let mut t = t.borrow_mut();
             if let Some(entry) = self
@@ -89,7 +96,7 @@ impl Slot {
                 }
                 if !t.sweeping {
                     t.sweeping = true;
-                    t.coarse_now = Some(Instant::now());
+                    COARSE_NOW.with(|c| c.set(Some(Instant::now())));
                     monoio::spawn(sweep());
                 }
                 return;
@@ -115,14 +122,50 @@ impl Slot {
             t.live += 1;
             if !t.sweeping {
                 t.sweeping = true;
-                t.coarse_now = Some(Instant::now());
+                COARSE_NOW.with(|c| c.set(Some(Instant::now())));
                 monoio::spawn(sweep());
             }
         });
     }
 
+    /// Lazy keep-alive idle deadline check: keeps `self` registered in `TABLE`
+    /// across consecutive keep-alive requests on the same connection task with
+    /// zero `TABLE` `RefCell` borrows while `coarse_now() < armed_deadline`.
+    /// Returns `true` only when `idle_started + window` has genuinely elapsed.
+    #[inline]
+    pub(crate) fn poll_idle_timeout(
+        &mut self,
+        idle_started: Instant,
+        window: Duration,
+        waker: &Waker,
+    ) -> bool {
+        if self.active
+            && let Some(armed_dl) = self.armed_deadline
+            && coarse_now() < armed_dl
+        {
+            return false;
+        }
+        if !self.active {
+            self.arm(idle_started + window, waker);
+            return false;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(idle_started) >= window {
+            self.disarm();
+            true
+        } else {
+            self.arm(idle_started + window, waker);
+            false
+        }
+    }
+
     #[inline]
     pub(crate) fn disarm(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.armed_deadline = None;
         let Some(slot) = self.index else {
             return;
         };
@@ -218,7 +261,7 @@ impl Deadline {
             t.live += 1;
             if !t.sweeping {
                 t.sweeping = true;
-                t.coarse_now = Some(Instant::now());
+                COARSE_NOW.with(|c| c.set(Some(Instant::now())));
                 monoio::spawn(sweep());
             }
         });
@@ -248,9 +291,9 @@ async fn sweep() {
         monoio::time::sleep(SWEEP_EVERY).await;
         let now = Instant::now();
         let mut due = Vec::new();
+        COARSE_NOW.with(|c| c.set(Some(now)));
         let more = TABLE.with(|t| {
             let mut t = t.borrow_mut();
-            t.coarse_now = Some(now);
             for entry in t.entries.iter_mut().flatten() {
                 if entry.active && !entry.expired && entry.deadline <= now {
                     entry.expired = true;
@@ -259,7 +302,7 @@ async fn sweep() {
             }
             if t.live == 0 {
                 t.sweeping = false;
-                t.coarse_now = None;
+                COARSE_NOW.with(|c| c.set(None));
             }
             t.live > 0
         });
@@ -344,6 +387,55 @@ mod tests {
                 assert!(t.entries.len() <= 32);
                 assert_eq!(t.free.len(), t.entries.len());
             });
+        });
+    }
+
+    #[test]
+    fn lazy_idle_slot_extends_on_activity_and_expires_when_idle() {
+        let mut runtime = super::super::build_core_runtime().unwrap();
+        runtime.block_on(async {
+            let mut slot = Slot::default();
+            let window = Duration::from_millis(180);
+            let t0 = coarse_now();
+            // Arm on first pending poll.
+            std::future::poll_fn(|cx| {
+                assert!(!slot.poll_idle_timeout(t0, window, cx.waker()));
+                Poll::Ready(())
+            })
+            .await;
+            // Activity 120ms later refreshes `idle_started`: when the initial 180ms
+            // horizon wakes, `poll_idle_timeout` must extend rather than expire.
+            monoio::time::sleep(Duration::from_millis(120)).await;
+            let active_at = Instant::now();
+            let expired_early = std::future::poll_fn(|cx| {
+                if slot.poll_idle_timeout(active_at, window, cx.waker()) {
+                    Poll::Ready(true)
+                } else if active_at.elapsed() >= Duration::from_millis(40) {
+                    // Woken at the original 180ms mark (~60ms after `active_at`) and extended!
+                    Poll::Ready(false)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert!(
+                !expired_early,
+                "activity must extend the idle horizon past the original deadline"
+            );
+            let idle_at = Instant::now();
+            std::future::poll_fn(|cx| {
+                if slot.poll_idle_timeout(idle_at, window, cx.waker()) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert!(idle_at.elapsed() >= window);
+            drop(slot);
+            TABLE.with(|t| assert_eq!(t.borrow().live, 0));
+            monoio::time::sleep(3 * SWEEP_EVERY).await;
+            TABLE.with(|t| assert!(!t.borrow().sweeping));
         });
     }
 }

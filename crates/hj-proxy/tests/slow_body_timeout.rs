@@ -13,64 +13,22 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request as HyperReq, Response as HyperResp};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
-use hj_core::config::{ServerConfig, VHostConfig};
-use hj_core::{BoxError, IncomingBody, Proto, ReqCtx};
+use hj_core::{BoxError, IncomingBody};
 use hj_proxy::{Proxy, ProxyTarget};
 
-fn ctx() -> ReqCtx {
-    let server = ServerConfig {
-        server_root: Default::default(),
-        server_name: String::new(),
-        user: String::new(),
-        group: String::new(),
-        index_files: vec![],
-        tuning: Default::default(),
-        quic_enable: false,
-        use_ip_in_proxy_header: 0,
-        expires: Default::default(),
-        cache: Default::default(),
-        security: Default::default(),
-        suexec: Default::default(),
-        ext_processors: vec![],
-        php_config: None,
-        listeners: vec![],
-        vhosts: Default::default(),
-        vhost_order: vec![],
-        mime: Default::default(),
-        ..ServerConfig::default()
-    };
-    ReqCtx {
-        server: Arc::new(server),
-        vhost_name: "t".into(),
-        vhost: Arc::new(VHostConfig::default()),
-        peer_ip: "127.0.0.1".parse().unwrap(),
-        client_ip: "203.0.113.42".parse().unwrap(),
-        is_tls: false,
-        protocol: Proto::Http1,
-        trusted_proxy: false,
-        forwarding_trusted: false,
-        env: vec![],
-        local_addr: "127.0.0.1:8080".parse().unwrap(),
-        peer_port: 0,
-        peer_unix: false,
-        request_time: std::time::SystemTime::now(),
-        request_id: Default::default(),
-        tls: None,
-        redirect_guard: None,
-    }
-}
+mod common;
+use common::{ctx, empty_body};
 
 /// Upstream that only answers once it has read the ENTIRE request body (so a stalled
 /// upload never produces a response head — the proxy must bound it from the upload side).
@@ -121,12 +79,6 @@ impl HttpBody for StallingBody {
         // Unknown length, body present — mirrors a chunked upload.
         SizeHint::default()
     }
-}
-
-fn empty_body() -> IncomingBody {
-    Empty::<Bytes>::new()
-        .map_err(|e| -> BoxError { match e {} })
-        .boxed()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

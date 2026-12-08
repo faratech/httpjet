@@ -9,7 +9,27 @@ use bytes::Bytes;
 // Link preload headers, which commonly run 3-8 KiB) without pinning a giant
 // backend header block for the remaining keep-alive lifetime.
 const RETAIN_HEAD_CAPACITY: usize = 16384;
-const POOLED_RESP_BUFS_MAX: usize = 8;
+const POOLED_RESP_BUFS_MAX: usize = 32;
+
+/// Locate the 29-byte IMF-fixdate value inside a serialized HTTP/1.1 response head
+/// (`\r\ndate: <29 bytes>\r\n`, case-insensitive header name).
+fn find_h1_date_value_offset(head: &[u8]) -> Option<usize> {
+    const PREFIX: &[u8] = b"\r\ndate: ";
+    let mut i = 0;
+    while i + PREFIX.len() + 29 + 2 <= head.len() {
+        if head
+            .get(i..i + PREFIX.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+        {
+            let val_start = i + PREFIX.len();
+            if head.get(val_start + 29..val_start + 31) == Some(b"\r\n") {
+                return Some(val_start);
+            }
+        }
+        i += 1;
+    }
+    None
+}
 
 thread_local! {
     static POOLED_RESP_BUFS: std::cell::RefCell<Vec<ResponseBuffers>> =
@@ -63,19 +83,6 @@ impl ResponseBuffers {
         });
     }
 
-    /// Patch the 29-byte IMF-fixdate value inside `wire` in place when only
-    /// `Date` rolled over by 1 second.
-    #[allow(dead_code)]
-    pub(super) fn patch_wire_date(wire: &mut [u8], date_offset: usize, new_date: &[u8]) -> bool {
-        if new_date.len() == 29
-            && let Some(slot) = wire.get_mut(date_offset..date_offset.saturating_add(29))
-        {
-            slot.copy_from_slice(new_date);
-            true
-        } else {
-            false
-        }
-    }
     pub(super) fn take_head(&mut self) -> Vec<u8> {
         self.shared_head = None;
         self.shared_wire = None;
@@ -84,11 +91,13 @@ impl ResponseBuffers {
 
     /// Return a complete pre-assembled `[head][body]` wire buffer when both the
     /// shared `HeaderMap` pointer and the `Bytes` body backing `(ptr, len)` match.
-    /// Avoids both header serialization AND per-hit `head.extend_from_slice(&body)`.
-    pub(super) fn take_shared_wire(
+    /// When `date_override` is `Some` (1-second `Date` tick on a warm H1 hint),
+    /// patches the 29-byte IMF-fixdate value in place without re-serializing.
+    pub(super) fn take_shared_wire_with_date(
         &mut self,
         headers: &Arc<http::HeaderMap>,
         body: &Bytes,
+        date_override: Option<&[u8]>,
     ) -> Option<Vec<u8>> {
         let (owner, previous_len, body_ptr) = self.shared_wire.as_ref()?;
         if *previous_len == body.len()
@@ -96,7 +105,113 @@ impl ResponseBuffers {
             && owner.as_ptr() == Arc::as_ptr(headers)
             && !self.wire.is_empty()
         {
+            if let Some(new_date) = date_override {
+                let off = self.date_offset?;
+                if new_date.len() != 29 {
+                    return None;
+                }
+                let slot = self.wire.get_mut(off..off.saturating_add(29))?;
+                if slot != new_date {
+                    slot.copy_from_slice(new_date);
+                }
+            }
             Some(std::mem::take(&mut self.wire))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_shared_wire(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        body: &Bytes,
+    ) -> Option<Vec<u8>> {
+        self.take_shared_wire_with_date(headers, body, None)
+    }
+
+    /// Borrow the pre-assembled `[head][body]` slice in place without moving `Vec<u8>`
+    /// out of `ResponseBuffers` (used when `stream.stages_borrowed_slices()` encrypts
+    /// synchronously into TLS records before `.await`).
+    pub(super) fn borrow_shared_wire_with_date(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        body: &Bytes,
+        date_override: Option<&[u8]>,
+    ) -> Option<&[u8]> {
+        let (owner, previous_len, body_ptr) = self.shared_wire.as_ref()?;
+        if *previous_len == body.len()
+            && *body_ptr == body.as_ptr() as usize
+            && owner.as_ptr() == Arc::as_ptr(headers)
+            && !self.wire.is_empty()
+        {
+            if let Some(new_date) = date_override {
+                let off = self.date_offset?;
+                if new_date.len() != 29 {
+                    return None;
+                }
+                let slot = self.wire.get_mut(off..off.saturating_add(29))?;
+                if slot != new_date {
+                    slot.copy_from_slice(new_date);
+                }
+            }
+            Some(&self.wire)
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the serialized HTTP/1.1 200 header slice in place without moving `Vec<u8>`
+    /// out of `ResponseBuffers`.
+    pub(super) fn borrow_shared_head_with_date(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        body_len: usize,
+        date_override: Option<&[u8]>,
+    ) -> Option<&[u8]> {
+        let (owner, previous_len) = self.shared_head.as_ref()?;
+        if *previous_len == body_len
+            && owner.as_ptr() == Arc::as_ptr(headers)
+            && !self.head.is_empty()
+        {
+            if let Some(new_date) = date_override {
+                let off = self.date_offset?;
+                if new_date.len() != 29 {
+                    return None;
+                }
+                let slot = self.head.get_mut(off..off.saturating_add(29))?;
+                if slot != new_date {
+                    slot.copy_from_slice(new_date);
+                }
+            }
+            Some(&self.head)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_shared_head_with_date(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        body_len: usize,
+        date_override: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        self.shared_wire = None;
+        let (owner, previous_len) = self.shared_head.as_ref()?;
+        if *previous_len == body_len
+            && owner.as_ptr() == Arc::as_ptr(headers)
+            && !self.head.is_empty()
+        {
+            if let Some(new_date) = date_override {
+                let off = self.date_offset?;
+                if new_date.len() != 29 {
+                    return None;
+                }
+                let slot = self.head.get_mut(off..off.saturating_add(29))?;
+                if slot != new_date {
+                    slot.copy_from_slice(new_date);
+                }
+            }
+            Some(std::mem::take(&mut self.head))
         } else {
             None
         }
@@ -107,16 +222,7 @@ impl ResponseBuffers {
         headers: &Arc<http::HeaderMap>,
         body_len: usize,
     ) -> Option<Vec<u8>> {
-        self.shared_wire = None;
-        let (owner, previous_len) = self.shared_head.as_ref()?;
-        if *previous_len == body_len
-            && owner.as_ptr() == Arc::as_ptr(headers)
-            && !self.head.is_empty()
-        {
-            Some(std::mem::take(&mut self.head))
-        } else {
-            None
-        }
+        self.take_shared_head_with_date(headers, body_len, None)
     }
 
     pub(super) fn invalidate_after_wire_error(&mut self) {
@@ -149,6 +255,7 @@ impl ResponseBuffers {
         {
             self.head.extend_from_slice(h);
         }
+        self.date_offset = wire.get(..head_len).and_then(find_h1_date_value_offset);
         self.shared_head = Some((Arc::downgrade(headers), body.len()));
         self.shared_wire = Some((Arc::downgrade(headers), body.len(), body.as_ptr() as usize));
         self.wire = wire;
@@ -164,11 +271,13 @@ impl ResponseBuffers {
         if wire.capacity() > RETAIN_HEAD_CAPACITY {
             self.shared_head = None;
             self.shared_wire = None;
+            self.date_offset = None;
             return;
         }
         // The next response always appends its own body. The Weak protects the
         // header map's identity across eviction and copy-on-write Date updates.
         wire.truncate(head_len);
+        self.date_offset = find_h1_date_value_offset(&wire);
         self.shared_head = Some((Arc::downgrade(headers), body_len));
         self.shared_wire = None;
         self.head = wire;
@@ -782,5 +891,60 @@ mod tests {
         });
         drop(runtime);
         assert!(observed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shared_wire_patches_date_in_place() {
+        let mut cache = ResponseBuffers::default();
+        let headers = Arc::new(http::HeaderMap::new());
+        let body = Bytes::from_static(b"hello");
+        let head =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n";
+        let mut wire = head.to_vec();
+        wire.extend_from_slice(&body);
+        cache.recycle_shared_wire(wire, head.len(), &headers, &body);
+
+        let next_date = b"Sun, 06 Nov 1994 08:49:38 GMT";
+        let patched = cache
+            .take_shared_wire_with_date(&headers, &body, Some(next_date))
+            .expect("shared wire should hit and patch Date in place");
+        let expected =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ndate: Sun, 06 Nov 1994 08:49:38 GMT\r\n\r\nhello";
+        assert_eq!(patched.as_slice(), expected);
+        cache.recycle_shared_wire_fast(patched);
+
+        // Malformed date length must decline the fast wire rather than corrupting framing.
+        assert!(
+            cache
+                .take_shared_wire_with_date(&headers, &body, Some(b"short"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_head_patches_date_in_place() {
+        let mut cache = ResponseBuffers::default();
+        let headers = Arc::new(http::HeaderMap::new());
+        let head =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 65536\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n";
+        cache.recycle_shared_head(head.to_vec(), head.len(), &headers, 65536);
+
+        let next_date = b"Sun, 06 Nov 1994 08:49:38 GMT";
+        let patched = cache
+            .take_shared_head_with_date(&headers, 65536, Some(next_date))
+            .expect("shared head should hit and patch Date in place for >15 KiB responses");
+        let expected =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 65536\r\ndate: Sun, 06 Nov 1994 08:49:38 GMT\r\n\r\n";
+        assert_eq!(patched.as_slice(), expected);
+        let full = cache.full(patched, Bytes::from(vec![b'a'; 65536])).unwrap();
+        let mut done = full;
+        done.consume(expected.len() + 65536).unwrap();
+        cache.recycle_full_shared_head_fast(done);
+
+        assert!(
+            cache
+                .take_shared_head_with_date(&headers, 65536, Some(b"short"))
+                .is_none()
+        );
     }
 }

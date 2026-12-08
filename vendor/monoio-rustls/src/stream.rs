@@ -47,7 +47,7 @@ unsafe impl IoBufMut for DeframerIoBuf {
 const TLS_WRITE_BUFFER_IDLE: usize = 68 * 1024;
 const TLS_WRITE_BUFFER_BURST: usize = 512 * 1024;
 /// Idle-size write buffers kept warm per thread (see [`take_idle_box`]).
-const IDLE_BUFFER_POOL_CAP: usize = 32;
+const IDLE_BUFFER_POOL_CAP: usize = 64;
 
 thread_local! {
     static IDLE_BUFFERS: RefCell<Vec<Box<[MaybeUninit<u8>]>>> = const { RefCell::new(Vec::new()) };
@@ -892,6 +892,7 @@ impl WriteBuffer {
         Ok(total)
     }
 
+    #[inline]
     fn shrink_to_idle(&mut self) {
         match self {
             Self::Safe(buf) => buf.release_idle(),
@@ -984,11 +985,12 @@ impl SafeWriteBuffer {
     }
 
     /// Give a drained buffer back. `None` means an io_uring write owns it right now.
+    #[inline]
     fn release_idle(&mut self) {
         let Some(buffer) = self.buffer.as_mut() else {
             return;
         };
-        if !buffer.is_empty() || buffer.capacity() == 0 {
+        if buffer.capacity() == 0 || !buffer.is_empty() {
             return;
         }
         let released = std::mem::replace(buffer, Buffer::empty());
@@ -1638,6 +1640,22 @@ where
         self.w_buffer.shrink_to_idle();
         self.io.shutdown().await
     }
+
+    #[inline]
+    fn stages_borrowed_slices(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn stage_borrowed_slices(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.session.borrow_mut().writer().write_vectored(slices)
+    }
+
+    async fn flush_staged(&mut self) -> io::Result<()> {
+        self.flush_pending().await?;
+        self.w_buffer.shrink_to_idle();
+        Ok(())
+    }
 }
 
 impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData + 'static> AsyncReadRent for Stream<IO, C>
@@ -1657,6 +1675,36 @@ where
             unsafe { buf.set_init(n) };
         }
         (n, buf)
+    }
+
+    fn drain_staged_read(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        let mut total = 0usize;
+        let mut reader = self.session.reader();
+        loop {
+            let spare_cap = out.capacity().saturating_sub(out.len());
+            if spare_cap < 1024 {
+                out.reserve(4096);
+            }
+            let cap = out.capacity() - out.len();
+            // SAFETY: `out.as_mut_ptr().add(out.len())` points to `cap` writable spare bytes.
+            let spare = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().add(out.len()).cast::<MaybeUninit<u8>>(),
+                    cap,
+                )
+            };
+            match reader.read_into_spare(spare) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // SAFETY: `read_into_spare` initialized `n <= cap` bytes.
+                    unsafe { out.set_len(out.len() + n) };
+                    total += n;
+                }
+                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -1756,5 +1804,39 @@ where
         }
         self.w_buffer.shrink_to_idle();
         self.io.shutdown().await
+    }
+
+    #[inline]
+    fn stages_borrowed_slices(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn stage_borrowed_slices(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(target_arch = "aarch64")]
+        if self.h1_write_headroom {
+            let total: usize = slices.iter().map(|s| s.len()).sum();
+            let crosses = slices.len() > 1
+                && total > H1_TLS_BATCH_LIMIT
+                && total < H1_TLS_BATCH_LIMIT + H1_TLS_HEADROOM;
+            if crosses {
+                self.session
+                    .set_buffer_limit(Some(H1_TLS_BATCH_LIMIT + H1_TLS_HEADROOM));
+                let res = self.session.writer().write_vectored(slices);
+                self.session.set_buffer_limit(Some(H1_TLS_BATCH_LIMIT));
+                return res;
+            }
+        }
+        self.session.writer().write_vectored(slices)
+    }
+
+    async fn flush_staged(&mut self) -> io::Result<()> {
+        while self.session.wants_write() {
+            if self.write_io().await? == 0 {
+                break;
+            }
+        }
+        self.w_buffer.shrink_to_idle();
+        Ok(())
     }
 }

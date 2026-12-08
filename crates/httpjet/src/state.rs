@@ -549,50 +549,10 @@ impl H1ConnEnds {
     }
 }
 
-/// 16-way cache-line-padded sharded counter. Eliminates cross-core MESI RFO
+/// 64-way cache-line-padded sharded counter. Eliminates cross-core MESI RFO
 /// cache-line bouncing on hot per-request counters (`fast_memo_hits`,
 /// `pagecache_variant_serves`) while preserving `.fetch_add` / `.load` API.
-pub struct ShardedAtomic([PaddedAtomic; 16]);
-
-impl Default for ShardedAtomic {
-    fn default() -> Self {
-        Self(std::array::from_fn(|_| PaddedAtomic::default()))
-    }
-}
-
-impl ShardedAtomic {
-    #[inline]
-    fn shard_slot() -> usize {
-        static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
-        thread_local! {
-            static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-        }
-        SHARD.with(|c| {
-            let s = c.get();
-            if s != usize::MAX {
-                return s;
-            }
-            let assigned = (NEXT_SHARD.fetch_add(1, Ordering::Relaxed) as usize) & 15;
-            c.set(assigned);
-            assigned
-        })
-    }
-
-    #[inline]
-    pub fn fetch_add(&self, v: u64, ord: Ordering) -> u64 {
-        let slot = Self::shard_slot();
-        if let Some(c) = self.0.get(slot) {
-            c.fetch_add(v, ord)
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    pub fn load(&self, ord: Ordering) -> u64 {
-        self.0.iter().map(|c| c.load(ord)).sum()
-    }
-}
+pub type ShardedAtomic = hj_cache::ShardedCounter;
 
 #[derive(Default)]
 pub struct NativeAuthMetrics {
@@ -2187,7 +2147,7 @@ mod tests {
         let notify = notifications.clone();
         let control = Arc::new(Control::new(
             coordinator.clone(),
-            Arc::new(ResourceRoots::new(&[root.clone()]).unwrap()),
+            Arc::new(ResourceRoots::new(std::slice::from_ref(&root)).unwrap()),
             false,
             None,
             Arc::new(move || {
@@ -2433,7 +2393,7 @@ mod tests {
         let coordinator = Arc::new(Coordinator::new(holder.clone()).unwrap());
         let control = Arc::new(Control::new(
             coordinator.clone(),
-            Arc::new(ResourceRoots::new(&[root.clone()]).unwrap()),
+            Arc::new(ResourceRoots::new(std::slice::from_ref(&root)).unwrap()),
             false,
             None,
             Arc::new(|| {}),

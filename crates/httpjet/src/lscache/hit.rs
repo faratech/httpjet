@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 
 use hj_compress::{
     AcceptEncoding, Compress, Encoding, Levels, MAX_DECODE, PageDict, decode_bytes_bounded,
-    decode_bytes_sized, encode_bytes, encode_compact_zstd_short_search, etag_variant,
+    decode_bytes_transient, encode_bytes, encode_compact_zstd_short_search, etag_variant,
 };
 use hj_core::{Body, FileBody, Response};
 use hj_pagecache::CachedResponse;
@@ -18,6 +18,15 @@ use hj_pagecache::CachedResponse;
 use crate::state::ServerState;
 
 use super::HDR_CACHE_STATUS;
+
+/// Marker attached by `build_hit_response` for status-200 GET page-cache hits so
+/// `fast_serve_inner` can promote the finalized `HeaderMap` into a thread-local
+/// `hj_core::SharedHeaders` cache, enabling `hj-h2` HPACK + 103 Early Hints wire replay.
+#[derive(Clone, Copy)]
+pub(crate) struct PageHitSharedKey {
+    pub(crate) entry_ptr: usize,
+    pub(crate) age_sec: u64,
+}
 
 /// (PC1) Pick a precompressed variant the client accepts, in the compress
 /// transform's own priority (its enabled codecs, zstd > brotli > gzip), so a hit
@@ -179,9 +188,10 @@ pub(super) fn build_hit_response(
             h.append(k.clone(), v.clone());
         }
     }
+    let age_sec = entry.age_secs(now);
     h.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
     h.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
-    h.insert(AGE, HeaderValue::from(entry.age_secs(now)));
+    h.insert(AGE, HeaderValue::from(age_sec));
     // For a precompressed hit, label the encoding and Vary so the downstream
     // compress transform skips it (it no-ops when Content-Encoding is set) and
     // CF/clients key their own cache per encoding. MERGE into any backend `Vary`
@@ -213,6 +223,12 @@ pub(super) fn build_hit_response(
                 resp.headers_mut().remove(ETAG);
             }
         }
+    }
+    if status == StatusCode::OK && !is_head {
+        resp.extensions_mut().insert(PageHitSharedKey {
+            entry_ptr: std::ptr::from_ref(entry) as usize,
+            age_sec,
+        });
     }
     Some(resp)
 }
@@ -252,9 +268,8 @@ fn resolve_identity(
             .iter()
             .find_map(|(tok, b)| {
                 Encoding::from_token(tok)
-                    .and_then(|e| decode_bytes_sized(e, b, decode_limit, entry.body.len()))
+                    .and_then(|e| decode_bytes_transient(e, b, decode_limit, entry.body.len()))
             })
-            .map(Bytes::from)
             .map(HitBody::Bytes);
     }
     if entry.dict_gen == 0
@@ -293,9 +308,15 @@ fn identity_body(
         .map(|store| store.config().max_obj_bytes)
         .unwrap_or(MAX_DECODE);
     let decode_limit = usize::try_from(decode_limit).unwrap_or(usize::MAX);
-    match dict.and_then(|d| d.decode(stored.as_ref(), decode_limit)) {
-        Some(v) => {
-            let identity = Bytes::from(v);
+    let cache_hot = body_id.is_some() && store.is_some();
+    let decoded = if cache_hot {
+        dict.and_then(|d| d.decode(stored.as_ref(), decode_limit))
+            .map(Bytes::from)
+    } else {
+        dict.and_then(|d| d.decode_transient(stored.as_ref(), decode_limit))
+    };
+    match decoded {
+        Some(identity) => {
             if let (Some(id), Some(store)) = (body_id, store) {
                 store.hot_identity_put(id, identity.clone());
             }

@@ -1,3 +1,39 @@
+httpjet (0.3.3-1) stable; urgency=medium
+
+  * HTTP/2 & on-core fast_memo expansion:
+    - Retain <= 3 KiB borrowed_headers on dynamic-HPACK requests with RFC 7540
+      split-Cookie coalescing, boosting H2 cookied guest page-cache hits
+      +45.22% to 1,144,008 req/s (p50 0.354 ms, p99 -33.6%).
+    - Synthesize RFC 9110 If-None-Match 304 Not Modified directly from
+      fast_memo, serve and memoize deterministic .htaccess RwResult::Redirect
+      (301/302/303/307/308) and opt-in PublicResponseMemo 404/410 on core, and
+      extend SharedHeaderBlock with status for 1-memcpy HPACK wire replay.
+    - Make stage_from_outqueue synchronous inside monoio_flush_inner
+      (-1,064 B per H2 connection Future), split zero-overhead H2
+      DirectWriteSocket from H1DirectWriteSocket, and align ARM64
+      SampledRequestHead query-string parity.
+  * PHP/LSAPI & Tokio bridge acceleration:
+    - Replace single-mutex monoio_idle queue with 16-shard cache-line-padded
+      pool + cross-shard/Tokio stealing, MSG_DONTWAIT optimistic recv, and
+      zero-alloc stack CGI / thread-local BEGIN_REQUEST assembly.
+    - Add 64-slot 1-second pre-rewrite FAST_SCRIPT_ROUTE_MEMO, 16-slot
+      BORROWED_ROUTE_CACHE and LSAPI_SHARED_HEADERS, and a persistent
+      96-worker flume::bounded(0) Tokio bridge pool (+17.63% H1 PHP to 70,787
+      req/s at 0.933 ms p99; +19.55% H2 PHP to 67,207 req/s).
+  * HTTP/3, HTTP/1.1 TLS & minor page-fault elimination:
+    - Hardware zlib-rs AVX-512/VPCLMULQDQ CRC32, pre-touched ProvidedBufRing
+      backing pages, zero-fault access-log chunk shedding/recycling, pooled
+      H1/H2 buffers, and 8 KiB burst-page pinning (-99.0% H3 64 KiB and
+      -92.9% H3 1 KiB minor faults under MIMALLOC_PURGE_DELAY=0).
+    - Zero-syscall io_uring CQ reaping in H3 pump(), 250 us x86 pump budget,
+      1200 initial MTU + DPLPMTUD(1452), GSO=32, and 2-packet / 500 us ACK
+      defaults (+6.61% empty H3 to 220,046 req/s, p99 -30.2%; static H3 p99
+      -29.1%).
+    - Zero-copy borrowed-slice H1 TLS staging, 16-request pipelined TLS
+      coalescing, and stack IoSlice staging in rustls write_vectored.
+
+ -- httpjet <mjfara@gmail.com>  Mon, 07 Dec 2026 21:30:00 +0000
+
 httpjet (0.3.2-1) stable; urgency=medium
 
   * HTTP/3 & io_uring frontier: raw-QPACK zero-decode memo fast path,

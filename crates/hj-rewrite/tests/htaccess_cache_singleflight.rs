@@ -9,18 +9,10 @@ use std::time::{Duration, SystemTime};
 
 use hj_rewrite::HtaccessCache;
 
+mod common;
+
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hj-singleflight-{}-{}-{}",
-        tag,
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    common::temp_dir("hj-singleflight", tag)
 }
 
 const THREADS: usize = 16;

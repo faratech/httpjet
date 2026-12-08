@@ -2,38 +2,9 @@
 //! from untrusted peers — only leftmost-untrusted XFF semantics, matching OLS mode 1.
 //! Mode 2 still requires is_trusted && mtls_ok before consulting any header.
 
-use hj_acl::AccessControl;
-use hj_core::config::{AccessRule, Security};
+mod common;
+use common::{acl_with_cf_trusted, ip};
 use http::HeaderMap;
-use std::net::IpAddr;
-
-fn ip(s: &str) -> IpAddr {
-    s.parse().unwrap()
-}
-
-/// Security with allow-ALL and a trusted CF range (173.245.48.0/20).
-fn acl_with_cf_trusted() -> AccessControl {
-    let rules = vec![
-        AccessRule {
-            spec: "ALL".into(),
-            trusted: false,
-            allow: true,
-        },
-        AccessRule {
-            spec: "173.245.48.0/20".into(),
-            trusted: true,
-            allow: true,
-        },
-    ];
-    AccessControl::from_security(&Security {
-        follow_symlink: false,
-        access_deny_dir: vec![],
-        access_control: rules,
-        cgi_cpu_limit_secs: None,
-        ..Default::default()
-    })
-    .unwrap()
-}
 
 /// Mode 1 with CF-Connecting-IP set by an untrusted peer: the header must be
 /// ignored; only XFF is consulted (OLS mode-1 parity — CF-header is modes 2/3).

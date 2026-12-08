@@ -155,20 +155,18 @@ fn php_state(root: PathBuf) -> (Arc<ServerState>, Peer) {
     template.retry_timeout = Duration::from_millis(200);
     let registry =
         hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
-    let state = build_state_with_lsapi(
+    let state = build_state_opts(
         root,
-        Vec::new(),
-        Vec::new(),
-        true,
-        None,
-        None,
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            ..Default::default()
+        },
         |server| {
             let vhost = server.vhosts.get_mut(VHOST).unwrap();
             Arc::make_mut(vhost.config.as_mut().unwrap()).index_files =
                 vec!["index.php".into(), "index.html".into()];
         },
-        crate::state::RewriteTuning::default(),
-        Some(registry),
     );
     (state, Peer { dir, task })
 }

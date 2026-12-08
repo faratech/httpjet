@@ -3,6 +3,7 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
+#[cfg(test)]
 use std::time::Instant;
 
 static INLINE_READY: AtomicU64 = AtomicU64::new(0);
@@ -92,6 +93,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(super) async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => monoio::time::sleep_until(deadline.into()).await,

@@ -24,31 +24,6 @@ fn write_sigterm_ignoring_worker() -> PathBuf {
     common::write_accepting_worker("sigign", true)
 }
 
-fn php_config(command: PathBuf) -> hj_core::config::PhpConfig {
-    hj_core::config::PhpConfig {
-        handler_id: "lsphp".into(),
-        command,
-        suffixes: vec!["php".into()],
-        env: vec![],
-        max_conns: 2,
-        init_timeout: Duration::from_secs(5),
-        retry_timeout: Duration::from_secs(0),
-        pc_keep_alive_timeout: Duration::from_secs(0),
-        backlog: 1024,
-        run_on_startup: 1,
-        mem_soft_limit: None,
-        mem_hard_limit: None,
-        detached_mode: false,
-        max_process_time: None,
-        cpu_limit_secs: None,
-        proc_soft_limit: None,
-        proc_hard_limit: None,
-        max_idle_time: None,
-        min_restart_interval: Duration::from_secs(10),
-        max_restart_backoff: Duration::from_secs(30),
-    }
-}
-
 #[tokio::test]
 #[ignore = "spawns a process + binds a socket; run manually on an R&D box"]
 async fn kill_and_restart_aborts_grace_on_cancel() {
@@ -56,7 +31,7 @@ async fn kill_and_restart_aborts_grace_on_cancel() {
     let sock = std::env::temp_dir().join(format!("php8-hj-cancel-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
 
-    let cfg = SupervisorConfig::from_php_config(&php_config(worker.clone()), &sock, "", "");
+    let cfg = SupervisorConfig::from_php_config(&common::php_config(worker.clone()), &sock, "", "");
     let sup = std::sync::Arc::new(LsphpSupervisor::new(cfg));
     sup.start()
         .await

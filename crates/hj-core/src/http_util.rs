@@ -167,7 +167,8 @@ pub fn percent_decode_cow(input: &str) -> Option<Cow<'_, str>> {
     String::from_utf8(bytes).ok().map(Cow::Owned)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
+/// Decode a single ASCII hex digit into `0..=15`.
+pub fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

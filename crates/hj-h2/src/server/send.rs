@@ -268,6 +268,94 @@ pub(super) fn begin_ready_response(
             }
             super::ReadyResponse::SharedFull(shared)
         }
+        super::ReadyResponse::Ordinary(resp)
+            if !is_head
+                && !resp.status().is_informational()
+                && matches!(resp.body(), Body::Empty | Body::Full(_))
+                && !resp.extensions().is_empty()
+                && resp.extensions().get::<hj_core::SharedHeaders>().is_some()
+                && resp
+                    .extensions()
+                    .get::<hj_core::ResponseCompletion>()
+                    .is_none()
+                && resp
+                    .extensions()
+                    .get::<hj_core::SuppressH2EarlyHints>()
+                    .is_none() =>
+        {
+            if let Some(shared_hdrs) = resp.extensions().get::<hj_core::SharedHeaders>()
+                && let Some((hints, wire)) =
+                    enc.replay_shared_response_with_status(resp.status(), &shared_hdrs.0)
+            {
+                let mf = (peer.max_frame_size as usize).max(1);
+                if !hints.is_empty() {
+                    out.frames(|b| write_field_block(b, stream_id, 0, hints, mf));
+                }
+                let bytes = match resp.into_body() {
+                    Body::Full(b) => b,
+                    _ => Bytes::new(),
+                };
+                #[cfg(feature = "monoio")]
+                if let Some(timing) = out.timing.as_mut()
+                    && bytes.len() <= 2048
+                {
+                    timing.short_ready();
+                }
+                if bytes.is_empty() {
+                    out.frames(|b| write_field_block(b, stream_id, flags::END_STREAM, wire, mf));
+                    return;
+                }
+                let credit = if pending_window.is_empty() {
+                    0
+                } else {
+                    pending_window.remove(&stream_id).unwrap_or(0)
+                };
+                let window = (peer.initial_window + credit).min(i32::MAX as i64);
+                let total = bytes.len();
+                if outstreams.is_empty()
+                    && total <= mf
+                    && total <= out.remaining_data_for(total)
+                    && (total as i64) <= (*send_conn).min(window)
+                {
+                    out.reserve_bulk_headroom(total);
+                    out.frames(|b| write_field_block(b, stream_id, 0, wire, mf));
+                    out.frames(|b| {
+                        FrameHeader {
+                            length: total as u32,
+                            kind: kind::DATA,
+                            flags: flags::END_STREAM,
+                            stream_id,
+                        }
+                        .write(b)
+                    });
+                    out.body(bytes);
+                    *send_conn -= total as i64;
+                    return;
+                }
+                out.frames(|b| write_field_block(b, stream_id, 0, wire, mf));
+                outstreams.insert(
+                    stream_id,
+                    OutStream {
+                        completion: None,
+                        pending: bytes,
+                        pending_off: 0,
+                        out_backing: None,
+                        body: None,
+                        pulling: false,
+                        eof: true,
+                        done: false,
+                        window,
+                        cancel: None,
+                        stall: None,
+                        send_blocked: false,
+                        send_queued: true,
+                    },
+                );
+                send_schedule.ready.push_back(stream_id);
+                return;
+            }
+            super::ReadyResponse::Ordinary(resp)
+        }
         other => other,
     };
 
@@ -321,12 +409,14 @@ pub(super) fn begin_ready_response(
         _ => false,
     };
     let body_forbidden = hj_core::response_body_forbidden(is_head, head.status);
-    // Fast-memo hits carry pre-sanitized status-200 GET headers in `SharedHeaders`
-    // so we encode straight from `&Arc<HeaderMap>` without cloning `HeaderMap`.
+    // Fast-memo hits carry pre-sanitized GET headers in `SharedHeaders` (200, 304,
+    // 301/302/307/308, 404/410) so we encode straight from `&Arc<HeaderMap>` without
+    // cloning `HeaderMap`.
     let (headers_ref, shared_for_replay) = if let Some(ref shared) = shared_headers
-        && !body_forbidden
+        && !is_head
         && !streaming_unknown_len
-        && head.status == http::StatusCode::OK
+        && !head.status.is_informational()
+        && (!body_forbidden || !shared.0.contains_key(http::header::CONTENT_LENGTH))
     {
         (&*shared.0, Some(&shared.0))
     } else {
@@ -426,7 +516,7 @@ pub(super) fn begin_ready_response(
     let mut emit_headers = |out: &mut OutQueue, lead_flags: u8| {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(shared) = replay_headers
-            && let Some(wire) = enc.replay_shared_response(shared)
+            && let Some(wire) = enc.replay_shared_response_for_status(head.status, shared)
         {
             out.frames(|b| write_field_block(b, stream_id, lead_flags, wire, mf));
             return;
@@ -449,7 +539,13 @@ pub(super) fn begin_ready_response(
             let block_len = b.len() - (hdr_pos + 9);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(shared) = replay_candidate {
-                enc.remember_shared_response(shared, replay_before, &hint_copy, &b[hdr_pos + 9..]);
+                enc.remember_shared_response_with_status(
+                    head.status,
+                    shared,
+                    replay_before,
+                    &hint_copy,
+                    &b[hdr_pos + 9..],
+                );
             }
             if block_len <= mf {
                 let mut hdr_bytes = [0u8; 9];

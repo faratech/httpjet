@@ -269,6 +269,17 @@ fn build_state_htaccess(doc_root: PathBuf) -> Arc<ServerState> {
     build_state_inner(doc_root, Vec::new(), Vec::new(), true, None, None, |_| {})
 }
 
+#[derive(Default)]
+pub(super) struct TestStateOpts {
+    pub contexts: Vec<Context>,
+    pub access_deny_dir: Vec<String>,
+    pub htaccess: bool,
+    pub page_cache: Option<Arc<hj_pagecache::PageStore>>,
+    pub purge: Option<crate::purge::PurgeEndpoint>,
+    pub rewrite_tuning: crate::state::RewriteTuning,
+    pub lsapi: Option<Arc<hj_lsapi::LsapiRegistry>>,
+}
+
 fn build_state_inner(
     doc_root: PathBuf,
     contexts: Vec<Context>,
@@ -278,54 +289,34 @@ fn build_state_inner(
     purge: Option<crate::purge::PurgeEndpoint>,
     config_tweak: impl FnOnce(&mut ServerConfig),
 ) -> Arc<ServerState> {
-    build_state_tuned(
+    build_state_opts(
         doc_root,
-        contexts,
-        access_deny_dir,
-        htaccess,
-        page_cache,
-        purge,
+        TestStateOpts {
+            contexts,
+            access_deny_dir,
+            htaccess,
+            page_cache,
+            purge,
+            ..Default::default()
+        },
         config_tweak,
-        crate::state::RewriteTuning::default(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_state_tuned(
+pub(super) fn build_state_opts(
     doc_root: PathBuf,
-    contexts: Vec<Context>,
-    access_deny_dir: Vec<String>,
-    htaccess: bool,
-    page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    purge: Option<crate::purge::PurgeEndpoint>,
+    opts: TestStateOpts,
     config_tweak: impl FnOnce(&mut ServerConfig),
-    rewrite_tuning: crate::state::RewriteTuning,
 ) -> Arc<ServerState> {
-    build_state_with_lsapi(
-        doc_root,
+    let TestStateOpts {
         contexts,
         access_deny_dir,
         htaccess,
         page_cache,
         purge,
-        config_tweak,
         rewrite_tuning,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_state_with_lsapi(
-    doc_root: PathBuf,
-    contexts: Vec<Context>,
-    access_deny_dir: Vec<String>,
-    htaccess: bool,
-    page_cache: Option<Arc<hj_pagecache::PageStore>>,
-    purge: Option<crate::purge::PurgeEndpoint>,
-    config_tweak: impl FnOnce(&mut ServerConfig),
-    rewrite_tuning: crate::state::RewriteTuning,
-    lsapi: Option<Arc<hj_lsapi::LsapiRegistry>>,
-) -> Arc<ServerState> {
+        lsapi,
+    } = opts;
     // AccessLogger writes under server_root/logs; give it a real writable dir.
     let server_root = temp_root("srv");
     std::fs::create_dir_all(server_root.join("logs")).unwrap();
@@ -1032,15 +1023,12 @@ async fn rewrite_cookie_flag_sets_the_cookie_per_request() {
     let mut config = hj_pagecache::StoreConfig::default();
     config.max_static_obj_bytes = 0;
     let store = Arc::new(hj_pagecache::PageStore::new(config));
-    let state = build_state_tuned(
+    let state = build_state_full(
         root.clone(),
         Vec::new(),
         Vec::new(),
-        true,
         Some(store.clone()),
         None,
-        |_| {},
-        crate::state::RewriteTuning::default(),
     );
     let as_ua = |path: &str, ua: &str| {
         let mut req = get(CANON_HOST, path, None);
@@ -1100,18 +1088,18 @@ async fn crawler_conditional_headers_are_not_served_across_ua_classes() {
     let mut config = hj_pagecache::StoreConfig::default();
     config.max_static_obj_bytes = 0;
     let store = Arc::new(hj_pagecache::PageStore::new(config));
-    let state = build_state_tuned(
+    let state = build_state_opts(
         root.clone(),
-        Vec::new(),
-        Vec::new(),
-        true,
-        Some(store.clone()),
-        None,
-        |_| {},
-        crate::state::RewriteTuning {
-            ua_classify: true,
+        TestStateOpts {
+            htaccess: true,
+            page_cache: Some(store.clone()),
+            rewrite_tuning: crate::state::RewriteTuning {
+                ua_classify: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
+        |_| {},
     );
     let as_ua = |ua: &str| {
         let mut req = get(CANON_HOST, "/page.txt", None);
@@ -3167,18 +3155,17 @@ async fn an_edited_rule_set_is_not_answered_from_the_old_rules_outcome() {
         "RewriteEngine On\nRewriteRule ^a$ /b.txt [L]\n",
     )
     .unwrap();
-    let state = build_state_tuned(
+    let state = build_state_opts(
         doc_root.clone(),
-        Vec::new(),
-        Vec::new(),
-        true,
-        None,
-        None,
-        |_| {},
-        crate::state::RewriteTuning {
-            outcome_ttl: std::time::Duration::from_secs(60),
+        TestStateOpts {
+            htaccess: true,
+            rewrite_tuning: crate::state::RewriteTuning {
+                outcome_ttl: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
             ..Default::default()
         },
+        |_| {},
     );
     for _ in 0..2 {
         let resp = run(&state, get(CANON_HOST, "/a", None)).await;
@@ -11346,4 +11333,104 @@ async fn per_url_cookie_vary_keeps_variants_apart_end_to_end() {
 
     upstream.abort();
     std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_serve_handles_oncore_redirects_inm_304_and_virtual_prefix_cache_hits() {
+    let doc_root = temp_root("phase13-fastpaths");
+    std::fs::write(doc_root.join("index.php"), b"<?php").unwrap();
+    std::fs::write(doc_root.join("app.js"), b"console.log('phase13');").unwrap();
+    std::fs::write(
+        doc_root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^legacy$ https://canon.test/modern [R=301,L]\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^ index.php [L]\n",
+    )
+    .unwrap();
+    let mut config = hj_pagecache::StoreConfig::default();
+    config.path_presence = true;
+    config.response_memo = true;
+    config.standard_cc_vhosts.push(VHOST.into());
+    let store = Arc::new(hj_pagecache::PageStore::new(config));
+    let mut state = build_state_full(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(store.clone()),
+        None,
+    );
+    Arc::get_mut(&mut state).unwrap().generation = 0xd130_0001;
+
+    // 1. On-core .htaccess 301 redirect + fast_memo store & replay.
+    let r1 = fast_serve_get(&state, "/legacy")
+        .await
+        .expect(".htaccess 301 must serve on-core");
+    assert_eq!(r1.status(), http::StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(r1.headers()[header::LOCATION], "https://canon.test/modern");
+    let memo_before = state
+        .metrics
+        .fast_memo_hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let r2 = fast_serve_get(&state, "/legacy")
+        .await
+        .expect("repeat 301 must replay from fast_memo");
+    assert_eq!(r2.status(), http::StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        state
+            .metrics
+            .fast_memo_hits
+            .load(std::sync::atomic::Ordering::Relaxed),
+        memo_before + 1
+    );
+
+    // 2. Conditional If-None-Match 304 synthesis directly from warm static fast_memo.
+    let s200 = fast_serve_get(&state, "/app.js")
+        .await
+        .expect("static 200 warms fast_memo");
+    assert_eq!(s200.status(), http::StatusCode::OK);
+    let etag = s200.headers()[header::ETAG].to_str().unwrap().to_owned();
+    let hits_before = state
+        .metrics
+        .fast_memo_hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let inm_req = get(CANON_HOST, "/app.js", Some(&etag));
+    let s304 = fast_serve(
+        &state,
+        LISTENER,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        SocketAddr::from(([127, 0, 0, 1], 80)),
+        40000,
+        false,
+        false,
+        false,
+        Proto::Http1,
+        None,
+        &inm_req,
+    )
+    .await
+    .expect("If-None-Match on warm memo must synthesize 304 on-core");
+    assert_eq!(s304.status(), http::StatusCode::NOT_MODIFIED);
+    assert_eq!(s304.headers()[header::ETAG], etag);
+    assert!(body_bytes(s304.into_body()).is_empty());
+    assert_eq!(
+        state
+            .metrics
+            .fast_memo_hits
+            .load(std::sync::atomic::Ordering::Relaxed),
+        hits_before + 1
+    );
+
+    // 3. Long-tail virtual prefix (/threads/slug-1/, /threads/slug-2/) page-cache hits.
+    seed_public_entry(&state, &store, "/threads/slug-1/", b"thread-one").await;
+    seed_public_entry(&state, &store, "/threads/slug-2/", b"thread-two").await;
+    let t1 = fast_serve_get(&state, "/threads/slug-1/")
+        .await
+        .expect("first virtual-prefix thread hits on-core");
+    assert_eq!(t1.status(), http::StatusCode::OK);
+    assert_eq!(&body_bytes(t1.into_body())[..], b"thread-one");
+    let t2 = fast_serve_get(&state, "/threads/slug-2/")
+        .await
+        .expect("distinct virtual-prefix thread hits on-core via cached prefix chain");
+    assert_eq!(t2.status(), http::StatusCode::OK);
+    assert_eq!(&body_bytes(t2.into_body())[..], b"thread-two");
+
+    std::fs::remove_dir_all(doc_root).ok();
 }

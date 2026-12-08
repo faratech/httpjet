@@ -11,7 +11,9 @@ documentation.workspace = true
 
 [dependencies]
 tokio = { workspace = true }
+flume = { version = "0.12", default-features = false }
 flate2 = { workspace = true }
+zlib-rs = { workspace = true }
 libc = "0.2"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

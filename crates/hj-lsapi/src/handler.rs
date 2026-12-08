@@ -84,7 +84,7 @@ use crate::monitor::{InFlightGuard, Monitor};
 use crate::pool::{DialAdmission, LsapiPool, ResponseBodyPath, ReturnGuard, TrialGuard};
 use crate::proto::{
     ENDIAN_BIT, HOST_LSAPI_ENDIAN, LsapiFrame, PACKET_HEADER_LEN, PacketType, RespHeader,
-    SpecialEnvType, VERSION_B0, VERSION_B1, WireHeader, build_begin_request_framed_into,
+    SpecialEnvType, VERSION_B0, VERSION_B1, WireHeader,
 };
 use crate::supervisor::WorkerState;
 
@@ -961,24 +961,6 @@ impl Lsapi {
             return (self.finish_resumed(outcome).await, parts);
         }
 
-        let script = self.script_filename(ctx, &req);
-
-        // Resolve a pipeline-supplied SCRIPT_NAME / PATH_INFO split + the php.ini
-        // special-env (owned — cloned out of the extension so no borrow lingers).
-        let mut builder = CgiEnvBuilder::new(&script)
-            .extra_ref(&self.base_env)
-            .header_block(!self.full_header_env);
-        let mut special_env: Vec<(SpecialEnvType, String, String)> = Vec::new();
-        if let Some(ls) = req.extensions().get::<LsapiScript>() {
-            if let Some(sn) = &ls.script_name {
-                builder = builder.script_name(sn.clone());
-            }
-            if let Some(pi) = &ls.path_info {
-                builder = builder.path_info(pi.clone());
-            }
-            special_env = ls.special_env.clone();
-        }
-
         // Whether a post-flush reset on a REUSED socket is safe to replay: only
         // idempotent, bodyless methods (GET/HEAD). A POST etc. is never retried
         // post-flush (the backend may have begun processing it).
@@ -995,6 +977,13 @@ impl Lsapi {
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
+        let prereads_declared = declared_len.is_some_and(|len| {
+            let special = req
+                .extensions()
+                .get::<LsapiScript>()
+                .map_or(&[][..], |ls| ls.special_env.as_slice());
+            php_prereads_post(&req, len, special)
+        });
         // (#236) The lease lives to the end of `handle` so the reservation tracks
         // the buffered body's lifetime, not just the collection loop. Never read —
         // held purely for its Drop.
@@ -1005,7 +994,7 @@ impl Lsapi {
         // collected too, so a reset the worker left unread can replay it (UnreadReset).
         let body_lease: Option<Arc<BodyBufferLease>>;
         let buffered: Option<Bytes> = match declared_len {
-            Some(len) if !php_prereads_post(&req, len, &special_env) => {
+            Some(_) if !prereads_declared => {
                 body_lease = None;
                 None
             }
@@ -1042,74 +1031,91 @@ impl Lsapi {
             *req.method(),
             http::Method::POST | http::Method::PUT | http::Method::PATCH
         );
-        let buffered_len = buffered
+        let mut len_buf = [0u8; 24];
+        let buffered_len: Option<&str> = buffered
             .as_ref()
             .filter(|body| !body.is_empty() || method_has_body)
-            .map(|body| body.len().to_string());
+            .map(|body| fmt_usize_stack(body.len(), &mut len_buf));
 
-        // Build the CGI env + raw wire headers (both borrow `req`). lsphp reads
-        // $_SERVER HTTP_* / getallheaders() from the LSAPI header index over this
-        // header block, NOT the CGI env table, so they are sent there too.
-        let env = builder.build_with_content_length(&req, ctx, buffered_len.as_deref());
-        // Synthesize Content-Length only in the LSAPI wire view.  The retained
-        // request head remains byte-for-byte faithful for later policy checks.
-        let headers = collect_wire_headers(&req, buffered_len.as_deref(), ctx.forwarding_trusted);
-
-        // (#3 LSAPI u16 length truncation) Every CGI env pair and every wire-order
-        // header is length-prefixed with a big-endian u16 in the BEGIN_REQUEST
-        // frame (proto.rs), and that length INCLUDES the trailing NUL. A key/value
-        // or header name/value whose byte length exceeds `u16::MAX - 1` would have
-        // its prefix silently wrap while the full bytes are still emitted,
-        // desyncing lsphp's env-table / header-index parser for the whole request
-        // (and any subsequently pooled socket). hyper's header limits are far
-        // larger than this, so an attacker can drive a single >64 KiB header value
-        // (or a header mirrored to a giant HTTP_* env var). Reject fail-closed with
-        // 431 BEFORE assembling the frame — this is a hard LSAPI protocol limit,
-        // independent of (and stricter, per-field, than) `max_req_header_size`.
-        if lsapi_fields_overflow_u16(&env)
-            || lsapi_fields_overflow_u16(&headers)
-            || lsapi_special_env_overflow_u16(&special_env)
-        {
-            drop(env);
-            drop(headers);
-            let (parts, _) = req.into_parts();
-            return (Err(HandlerError::RequestHeaderFieldsTooLarge), parts);
-        }
-
-        // EARLY 413: if the client DECLARED a Content-Length over the cap, reject
-        // it before touching the pool (no connection churn). The chunked path has
-        // already enforced the cap incrementally inside collect_to_cap above.
-        if let Some(len) = declared_len {
-            if len > self.max_body {
-                drop(env);
-                drop(headers);
-                let (parts, _) = req.into_parts();
-                return (Err(HandlerError::PayloadTooLarge), parts);
-            }
-            // We also refuse anything that cannot fit lsphp's i32 m_reqBodyLen.
-            if len > i32::MAX as u64 {
-                drop(env);
-                drop(headers);
-                let (parts, _) = req.into_parts();
-                return (Err(HandlerError::PayloadTooLarge), parts);
-            }
-        }
-
-        // Encode the BEGIN_REQUEST packet ONCE into owned bytes — this is the LAST
-        // read of `env`/`headers`, so their borrows of `req` end here and the body
-        // can be consumed below. The packet is invariant across retries (the env,
-        // headers and concrete body length are all fixed), so the dispatch loop
-        // re-writes these same bytes on each attempt rather than rebuilding them.
         let body_len: i32 = match (declared_len, &buffered) {
             (Some(len), _) => len as i32,
             (None, Some(b)) => b.len() as i32,
             (None, None) => 0,
         };
+
+        // Borrow `LsapiScript` directly from `req.extensions()` without cloning
+        // `PathBuf`, `script_name`, `path_info`, or `special_env`, and encode
+        // `BEGIN_REQUEST` using `CgiStackScratch` + `with_tls_begin_scratch` so
+        // bridged H3/H1/H2 PHP requests allocate zero intermediate Strings/Vecs.
         let mut begin = take_begin_buf();
-        build_begin_request_framed_into(&mut begin, &env, &special_env, &headers, body_len);
-        drop(env);
-        drop(headers);
-        let body_preread = body_len >= 0 && php_prereads_post(&req, body_len as u64, &special_env);
+        let body_preread = {
+            let ls = req.extensions().get::<LsapiScript>();
+            let fallback_script = if ls.is_none() {
+                Some(self.script_filename(ctx, &req))
+            } else {
+                None
+            };
+            let script_path = match (&ls, &fallback_script) {
+                (Some(ls), _) => ls.script.as_path(),
+                (None, Some(p)) => p.as_path(),
+                (None, None) => unreachable!(),
+            };
+            let mut builder = CgiEnvBuilder::new(script_path)
+                .extra_ref(&self.base_env)
+                .header_block(!self.full_header_env);
+            let special_env: &[(SpecialEnvType, String, String)] = if let Some(ls) = ls {
+                if let Some(sn) = &ls.script_name {
+                    builder = builder.script_name(sn.as_str());
+                }
+                if let Some(pi) = &ls.path_info {
+                    builder = builder.path_info(pi.as_str());
+                }
+                ls.special_env.as_slice()
+            } else {
+                &[]
+            };
+
+            let mut scratch = crate::cgi::CgiStackScratch::new();
+            let encode_res = with_tls_begin_scratch(|env, headers| {
+                builder.build_with_content_length_scratch_into(
+                    &req,
+                    ctx,
+                    buffered_len,
+                    &mut scratch,
+                    env,
+                );
+                collect_wire_headers_into(&req, buffered_len, ctx.forwarding_trusted, headers);
+                // (#3 LSAPI u16 length truncation) Reject fail-closed with 431 BEFORE
+                // assembling the frame.
+                if lsapi_fields_overflow_u16(env)
+                    || lsapi_fields_overflow_u16(headers)
+                    || lsapi_special_env_overflow_u16(special_env)
+                {
+                    return Err(HandlerError::RequestHeaderFieldsTooLarge);
+                }
+                // EARLY 413: if the client DECLARED a Content-Length over the cap, reject
+                // it before touching the pool.
+                if let Some(len) = declared_len
+                    && (len > self.max_body || len > i32::MAX as u64)
+                {
+                    return Err(HandlerError::PayloadTooLarge);
+                }
+                crate::proto::try_build_begin_request_framed_into(
+                    &mut begin,
+                    env,
+                    special_env,
+                    headers,
+                    body_len,
+                )
+                .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
+            });
+            if let Err(err) = encode_res {
+                return_begin_buf(begin);
+                let (parts, _) = req.into_parts();
+                return (Err(err), parts);
+            }
+            body_len >= 0 && php_prereads_post(&req, body_len as u64, special_env)
+        };
         let (parts, body) = req.into_parts();
         // Any other body may be left partly unread, and lsphp runs an unread tail
         // as its next request: refuse a body that holds one before dispatch. A
@@ -1277,6 +1283,48 @@ fn return_begin_buf(buf: bytes::BytesMut) {
     if buf.capacity() <= BEGIN_BUF_KEEP_CAP {
         BEGIN_BUFS.give(buf);
     }
+}
+
+#[inline]
+fn fmt_usize_stack(mut val: usize, out: &mut [u8; 24]) -> &str {
+    let mut idx = out.len();
+    loop {
+        idx -= 1;
+        out[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    // SAFETY: `out[idx..]` contains only ASCII digits `'0'..='9'`.
+    unsafe { std::str::from_utf8_unchecked(&out[idx..]) }
+}
+
+/// Fast-path `BEGIN_REQUEST` write: tries a synchronous nonblocking `try_write`
+/// directly on the UDS (zero `.await` / Waker / poll overhead when the ~600 B
+/// frame fits in the kernel socket buffer), falling back to async `write_all` +
+/// `flush` only on partial write or `WouldBlock`.
+async fn write_and_flush_begin(
+    stream: &mut tokio::net::UnixStream,
+    begin: &[u8],
+) -> Result<(), (&'static str, std::io::Error)> {
+    match stream.try_write(begin) {
+        Ok(n) if n == begin.len() => return Ok(()),
+        Ok(n) => {
+            stream
+                .write_all(&begin[n..])
+                .await
+                .map_err(|e| ("write", e))?;
+        }
+        Err(ref e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            stream.write_all(begin).await.map_err(|e| ("write", e))?;
+        }
+        Err(e) => return Err(("write", e)),
+    }
+    stream.flush().await.map_err(|e| ("flush", e))
 }
 
 impl Lsapi {
@@ -1597,19 +1645,11 @@ impl Lsapi {
         // below, so a failure here is still safely replayable.
         let begin_fail_kind = begin_failure_kind(idempotent && body_len == 0, conn.is_reused());
         conn.begin_request();
-        if let Err(e) = conn.stream_mut().write_all(begin).await {
+        if let Err((op, e)) = write_and_flush_begin(conn.stream_mut(), begin).await {
             conn.poison();
             return Attempt::Retry {
                 body,
-                reason: HandlerError::BadGateway(format!("lsapi write begin: {e}")),
-                kind: begin_fail_kind,
-            };
-        }
-        if let Err(e) = conn.stream_mut().flush().await {
-            conn.poison();
-            return Attempt::Retry {
-                body,
-                reason: HandlerError::BadGateway(format!("lsapi flush begin: {e}")),
+                reason: HandlerError::BadGateway(format!("lsapi {op} begin: {e}")),
                 kind: begin_fail_kind,
             };
         }
@@ -1819,19 +1859,11 @@ impl Lsapi {
         // it is genuinely replayable.
         let begin_fail_kind = begin_failure_kind(idempotent && body.is_empty(), conn.is_reused());
         conn.begin_request();
-        if let Err(e) = conn.stream_mut().write_all(begin).await {
+        if let Err((op, e)) = write_and_flush_begin(conn.stream_mut(), begin).await {
             conn.poison();
             return Attempt::Retry {
                 body,
-                reason: HandlerError::BadGateway(format!("lsapi write begin: {e}")),
-                kind: begin_fail_kind,
-            };
-        }
-        if let Err(e) = conn.stream_mut().flush().await {
-            conn.poison();
-            return Attempt::Retry {
-                body,
-                reason: HandlerError::BadGateway(format!("lsapi flush begin: {e}")),
+                reason: HandlerError::BadGateway(format!("lsapi {op} begin: {e}")),
                 kind: begin_fail_kind,
             };
         }
@@ -1965,7 +1997,7 @@ impl Lsapi {
         }
         let mut accept_worker_pid = true;
         let mut saw_packet = false;
-        let resp_header = loop {
+        let (mut response, enforced_len, unbuffered) = loop {
             let next = reader.next(conn.stream_mut()).await;
             if matches!(next, Ok(Some(_))) {
                 saw_packet = true;
@@ -1973,13 +2005,18 @@ impl Lsapi {
             match next {
                 Ok(Some(frame)) => match frame.ptype {
                     PacketType::RespHeader => {
-                        match RespHeader::parse_flagged(&frame.body, frame.flag) {
-                            Ok(h) => break h,
+                        let ttfb = sent_at.elapsed();
+                        let little_endian = (frame.flag & ENDIAN_BIT) == HOST_LSAPI_ENDIAN;
+                        match parse_inline_response_head_raw(
+                            &frame.body,
+                            little_endian,
+                            is_head,
+                            Some((acquire, ttfb)),
+                        ) {
+                            Ok(parsed) => break parsed,
                             Err(e) => {
                                 conn.poison();
-                                return Err(ReadFail::terminal(HandlerError::BadGateway(format!(
-                                    "lsapi resp header: {e}"
-                                ))));
+                                return Err(ReadFail::terminal(e));
                             }
                         }
                     }
@@ -2048,75 +2085,6 @@ impl Lsapi {
                 }
             }
         };
-        let ttfb = sent_at.elapsed();
-
-        let declared_len = match parse_response_content_length(&resp_header.headers) {
-            Ok(len) => len,
-            Err(reason) => {
-                conn.poison();
-                return Err(ReadFail::terminal(HandlerError::BadGateway(format!(
-                    "invalid lsapi Content-Length: {reason}"
-                ))));
-            }
-        };
-        let status = http::StatusCode::from_u16(resp_header.status).unwrap_or(http::StatusCode::OK);
-        let mut head = http::HeaderMap::with_capacity(
-            resp_header.headers.len() + usize::from(declared_len.is_some()) + RESPONSE_HEADER_SLACK,
-        );
-        let mut has_status_header = None;
-        for (name, value) in resp_header.headers {
-            if name.as_str().eq_ignore_ascii_case("status") {
-                if let Some(code) = value
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|c| c.parse::<u16>().ok())
-                    .and_then(|c| http::StatusCode::from_u16(c).ok())
-                {
-                    has_status_header = Some(code);
-                }
-                continue;
-            }
-            if name == http::header::CONTENT_LENGTH {
-                continue;
-            }
-            if let Err(e) = head.try_append(name, value) {
-                conn.poison();
-                return Err(ReadFail::terminal(HandlerError::Other(format!(
-                    "build response: {e}"
-                ))));
-            }
-        }
-        if let Some(len) = declared_len
-            && let Err(e) = head.try_append(http::header::CONTENT_LENGTH, len.into())
-        {
-            conn.poison();
-            return Err(ReadFail::terminal(HandlerError::Other(format!(
-                "build response: {e}"
-            ))));
-        }
-        let status = has_status_header.unwrap_or(status);
-        if status.is_informational() {
-            conn.poison();
-            return Err(ReadFail::terminal(HandlerError::BadGateway(format!(
-                "lsapi final status {} is informational",
-                status.as_u16()
-            ))));
-        }
-        let enforced_len = if hj_core::response_body_forbidden(is_head, status) {
-            None
-        } else {
-            declared_len
-        };
-        let unbuffered = accel_buffering_off(&head);
-        let mut response = Response::new(Body::Empty);
-        *response.status_mut() = status;
-        *response.headers_mut() = head;
-        response.extensions_mut().insert(LsapiTiming {
-            acquire,
-            ttfb,
-            resumed: None,
-        });
 
         let complete_at = enforced_len.filter(|&len| len <= INLINE_BODY_CAP as u64 && !unbuffered);
         let mut prelude_len: usize = prelude.iter().map(Bytes::len).sum();
@@ -3222,6 +3190,7 @@ fn lsapi_special_env_overflow_u16(fields: &[(SpecialEnvType, String, String)]) -
 /// the same [`crate::cgi::header_forwardable`] rule as the env table.
 ///
 /// Non-UTF-8 header values (obs-text per RFC 7230) are accepted via lossy conversion.
+#[cfg(test)]
 fn collect_wire_headers<'r>(
     req: &'r Request,
     content_length: Option<&'r str>,

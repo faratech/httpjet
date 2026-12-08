@@ -501,15 +501,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -707,8 +698,6 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
- "crc32fast",
- "miniz_oxide",
  "zlib-rs",
 ]
 
@@ -952,7 +941,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hj-acl"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "globset",
  "hj-core",
@@ -965,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "hj-acme"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -987,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -997,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "hj-compress"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "brotli",
@@ -1009,12 +998,13 @@ dependencies = [
  "http-body-util",
  "tokio",
  "tracing",
+ "zlib-rs",
  "zstd",
 ]
 
 [[package]]
 name = "hj-config"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ipnet",
  "quick-xml",
@@ -1026,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "hj-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1042,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "hj-extension"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "hj-core",
@@ -1052,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1067,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "hj-gcm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1075,14 +1065,14 @@ dependencies = [
 
 [[package]]
 name = "hj-geo"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ipnet",
 ]
 
 [[package]]
 name = "hj-h2"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1101,25 +1091,27 @@ dependencies = [
 
 [[package]]
 name = "hj-http"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "hj-core",
 ]
 
 [[package]]
 name = "hj-log"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "flate2",
+ "flume",
  "libc",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1139,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "hj-ocsp"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "foreign-types",
@@ -1152,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1173,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "hj-proxy"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1199,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "hj-rewrite"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1220,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "hj-static"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1238,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "hj-tls"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1310,7 +1302,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "httpjet"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1854,7 +1846,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
- "simd-adler32",
 ]
 
 [[package]]
@@ -2945,12 +2936,6 @@ dependencies = [
  "errno",
  "libc",
 ]
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"

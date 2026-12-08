@@ -56,23 +56,8 @@ fn entry(i: usize, body: &[u8], tags: &[&str], ttl: Duration) -> CachedResponse 
     }
 }
 
-fn pc_files(root: &Path) -> usize {
-    fn walk(d: &Path, n: &mut usize) {
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, n);
-                } else if p.extension().is_some_and(|x| x == "pc") {
-                    *n += 1;
-                }
-            }
-        }
-    }
-    let mut n = 0;
-    walk(root, &mut n);
-    n
-}
+mod common;
+use common::pc_files;
 
 /// Assert the core invariant: every live entry's body resolves (0 fileless) AND
 /// `entries == .pc files` AND `disk_bytes == Σ referenced file footprints`.

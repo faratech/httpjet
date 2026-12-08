@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 from dataclasses import dataclass, field
 import ipaddress
 import math
+import multiprocessing
 import re
 import sys
 import time
@@ -415,6 +417,55 @@ def run_load(args) -> tuple[LoadStats, float]:
     return stats, max(time.monotonic() - started_at, 1e-9)
 
 
+def _split_even(total: int, parts: int) -> list[int]:
+    base, rem = divmod(total, parts)
+    return [base + (1 if i < rem else 0) for i in range(parts)]
+
+
+def _worker_entry(args):
+    return run_load(args)
+
+
+def run_load_multi(args) -> tuple[LoadStats, float]:
+    workers = min(args.workers, args.connections, args.concurrency, args.requests)
+    if workers <= 1:
+        return run_load(args)
+    req_parts = _split_even(args.requests, workers)
+    conc_parts = _split_even(args.concurrency, workers)
+    conn_parts = _split_even(args.connections, workers)
+    max_err_parts = (
+        _split_even(args.max_errors, workers) if args.max_errors is not None else [None] * workers
+    )
+    sub_args_list = []
+    for i in range(workers):
+        sub = copy.copy(args)
+        sub.workers = 1
+        sub.requests = req_parts[i]
+        sub.concurrency = min(conc_parts[i], sub.requests)
+        sub.connections = min(conn_parts[i], sub.concurrency)
+        sub.max_errors = max(1, max_err_parts[i]) if max_err_parts[i] is not None else None
+        sub_args_list.append(sub)
+
+    ctx = multiprocessing.get_context("fork")
+    started_at = time.monotonic()
+    with ctx.Pool(processes=workers) as pool:
+        results = pool.map(_worker_entry, sub_args_list)
+    elapsed = max(time.monotonic() - started_at, 1e-9)
+
+    merged = LoadStats(requested=args.requests)
+    for sub_stats, _sub_elapsed in results:
+        merged.attempted += sub_stats.attempted
+        merged.completed += sub_stats.completed
+        merged.succeeded += sub_stats.succeeded
+        merged.status_failures += sub_stats.status_failures
+        merged.transport_failures += sub_stats.transport_failures
+        merged.body_bytes += sub_stats.body_bytes
+        merged.statuses.update(sub_stats.statuses)
+        merged.transport_errors.update(sub_stats.transport_errors)
+        merged.latencies.extend(sub_stats.latencies)
+    return merged, elapsed
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("authority", type=authority_name)
@@ -433,6 +484,12 @@ def parse_args(argv=None):
         "--connections",
         type=positive_int,
         help="maximum QUIC connections (default: min(16, concurrency))",
+    )
+    parser.add_argument(
+        "--workers",
+        default=1,
+        type=positive_int,
+        help="parallel client worker processes (default: 1)",
     )
     parser.add_argument(
         "--max-errors",
@@ -480,7 +537,7 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     try:
-        stats, elapsed = run_load(args)
+        stats, elapsed = run_load_multi(args) if args.workers > 1 else run_load(args)
     except RuntimeError as exc:
         print(f"h3bench: {exc}", file=sys.stderr)
         return 2

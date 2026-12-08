@@ -156,7 +156,7 @@ impl Htaccess {
                 request_path,
                 method,
                 self.access_rules.len(),
-                || scan(),
+                &scan,
                 &mut visit,
             );
         if !visited {
@@ -857,6 +857,14 @@ impl Htaccess {
 
     pub fn response_headers_read_request(&self) -> bool {
         self.has_echo || self.has_value_header_reads || self.has_header_guard_reads
+    }
+
+    pub fn response_headers_have_status_guards(&self) -> bool {
+        self.headers.iter().any(|h| {
+            h.header_guards
+                .iter()
+                .any(|g| matches!(g, crate::htaccess::HeaderGuard::Status { .. }))
+        })
     }
 }
 

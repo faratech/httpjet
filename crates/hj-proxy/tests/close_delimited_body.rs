@@ -2,63 +2,12 @@
 //! upstream closes, which a cut connection also produces: the proxy marks it so the
 //! page cache never stores it. A framed body is not marked.
 
-use std::sync::Arc;
-
-use http_body_util::{BodyExt, Empty};
 use tokio::net::TcpListener;
 
-use hj_core::config::{ServerConfig, VHostConfig};
-use hj_core::{BoxError, IncomingBody, Proto, ReqCtx};
 use hj_proxy::{Proxy, ProxyTarget};
 
-fn ctx() -> ReqCtx {
-    let server = ServerConfig {
-        server_root: Default::default(),
-        server_name: String::new(),
-        user: String::new(),
-        group: String::new(),
-        index_files: vec![],
-        tuning: Default::default(),
-        quic_enable: false,
-        use_ip_in_proxy_header: 0,
-        expires: Default::default(),
-        cache: Default::default(),
-        security: Default::default(),
-        suexec: Default::default(),
-        ext_processors: vec![],
-        php_config: None,
-        listeners: vec![],
-        vhosts: Default::default(),
-        vhost_order: vec![],
-        mime: Default::default(),
-        ..ServerConfig::default()
-    };
-    ReqCtx {
-        server: Arc::new(server),
-        vhost_name: "test".into(),
-        vhost: Arc::new(VHostConfig::default()),
-        peer_ip: "127.0.0.1".parse().unwrap(),
-        client_ip: "127.0.0.1".parse().unwrap(),
-        is_tls: false,
-        protocol: Proto::Http1,
-        trusted_proxy: false,
-        forwarding_trusted: false,
-        env: vec![],
-        local_addr: "127.0.0.1:8080".parse().unwrap(),
-        peer_port: 0,
-        peer_unix: false,
-        request_time: std::time::SystemTime::now(),
-        request_id: Default::default(),
-        tls: None,
-        redirect_guard: None,
-    }
-}
-
-fn empty_body() -> IncomingBody {
-    Empty::<bytes::Bytes>::new()
-        .map_err(|e| -> BoxError { match e {} })
-        .boxed()
-}
+mod common;
+use common::{ctx, empty_body};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

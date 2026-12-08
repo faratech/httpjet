@@ -5,51 +5,13 @@
 //! (over-purge) and the old tag's index entry leaks. `store()` cleans the old-only tags
 //! under its write lock.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use bytes::Bytes;
 use hj_pagecache::key::PageCacheKey;
-use hj_pagecache::store::{CachedResponse, PageBody, PageScope, PageStore, StoreConfig};
+use hj_pagecache::store::PageStore;
 
-fn cfg() -> StoreConfig {
-    StoreConfig {
-        max_mem_bytes: 1 << 20,
-        max_obj_bytes: 1 << 16,
-        default_public_ttl: Duration::from_secs(600),
-        default_private_ttl: Duration::ZERO,
-        cacheable_status: vec![200, 301],
-        cache_post: false,
-        vary_cookies: Vec::new(),
-        private_cookies: Vec::new(),
-        standard_cc_vhosts: Vec::new(),
-        default_stale_secs: 0,
-        max_stale_secs: 86_400,
-        max_stale_if_error_secs: 86_400,
-        ..StoreConfig::default()
-    }
-}
-
-fn entry(body: &[u8], tags: &[&str]) -> CachedResponse {
-    CachedResponse {
-        status: 200,
-        identity: "id".to_string(),
-        headers: Vec::new(),
-        prebuilt_headers: None,
-        body: PageBody::InMem(Bytes::copy_from_slice(body)),
-        variants: Vec::new(),
-        variants_filled: false,
-        dict_gen: 0,
-        tags: tags.iter().map(|t| Arc::from(*t)).collect(),
-        vary_cookie_name: String::new(),
-        vary_value: String::new(),
-        scope: PageScope::Public,
-        stored_at: Instant::now(),
-        ttl: Duration::from_secs(600),
-        swr: Duration::ZERO,
-        sie: Duration::ZERO,
-    }
-}
+mod common;
+use common::{cfg, entry};
 
 #[test]
 fn restore_with_new_tag_set_drops_old_tag() {

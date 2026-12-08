@@ -118,6 +118,34 @@ raw logs are at
 [httpjet.net/docs/performance](https://httpjet.net/docs/performance) and on
 the [benchmark page](https://httpjet.net/benchmarks/).
 
+### 0.3.3 (dedicated lab)
+
+Same-VM 10-round interleaved matched Unified-PGO comparison on a dedicated GCE
+`c4-highmem-8` VM (loopback, 4 server / 4 load-generator vCPUs, **340 runs,
+53,200,000 requests, 0 errors**, 2026-12-07, `0.3.3` with `lto = "fat"` vs prior
+`23f87323` checkpoint; raw TSVs and interactive charts at
+[httpjet.net/docs/performance#release-0-3-3](https://httpjet.net/docs/performance#release-0-3-3)):
+
+| Workload (c4-highmem-8, 10-round matched) | 23f87323 req/s | 0.3.3 req/s | Change | 23f87323 p99 | 0.3.3 p99 |
+|---|---:|---:|---:|---:|---:|
+| H2 empty body | 1,621,768 | 1,592,615 | −1.80% | 0.274 ms | **0.273 ms** |
+| H2 static 1 KiB | 1,384,971 | 1,379,784 | −0.37% | 0.304 ms | **0.294 ms** |
+| H2 static 64 KiB | 134,588 | **134,765** | **+0.13%** | 2.080 ms | 2.390 ms |
+| H2 heavy `.htaccess` | 1,030,641 | **1,049,517** | **+1.83%** | 0.237 ms | 0.237 ms |
+| H2 page-cache hit | 1,197,277 | **1,207,097** | **+0.82%** | 0.954 ms | **0.881 ms** |
+| H2 cookied cache | 787,790 | **1,144,008** | **+45.22%** | 4.780 ms | **3.175 ms** |
+| H1 static 1 KiB | 369,272 | **371,409** | **+0.58%** | 0.508 ms | **0.499 ms** |
+| H1 heavy `.htaccess` | 339,099 | 338,214 | −0.26% | 0.457 ms | 0.457 ms |
+| H1 PHP/LSAPI | 60,177 | **70,787** | **+17.63%** | 1.125 ms | **0.933 ms** |
+| H2 PHP/LSAPI | 56,216 | **67,207** | **+19.55%** | 2.755 ms | **2.275 ms** |
+| H3 empty body | 206,401 | **220,046** | **+6.61%** | 2.982 ms | **2.080 ms** |
+| H3 static 1 KiB | 183,782 | 183,064 | −0.39% | 3.623 ms | **2.569 ms** |
+| H3 heavy `.htaccess` | 93,811 | 89,541 | −4.55% | 27.886 ms | 29.212 ms |
+| H3 page-cache hit | 99,113 | **99,249** | **+0.14%** | 26.007 ms | **25.878 ms** |
+| H3 cookied cache | 99,080 | 96,881 | −2.22% | 26.739 ms | **26.634 ms** |
+| H3 PHP/LSAPI | 40,465 | **40,522** | **+0.14%** | 15.214 ms | **14.626 ms** |
+| H3 static 64 KiB | 19,154 | 18,731 | −2.21% | 53.684 ms | 64.815 ms |
+
 ### 0.3.2 vs 0.2.9 (dedicated lab)
 
 Same-VM 10-round interleaved matched Unified-PGO comparison on a dedicated GCE

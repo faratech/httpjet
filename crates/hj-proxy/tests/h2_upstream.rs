@@ -17,58 +17,10 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 
-use hj_core::config::ServerConfig;
-use hj_core::{Proto, ReqCtx};
 use hj_proxy::{Proxy, ProxyTarget};
 
-fn ctx() -> ReqCtx {
-    let server = ServerConfig {
-        server_root: Default::default(),
-        server_name: String::new(),
-        user: String::new(),
-        group: String::new(),
-        index_files: vec![],
-        tuning: Default::default(),
-        quic_enable: false,
-        use_ip_in_proxy_header: 0,
-        expires: Default::default(),
-        cache: Default::default(),
-        security: Default::default(),
-        suexec: Default::default(),
-        ext_processors: vec![],
-        php_config: None,
-        listeners: vec![],
-        vhosts: Default::default(),
-        vhost_order: vec![],
-        mime: Default::default(),
-        ..ServerConfig::default()
-    };
-    ReqCtx {
-        server: Arc::new(server),
-        vhost_name: String::new(),
-        vhost: Arc::new(hj_core::config::VHostConfig::default()),
-        peer_ip: "127.0.0.1".parse().unwrap(),
-        client_ip: "127.0.0.1".parse().unwrap(),
-        is_tls: false,
-        peer_unix: false,
-        protocol: Proto::Http1,
-        trusted_proxy: false,
-        forwarding_trusted: false,
-        env: Vec::new(),
-        local_addr: "127.0.0.1:80".parse().unwrap(),
-        peer_port: 40000,
-        request_time: std::time::SystemTime::UNIX_EPOCH,
-        request_id: hj_core::reqid::next(),
-        redirect_guard: None,
-        tls: None,
-    }
-}
-
-fn empty_body() -> hj_core::IncomingBody {
-    http_body_util::Empty::<bytes::Bytes>::new()
-        .map_err(|e| match e {})
-        .boxed()
-}
+mod common;
+use common::{ctx, empty_body};
 
 async fn serve_one_h2_connection(listener: TcpListener, conns: Arc<std::sync::atomic::AtomicU32>) {
     let (stream, _) = listener.accept().await.unwrap();
