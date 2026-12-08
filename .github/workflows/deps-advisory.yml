@@ -50,6 +50,16 @@ jobs:
               --label deps-advisory --body-file report.md
           fi
 
+      - name: Close tracking issue when clean
+        if: steps.scan.outputs.status == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number="$(gh issue list --label deps-advisory --state open --json number --jq '.[0].number')"
+          if [ -n "$number" ]; then
+            gh issue close "$number" --comment "Resolved: dependency advisory and transport-critical release scan passed cleanly."
+          fi
+
       - name: Fail on findings or tool errors
         if: steps.scan.outputs.status != '0'
         run: exit 1

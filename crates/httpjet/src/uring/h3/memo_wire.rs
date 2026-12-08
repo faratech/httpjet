@@ -1,0 +1,304 @@
+use super::*;
+
+/// Emit a validated status-200 fast-memo hit directly into QUIC from
+/// `drive_one_conn`, bypassing `Recycled<F>`, `CancellationToken`, and `flume`.
+struct CachedH3CoalescedWire {
+    headers: std::sync::Weak<http::HeaderMap>,
+    body_ref: Bytes,
+    wire: Bytes,
+}
+
+const H3_COALESCED_WIRE_SLOTS: usize = 32;
+
+thread_local! {
+    static H3_COALESCED_WIRE: std::cell::RefCell<[Option<CachedH3CoalescedWire>; H3_COALESCED_WIRE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; H3_COALESCED_WIRE_SLOTS]) };
+}
+
+fn with_cached_h3_coalesced_wire<R>(
+    shared_headers: &Arc<http::HeaderMap>,
+    body: &Bytes,
+    f: impl FnOnce(&Bytes) -> R,
+) -> R {
+    let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
+    let body_ptr = body.as_ptr() as usize;
+    let body_len = body.len();
+    let idx = ((hdr_ptr >> 4) ^ (body_ptr >> 4) ^ body_len) & (H3_COALESCED_WIRE_SLOTS - 1);
+    H3_COALESCED_WIRE.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+            && slot.headers.as_ptr() as usize == hdr_ptr
+            && slot.body_ref.as_ptr() as usize == body_ptr
+            && slot.body_ref.len() == body_len
+        {
+            return f(&slot.wire);
+        }
+        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, body_len + 4);
+        encode_h3_data_frame(&mut data, body);
+        let wire = Bytes::from(data);
+        if let Some(slot) = table.get_mut(idx) {
+            let inserted = slot.insert(CachedH3CoalescedWire {
+                headers: Arc::downgrade(shared_headers),
+                body_ref: body.clone(),
+                wire,
+            });
+            return f(&inserted.wire);
+        }
+        f(&wire)
+    })
+}
+
+struct CachedH3FramedHead {
+    headers: std::sync::Weak<http::HeaderMap>,
+    body_len: usize,
+    framed_head: Bytes,
+}
+
+const H3_FRAMED_HEAD_SLOTS: usize = 32;
+
+thread_local! {
+    static H3_FRAMED_HEAD: std::cell::RefCell<[Option<CachedH3FramedHead>; H3_FRAMED_HEAD_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; H3_FRAMED_HEAD_SLOTS]) };
+}
+
+fn with_cached_h3_framed_head_bytes<R>(
+    shared_headers: &Arc<http::HeaderMap>,
+    body_len: usize,
+    f: impl FnOnce(&Bytes) -> R,
+) -> R {
+    let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
+    let idx = ((hdr_ptr >> 4) ^ body_len) & (H3_FRAMED_HEAD_SLOTS - 1);
+    H3_FRAMED_HEAD.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+            && slot.headers.as_ptr() as usize == hdr_ptr
+            && slot.body_len == body_len
+        {
+            return f(&slot.framed_head);
+        }
+        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, 16);
+        write_varint(&mut data, 0x00);
+        write_varint(&mut data, body_len as u64);
+        let framed_head = Bytes::from(data);
+        if let Some(slot) = table.get_mut(idx) {
+            let inserted = slot.insert(CachedH3FramedHead {
+                headers: Arc::downgrade(shared_headers),
+                body_len,
+                framed_head,
+            });
+            return f(&inserted.framed_head);
+        }
+        f(&framed_head)
+    })
+}
+
+pub(super) fn write_h3_memo_hit_direct(
+    conn: &mut quinn_proto::Connection,
+    st: &mut H3State,
+    stream: StreamId,
+    shared_headers: &Arc<http::HeaderMap>,
+    body: &Bytes,
+) -> bool {
+    const H3_COALESCE_BODY_MAX: usize = 4096;
+    if body.len() <= H3_COALESCE_BODY_MAX {
+        enum SmallWrite {
+            Done,
+            Partial { rem: Bytes, wrote_any: bool },
+            Blocked(Bytes),
+            Stopped,
+            Error,
+        }
+        let outcome = {
+            let mut try_write = |wire: &Bytes| -> SmallWrite {
+                let mut ss = conn.send_stream(stream);
+                let mut chunk = [wire.clone()];
+                let res = ss.write_chunks(&mut chunk);
+                let [rem] = chunk;
+                match res {
+                    Ok(_) if rem.is_empty() => {
+                        let _ = ss.finish();
+                        SmallWrite::Done
+                    }
+                    Ok(written) => SmallWrite::Partial {
+                        rem,
+                        wrote_any: written.bytes > 0,
+                    },
+                    Err(WriteError::Blocked) => SmallWrite::Blocked(rem),
+                    Err(WriteError::Stopped(_)) => SmallWrite::Stopped,
+                    Err(_) => SmallWrite::Error,
+                }
+            };
+            if body.is_empty() {
+                with_cached_h3_shared_headers_bytes(shared_headers, &mut try_write)
+            } else {
+                with_cached_h3_coalesced_wire(shared_headers, body, &mut try_write)
+            }
+        };
+        match outcome {
+            SmallWrite::Done | SmallWrite::Stopped => true,
+            SmallWrite::Partial { rem, wrote_any } => {
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
+                    if wrote_any {
+                        // Bytes were already written onto `stream`: reset the stream
+                        // instead of falling back (which would emit a second HEADERS frame).
+                        let mut ss = conn.send_stream(stream);
+                        let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                        cancel_dispatched_request(st, stream);
+                        return true;
+                    }
+                    return false;
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(rem, lease),
+                    None,
+                    None,
+                );
+                true
+            }
+            SmallWrite::Blocked(wire) => {
+                let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), wire.len()) else {
+                    return false;
+                };
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(wire, lease),
+                    None,
+                    None,
+                );
+                true
+            }
+            SmallWrite::Error => {
+                cancel_dispatched_request(st, stream);
+                true
+            }
+        }
+    } else {
+        // Large memo hit (> 4 KiB, e.g. cache-h3 / big-h3): write cached
+        // `[HEADERS + DATA frame header]` + shared `body` in a SINGLE zero-copy
+        // `ss.write_chunks` call. Avoids `SendStream::write(&[u8])` allocating
+        // and `memcpy`ing a fresh 64 KiB `Vec<u8>` per hit while reducing stream
+        // map lookups from 3 to 1.
+        enum LargeWrite {
+            Done,
+            Stopped,
+            Error,
+            Remaining {
+                head_rem: Bytes,
+                body_rem: Bytes,
+                wrote_any: bool,
+            },
+        }
+
+        let outcome = with_cached_h3_framed_head_bytes(shared_headers, body.len(), |framed_head| {
+            let mut ss = conn.send_stream(stream);
+            let mut chunks = [framed_head.clone(), body.clone()];
+            let res = ss.write_chunks(&mut chunks);
+            let [head_rem, body_rem] = chunks;
+            match res {
+                Ok(_) if head_rem.is_empty() && body_rem.is_empty() => {
+                    let _ = ss.finish();
+                    LargeWrite::Done
+                }
+                Ok(written) => LargeWrite::Remaining {
+                    head_rem,
+                    body_rem,
+                    wrote_any: written.bytes > 0,
+                },
+                Err(WriteError::Blocked) => LargeWrite::Remaining {
+                    head_rem,
+                    body_rem,
+                    wrote_any: false,
+                },
+                Err(WriteError::Stopped(_)) => LargeWrite::Stopped,
+                Err(_) => LargeWrite::Error,
+            }
+        });
+
+        match outcome {
+            LargeWrite::Done | LargeWrite::Stopped => true,
+            LargeWrite::Error => {
+                cancel_dispatched_request(st, stream);
+                true
+            }
+            LargeWrite::Remaining {
+                head_rem,
+                body_rem,
+                wrote_any,
+            } => {
+                if head_rem.is_empty() {
+                    let lease = match st.egress_budget.as_ref() {
+                        Some(budget) => match budget.reserve_with_shared(0, body_rem.len()) {
+                            Some(l) => Some(l),
+                            None => {
+                                let mut ss = conn.send_stream(stream);
+                                let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                                cancel_dispatched_request(st, stream);
+                                return true;
+                            }
+                        },
+                        None => None,
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::contiguous(body_rem, lease),
+                        None,
+                        None,
+                    );
+                    true
+                } else {
+                    let lease = match st.egress_budget.as_ref() {
+                        Some(budget) => {
+                            match budget.reserve_with_shared(head_rem.len(), body_rem.len()) {
+                                Some(l) => Some(l),
+                                None => {
+                                    if wrote_any {
+                                        let mut ss = conn.send_stream(stream);
+                                        let _ = ss.reset(quinn_proto::VarInt::from_u32(
+                                            H3_INTERNAL_ERROR,
+                                        ));
+                                        cancel_dispatched_request(st, stream);
+                                        return true;
+                                    }
+                                    return false;
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let (head_rem, body_rem) = match lease {
+                        Some(lease) => {
+                            let lease = Arc::new(lease);
+                            (
+                                h3_bytes_with_lease(head_rem, lease.clone()),
+                                h3_bytes_with_lease(body_rem, lease),
+                            )
+                        }
+                        None => (head_rem, body_rem),
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::Contiguous {
+                            data: head_rem,
+                            ack: None,
+                        },
+                        Some(PendingPart::Contiguous {
+                            data: body_rem,
+                            ack: None,
+                        }),
+                        None,
+                    );
+                    true
+                }
+            }
+        }
+    }
+}

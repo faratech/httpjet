@@ -408,3 +408,166 @@ async fn echoed_any(resp: Response) -> (http::StatusCode, BTreeMap<String, Strin
     }
     echoed(resp).await
 }
+
+/// On-core rewritten front-controller GETs (e.g. XenForo / Laravel / WP
+/// `RewriteRule ^.*$ index.php [NC,L]` and query-rewriting `RewriteRule ^q/(.+)$ index.php?slug=$1 [QSA,L]`)
+/// must prepare `PreparedFastLsapi` even under `--fast-early-bridge on`, produce
+/// byte-for-byte identical CGI `SCRIPT_NAME`, `QUERY_STRING`, `REDIRECT_URL`,
+/// and `REQUEST_URI` vs `dispatch()`, and flip the ORIGINAL pre-rewrite path
+/// in `script_memo` when a response opts back into caching.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oncore_rewritten_front_controller_cgi_parity_and_flip() {
+    let root = temp_root("oncore-rewrite-fc");
+    std::fs::write(root.join("index.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteRule ^q/(.+)$ index.php?slug=$1 [QSA,L]\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteCond %{REQUEST_FILENAME} !-d\n\
+         RewriteRule ^.*$ index.php [NC,L]\n",
+    )
+    .unwrap();
+    let dir = temp_root("lsapi-echo-fc");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(echo_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    path_presence: true,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            Arc::make_mut(vhost.config.as_mut().unwrap()).index_files =
+                vec!["index.php".into(), "index.html".into()];
+        },
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+
+    for (uri, path_only, query_only, expected_qs) in [
+        (
+            "/threads/foo.123/?page=2",
+            "/threads/foo.123/",
+            "page=2",
+            "page=2",
+        ),
+        ("/q/bar?x=1", "/q/bar", "x=1", "slug=bar&x=1"),
+    ] {
+        // 1. Capture ground-truth CGI env from full Tokio dispatch().
+        let (_, dispatch_env) = echoed(run(&state, get(CANON_HOST, uri, None)).await).await;
+        assert_eq!(dispatch_env["SCRIPT_NAME"], "/index.php", "{uri}");
+        assert_eq!(dispatch_env["QUERY_STRING"], expected_qs, "{uri}");
+        assert_eq!(dispatch_env["REDIRECT_URL"], path_only, "{uri}");
+        assert_eq!(dispatch_env["REQUEST_URI"], uri, "{uri}");
+
+        // 2. Teach script_memo that this route answered without cache opt-in.
+        for _ in 0..4 {
+            crate::script_memo::learn(state.generation, VHOST, path_only, query_only);
+        }
+        assert!(
+            crate::script_memo::allows(state.generation, VHOST, path_only, query_only),
+            "script_memo did not learn {uri}"
+        );
+
+        // 3. Call fast_serve_inner with lsapi_out under early_bridge::Mode::On.
+        let req = get(CANON_HOST, uri, None);
+        let mut lsapi_out = None;
+        let resp = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+        )
+        .await;
+        assert!(
+            resp.is_none(),
+            "expected LSAPI handoff, not static/cache response for {uri}"
+        );
+        let prep = lsapi_out.unwrap_or_else(|| {
+            let bridges: Vec<_> = state
+                .metrics
+                .fast_bridge
+                .snapshot()
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            panic!(
+                "expected on-core PreparedFastLsapi for learned rewritten GET {uri}; bridges: {bridges:?}"
+            );
+        });
+        assert_eq!(
+            prep.orig_path_override.as_deref(),
+            Some(path_only),
+            "orig_path_override must preserve pre-rewrite path for {uri}"
+        );
+        assert_eq!(
+            prep.script.script_name.as_deref(),
+            Some("/index.php"),
+            "{uri}"
+        );
+        let ctx_env: BTreeMap<&str, &str> = prep
+            .ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            ctx_env.get("SCRIPT_NAME").copied(),
+            Some("/index.php"),
+            "{uri}"
+        );
+        assert_eq!(
+            ctx_env.get("QUERY_STRING").copied(),
+            Some(expected_qs),
+            "{uri}"
+        );
+        assert_eq!(
+            ctx_env.get("REDIRECT_URL").copied(),
+            Some(path_only),
+            "{uri}"
+        );
+
+        // 4. Verify forget_script_memo flips the ORIGINAL pre-rewrite URL.
+        let cacheable_resp = http::Response::builder()
+            .status(200)
+            .header("x-litespeed-cache-control", "public,max-age=60")
+            .body(Body::Empty)
+            .unwrap();
+        crate::pipeline::forget_script_memo(&state, &prep, &req, &cacheable_resp);
+        assert!(
+            !crate::script_memo::allows(state.generation, VHOST, path_only, query_only),
+            "forget_script_memo must flip original path {uri}"
+        );
+    }
+}

@@ -104,7 +104,7 @@ jobs:
               pages.deploy(root/'snapshot',pathlib.Path('pages-site'),key,fingerprint,receipt)
           PYCODE
       - name: Retain the verified Pages refresh receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-pages-refresh
           path: pages-deployment.json

@@ -52,19 +52,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-yaml gnupg libarchive-tools squashfs-tools e2fsprogs
           python3 packaging/release/resolve-images.py --output image-inputs --cache "$RUNNER_TEMP/httpjet-images"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualification-images
           path: image-inputs/qualification-images.json
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualification-rootfs-devuan-stable-amd64
           path: image-inputs/qualification-rootfs-devuan-stable-amd64.tar.gz
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualification-rootfs-slackware-15.0-amd64
           path: image-inputs/qualification-rootfs-slackware-15.0-amd64.tar.gz
@@ -102,7 +102,7 @@ jobs:
             --workdir /work --env RELEASE_TAG --env ARCHIVE_FINGERPRINT --env CARGO_BUILD_JOBS=2 \
             rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 \
             bash -c 'apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl python3 build-essential musl-tools rpm cmake pkg-config clang debhelper gnupg ripgrep xz-utils && git config --global --add safe.directory /work && bash packaging/release/build.sh "$RELEASE_TAG" /work/dist /tmp/archive.asc "$ARCHIVE_FINGERPRINT"'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.architecture }}
           path: dist/
@@ -125,11 +125,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native-${{ matrix.architecture }}
           path: native
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: qualification-images
           path: images
@@ -139,7 +139,7 @@ jobs:
         run: |
           base=$(python3 -c 'import json,os; print(json.load(open("images/qualification-images.json"))["oci_bases"][os.environ["ARCHITECTURE"]]["image"])')
           python3 packaging/release/build-oci.py native "$ARCHITECTURE" --base "$base"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: carriers-${{ matrix.architecture }}
           path: native/
@@ -154,16 +154,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: carriers-*
           merge-multiple: true
           path: candidate
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: qualification-images
           path: candidate
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: qualification-rootfs-*
           merge-multiple: true
@@ -204,7 +204,7 @@ jobs:
           PY
       - name: Retain the successfully signed release candidate
         if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-candidate
           path: |

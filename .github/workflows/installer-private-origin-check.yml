@@ -53,7 +53,7 @@ jobs:
           PY
       - name: Check the empty Pages origin read-only
         run: python3 -B packaging/release/pages.py probe-bootstrap --read-only --receipt pages-bootstrap-readonly.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: public-pages-diagnostics
@@ -81,7 +81,7 @@ jobs:
       - name: Check Pages bootstrap with only GET and HEAD
         if: always()
         run: python3 -B packaging/release/check-private-origin.py --pages-only --receipt protected-pages-check.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: protected-private-origin-check

@@ -1,0 +1,1213 @@
+use super::*;
+
+pub(super) struct PreparedFastLsapi {
+    pub(super) target: Arc<hj_lsapi::MonoioPoolTarget>,
+    pub(super) ctx: ReqCtx,
+    pub(super) proto: Proto,
+    pub(super) req_start: std::time::Instant,
+    pub(super) chain: Arc<[Arc<Htaccess>]>,
+    pub(super) orig_path_override: Option<String>,
+    pub(super) vhost_idx: usize,
+    pub(super) script: Arc<LsapiScript>,
+}
+
+pub(super) const FAST_SCRIPT_ROUTE_SLOTS: usize = 64;
+
+pub(super) struct FastScriptRouteEntry {
+    pub(super) state_ptr: usize,
+    pub(super) generation: u64,
+    pub(super) expires: std::time::Instant,
+    pub(super) key_hash: u64,
+    pub(super) https: bool,
+    pub(super) trusted_proxy: bool,
+    pub(super) listener: Box<str>,
+    pub(super) vhost_name: Arc<str>,
+    pub(super) vhost_cfg: Arc<hj_core::config::VHostConfig>,
+    pub(super) host_src: fast_memo::HostSource,
+    pub(super) host: Box<[u8]>,
+    pub(super) method: http::Method,
+    pub(super) raw_path: Box<str>,
+    pub(super) raw_query: Box<str>,
+    pub(super) orig_path: Box<str>,
+    pub(super) has_cache_policy: bool,
+    pub(super) vary: Vec<fast_memo::VaryItem>,
+    pub(super) extra_env: Arc<[(String, String)]>,
+    pub(super) target: Arc<hj_lsapi::MonoioPoolTarget>,
+    pub(super) chain: Arc<[Arc<Htaccess>]>,
+    pub(super) script: Arc<LsapiScript>,
+    pub(super) vhost_idx: usize,
+}
+
+thread_local! {
+    pub(super) static FAST_SCRIPT_ROUTE_MEMO: std::cell::RefCell<[Option<FastScriptRouteEntry>; FAST_SCRIPT_ROUTE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; FAST_SCRIPT_ROUTE_SLOTS]) };
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_script_route_hash(
+    generation: u64,
+    https: bool,
+    trusted_proxy: bool,
+    listener: &str,
+    vhost_name: &str,
+    host_src: fast_memo::HostSource,
+    host: &[u8],
+    method: &http::Method,
+    raw_path: &str,
+    raw_query: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    generation.hash(&mut h);
+    https.hash(&mut h);
+    trusted_proxy.hash(&mut h);
+    listener.hash(&mut h);
+    vhost_name.hash(&mut h);
+    host_src.hash(&mut h);
+    host.hash(&mut h);
+    method.as_str().hash(&mut h);
+    raw_path.hash(&mut h);
+    raw_query.hash(&mut h);
+    h.finish()
+}
+
+/// Thread-local (`!Send`) on-core fast path for monoio H1/H2 connections:
+/// includes direct `monoio::net::UnixStream` LSAPI dispatch for eligible
+/// PHP requests. A script request this path sent is sent once: whatever it
+/// does not finalize here leaves through `resume`, for the bridged dispatch
+/// to finish.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fast_serve_uring_local(
+    state: &Arc<ServerState>,
+    listener: &str,
+    peer_ip: IpAddr,
+    local_addr: std::net::SocketAddr,
+    peer_port: u16,
+    is_tls: bool,
+    client_auth_requested: bool,
+    peer_unix: bool,
+    proto: Proto,
+    tls: Option<&hj_core::TlsParams>,
+    req: &mut Request,
+    skip_memo_probe: bool,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
+    if let Some(resp) = fast_serve_inner(
+        state,
+        listener,
+        peer_ip,
+        local_addr,
+        peer_port,
+        is_tls,
+        client_auth_requested,
+        peer_unix,
+        proto,
+        tls,
+        req,
+        !state.request_id_header,
+        skip_memo_probe,
+        Some(&mut lsapi_prep),
+    )
+    .await
+    {
+        return Some(resp);
+    }
+    let Some(prep) = lsapi_prep else {
+        return None;
+    };
+    let dispatched = if req.method() == http::Method::POST {
+        // The transport buffered the body; it is taken out to be sent and put back,
+        // so a request this path does not send still carries it into dispatch.
+        let Some(body) = buffered_small_body(req).await else {
+            return bridge(state, FastBridge::RequestBody);
+        };
+        if let Some(slot) = ack_first::try_slot(req.uri().path(), req.uri().query().unwrap_or("")) {
+            return ack_first_dispatch(state, prep, req, body, slot, resume).await;
+        }
+        crate::uring::monoio_lsapi::dispatch_preread_post(
+            &prep.target,
+            req,
+            &prep.ctx,
+            &prep.script,
+            &body,
+        )
+        .await
+    } else {
+        crate::uring::monoio_lsapi::dispatch_bodyless(&prep.target, req, &prep.ctx, &prep.script)
+            .await
+    };
+    settle_inline_dispatch(state, prep, req, dispatched, resume)
+}
+
+/// What an on-core dispatch's result becomes: finalized here, or handed to the bridged
+/// pipeline without sending the request again.
+fn settle_inline_dispatch(
+    state: &Arc<ServerState>,
+    prep: Box<PreparedFastLsapi>,
+    req: &Request,
+    dispatched: crate::uring::monoio_lsapi::InlineDispatch,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    match dispatched {
+        InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
+            match finish_fast_lsapi(state, *prep, req, resp, sent_at, acquire, ttfb) {
+                Ok(done) => Some(done),
+                Err(response) => {
+                    *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                        response,
+                        elapsed: sent_at.elapsed(),
+                        acquire,
+                    }));
+                    bridge(state, FastBridge::ScriptExecuted)
+                }
+            }
+        }
+        InlineDispatch::Executed(executed) => {
+            note_handback(req.method(), 8);
+            *resume = Some(executed);
+            bridge(state, FastBridge::ScriptExecuted)
+        }
+        InlineDispatch::NotSent => bridge(state, FastBridge::Script),
+    }
+}
+
+/// The script's response to an acknowledged request: timing and the slow log as for any
+/// on-core response, purge headers executed, the rest discarded. `.htaccess` header
+/// directives do not run on it, and a cookie it sets is never seen by the client, so a
+/// listed path must be one whose response nobody reads.
+fn ack_first_finish(
+    state: &Arc<ServerState>,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    dispatched: crate::uring::monoio_lsapi::InlineDispatch,
+) -> bool {
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    match dispatched {
+        InlineDispatch::Response(mut resp, sent_at, acquire, ttfb) => {
+            record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
+            if lscache::has_purge_header(resp.headers()) {
+                lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+            }
+            resp.status().as_u16() < 400
+        }
+        InlineDispatch::Executed(_) | InlineDispatch::NotSent => false,
+    }
+}
+
+/// How long an acknowledged request PHP dropped unread keeps being sent again: the
+/// on-core path's own limit for getting a worker.
+const ACK_FIRST_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The dispatch of a listed beacon POST (`--ack-first-paths`). It runs in a task of its
+/// own on this core, which reports when the whole request is on the wire to PHP; at
+/// that point the client is answered `204`, and the task reads the script's response
+/// afterwards (purge headers are still executed; a body or cookie is discarded). A
+/// script that answers before that report, or a request PHP never received, ends as
+/// it would without the feature: the client gets PHP's own response.
+async fn ack_first_dispatch(
+    state: &Arc<ServerState>,
+    prep: Box<PreparedFastLsapi>,
+    req: &Request,
+    body: bytes::Bytes,
+    slot: ack_first::Slot,
+    resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    use std::sync::atomic::Ordering::Relaxed;
+    type Done = (
+        crate::uring::monoio_lsapi::InlineDispatch,
+        Box<PreparedFastLsapi>,
+    );
+    let Ok(mut head) = http::Request::builder()
+        .method(req.method().clone())
+        .uri(req.uri().clone())
+        .version(req.version())
+        .body(hj_core::empty_incoming())
+    else {
+        let dispatched = crate::uring::monoio_lsapi::dispatch_preread_post(
+            &prep.target,
+            req,
+            &prep.ctx,
+            &prep.script,
+            &body,
+        )
+        .await;
+        return settle_inline_dispatch(state, prep, req, dispatched, resume);
+    };
+    *head.headers_mut() = req.headers().clone();
+    let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Done>();
+    let (ctx, proto, req_start, vhost_idx) =
+        (prep.ctx.clone(), prep.proto, prep.req_start, prep.vhost_idx);
+    let acked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let task_acked = acked.clone();
+    let task_state = state.clone();
+    monoio::spawn(async move {
+        let _slot = slot;
+        let dispatched = crate::uring::monoio_lsapi::dispatch_preread_post_reporting_sent(
+            &prep.target,
+            &head,
+            &prep.ctx,
+            &prep.script,
+            &body,
+            sent_tx,
+        )
+        .await;
+        if !task_acked.get() {
+            match done_tx.send((dispatched, prep)) {
+                Ok(()) => return,
+                // The client went away before anything was decided for it: the script's
+                // purge headers still run, but nothing was acknowledged.
+                Err((dispatched, prep)) => {
+                    ack_first::COUNTERS
+                        .unanswered
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ack_first_finish(&task_state, &prep, &head, dispatched);
+                }
+            }
+            return;
+        }
+        // Acknowledged, but PHP dropped the request unread (a retiring worker reset the
+        // reused socket, then the fresh dial failed): the script never ran, so it is sent
+        // again until PHP takes it, for as long as a request may wait for a worker.
+        let dispatched = if matches!(
+            dispatched,
+            crate::uring::monoio_lsapi::InlineDispatch::NotSent
+        ) {
+            let (dispatched, resent) =
+                crate::uring::monoio_lsapi::dispatch_preread_post_until_sent(
+                    &prep.target,
+                    &head,
+                    &prep.ctx,
+                    &prep.script,
+                    &body,
+                    ACK_FIRST_RESEND_WINDOW,
+                    std::time::Duration::from_millis(50),
+                )
+                .await;
+            ack_first::COUNTERS
+                .resent
+                .fetch_add(u64::from(resent) + 1, std::sync::atomic::Ordering::Relaxed);
+            dispatched
+        } else {
+            dispatched
+        };
+        let ok = ack_first_finish(&task_state, &prep, &head, dispatched);
+        let counter = if ok {
+            &ack_first::COUNTERS.script_ok
+        } else {
+            &ack_first::COUNTERS.script_error
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    // PHP's own answer, when it is already here, always wins over the acknowledgement.
+    let finished = |done: Done, req: &Request, resume: &mut Option<hj_lsapi::LsapiResume>| {
+        ack_first::COUNTERS.not_acked.fetch_add(1, Relaxed);
+        settle_inline_dispatch(state, done.1, req, done.0, resume)
+    };
+    // The task never ends without handing its result over or settling it; a lost one
+    // (a panic) answers 502 rather than `None`, which would dispatch the request again.
+    let lost = || {
+        let mut resp = Response::new(Body::Empty);
+        *resp.status_mut() = StatusCode::BAD_GATEWAY;
+        Some(resp)
+    };
+    let sent = tokio::select! {
+        biased;
+        done = &mut done_rx => {
+            return match done {
+                Ok(done) => finished(done, req, resume),
+                Err(_) => lost(),
+            };
+        }
+        sent = &mut sent_rx => sent.is_ok(),
+    };
+    if let Ok(done) = done_rx.try_recv() {
+        return finished(done, req, resume);
+    }
+    if !sent {
+        return match done_rx.await {
+            Ok(done) => finished(done, req, resume),
+            Err(_) => lost(),
+        };
+    }
+    // Sent, but the client is over its rate: no acknowledgement; PHP's response goes
+    // to the pipeline, which answers the request as it would any other refused one.
+    if !state
+        .client_throttle
+        .allow_deferring_rejection(ctx.client_ip)
+    {
+        return match done_rx.await {
+            Ok(done) => {
+                ack_first::COUNTERS.throttled.fetch_add(1, Relaxed);
+                match done.0 {
+                    crate::uring::monoio_lsapi::InlineDispatch::Response(
+                        resp,
+                        sent_at,
+                        acquire,
+                        _ttfb,
+                    ) => {
+                        note_handback(req.method(), 7);
+                        *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                            response: resp,
+                            elapsed: sent_at.elapsed(),
+                            acquire,
+                        }));
+                        bridge(state, FastBridge::ScriptExecuted)
+                    }
+                    other => settle_inline_dispatch(state, done.1, req, other, resume),
+                }
+            }
+            Err(_) => lost(),
+        };
+    }
+    acked.set(true);
+    ack_first::COUNTERS.acked.fetch_add(1, Relaxed);
+    let mut resp = Response::new(Body::Empty);
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp = hj_core::stamp_date_at(resp, ctx.request_time);
+    apply_request_id_header(state, &ctx, &mut resp);
+    Some(record_served_response_with_vhost_idx(
+        state, &ctx, proto, req, req_start, vhost_idx, resp,
+    ))
+}
+
+/// The on-core STATIC branch's own bridges: a foreign host, a proxy rewrite,
+/// a post-rewrite deny, a proxy `<context>`, or a path that resolves to a script handler
+/// — the static handler must NEVER serve one (source disclosure). `&chain` lets an
+/// `.htaccess` `SetHandler`/`AddHandler`/`AddType` force a non-PHP-suffixed file to
+/// script here too, so the on-core static fast path never serves its source.
+/// Synchronously validate and prepare an eligible unrewritten, bodyless
+/// GET/HEAD PHP request for on-core `monoio::net::UnixStream` dispatch when
+/// the page cache is disabled. Fails closed (`None`) to the full Tokio pipeline
+/// on any non-default jail, auth, rewrite, proxy context, FastCGI route, or
+/// slow-log condition.
+struct ScriptTargetCacheEntry {
+    state_ptr: usize,
+    generation: u64,
+    vhost_name: String,
+    vhost_idx: usize,
+    method: http::Method,
+    orig_path: String,
+    chain_weaks: Vec<std::sync::Weak<Htaccess>>,
+    expires: std::time::Instant,
+    script: Arc<LsapiScript>,
+}
+
+thread_local! {
+    static SCRIPT_TARGET_CACHE: std::cell::RefCell<Vec<ScriptTargetCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const SCRIPT_TARGET_CACHE_SLOTS: usize = 8;
+const SCRIPT_TARGET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(super) fn probe_script_target_cache(
+    state: &Arc<ServerState>,
+    vhost_name: &str,
+    method: &http::Method,
+    orig_path: &str,
+    chain: &[Arc<Htaccess>],
+    req_start: std::time::Instant,
+) -> Option<(Arc<LsapiScript>, usize)> {
+    let state_ptr = std::ptr::from_ref(&**state) as usize;
+    SCRIPT_TARGET_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache.iter().find_map(|entry| {
+            if entry.state_ptr == state_ptr
+                && entry.generation == state.generation
+                && req_start < entry.expires
+                && entry.method == *method
+                && entry.orig_path == orig_path
+                && entry.vhost_name == vhost_name
+                && entry.chain_weaks.len() == chain.len()
+                && entry
+                    .chain_weaks
+                    .iter()
+                    .zip(chain.iter())
+                    .all(|(w, h)| w.as_ptr() == Arc::as_ptr(h) && w.strong_count() > 0)
+            {
+                Some((Arc::clone(&entry.script), entry.vhost_idx))
+            } else {
+                None
+            }
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_store_fast_script_route(
+    state: &Arc<ServerState>,
+    listener: &str,
+    https: bool,
+    trusted_proxy: bool,
+    host_src: fast_memo::HostSource,
+    host: &[u8],
+    req: &Request,
+    orig_path: &str,
+    memo_chain_ok: bool,
+    memo_inline: Option<&Arc<hj_rewrite::RuleSet>>,
+    chain_with_dirs: &[(PathBuf, Arc<Htaccess>)],
+    policy_deadline: std::time::Instant,
+    prep: &PreparedFastLsapi,
+) {
+    if !memo_chain_ok
+        || !matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+        || req.headers().contains_key(http::header::AUTHORIZATION)
+    {
+        return;
+    }
+    let Some(vary) = memo_vary_set(state, &prep.ctx, req, memo_inline, chain_with_dirs) else {
+        return;
+    };
+    let expires = policy_deadline.min(prep.req_start + SCRIPT_TARGET_CACHE_TTL);
+    if expires <= prep.req_start {
+        return;
+    }
+    let raw_path = req.uri().path();
+    let raw_query = req.uri().query().unwrap_or("");
+    let key_hash = fast_script_route_hash(
+        state.generation,
+        https,
+        trusted_proxy,
+        listener,
+        &prep.ctx.vhost_name,
+        host_src,
+        host,
+        req.method(),
+        raw_path,
+        raw_query,
+    );
+    let extra_env: Arc<[(String, String)]> = prep
+        .ctx
+        .env
+        .iter()
+        .filter(|(k, _)| k != "HTTP_ACCEPT_ENCODING" && k != "HTTPS")
+        .cloned()
+        .collect();
+    let has_cache_policy = vhost_has_cache_policy(state, &prep.ctx.vhost_name, &prep.ctx.vhost);
+    let slot_idx = (key_hash as usize) & (FAST_SCRIPT_ROUTE_SLOTS - 1);
+    let state_ptr = std::ptr::from_ref(&**state) as usize;
+    FAST_SCRIPT_ROUTE_MEMO.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().get_mut(slot_idx) {
+            *slot = Some(FastScriptRouteEntry {
+                state_ptr,
+                generation: state.generation,
+                expires,
+                key_hash,
+                https,
+                trusted_proxy,
+                listener: listener.into(),
+                vhost_name: Arc::from(prep.ctx.vhost_name.as_str()),
+                vhost_cfg: Arc::clone(&prep.ctx.vhost),
+                host_src,
+                host: host.into(),
+                method: req.method().clone(),
+                raw_path: raw_path.into(),
+                raw_query: raw_query.into(),
+                orig_path: orig_path.into(),
+                has_cache_policy,
+                vary,
+                extra_env,
+                target: Arc::clone(&prep.target),
+                chain: Arc::clone(&prep.chain),
+                script: Arc::clone(&prep.script),
+                vhost_idx: prep.vhost_idx,
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_fast_lsapi(
+    state: &Arc<ServerState>,
+    mut ctx: ReqCtx,
+    req: &Request,
+    proto: Proto,
+    req_start: std::time::Instant,
+    chain: Arc<[Arc<Htaccess>]>,
+    orig_path: &str,
+    orig_query: &str,
+    route_path: &str,
+    route_query: &str,
+    route_rel: &str,
+    host_foreign: bool,
+    proxy_rewrite: bool,
+    local_rewrite: bool,
+    rewrite_env_empty: bool,
+    orig_policy_checked: bool,
+    pre_split: Option<(PathBuf, String, String)>,
+    pre_cached_script: Option<(Arc<LsapiScript>, usize)>,
+) -> Option<PreparedFastLsapi> {
+    // A GET/HEAD in front of a page cache belongs to dispatch (lookup, single flight,
+    // store). A POST is never looked up or stored: what the store step does for its
+    // response (purges, a login change) is handed back by `finish_fast_lsapi`. A
+    // standards-mode vhost keeps every method on dispatch, except a POST to a path on
+    // --ack-first-paths: it is never stored there either, and its purges are executed
+    // by the acknowledged path or handed back like any other on-core response.
+    let is_post = req.method() == http::Method::POST;
+    // A visitor with a member session never takes the memo route: the session-end step of the
+    // store runs on the request's cookie, which a resumed GET does not carry.
+    let member_cookie = state.page_cache.as_ref().is_some_and(|store| {
+        let cfg = store.config();
+        req.headers()
+            .get(http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| {
+                has_member_session_cookie(c, &cfg.private_session_cookie, &cfg.private_user_cookie)
+            })
+    });
+    let ack_listed =
+        is_post && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""));
+    let cache_in_front = state.page_cache.as_ref().is_some_and(|store| {
+        (store.config().is_standards_vhost(&ctx.vhost_name)
+            && !ack_listed
+            && (is_post
+                || !memo_script_get(state, &ctx.vhost_name, orig_path, orig_query, member_cookie)))
+            || (!is_post
+                && ctx
+                    .vhost
+                    .cache_policy
+                    .as_ref()
+                    .is_some_and(|p| p.enable_cache || p.enable_private)
+                && !memo_script_get(state, &ctx.vhost_name, orig_path, orig_query, member_cookie))
+    });
+    let body_ok = if is_post {
+        // Sized here; `Lsapi::encode_preread_post_begin_request` judges the rest.
+        !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+            && matching_max_body_limit(&ctx, orig_path, u64::MAX).is_none()
+    } else {
+        hj_core::body::is_empty_incoming(req.body())
+            && !req.headers().contains_key(http::header::CONTENT_LENGTH)
+            && !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+    };
+    let local_rewrite_ok = !local_rewrite || (!is_post && rewrite_env_empty);
+    if cache_in_front
+        || !state.extensions.is_empty()
+        || host_foreign
+        || proxy_rewrite
+        || !local_rewrite_ok
+        || sub_filter_matches(&ctx, orig_path)
+        || (local_rewrite && sub_filter_matches(&ctx, route_path))
+        || !body_ok
+    {
+        return None;
+    }
+    if !oncore_lsapi_enabled() {
+        return None;
+    }
+    let registry = state.lsapi.as_ref()?;
+    let target = registry.default_monoio_target()?;
+    if ctx.vhost.isolation.is_some() || state.server.suexec.enable {
+        let jail = resolve_vhost_jail(state, &ctx).ok()?;
+        if jail.credentials.is_some() || jail.chroot.is_some() || !jail.namespaces.is_empty() {
+            return None;
+        }
+    }
+    if !suffix_routing::vhost_scripts_enabled(state, &ctx)
+        || matching_proxy_context(&ctx, route_path).is_some()
+        || static_location_override(&ctx, route_path).is_some()
+    {
+        return None;
+    }
+    if !state.client_throttle.would_allow(ctx.client_ip) {
+        return None;
+    }
+    if local_rewrite && !orig_policy_checked {
+        let source = scoped_auth::target_policy(
+            state,
+            &ctx,
+            ResourceRequest::new(req, orig_query),
+            orig_path,
+            &chain,
+            rewrite_env_empty,
+        );
+        if source.protected {
+            return None;
+        }
+    }
+
+    // 1-second thread-local cache of verified non-symlink script targets:
+    // eliminates `scoped_auth::target_policy` (openat2+fstat+close), duplicate
+    // `split_script_path`, `allowed_script_target`, and `php_directives` on
+    // repeated hits to the same PHP endpoint within the same `.htaccess` chain.
+    // Keyed on `route_path` so rewritten front-controller routes share one entry
+    // for `/index.php`.
+    let cacheable = rewrite_env_empty && !req.headers().contains_key(http::header::AUTHORIZATION);
+    let state_ptr = std::ptr::from_ref(&**state) as usize;
+    if let Some((script, vhost_idx)) = pre_cached_script.or_else(|| {
+        cacheable
+            .then(|| {
+                probe_script_target_cache(
+                    state,
+                    &ctx.vhost_name,
+                    req.method(),
+                    route_path,
+                    &chain,
+                    req_start,
+                )
+            })
+            .flatten()
+    }) {
+        if local_rewrite {
+            if let Some(sn) = script.script_name.as_deref() {
+                ctx.set_env("SCRIPT_NAME", sn.to_owned());
+            }
+            ctx.set_env("QUERY_STRING", route_query.to_owned());
+            ctx.set_env("REDIRECT_URL", orig_path.to_owned());
+        }
+        let orig_path_override =
+            (local_rewrite || orig_path != req.uri().path()).then(|| orig_path.to_owned());
+        return Some(PreparedFastLsapi {
+            target,
+            ctx,
+            proto,
+            req_start,
+            chain,
+            orig_path_override,
+            vhost_idx,
+            script,
+        });
+    }
+
+    let policy = scoped_auth::target_policy(
+        state,
+        &ctx,
+        ResourceRequest::new(req, route_query),
+        route_path,
+        &chain,
+        rewrite_env_empty,
+    );
+    if policy.protected {
+        return None;
+    }
+    let (script_abs, script_name, path_info) = match pre_split {
+        Some(split) => split,
+        None => {
+            let index_files = effective_index_files(state, &ctx, &chain);
+            split_script_path(state, &ctx, route_path, index_files, &chain)?
+        }
+    };
+    let configured_handler = configured_script_handler_for_script(&ctx, &script_abs);
+    if configured_handler.is_some_and(script_handler_is_unusable) {
+        return None;
+    }
+    if state.has_cgi_script_routes
+        && configured_handler
+            .and_then(script_handler_fastcgi_name)
+            .is_some()
+    {
+        return None;
+    }
+    let pinned = if let Some(opened) = policy.script.as_ref()
+        && opened.lexical == script_abs
+        && let Some(target) = opened.target.as_ref()
+        && !state.acl.deny_dir_match(target)
+    {
+        target.clone()
+    } else {
+        allowed_script_target(&state.acl, &script_abs)?
+    };
+    if script_through_withdrawn_symlink(&ctx, &chain, &script_abs, &pinned) {
+        return None;
+    }
+    let mut script_rel_matches_route = false;
+    if let Ok(rel) = script_abs.strip_prefix(&ctx.vhost.doc_root) {
+        let route_rel_trimmed = route_rel.trim_start_matches('/');
+        if rel.as_os_str() == route_rel_trimmed {
+            script_rel_matches_route = true;
+        } else {
+            let script_rel = format!("/{}", rel.to_string_lossy());
+            if script_rel == route_rel {
+                script_rel_matches_route = true;
+            } else if access_denied(&chain, &script_rel, req.method().as_str(), &ctx)
+                || access_deny_dir(&state.acl, &ctx.vhost.doc_root, &script_rel)
+            {
+                return None;
+            }
+        }
+    }
+    let script_basename = script_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let special_env: Vec<(SpecialEnvType, String, String)> =
+        hj_rewrite::php_directives(&chain, &script_name, script_basename)
+            .into_iter()
+            .map(|d| {
+                let ty = if d.admin {
+                    SpecialEnvType::Admin
+                } else {
+                    SpecialEnvType::User
+                };
+                (ty, d.name, d.value)
+            })
+            .collect();
+    // Only cache when `script_rel == route_rel` (so per-request `access_denied` in
+    // `fast_serve_inner` / `static_branch_bridge` already evaluated the exact resolved script)
+    // or when the chain is `memo.eligible` with no request-varying headers, preventing <Files>/
+    // <Limit>/IP access bypasses (#1287).
+    let access_cache_safe = script_rel_matches_route
+        || chain
+            .iter()
+            .all(|h| h.memo.eligible && h.memo.vary_headers.is_empty());
+    if local_rewrite {
+        ctx.set_env("SCRIPT_NAME", script_name.clone());
+        ctx.set_env("QUERY_STRING", route_query.to_owned());
+        ctx.set_env("REDIRECT_URL", orig_path.to_owned());
+    }
+    let script = Arc::new(LsapiScript {
+        script: pinned,
+        script_name: Some(script_name),
+        path_info: if path_info.is_empty() {
+            None
+        } else {
+            Some(path_info)
+        },
+        special_env,
+    });
+    let vhost_idx = state.telemetry.vhost_idx(&ctx.vhost_name);
+    if cacheable && policy.memo_ok && access_cache_safe {
+        let expires = policy
+            .deadline
+            .map_or(req_start + SCRIPT_TARGET_CACHE_TTL, |d| {
+                d.min(req_start + SCRIPT_TARGET_CACHE_TTL)
+            });
+        let chain_weaks: Vec<std::sync::Weak<Htaccess>> =
+            chain.iter().map(Arc::downgrade).collect();
+        SCRIPT_TARGET_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= SCRIPT_TARGET_CACHE_SLOTS {
+                cache.remove(0);
+            }
+            cache.push(ScriptTargetCacheEntry {
+                state_ptr,
+                generation: state.generation,
+                vhost_name: ctx.vhost_name.clone(),
+                vhost_idx,
+                method: req.method().clone(),
+                orig_path: route_path.to_owned(),
+                chain_weaks,
+                expires,
+                script: Arc::clone(&script),
+            });
+        });
+    }
+    let orig_path_override =
+        (local_rewrite || orig_path != req.uri().path()).then(|| orig_path.to_owned());
+    Some(PreparedFastLsapi {
+        target,
+        ctx,
+        proto,
+        req_start,
+        chain,
+        orig_path_override,
+        vhost_idx,
+        script,
+    })
+}
+
+/// True when a page cache stands in front of this vhost's scripts (a cache policy, or
+/// standards mode): a GET there is looked up and stored by dispatch.
+pub(super) fn vhost_has_cache_policy(
+    state: &ServerState,
+    vhost_name: &str,
+    vhost: &hj_core::config::VHostConfig,
+) -> bool {
+    state.page_cache.as_ref().is_some_and(|store| {
+        store.config().is_standards_vhost(vhost_name)
+            || vhost
+                .cache_policy
+                .as_ref()
+                .is_some_and(|p| p.enable_cache || p.enable_private)
+    })
+}
+
+/// A GET to a script behind a cache policy that may still run on the serving core: dispatch
+/// has seen the path answer without any cache opt-in (`script_memo`), and the page-cache
+/// presence filter proves no entry for it is resident, so nothing is skipped that dispatch
+/// would have served. A capsule vhost's `/index.php` never qualifies (its shell is stored). A
+/// response the store step would act on is handed back by `finish_fast_lsapi`, judged by the
+/// page cache's own classifier, so standards-mode vhosts qualify too.
+pub(super) fn memo_script_get(
+    state: &ServerState,
+    vhost_name: &str,
+    orig_path: &str,
+    orig_query: &str,
+    member_cookie: bool,
+) -> bool {
+    let Some(store) = state.page_cache.as_ref() else {
+        return false;
+    };
+    !member_cookie
+        && crate::script_memo::allows(state.generation, vhost_name, orig_path, orig_query)
+        && !store.may_hold_path(lscache::vhost_id_hash(vhost_name), orig_path)
+        && !lscache::capsule_script_path(state, vhost_name, orig_path)
+}
+
+/// Kill switch for the on-core LSAPI path (env `HJ_ONCORE_LSAPI=0`, read once): every
+/// PHP request then takes the pooled Tokio path.
+pub(super) fn oncore_lsapi_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var("HJ_ONCORE_LSAPI").is_ok_and(|v| v == "0"))
+}
+
+/// PHP counters, backend timing and the slow log for a response read on-core.
+/// `ttfb` is measured at `RespHeader` arrival so `lsapi_ttfb` stays distinct from
+/// total `lsapi_dispatch` (`sent_at.elapsed()`).
+fn record_oncore_lsapi(
+    state: &Arc<ServerState>,
+    ctx: &ReqCtx,
+    req: &Request,
+    resp: &Response,
+    sent_at: std::time::Instant,
+    acquire: std::time::Duration,
+    ttfb: std::time::Duration,
+) {
+    state
+        .telemetry
+        .shard()
+        .served_php
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lsapi_elapsed = sent_at.elapsed();
+    {
+        let shard = state.telemetry.shard();
+        shard.lsapi_dispatch.record(lsapi_elapsed);
+        shard.lsapi_acquire.record(acquire);
+        shard.lsapi_ttfb.record(ttfb);
+    }
+    if let Some(slow) = state.php_slow.as_ref() {
+        let bytes = resp.body().content_length().unwrap_or(0);
+        const HDR_X_XF_CACHE_STATUS: http::HeaderName =
+            http::HeaderName::from_static("x-xf-cache-status");
+        let xf_cache = resp
+            .headers()
+            .get(&HDR_X_XF_CACHE_STATUS)
+            .and_then(|v| v.to_str().ok());
+        slow.record(
+            || {
+                crate::phpslow::PreCapture::from_request(
+                    req,
+                    lscache::request_host(req, ctx),
+                    ctx.request_id.to_string(),
+                )
+            },
+            Some((acquire, ttfb)),
+            lsapi_elapsed,
+            resp.status().as_u16(),
+            bytes,
+            ctx.peer_ip.is_loopback(),
+            "-",
+            xf_cache,
+        );
+    }
+}
+
+fn script_memo_flip(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    why: crate::script_memo::Flip,
+) {
+    // Only a plain GET judges a URL: a HEAD, a Range or a conditional request gets statuses (405,
+    // 206, 304) that say nothing about what the URL answers to everyone else.
+    let h = req.headers();
+    let plain_get = *req.method() == http::Method::GET
+        && !h.contains_key(http::header::RANGE)
+        && !h.contains_key(http::header::IF_RANGE)
+        && !h.contains_key(http::header::IF_NONE_MATCH)
+        && !h.contains_key(http::header::IF_MODIFIED_SINCE)
+        && !h.contains_key(http::header::IF_MATCH)
+        && !h.contains_key(http::header::IF_UNMODIFIED_SINCE);
+    if plain_get {
+        let path = prep
+            .orig_path_override
+            .as_deref()
+            .unwrap_or_else(|| req.uri().path());
+        crate::script_memo::flip(
+            state.generation,
+            &prep.ctx.vhost_name,
+            path,
+            req.uri().query().unwrap_or(""),
+            why,
+        );
+    }
+}
+
+/// A script GET learned as never opting in came back with something the store step acts on.
+pub(super) fn forget_script_memo(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    resp: &Response,
+) {
+    use crate::script_memo::Flip;
+    let why = if lscache::has_purge_header(resp.headers()) {
+        Flip::Purge
+    } else if lscache::has_control_header(resp.headers()) {
+        Flip::Control
+    } else if resp.headers().contains_key(http::header::SET_COOKIE) {
+        Flip::Cookie
+    } else if matches!(resp.status().as_u16(), 200 | 204) {
+        Flip::Control
+    } else {
+        Flip::Status
+    };
+    script_memo_flip(state, prep, req, why);
+}
+
+/// Finalize an on-core LSAPI response. `Err` hands the response back untouched:
+/// the script already ran for it, so the bridged dispatch finishes that response
+/// instead of sending the request again. Every `Err` exit is therefore above the
+/// first transform and the first counter.
+const HANDBACK_REASONS: [&str; 10] = [
+    "redirect",
+    "client_error",
+    "server_error",
+    "other_status",
+    "purge",
+    "set_cookie",
+    "cacheable",
+    "throttle",
+    "live",
+    "login_cookie",
+];
+const HANDBACK_METHODS: [&str; 3] = ["get", "post", "other"];
+/// On-core PHP responses finished by dispatch instead, by method and reason
+/// (`httpjet_oncore_handback_total`).
+static HANDBACKS: [std::sync::atomic::AtomicU64; 30] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+
+fn note_handback(method: &http::Method, reason: usize) {
+    let m = match *method {
+        http::Method::GET | http::Method::HEAD => 0,
+        http::Method::POST => 1,
+        _ => 2,
+    };
+    HANDBACKS[m * HANDBACK_REASONS.len() + reason]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Why an on-core response must be finished by dispatch: an index into [`HANDBACK_REASONS`].
+fn handback_reason(state: &ServerState, status: StatusCode, headers: &http::HeaderMap) -> usize {
+    match status.as_u16() {
+        200 | 204 => {}
+        300..=399 => return 0,
+        400..=499 => return 1,
+        500..=599 => return 2,
+        _ => return 3,
+    }
+    if lscache::has_purge_header(headers) {
+        4
+    } else if lscache::response_changes_login(state, headers) {
+        9
+    } else if headers.contains_key(http::header::SET_COOKIE) {
+        5
+    } else {
+        6
+    }
+}
+
+/// Counter lines for `/metrics`.
+pub(crate) fn render_handbacks(out: &mut String) {
+    out.push_str("# HELP httpjet_oncore_handback_total On-core PHP responses handed to dispatch to finish, by method and reason.\n# TYPE httpjet_oncore_handback_total counter\n");
+    for (mi, m) in HANDBACK_METHODS.iter().enumerate() {
+        for (ri, r) in HANDBACK_REASONS.iter().enumerate() {
+            let n = HANDBACKS[mi * HANDBACK_REASONS.len() + ri]
+                .load(std::sync::atomic::Ordering::Relaxed);
+            out.push_str(&format!(
+                "httpjet_oncore_handback_total{{method=\"{m}\",reason=\"{r}\"}} {n}\n"
+            ));
+        }
+    }
+}
+
+/// Which hand-back classes a POST answered on the core may finish there instead of in
+/// dispatch: env `HJ_ONCORE_FINISH` as a bit mask, read once (default 1; 0 = none).
+/// 1: a 200/204 that sets cookies other than the private tier's session and user cookies
+/// (windowsforum's beacons: about a tenth of its requests were handed over for this alone).
+/// 2: a redirect (3xx). Dispatch would only strip headers for these: a POST is never stored,
+/// ErrorDocument does not apply below 400, and purges and login changes stay excluded.
+fn oncore_finish_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("HJ_ONCORE_FINISH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+fn oncore_finish_allowed(state: &ServerState, req: &Request, resp: &Response) -> bool {
+    let mask = oncore_finish_mask();
+    if mask == 0
+        || *req.method() != http::Method::POST
+        || lscache::has_purge_header(resp.headers())
+        || lscache::has_control_header(resp.headers())
+        || lscache::response_changes_login(state, resp.headers())
+    {
+        return false;
+    }
+    match resp.status().as_u16() {
+        200 | 204 => mask & 1 != 0,
+        300..=399 => {
+            mask & 2 != 0
+                && (mask & 1 != 0 || !resp.headers().contains_key(http::header::SET_COOKIE))
+        }
+        _ => false,
+    }
+}
+
+fn finish_fast_lsapi(
+    state: &Arc<ServerState>,
+    mut prep: PreparedFastLsapi,
+    req: &Request,
+    mut resp: Response,
+    sent_at: std::time::Instant,
+    acquire: std::time::Duration,
+    ttfb: std::time::Duration,
+) -> Result<Response, Response> {
+    // Only clean 200 OK responses without purge/cache-control headers finalize
+    // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
+    // response (when page cache is active) goes to dispatch() so page-cache
+    // store, ErrorDocument, self-redirect, and purge handling run identically.
+    // With a page cache, a response that sets a cookie goes to dispatch too: the store
+    // step is where a login change ends the session's private pages.
+    let get_with_cache = state.page_cache.is_some()
+        && matches!(*req.method(), http::Method::GET | http::Method::HEAD);
+    let needs_dispatch = if get_with_cache {
+        lscache::oncore_get_needs_dispatch(state, &prep.ctx, resp.status(), resp.headers())
+    } else {
+        !matches!(resp.status(), StatusCode::OK | StatusCode::NO_CONTENT)
+            || lscache::has_purge_header(resp.headers())
+            || (state.page_cache.is_some()
+                && (lscache::has_control_header(resp.headers())
+                    || resp.headers().contains_key(http::header::SET_COOKIE)))
+    };
+    if needs_dispatch && !oncore_finish_allowed(state, req, &resp) {
+        note_handback(
+            req.method(),
+            handback_reason(state, resp.status(), resp.headers()),
+        );
+        forget_script_memo(state, &prep, req, &resp);
+        return Err(resp);
+    }
+    if !state
+        .client_throttle
+        .allow_deferring_rejection(prep.ctx.client_ip)
+    {
+        note_handback(req.method(), 7);
+        return Err(resp);
+    }
+    if lscache::has_control_header(resp.headers()) {
+        lscache::strip_static_control_headers(resp.headers_mut());
+    }
+    if *req.method() == http::Method::GET
+        && vhost_has_cache_policy(state, &prep.ctx.vhost_name, &prep.ctx.vhost)
+    {
+        crate::script_memo::SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
+    let finalize_sample = state
+        .telemetry
+        .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
+        .then(|| {
+            let pre_dispatch = sent_at
+                .saturating_duration_since(prep.req_start)
+                .saturating_sub(acquire);
+            state
+                .telemetry
+                .shard()
+                .phase_oncore_pre_dispatch
+                .record(pre_dispatch);
+            std::time::Instant::now()
+        });
+    let orig_path = prep
+        .orig_path_override
+        .as_deref()
+        .unwrap_or_else(|| req.uri().path());
+    // Status is 2xx or 3xx, so ErrorDocument is a no-op; run header steps
+    // synchronously without constructing an async `finalize_response` future.
+    // Skip entirely when the directory chain has no `.htaccess` files.
+    if !prep.chain.is_empty() {
+        let orig_rel = rewrite_glue::rel_from_normalized(orig_path);
+        let script_basename = prep.script.script.file_name().and_then(|s| s.to_str());
+        response_util::apply_error_response_headers(
+            &mut prep.ctx,
+            &prep.chain,
+            orig_rel,
+            script_basename,
+            orig_path,
+            req.headers(),
+            resp.status(),
+            &mut resp,
+        );
+        // (#1311) `.htaccess` `Header set X-LiteSpeed-*` / `X-WF-Capsule*` directives
+        // run inside `apply_error_response_headers` above: hand any purge to the
+        // blocking pool and strip the control headers here.
+        if lscache::has_control_header(resp.headers()) {
+            script_memo_flip(state, &prep, req, crate::script_memo::Flip::Control);
+            lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+            lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
+        }
+    }
+    mark_auth_sensitive(
+        req.headers().contains_key(http::header::AUTHORIZATION),
+        &prep.ctx,
+        &mut resp,
+    );
+    if req.method() == http::Method::HEAD {
+        resp.extensions_mut().insert(hj_compress::HeadResponse);
+    }
+    // `prepare_fast_lsapi` already gated `extensions.is_empty()` and
+    // `!sub_filter_matches`, and on-core `bridged == false` sets compression
+    // slicing threshold to 0: run expires, sync compression, CDN label strip,
+    // and Alt-Svc advertisement directly (#1288).
+    state.expires_transform.apply(&prep.ctx, &mut resp);
+    state.compress.transform_sync(&prep.ctx, &mut resp);
+    DenyRedirectCdnTransform::apply(&prep.ctx, &mut resp);
+    if prep.ctx.tls.is_some() && prep.ctx.protocol != Proto::Http3 {
+        if let Some(alt) = state.alt_svc_for(prep.ctx.local_addr) {
+            if !resp.headers().contains_key(http::header::ALT_SVC) {
+                resp.headers_mut()
+                    .insert(http::header::ALT_SVC, alt.clone());
+            }
+        }
+    }
+    if state.serve_config.bandwidth_limit > 0 || !prep.ctx.vhost.contexts.is_empty() {
+        stamp_bandwidth(
+            &prep.ctx,
+            orig_path,
+            state.serve_config.bandwidth_limit,
+            &mut resp,
+        );
+    }
+    // Stamp Date from `ctx.request_time` so `fast_local`'s `stamp_date` skips
+    // an extra `SystemTime::now()` vDSO call on every PHP response.
+    resp = hj_core::stamp_date_at(resp, prep.ctx.request_time);
+    apply_request_id_header(state, &prep.ctx, &mut resp);
+    if prep.proto == Proto::Http2 && !state.request_id_header {
+        maybe_attach_lsapi_shared_headers(state.generation, &prep.script, &mut resp);
+    }
+    if let Some(t0) = finalize_sample {
+        state
+            .telemetry
+            .shard()
+            .phase_oncore_finalize
+            .record(t0.elapsed());
+    }
+    Ok(record_served_response_with_vhost_idx(
+        state,
+        &prep.ctx,
+        prep.proto,
+        req,
+        prep.req_start,
+        prep.vhost_idx,
+        resp,
+    ))
+}
