@@ -1,3 +1,29 @@
+httpjet (0.3.3-2) stable; urgency=medium
+
+  * Security & CI hygiene:
+    - Remediate RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (serde_json 1.0.157)
+      and update brotli, brotli-decompressor, http, hyper, and io-uring patch
+      dependencies.
+    - Upgrade GitHub Actions artifact pins to Node 24 (upload-artifact v7.0.2,
+      download-artifact v8.0.2) and auto-close deps-advisory tracking issues
+      when clean.
+  * On-core rewritten front-controller PHP:
+    - Extend on-core monoio_lsapi + script_memo to learned non-cacheable
+      rewritten front-controller GETs even under --fast-early-bridge on, with
+      full CGI $_SERVER (SCRIPT_NAME, QUERY_STRING, REDIRECT_URL, REQUEST_URI)
+      parity and original-path flip pinning (+101.3% req/s in 4-leg A-B-B-A).
+  * HTTP/3 framing & multi-stream fairness:
+    - Preserve static-only raw_qpack on multi-packet H3 requests, eliminate
+      Arc/Bytes lease heap allocations on immediate 3-chunk buffered H3 writes,
+      and add 16 KiB fair round-robin stream pumping across concurrent H3
+      streams.
+  * Maintainability:
+    - Decompose lscache/mod.rs, uring/h3/mod.rs, uring/mod.rs, and
+      pipeline/mod.rs into cohesive private submodules with zero runtime
+      overhead under fat LTO + PGO.
+
+ -- httpjet <mjfara@gmail.com>  Tue, 08 Dec 2026 06:50:00 +0000
+
 httpjet (0.3.3-1) stable; urgency=medium
 
   * HTTP/2 & on-core fast_memo expansion:
