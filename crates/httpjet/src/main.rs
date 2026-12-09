@@ -154,6 +154,10 @@ struct LsphpArgs {
     /// supervision normalizes values below 2 to 2.
     #[arg(long, default_value_t = 0)]
     php_children: u32,
+    /// Override the lsphp binary path from the config (for isolated testing or
+    /// staged PGO binaries without editing LiteSpeed XML).
+    #[arg(long)]
+    php_bin: Option<PathBuf>,
     /// Root-only control socket used by `lsphp-reload`. Default:
     /// `<php-socket>.control`, beside the pool's own LSAPI socket, so a test
     /// pool can never answer the production control path. Production passes
@@ -392,6 +396,10 @@ struct ServeArgs {
     /// production php8.sock so the two never contend.
     #[arg(long, default_value = "/tmp/php8-httpjet.sock")]
     php_socket: PathBuf,
+    /// Override the lsphp binary path from the config (for isolated testing or
+    /// staged PGO binaries without editing LiteSpeed XML).
+    #[arg(long)]
+    php_bin: Option<PathBuf>,
     /// (OPS7) EXTERNAL lsphp: connect to an lsphp master already listening on this
     /// socket (run by a separate `httpjet lsphp` process) instead of spawning one.
     /// Lets the web tier restart for a zero-downtime binary deploy without cold-
@@ -1386,6 +1394,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     };
 
     let mut cfg = hj_config::load(root)?;
+    apply_php_bin(&mut cfg, args.php_bin.as_deref());
 
     let (gso_segments, send_batch) =
         h3_udp_settings(args.h3_engine, args.h3_gso_segments, args.h3_send_batch);
@@ -2187,12 +2196,12 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 let bundle = tls_configs.get_mut(&target.identity.name)
                     .ok_or_else(|| anyhow::anyhow!("listener {} TLS material is missing", target.identity.name))?;
                 let listener = target.listener.ok_or_else(|| anyhow::anyhow!("TLS listener configuration is missing"))?;
-                uring::spawn_uring_https(holder.clone(), target.identity.name.clone(), target.address, workers,
+                uring::spawn_uring_https(transactions.serving_view(), target.identity.name.clone(), target.address, workers,
                     bundle.tcp.take().ok_or_else(|| anyhow::anyhow!("TLS configuration was already consumed"))?,
                     uring::ClientAuth::for_listener(listener), bundle.ktls.clone(), inherited_tcp,
                     bridge_admission.clone(), binding)?
             } else {
-                uring::spawn_uring_http(holder.clone(), target.identity.name.clone(), target.address, workers,
+                uring::spawn_uring_http(transactions.serving_view(), target.identity.name.clone(), target.address, workers,
                     inherited_tcp, bridge_admission.clone(), binding)?
             };
             transport_workers.push(group);
@@ -2205,7 +2214,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     let udp = inherited.as_mut().map(|fds| fds.quic.remove(&target.identity.name)
                         .ok_or_else(|| anyhow::anyhow!("socket activation omitted QUIC listener {}", target.identity.name))).transpose()?;
                     let listener = target.listener.ok_or_else(|| anyhow::anyhow!("QUIC listener configuration is missing"))?;
-                    let (group, policy) = uring::spawn_uring_h3(holder.clone(), target.identity.name.clone(),
+                    let (group, policy) = uring::spawn_uring_h3(transactions.serving_view(), target.identity.name.clone(),
                         target.address, workers, quic, uring::ClientAuth::for_listener(listener), udp,
                         bridge_admission.clone())?;
                     quic_resources.push(resource_generation::QuicResources::new(target.identity.name.clone(), group, policy, &state.trust_epoch)?);
@@ -2362,6 +2371,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                             // with the already-built TLS acceptor (else --no-mtls would
                             // make every reload look like a TLS change and get rejected).
                             apply_no_mtls(&mut cfg, args.no_mtls);
+                            apply_php_bin(&mut cfg, args.php_bin.as_deref());
                             if let Some(rate) = args.per_ip_rate {
                                 cfg.tuning.per_ip_rate = rate;
                             }
@@ -2985,7 +2995,8 @@ fn lsphp(root: &std::path::Path, args: LsphpArgs) -> anyhow::Result<()> {
         let _enter = rt.enter();
         ControlSignals::install()?
     };
-    let cfg = hj_config::load(root)?;
+    let mut cfg = hj_config::load(root)?;
+    apply_php_bin(&mut cfg, args.php_bin.as_deref());
     let server = Arc::new(cfg);
     let php = server
         .php_config
@@ -3263,6 +3274,13 @@ fn listener_sig(c: &hj_core::config::ServerConfig) -> String {
         ));
     }
     s
+}
+
+/// Apply `--php-bin` override consistently across boot, SIGHUP reload, and `lsphp`.
+fn apply_php_bin(cfg: &mut hj_core::config::ServerConfig, php_bin: Option<&std::path::Path>) {
+    if let (Some(bin), Some(php)) = (php_bin, cfg.php_config.as_mut()) {
+        php.command = bin.to_path_buf();
+    }
 }
 
 /// Signature of the lsphp POOL-affecting config (the live pool is shared across
@@ -4289,10 +4307,18 @@ async fn prewarm_access_files(state: &Arc<ServerState>) {
     let started = std::time::Instant::now();
     let cache = state.rewrite_cache.clone();
     let warmed = tokio::task::spawn_blocking(move || {
-        files
-            .iter()
-            .filter(|(dir, name)| cache.get_or_load_named(dir, name).is_some())
-            .count()
+        let mut parsed = Vec::new();
+        for (dir, name) in &files {
+            if let Some(ht) = cache.get_or_load_named(dir, name) {
+                parsed.push(ht);
+            }
+        }
+        // Build docroot dense DFA prefilters before accepting connections so
+        // `hj-prefilter` never contends with live serving cores right after boot.
+        for ht in &parsed {
+            ht.build_prefilter();
+        }
+        parsed.len()
     });
     match tokio::time::timeout(ACCESS_FILE_PREWARM_BUDGET, warmed).await {
         Ok(Ok(files)) => tracing::info!(
@@ -5711,6 +5737,32 @@ mod tests {
         let mut routing_only = base.clone();
         routing_only.php_config.as_mut().unwrap().suffixes = vec!["html".into()];
         assert_eq!(hard_config_change(&base, &routing_only), None);
+    }
+
+    #[test]
+    fn apply_php_bin_overrides_command_and_stays_stable_across_reload() {
+        let mut boot = hj_core::config::ServerConfig {
+            user: "nobody".into(),
+            group: "nobody".into(),
+            php_config: Some(hj_core::config::PhpConfig::default()),
+            ..Default::default()
+        };
+        let pgo = std::path::Path::new("/var/tmp/lsphp-8.6.0-pgo");
+        apply_php_bin(&mut boot, Some(pgo));
+        assert_eq!(boot.php_config.as_ref().unwrap().command, pgo);
+
+        let mut reloaded = hj_core::config::ServerConfig {
+            user: "nobody".into(),
+            group: "nobody".into(),
+            php_config: Some(hj_core::config::PhpConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            hard_config_change(&boot, &reloaded),
+            Some("lsphp pool config changed")
+        );
+        apply_php_bin(&mut reloaded, Some(pgo));
+        assert_eq!(hard_config_change(&boot, &reloaded), None);
     }
 
     /// #1037: the live `<CGIRLimit>` 300/600 s CPU caps reached every persistent

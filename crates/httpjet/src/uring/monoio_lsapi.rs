@@ -76,11 +76,17 @@ const ENDIAN_BIT: u8 = 1;
 static NEXT_WORKER_LSAPI_SHARD: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Rotating slab size for carving small single-chunk PHP bodies (`<= 2048 B`)
+/// without a per-response heap allocation.
+const SMALL_BODY_SLAB_SIZE: usize = 4096;
+const SMALL_BODY_CARVE_MAX: usize = 2048;
+
 struct WorkerLsapiState {
     shard: usize,
     begin_bufs: Vec<BytesMut>,
     read_bufs: Vec<Vec<u8>>,
     slots: Vec<Slot>,
+    body_slab: BytesMut,
 }
 
 impl Default for WorkerLsapiState {
@@ -90,8 +96,25 @@ impl Default for WorkerLsapiState {
             begin_bufs: Vec::new(),
             read_bufs: Vec::new(),
             slots: Vec::new(),
+            body_slab: BytesMut::new(),
         }
     }
+}
+
+#[inline]
+fn carve_small_body(slice: &[u8]) -> Bytes {
+    if slice.len() > SMALL_BODY_CARVE_MAX {
+        return Bytes::copy_from_slice(slice);
+    }
+    WORKER_LSAPI.with(|s| {
+        let mut st = s.borrow_mut();
+        let slab = &mut st.body_slab;
+        if slab.capacity() - slab.len() < slice.len() {
+            *slab = BytesMut::with_capacity(SMALL_BODY_SLAB_SIZE);
+        }
+        slab.extend_from_slice(slice);
+        slab.split_to(slice.len()).freeze()
+    })
 }
 
 thread_local! {
@@ -584,52 +607,103 @@ async fn run_once(
         }
     };
 
-    // Write BEGIN_REQUEST: try a direct nonblocking `send(2)` directly from
-    // `BytesMut` (zero `freeze`/`try_into_mut` refcount churn). Only freeze on
-    // the rare `EAGAIN` or partial-write io_uring fallback.
+    // Write BEGIN_REQUEST (and coalesce any non-empty in-memory POST body into a
+    // single vectored `sendmsg(MSG_DONTWAIT | MSG_NOSIGNAL)` syscall so `lsphp`
+    // wakes once with the complete request). Only freeze / await `io_uring` on
+    // the rare `EAGAIN` or partial-write fallback.
+    let mut pending_body: Option<Bytes> = request_body.filter(|b| !b.is_empty()).cloned();
     let begin_buf = {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let len = begin_buf.len();
-        // SAFETY: `fd` is an open nonblocking UDS owned by `stream`, and
-        // `begin_buf` is a valid initialized byte slice of length `len`.
-        let rc = unsafe {
-            libc::send(
-                fd,
-                begin_buf.as_ptr().cast(),
-                len,
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
+        let begin_len = begin_buf.len();
+        let rc = if let Some(ref body) = pending_body {
+            let mut iov = [
+                libc::iovec {
+                    iov_base: begin_buf.as_ptr() as *mut libc::c_void,
+                    iov_len: begin_len,
+                },
+                libc::iovec {
+                    iov_base: body.as_ptr() as *mut libc::c_void,
+                    iov_len: body.len(),
+                },
+            ];
+            // SAFETY: all-zero `msghdr` leaves platform padding zeroed; `iov`
+            // points to valid initialized buffers for this synchronous call.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = iov.as_mut_ptr();
+            msg.msg_iovlen = 2;
+            unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
+        } else {
+            // SAFETY: `fd` is an open nonblocking UDS owned by `stream`, and
+            // `begin_buf` is a valid initialized byte slice of length `begin_len`.
+            unsafe {
+                libc::send(
+                    fd,
+                    begin_buf.as_ptr().cast(),
+                    begin_len,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            }
         };
-        if rc >= 0 && (rc as usize) == len {
-            begin_buf
-        } else if rc > 0 {
+        if rc >= 0 {
             let written = rc as usize;
-            let begin_buf = begin_buf.freeze();
-            let tail = begin_buf.slice(written..);
-            match with_slot(slot, next_deadline(), stream.write_all(tail)).await {
-                Ok((Ok(_), tail)) => {
-                    drop(tail);
-                    begin_buf.try_into_mut().unwrap_or_default()
-                }
-                Ok((Err(e), tail)) => {
-                    drop(tail);
-                    let ret = begin_buf.try_into_mut().unwrap_or_default();
-                    if reused
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::BrokenPipe
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::UnexpectedEof
-                        )
-                    {
-                        return (AttemptResult::RetryFresh, ret);
+            if written >= begin_len {
+                let body_written = written - begin_len;
+                if let Some(body) = pending_body.as_mut() {
+                    if body_written >= body.len() {
+                        pending_body = None;
+                    } else if body_written > 0 {
+                        *body = body.slice(body_written..);
                     }
-                    return (AttemptResult::Fallback, ret);
                 }
-                // The deadline dropped a write the kernel may still complete, so lsphp may
-                // hold the whole request: not sent again.
-                Err(()) => return (timed_out(), BytesMut::new()),
+                begin_buf
+            } else if written > 0 {
+                let begin_buf = begin_buf.freeze();
+                let tail = begin_buf.slice(written..);
+                match with_slot(slot, next_deadline(), stream.write_all(tail)).await {
+                    Ok((Ok(_), tail)) => {
+                        drop(tail);
+                        begin_buf.try_into_mut().unwrap_or_default()
+                    }
+                    Ok((Err(e), tail)) => {
+                        drop(tail);
+                        let ret = begin_buf.try_into_mut().unwrap_or_default();
+                        if reused
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::UnexpectedEof
+                            )
+                        {
+                            return (AttemptResult::RetryFresh, ret);
+                        }
+                        return (AttemptResult::Fallback, ret);
+                    }
+                    // The deadline dropped a write the kernel may still complete, so lsphp may
+                    // hold the whole request: not sent again.
+                    Err(()) => return (timed_out(), BytesMut::new()),
+                }
+            } else {
+                let begin_buf = begin_buf.freeze();
+                match with_slot(slot, next_deadline(), stream.write_all(begin_buf)).await {
+                    Ok((Ok(_), buf)) => buf.try_into_mut().unwrap_or_default(),
+                    Ok((Err(e), buf)) => {
+                        let ret = buf.try_into_mut().unwrap_or_default();
+                        if reused
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::UnexpectedEof
+                            )
+                        {
+                            return (AttemptResult::RetryFresh, ret);
+                        }
+                        return (AttemptResult::Fallback, ret);
+                    }
+                    Err(()) => return (timed_out(), BytesMut::new()),
+                }
             }
         } else {
             let err = io::Error::last_os_error();
@@ -670,12 +744,12 @@ async fn run_once(
         }
     };
 
-    // The body follows BEGIN_REQUEST in a write of its own. PHP reads this kind of body
-    // whole before the script starts, so a worker that had already closed the reused
-    // socket (it drops a request unread when retiring) never ran it: only that case is
+    // Any remaining body bytes not absorbed by the vectored `sendmsg` above.
+    // PHP reads this kind of body whole before the script starts, so a worker
+    // that had already closed the reused socket never ran it: only that case is
     // sent again, on a fresh connection. Any other failure is final.
-    if let Some(body) = request_body {
-        match with_slot(slot, next_deadline(), stream.write_all(body.clone())).await {
+    if let Some(body) = pending_body {
+        match with_slot(slot, next_deadline(), stream.write_all(body)).await {
             Ok((Ok(_), _)) => {}
             Ok((Err(e), _)) => {
                 if reused
@@ -954,7 +1028,7 @@ async fn run_once(
                                         buf.extend_from_slice(body_slice);
                                         body_acc = BodyAcc::Multi(buf);
                                     } else {
-                                        body_acc = BodyAcc::One(Bytes::copy_from_slice(body_slice));
+                                        body_acc = BodyAcc::One(carve_small_body(body_slice));
                                     }
                                 }
                                 BodyAcc::One(first) => {
@@ -1057,8 +1131,9 @@ async fn run_once(
         }
     };
 
-    // Return the clean UDS socket to the shared idle pool if generation is unchanged
-    // so every monoio worker and Tokio share all lsphp children symmetrically (#896).
+    // Return the clean UDS socket to the shared per-worker sharded idle pool if
+    // generation is unchanged so every monoio worker and Tokio share all lsphp
+    // children symmetrically without child-pinning stalls (#896).
     if clean_end && !over_delivered && !trailing && target.pool.generation() == generation {
         let raw_fd = stream.into_raw_fd();
         // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.

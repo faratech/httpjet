@@ -689,14 +689,25 @@ fn attach_quic_dcid_reuseport_cbpf(sock: &std::net::UdpSocket, workers: usize) -
     const BPF_W: u16 = 0x00;
     const BPF_B: u16 = 0x10;
     const BPF_ABS: u16 = 0x20;
+    const BPF_LEN: u16 = 0x80;
     const BPF_AND: u16 = 0x50;
     const BPF_MOD: u16 = 0x90;
     const BPF_JEQ: u16 = 0x10;
+    const BPF_JGE: u16 = 0x30;
     const BPF_K: u16 = 0x00;
     const BPF_A: u16 = 0x10;
     const SKF_AD_OFF: u32 = 0xffff_f000;
     const SKF_AD_RXHASH: u32 = 32;
     let w = workers as u32;
+    // RFC 9000 §17.2/§17.3 steering:
+    // - Short Header (bit 7 == 0): DCID[0] at udp_payload[1] holds the owning
+    //   worker index stamped by `WorkerCidGenerator`.
+    // - Long Header (bit 7 == 1): [1..5]=version, [5]=dcid_len, [6]=DCID[0].
+    //   Client Initial/0-RTT carry a random DCID per connection (spreading
+    //   multi-connection endpoints sharing one client UDP port across all
+    //   workers), and Client Handshake echoes Server SCID whose byte 0 is the
+    //   owning worker index (surviving NAT port migration). Fall back to
+    //   `SKF_AD_RXHASH` only when the packet is < 7 bytes or dcid_len == 0.
     let mut prog = [
         // 0: A = udp_payload[0] (QUIC header byte)
         libc::sock_filter {
@@ -712,14 +723,14 @@ fn attach_quic_dcid_reuseport_cbpf(sock: &std::net::UdpSocket, workers: usize) -
             jf: 0,
             k: 0x80,
         },
-        // 2: if A == 0 (Short Header / 1-RTT) fall through to [3]; else Long Header -> [6]
+        // 2: if A == 0 (Short Header / 1-RTT) -> [3]; else Long Header -> [6]
         libc::sock_filter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
             jf: 3,
             k: 0,
         },
-        // 3: A = udp_payload[1] (DCID byte 0 = worker_idx)
+        // 3: A = udp_payload[1] (Short Header DCID[0] = worker_idx)
         libc::sock_filter {
             code: BPF_LD | BPF_B | BPF_ABS,
             jt: 0,
@@ -740,21 +751,70 @@ fn attach_quic_dcid_reuseport_cbpf(sock: &std::net::UdpSocket, workers: usize) -
             jf: 0,
             k: 0,
         },
-        // 6: Long Header -> A = skb rxhash
+        // 6: Long Header -> A = skb->len
         libc::sock_filter {
-            code: BPF_LD | BPF_W | BPF_ABS,
+            code: BPF_LD | BPF_W | BPF_LEN,
             jt: 0,
             jf: 0,
-            k: SKF_AD_OFF.wrapping_add(SKF_AD_RXHASH),
+            k: 0,
         },
-        // 7: A %= workers
+        // 7: if A >= 7 -> [8]; else rxhash fallback -> [13]
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JGE | BPF_K,
+            jt: 0,
+            jf: 5,
+            k: 7,
+        },
+        // 8: A = udp_payload[5] (Long Header DCID length)
+        libc::sock_filter {
+            code: BPF_LD | BPF_B | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 5,
+        },
+        // 9: if A == 0 -> rxhash fallback [13]; else -> [10]
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 3,
+            jf: 0,
+            k: 0,
+        },
+        // 10: A = udp_payload[6] (Long Header DCID[0])
+        libc::sock_filter {
+            code: BPF_LD | BPF_B | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 6,
+        },
+        // 11: A %= workers
         libc::sock_filter {
             code: BPF_ALU | BPF_MOD | BPF_K,
             jt: 0,
             jf: 0,
             k: w,
         },
-        // 8: return A
+        // 12: return A
+        libc::sock_filter {
+            code: BPF_RET | BPF_A,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // 13: Fallback -> A = skb rxhash
+        libc::sock_filter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SKF_AD_OFF.wrapping_add(SKF_AD_RXHASH),
+        },
+        // 14: A %= workers
+        libc::sock_filter {
+            code: BPF_ALU | BPF_MOD | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: w,
+        },
+        // 15: return A
         libc::sock_filter {
             code: BPF_RET | BPF_A,
             jt: 0,
@@ -824,10 +884,10 @@ static H3_CC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// making QUIC connection migration safe across NAT rebinding.
 static H3_DCID_CBPF_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// Initial QUIC congestion window in bytes (64 * 1200 B = 76.8 KiB): fits a full
-/// 64 KiB response in initial cwnd while keeping 96-connection bursts within
-/// default 208 KiB peer OS `rmem_max` buffers to avoid 25 ms PTO tail cliffs.
-const H3_INITIAL_CWND: u64 = 64 * 1200;
+/// Initial QUIC congestion window in bytes (48 * 1200 B = 57.6 KiB): keeps
+/// 96-connection bursts within default 208 KiB peer OS `rmem_max` buffers
+/// (~92 kernel `sk_buff`s) to avoid 25–29 ms 1-PTO tail cliffs.
+const H3_INITIAL_CWND: u64 = 48 * 1200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum H3CongestionController {
@@ -2625,9 +2685,9 @@ fn service_conn(
                     // always TLS 1.3 (RFC 9001); quinn-proto exposes the client cert chain but
                     // not the negotiated cipher, so report the QUIC-mandatory AEAD — same as
                     // the tokio H3 path — and parse the client leaf for SSL_CLIENT_* CGI vars.
-                    st.tls = Some(hj_tls::tls_params_from_parts(
+                    st.tls = Some(hj_tls::tls_params_from_static_parts(
                         "TLSv1.3",
-                        "TLS_AES_128_GCM_SHA256".to_string(),
+                        "TLS_AES_128_GCM_SHA256",
                         leaf.as_ref(),
                     ));
                     st.client_leaf = leaf;
@@ -3073,7 +3133,7 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
-const MAX_TX_DATAGRAMS: usize = 48;
+const MAX_TX_DATAGRAMS: usize = 32;
 
 async fn flush_conn(
     udp: &IoUringDatagram,
@@ -3929,9 +3989,10 @@ async fn drive_one_conn(
         let request_limits = request_snapshot.config.limits;
         let request_generation = request_snapshot.generation;
         let request_engine = st.request_engine.clone();
-        let inline = request_engine
-            .as_ref()
-            .is_some_and(H3RequestEngine::allows_inline);
+        let inline = req_body.is_empty()
+            && request_engine
+                .as_ref()
+                .is_some_and(H3RequestEngine::allows_inline);
         // spawn() is synchronous (no await) — `st`'s borrow of `h3` is not held across an await.
         let work = async move {
             let _g = guard; // frees the in-flight slot on completion / drop / panic
@@ -4193,9 +4254,92 @@ fn recv_iovecs(slots: &mut RecvSlots) -> [std::io::IoSliceMut<'_>; GRO_BATCH] {
 /// STREAM frames as slices of the datagram it is handed but charges only the packet
 /// payload, so a datagram sharing a larger allocation (the 64 KiB slot, or the
 /// coalesced message) let a peer pin that whole allocation per tiny packet (#1046).
+#[cfg_attr(not(test), allow(dead_code))]
 fn received_segments(message: &[u8], stride: usize) -> impl Iterator<Item = BytesMut> + '_ {
     let stride = if stride == 0 { message.len() } else { stride };
     message.chunks(stride.max(1)).map(BytesMut::from)
+}
+
+/// `#1046`-safe per-worker reclaimable RX packet arena.
+///
+/// Stages one UDP packet at a time into a size-matched `BytesMut` (`128 B`,
+/// `256 B`, `512 B`, `1024 B`, or `1536 B` — zero gaps across `1..=1536 B`)
+/// via `split_to(seg.len())`. Immediately after `endpoint.handle` /
+/// `conn.handle_event` finishes:
+/// - For ACK / MAX_DATA / PING / dropped packets, `quinn-proto` has already
+///   dropped the buffer, so `BytesMut::try_reclaim` recovers the backing at
+///   offset 0 in O(1) with **zero heap allocations**.
+/// - If `quinn-proto` retained a `CRYPTO`/`STREAM` slice (`try_reclaim` returns
+///   `false`), our tail handle is immediately dropped so that retained packet is
+///   the sole owner of its bounded allocation (never sharing across packets and
+///   never pinning a 64 KiB `RecvSlots` or GRO buffer).
+#[derive(Default)]
+struct RxPacketArena {
+    b128: BytesMut,
+    b256: BytesMut,
+    b512: BytesMut,
+    b1024: BytesMut,
+    b1536: BytesMut,
+}
+
+impl RxPacketArena {
+    #[inline]
+    fn stage(&mut self, seg: &[u8]) -> (BytesMut, u8) {
+        let len = seg.len();
+        let (slot, cap, bucket) = if len == 0 {
+            return (BytesMut::new(), 0);
+        } else if len <= 128 {
+            (&mut self.b128, 128usize, 1u8)
+        } else if len <= 256 {
+            (&mut self.b256, 256usize, 2u8)
+        } else if len <= 512 {
+            (&mut self.b512, 512usize, 3u8)
+        } else if len <= 1024 {
+            (&mut self.b1024, 1024usize, 4u8)
+        } else if len <= 1536 {
+            (&mut self.b1536, 1536usize, 5u8)
+        } else {
+            return (BytesMut::from(seg), 0);
+        };
+        if slot.capacity() < len {
+            *slot = BytesMut::with_capacity(cap);
+        }
+        slot.clear();
+        slot.extend_from_slice(seg);
+        (slot.split_to(len), bucket)
+    }
+
+    #[inline]
+    fn reclaim(&mut self, bucket: u8) {
+        let (slot, cap) = match bucket {
+            1 => (&mut self.b128, 128usize),
+            2 => (&mut self.b256, 256usize),
+            3 => (&mut self.b512, 512usize),
+            4 => (&mut self.b1024, 1024usize),
+            5 => (&mut self.b1536, 1536usize),
+            _ => return,
+        };
+        if !slot.try_reclaim(cap) {
+            *slot = BytesMut::new();
+        }
+    }
+}
+
+thread_local! {
+    static RX_PACKET_ARENA: std::cell::RefCell<RxPacketArena> =
+        std::cell::RefCell::new(RxPacketArena::default());
+}
+
+#[inline]
+fn stage_rx_segment(seg: &[u8]) -> (BytesMut, u8) {
+    RX_PACKET_ARENA.with(|arena| arena.borrow_mut().stage(seg))
+}
+
+#[inline]
+fn reclaim_rx_segment(bucket: u8) {
+    if bucket != 0 {
+        RX_PACKET_ARENA.with(|arena| arena.borrow_mut().reclaim(bucket));
+    }
 }
 
 /// Process one received UDP datagram (potentially GRO-coalesced into multiple
@@ -4220,7 +4364,9 @@ async fn handle_received_datagram(
     now: Instant,
     affected: &mut FxConnSet,
 ) {
-    for seg in received_segments(message, stride) {
+    let stride = if stride == 0 { message.len() } else { stride };
+    for raw_seg in message.chunks(stride.max(1)) {
+        let (seg, rx_bucket) = stage_rx_segment(raw_seg);
         scratch.clear();
         if let Some(ev) = endpoint.handle(now, addr, dst_ip, pecn, seg, scratch) {
             match ev {
@@ -4245,6 +4391,7 @@ async fn handle_received_datagram(
                                 // The application and TLS policy stores have not both
                                 // reached this worker. Let the client retransmit its Initial.
                                 endpoint.ignore(incoming);
+                                reclaim_rx_segment(rx_bucket);
                                 continue;
                             };
                             endpoint.set_server_config(Some(latest.config.clone()));
@@ -4295,6 +4442,7 @@ async fn handle_received_datagram(
                 }
             }
         }
+        reclaim_rx_segment(rx_bucket);
     }
 }
 
@@ -4581,7 +4729,7 @@ async fn pump<const ROUND_LIMIT: usize>(
         // on every single-packet flush.
         if recv_multi.is_some() {
             monoio::buf_ring::reap_completions();
-            let now = round_now.unwrap_or_else(Instant::now);
+            let now = Instant::now();
             drain_rx(
                 udp,
                 pbuf_ring,
@@ -6285,6 +6433,7 @@ fn per_core_h3_pipeline(
     let _pinned_classes =
         crate::memtrim::pin_size_classes(super::WORKER_PIN_MIN_CLASS, super::WORKER_PIN_MAX_CLASS);
     let _pinned_h3_burst = crate::memtrim::pin_burst_pages(64, 8192, 8);
+    let _pinned_h3_burst_large = crate::memtrim::pin_burst_pages(16384, 32768, 8);
     let initial_policy = policy_handle.load_full();
     let mut rt = match super::build_core_runtime() {
         Ok(runtime) => runtime,

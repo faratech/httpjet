@@ -4218,12 +4218,18 @@ fn learn_script_memo(
         || has_purge_header(headers)
         || has_control_header(headers)
         || capsule_script_path(state, &ctx.vhost_name, cc.req_path)
-        || cookie_value(cc.cookie, &cfg.private_session_cookie).is_some()
-        || cookie_value(cc.cookie, &cfg.private_user_cookie).is_some()
     {
         return;
     }
-    crate::script_memo::learn(state.generation, &ctx.vhost_name, cc.req_path, cc.req_query);
+    let member = cookie_value(cc.cookie, &cfg.private_session_cookie).is_some()
+        || cookie_value(cc.cookie, &cfg.private_user_cookie).is_some();
+    crate::script_memo::learn_for(
+        state.generation,
+        &ctx.vhost_name,
+        cc.req_path,
+        cc.req_query,
+        member,
+    );
 }
 
 pub async fn cache_store(

@@ -98,6 +98,11 @@ pub struct RuleSet {
     /// RewriteInput so the variable resolves from raw bytes (Apache documents
     /// THE_REQUEST as the original request line, never percent-decoded).
     pub uses_the_request: bool,
+    /// Precomputed at parse time: any cond/rule reads `%{QUERY_STRING}` (or
+    /// `%{THE_REQUEST}`), writes a query string via `?` in the substitution,
+    /// or discards the query string via `[QSD]`. When false, the rewrite outcome
+    /// is provably independent of the query string and passes it through verbatim.
+    pub uses_query_string: bool,
 }
 
 /// Monotonic id source for [`RuleSet::id`] (0 is reserved for `RuleSet::default()`,
@@ -856,13 +861,13 @@ impl FastRegex {
 /// evaluation runs each rule's own regex, which gives the same result.
 #[derive(Debug, Default)]
 pub(crate) struct PrefilterSlot {
-    built: std::sync::OnceLock<Option<PrefilterSet>>,
+    built: std::sync::OnceLock<Option<std::sync::Arc<PrefilterSet>>>,
     /// The patterns of a deferred build, taken by whichever caller builds it.
     pending: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 impl PrefilterSlot {
-    pub(crate) fn built(prefilter: Option<PrefilterSet>) -> Self {
+    pub(crate) fn built(prefilter: Option<std::sync::Arc<PrefilterSet>>) -> Self {
         let slot = PrefilterSlot::default();
         let _ = slot.built.set(prefilter);
         slot
@@ -877,7 +882,7 @@ impl PrefilterSlot {
 
     #[inline]
     pub(crate) fn get(&self) -> Option<&PrefilterSet> {
-        self.built.get().and_then(Option::as_ref)
+        self.built.get().and_then(|opt| opt.as_deref())
     }
 
     fn is_pending(&self) -> bool {
@@ -930,13 +935,28 @@ pub(crate) struct PrefilterSet {
 }
 
 impl PrefilterSet {
-    /// Build the prefilter DFA over `pats`. Returns `None` if determinization
-    /// exceeds the size limit (pathological pattern set) — the caller then keeps
-    /// the per-rule path with no prefilter (correct, just unfiltered).
-    fn new(pats: &[String]) -> Option<PrefilterSet> {
+    /// Build (or reuse from the bounded process-wide content memo) the prefilter
+    /// DFA over `pats`. Returns `None` if determinization exceeds the size limit
+    /// (pathological pattern set) — the caller then keeps the per-rule path with
+    /// no prefilter (correct, just unfiltered).
+    fn new(pats: &[String]) -> Option<std::sync::Arc<PrefilterSet>> {
+        const MAX_MEMO_ENTRIES: usize = 256;
+        type MemoMap = rustc_hash::FxHashMap<Vec<String>, Option<std::sync::Arc<PrefilterSet>>>;
+        static PREFILTER_MEMO: std::sync::LazyLock<std::sync::Mutex<MemoMap>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(MemoMap::default()));
+
+        let key = pats.to_vec();
+        if let Some(hit) = PREFILTER_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
         // 8 MiB DFA / 16 MiB determinize caps: ample for the "simple" prefilter
         // patterns, bounded against a pathological vhost. On overflow → None.
-        let dfa = dense::Builder::new()
+        let built = dense::Builder::new()
             .configure(
                 dense::Config::new()
                     .match_kind(MatchKind::All)
@@ -944,8 +964,14 @@ impl PrefilterSet {
                     .determinize_size_limit(Some(16 * (1 << 20))),
             )
             .build_many(pats)
-            .ok()?;
-        Some(PrefilterSet { dfa })
+            .ok()
+            .map(|dfa| std::sync::Arc::new(PrefilterSet { dfa }));
+        let mut memo = PREFILTER_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() >= MAX_MEMO_ENTRIES {
+            memo.clear();
+        }
+        memo.insert(key, built.clone());
+        built
     }
 }
 
@@ -1513,5 +1539,36 @@ mod lookahead_conjunction_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn uses_query_string_classifies_rules_and_set_env_if() {
+        let xf = RuleSet::parse("RewriteEngine On\nRewriteRule ^.*$ index.php [NC,L]\n").unwrap();
+        assert!(!xf.uses_query_string);
+
+        let cond_qs = RuleSet::parse(
+            "RewriteEngine On\nRewriteCond %{QUERY_STRING} x=1\nRewriteRule ^a$ /b [L]\n",
+        )
+        .unwrap();
+        assert!(cond_qs.uses_query_string);
+
+        let subst_qs =
+            RuleSet::parse("RewriteEngine On\nRewriteRule ^a$ /b?x=1 [L]\n").unwrap();
+        assert!(subst_qs.uses_query_string);
+
+        let qsd = RuleSet::parse("RewriteEngine On\nRewriteRule ^a$ /b [QSD,L]\n").unwrap();
+        assert!(qsd.uses_query_string);
+
+        let the_req = RuleSet::parse(
+            "RewriteEngine On\nRewriteCond %{THE_REQUEST} foo\nRewriteRule ^a$ /b [L]\n",
+        )
+        .unwrap();
+        assert!(the_req.uses_query_string);
+
+        let ht_clean = crate::Htaccess::parse("SetEnvIf User-Agent bot is_bot=1\n").unwrap();
+        assert!(!ht_clean.set_env_if_reads_query);
+
+        let ht_qs = crate::Htaccess::parse("SetEnvIf Query_String foo=1 has_foo=1\n").unwrap();
+        assert!(ht_qs.set_env_if_reads_query);
     }
 }

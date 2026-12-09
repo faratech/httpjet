@@ -2540,6 +2540,10 @@ fn finish_set_env_if(h: &mut Htaccess) {
         cur.reuse_prev = reuse;
     }
     h.set_env_if_reads_conn = h.set_env_if.iter().any(|s| s.attr.reads_connection());
+    h.set_env_if_reads_query = h
+        .set_env_if
+        .iter()
+        .any(|s| s.attribute.eq_ignore_ascii_case("query_string"));
     h.cookie_env_absent = Some(h.eval_cookie_env(None));
 }
 

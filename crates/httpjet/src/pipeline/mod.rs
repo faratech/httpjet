@@ -1273,8 +1273,9 @@ fn maybe_attach_lsapi_shared_headers(
         }
         let mut candidate = resp.headers().clone();
         hj_core::strip_hop_by_hop_response(&mut candidate);
+        hj_core::sanitize_h2_h3_body_headers(&mut candidate, false, StatusCode::OK, false);
         if candidate.len() != resp.headers().len() {
-            // Hop-by-hop fields needed stripping; leave on ordinary path.
+            // Hop-by-hop or protocol-forbidden fields needed stripping; leave on ordinary path.
             return None;
         }
         let arc = Arc::new(std::mem::take(resp.headers_mut()));
@@ -1849,6 +1850,29 @@ async fn handle_inner(
         if let Some(resp) = resp {
             return record_unrouted(&state, proto, peer_ip, peer_unix, &req, req_start, resp);
         }
+    }
+
+    if proto == Proto::Http3
+        && state.lsapi.is_some()
+        && req.headers().contains_key(http::header::HOST)
+        && req.extensions().get::<hj_lsapi::LsapiResume>().is_none()
+        && oncore_lsapi::tokio_h3_fast_lsapi_eligible(&state, listener, &req)
+        && let Some(resp) = oncore_lsapi::try_handle_tokio_h3_fast_lsapi(
+            &state,
+            listener,
+            peer_ip,
+            local_addr,
+            peer_port,
+            is_tls,
+            client_auth_requested,
+            peer_unix,
+            proto,
+            tls.as_ref(),
+            &mut req,
+        )
+        .await
+    {
+        return resp;
     }
 
     let route_key = request_route_key(&req, sni);

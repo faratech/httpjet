@@ -1301,51 +1301,55 @@ where
         // Drain every handler ready right now (non-blocking): encode each response head
         // and register its body, so a connection multiplexing many streams flushes them
         // together rather than one syscall per response.
-        while let Some((sid, is_head, resp)) =
-            futures_util::FutureExt::now_or_never(inflight.next()).flatten()
-        {
-            // This future has left `inflight`; drop its id so a later RST can't record a stale
-            // `cancelled` entry for an already-finished stream.
-            inflight_sids.remove(&sid);
-            let Some(resp) = resp else {
-                cancelled.remove(&sid);
-                continue;
-            };
-            // Drop the response for a stream the peer reset while its handler was running.
-            if cancelled.remove(&sid) {
-                continue;
+        if !inflight.is_empty() {
+            while let Some((sid, is_head, resp)) =
+                futures_util::FutureExt::now_or_never(inflight.next()).flatten()
+            {
+                // This future has left `inflight`; drop its id so a later RST can't record a stale
+                // `cancelled` entry for an already-finished stream.
+                inflight_sids.remove(&sid);
+                let Some(resp) = resp else {
+                    cancelled.remove(&sid);
+                    continue;
+                };
+                // Drop the response for a stream the peer reset while its handler was running.
+                if cancelled.remove(&sid) {
+                    continue;
+                }
+                begin_response(
+                    sid,
+                    is_head,
+                    resp,
+                    &mut enc,
+                    &mut out,
+                    &mut outstreams,
+                    &mut send_schedule,
+                    &mut pending_window,
+                    &mut send_conn,
+                    &peer,
+                    &mut block_scratch,
+                );
             }
-            begin_response(
-                sid,
-                is_head,
-                resp,
-                &mut enc,
-                &mut out,
-                &mut outstreams,
-                &mut send_schedule,
-                &mut pending_window,
-                &mut send_conn,
-                &peer,
-                &mut block_scratch,
-            );
         }
         // Drain every body chunk ready right now into its stream's send buffer.
-        while let Some((sid, body, res)) =
-            futures_util::FutureExt::now_or_never(pulls.next()).flatten()
-        {
-            if !drain_idle.is_empty() {
-                drain_idle.remove(&sid);
+        if !pulls.is_empty() {
+            while let Some((sid, body, res)) =
+                futures_util::FutureExt::now_or_never(pulls.next()).flatten()
+            {
+                if !drain_idle.is_empty() {
+                    drain_idle.remove(&sid);
+                }
+                apply_pull(
+                    sid,
+                    body,
+                    res,
+                    &mut outstreams,
+                    &mut out,
+                    &mut send_schedule,
+                    &mut enc,
+                    &peer,
+                );
             }
-            apply_pull(
-                sid,
-                body,
-                res,
-                &mut outstreams,
-                &mut out,
-                &mut send_schedule,
-                &mut enc,
-                &peer,
-            );
         }
         // Write as much body as the send windows allow (and queue further chunk pulls).
         pump_streams_merged(
@@ -1954,6 +1958,7 @@ impl OutQueue {
         resp_start: usize,
         resp_end: usize,
         sid: u32,
+        second_hdr_rel: usize,
         data_rel: usize,
         has_data: bool,
     ) {
@@ -1965,6 +1970,13 @@ impl OutQueue {
         }
         let sid_bytes = (sid & 0x7fff_ffff).to_be_bytes();
         if let Some(slot) = self.inline.get_mut(dst + 5..dst + 9) {
+            slot.copy_from_slice(&sid_bytes);
+        }
+        if second_hdr_rel > 0
+            && let Some(slot) = self
+                .inline
+                .get_mut(dst + second_hdr_rel + 5..dst + second_hdr_rel + 9)
+        {
             slot.copy_from_slice(&sid_bytes);
         }
         if has_data && let Some(slot) = self.inline.get_mut(dst + data_rel + 5..dst + data_rel + 9)
@@ -2844,6 +2856,7 @@ where
             req_block_end: usize,
             resp_start: usize,
             resp_end: usize,
+            second_hdr_off: usize,
             data_hdr_off: usize,
             body_len: usize,
             shared_body: Option<bytes::Bytes>,
@@ -2929,10 +2942,16 @@ where
                                 .shared_backing
                                 .get_or_insert_with(|| out.push_body_backing_dedup(shared_body));
                             let flush_gen = out.flush_gen();
+                            let second_hdr_rel = if batch.second_hdr_off > 0 {
+                                batch.second_hdr_off.saturating_sub(batch.resp_start)
+                            } else {
+                                0
+                            };
                             out.replay_inline_frame(
                                 batch.resp_start,
                                 batch.resp_end,
                                 hdr.stream_id,
+                                second_hdr_rel,
                                 0,
                                 false,
                             );
@@ -2967,12 +2986,18 @@ where
                         {
                             recv.last_client_stream = hdr.stream_id;
                             recv.no_progress_frames = 0;
+                            let second_hdr_rel = if batch.second_hdr_off > 0 {
+                                batch.second_hdr_off.saturating_sub(batch.resp_start)
+                            } else {
+                                0
+                            };
                             let data_rel = batch.data_hdr_off.saturating_sub(batch.resp_start);
                             out.reserve_bulk_headroom(body_len);
                             out.replay_inline_frame(
                                 batch.resp_start,
                                 batch.resp_end,
                                 hdr.stream_id,
+                                second_hdr_rel,
                                 data_rel,
                                 true,
                             );
@@ -2993,12 +3018,18 @@ where
                             if let Some(timing) = out.timing.as_mut() {
                                 timing.short_ready();
                             }
+                            let second_hdr_rel = if batch.second_hdr_off > 0 {
+                                batch.second_hdr_off.saturating_sub(batch.resp_start)
+                            } else {
+                                0
+                            };
                             let data_rel = batch.data_hdr_off.saturating_sub(batch.resp_start);
                             let has_data = batch.data_hdr_off > 0;
                             out.replay_inline_frame(
                                 batch.resp_start,
                                 batch.resp_end,
                                 hdr.stream_id,
+                                second_hdr_rel,
                                 data_rel,
                                 has_data,
                             );
@@ -3068,6 +3099,7 @@ where
                     req_block_end: payload.end,
                     resp_start: seed.resp_start,
                     resp_end: seed.resp_end,
+                    second_hdr_off: seed.second_hdr_off,
                     data_hdr_off: seed.data_hdr_off,
                     body_len: seed.body_len,
                     shared_body: seed.shared_body,
@@ -3345,47 +3377,51 @@ where
         }
 
         // 2) Drain handlers + body pulls ready right now (immediate handlers resolve here).
-        while let Some((sid, is_head, resp)) =
-            futures_util::FutureExt::now_or_never(inflight.next()).flatten()
-        {
-            inflight_sids.remove(&sid);
-            let Some(resp) = resp else {
-                cancelled.remove(&sid);
-                continue;
-            };
-            if cancelled.remove(&sid) {
-                continue;
+        if !inflight.is_empty() {
+            while let Some((sid, is_head, resp)) =
+                futures_util::FutureExt::now_or_never(inflight.next()).flatten()
+            {
+                inflight_sids.remove(&sid);
+                let Some(resp) = resp else {
+                    cancelled.remove(&sid);
+                    continue;
+                };
+                if cancelled.remove(&sid) {
+                    continue;
+                }
+                begin_response(
+                    sid,
+                    is_head,
+                    resp,
+                    &mut enc,
+                    &mut out,
+                    &mut outstreams,
+                    &mut send_schedule,
+                    &mut pending_window,
+                    &mut send_conn,
+                    &peer,
+                    &mut block_scratch,
+                );
             }
-            begin_response(
-                sid,
-                is_head,
-                resp,
-                &mut enc,
-                &mut out,
-                &mut outstreams,
-                &mut send_schedule,
-                &mut pending_window,
-                &mut send_conn,
-                &peer,
-                &mut block_scratch,
-            );
         }
-        while let Some((sid, body, res)) =
-            futures_util::FutureExt::now_or_never(pulls.next()).flatten()
-        {
-            if !drain_idle.is_empty() {
-                drain_idle.remove(&sid);
+        if !pulls.is_empty() {
+            while let Some((sid, body, res)) =
+                futures_util::FutureExt::now_or_never(pulls.next()).flatten()
+            {
+                if !drain_idle.is_empty() {
+                    drain_idle.remove(&sid);
+                }
+                apply_pull(
+                    sid,
+                    body,
+                    res,
+                    &mut outstreams,
+                    &mut out,
+                    &mut send_schedule,
+                    &mut enc,
+                    &peer,
+                );
             }
-            apply_pull(
-                sid,
-                body,
-                res,
-                &mut outstreams,
-                &mut out,
-                &mut send_schedule,
-                &mut enc,
-                &peer,
-            );
         }
         let (send_again, stall_deadline) = if outstreams.is_empty() {
             (false, None)

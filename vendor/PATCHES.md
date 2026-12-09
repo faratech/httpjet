@@ -141,3 +141,20 @@ H1/H2 plaintext slices synchronously into pooled owned TLS record buffers before
 (eliminating `OwnedIoVec`, `Vec<&[u8]>`, and `Vec<u8>` ownership copies without ever passing
 borrowed pointers to `io_uring`) and drain buffered decrypted `rustls` plaintext in one turn.
 Carry these hunks through refreshes.
+
+### rustls + monoio-rustls: larger per-worker TLS record and idle write-buffer pools (2026-12-08)
+
+`rustls/src/msgs/message/outbound.rs` (`BUCKET_LIMIT` 128 → 512) and `monoio-rustls/src/stream.rs`
+(`IDLE_BUFFER_POOL_CAP` 64 → 128): under `MIMALLOC_PURGE_DELAY=0`, multiplexed HTTP/2 connections
+simultaneously hold 128–384 16 KiB TLS record buffers per worker; capping the thread-local pool at
+128 returned overflow buffers to mimalloc, triggering immediate `MADV_DONTNEED` + kernel
+`clear_highpages` page-zeroing faults (~12.7% CPU on 40 KiB H2 page-cache bursts). Raising the
+bounded thread-local pool caps eliminates those faults while staying bounded per worker. Carry
+these constants through refreshes.
+
+### monoio: `write_fixed` (`IOSQE_FIXED_FILE`) for registered socket descriptors (2026-12-08)
+
+`monoio/src/driver/uring/buf_ring.rs`: adds cancellation-safe `write_fixed<T: IoBuf>(slot, buf)`
+submitting `IORING_OP_WRITE` with `types::Fixed(slot)` (`IOSQE_FIXED_FILE`) through `Op::submit_with`,
+allowing `H1DirectWriteSocket` to reuse its already-registered `FixedFd` slot on small ring-batched
+writes without kernel `fget`/`fdput` atomic refcount traffic. Carry this hunk through refreshes.

@@ -665,6 +665,8 @@ impl RuleSet {
         // (audit) Does anything read %{THE_REQUEST}? The pipeline only then pays to
         // attach the verbatim pre-decode target to the rewrite input.
         set.uses_the_request = rules_reference_the_request(&set.rules);
+        set.uses_query_string =
+            set.uses_the_request || rules_reference_query_string(&set.rules);
         set.assign_id();
         Ok(set)
     }
@@ -691,6 +693,33 @@ fn rules_reference_the_request(rules: &[Rule]) -> bool {
                         CondPattern::Regex(_, s)
                         | CondPattern::Lexical(_, s)
                         | CondPattern::Numeric(_, s) => mentions(s),
+                        CondPattern::FileTest(_) | CondPattern::UrlAccess => false,
+                    }
+            })
+    })
+}
+
+/// True when any rule reads `QUERY_STRING`, rewrites/appends a query via `?`,
+/// or discards the query via `[QSD]`.
+fn rules_reference_query_string(rules: &[Rule]) -> bool {
+    fn mentions_qs(s: &str) -> bool {
+        s.to_ascii_uppercase().contains("QUERY_STRING")
+    }
+    rules.iter().any(|r| {
+        r.flags.qsd
+            || r.subst.contains('?')
+            || mentions_qs(&r.subst)
+            || mentions_qs(&r.pattern_src)
+            || r.flags
+                .env_sets
+                .iter()
+                .any(|(k, v)| mentions_qs(k) || mentions_qs(v))
+            || r.conds.iter().any(|c| {
+                mentions_qs(&c.test_string)
+                    || match &c.pattern {
+                        CondPattern::Regex(_, s)
+                        | CondPattern::Lexical(_, s)
+                        | CondPattern::Numeric(_, s) => mentions_qs(s),
                         CondPattern::FileTest(_) | CondPattern::UrlAccess => false,
                     }
             })

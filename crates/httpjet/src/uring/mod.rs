@@ -1372,6 +1372,7 @@ fn per_core_https(
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
     let _pinned_burst = crate::memtrim::pin_burst_pages(64, 8192, 4);
+    let _pinned_burst_large = crate::memtrim::pin_burst_pages(16384, 32768, 8);
     hj_compress::prewarm_gzip_ctx(hj_compress::Levels::default().gzip);
     let mut rt = match build_core_runtime() {
         Ok(runtime) => runtime,
@@ -1726,6 +1727,7 @@ fn per_core_bridged(
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
     let _pinned_burst = crate::memtrim::pin_burst_pages(64, 8192, 4);
+    let _pinned_burst_large = crate::memtrim::pin_burst_pages(16384, 32768, 8);
     hj_compress::prewarm_gzip_ctx(hj_compress::Levels::default().gzip);
     let mut rt = match build_core_runtime() {
         Ok(runtime) => runtime,
@@ -2294,6 +2296,7 @@ async fn handle_h1_bridged<S>(
     // (Tier 2) One bucket per CONNECTION — pacing must not reset per response. Rebuilt
     // inside the loop only when a response carries a different rate (context override or
     // a post-reload tuning change).
+    let mut local_state = core.holder.local_cache();
     let (
         mut cached_gen,
         mut keep_alive_timeout,
@@ -2305,7 +2308,7 @@ async fn handle_h1_bridged<S>(
         mut header_read_timeout,
         mut throttle,
     ) = {
-        let init_state = core.holder.load();
+        let init_state = local_state.get(&core.holder);
         let sc = &init_state.serve_config;
         (
             init_state.generation,
@@ -2379,9 +2382,9 @@ async fn handle_h1_bridged<S>(
             }
         }
         // Select the request's generation only after idle waiting has received
-        // bytes. Use a lock-free Guard (`load()`) for intake limits and the
-        // synchronous borrowed H1 memo fast path; only clone the Arc on a miss.
-        let state_guard = core.holder.load();
+        // bytes. Use the connection-local epoch cache so steady-state H1
+        // requests avoid `ArcSwap` hazard-pointer atomics on every turn.
+        let state_guard = local_state.get(&core.holder);
         if state_guard.generation != cached_gen {
             cached_gen = state_guard.generation;
             let sc = &state_guard.serve_config;
@@ -2506,7 +2509,7 @@ async fn handle_h1_bridged<S>(
                 }
             }
             if stage_err {
-                drop(state_guard);
+                let _ = state_guard;
                 response_buffers.invalidate_after_wire_error();
                 end.set(H1ConnEnd::IoError);
                 return;
@@ -2518,7 +2521,7 @@ async fn handle_h1_bridged<S>(
                 } else {
                     acc.drain(..read_off);
                 }
-                drop(state_guard);
+                let _ = state_guard;
                 let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
                 let mut progress = SendProgress::with_slot(header_read_timeout, &mut send_slot);
                 let flush_res = progress.flush_staged(&mut stream, staged_bytes).await;
@@ -2595,7 +2598,7 @@ async fn handle_h1_bridged<S>(
                 } else {
                     acc.drain(..head_len);
                 }
-                drop(state_guard);
+                let _ = state_guard;
                 match warm_hit {
                     H1WarmHit::Wire(wire) => {
                         let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
@@ -2926,7 +2929,7 @@ async fn handle_h1_bridged<S>(
                 if retain_head && keep_alive {
                     head_cache.cache.store_parts(method, uri, headers);
                 }
-                drop(state_guard);
+                let _ = state_guard;
                 match h1_hit {
                     H1BorrowedHit::Wire(wire) => {
                         let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
@@ -3016,7 +3019,7 @@ async fn handle_h1_bridged<S>(
             }
         }
         let state = Arc::clone(&state_guard);
-        drop(state_guard);
+        let _ = state_guard;
         // A plaintext request the mTLS gate will refuse is answered from its head:
         // reserving body budget, sending 100 Continue or reading the body first would
         // spend all three on a request that is redirected regardless. The body stays

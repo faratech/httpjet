@@ -240,6 +240,91 @@ where
     Ok(())
 }
 
+/// Pre-encode a static tail of `(key, value)` CGI env pairs plus the 4-byte
+/// NUL env-table terminator into raw LSAPI wire bytes so hot `BEGIN_REQUEST`
+/// builds append the entire tail with one `extend_from_slice`.
+pub fn encode_env_tail_bytes<K, V>(entries: &[(K, V)]) -> Result<Box<[u8]>, FieldTooLong>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let total: usize = entries
+        .iter()
+        .map(|(k, v)| 4 + k.as_ref().len() + 1 + v.as_ref().len() + 1)
+        .sum::<usize>()
+        + 4;
+    let mut buf = Vec::with_capacity(total);
+    for (k, v) in entries {
+        let kb = k.as_ref().as_bytes();
+        let vb = v.as_ref().as_bytes();
+        let klen = kb.len() + 1;
+        let vlen = vb.len() + 1;
+        if klen > u16::MAX as usize || vlen > u16::MAX as usize {
+            return Err(FieldTooLong("LSAPI env field exceeds u16 length prefix"));
+        }
+        buf.extend_from_slice(&(klen as u16).to_be_bytes());
+        buf.extend_from_slice(&(vlen as u16).to_be_bytes());
+        buf.extend_from_slice(kb);
+        buf.push(0);
+        buf.extend_from_slice(vb);
+        buf.push(0);
+    }
+    buf.extend_from_slice(&[0u8; 4]);
+    Ok(buf.into_boxed_slice())
+}
+
+/// Framed `BEGIN_REQUEST` builder with a pre-encoded static env tail (which
+/// already includes the 4-byte NUL env-table terminator).
+pub fn try_build_begin_request_framed_with_tail_into<K, V, H>(
+    out: &mut BytesMut,
+    env: &[(K, V)],
+    tail_bytes: &[u8],
+    tail_count: usize,
+    special_env: &[(SpecialEnvType, String, String)],
+    headers: &[H],
+    req_body_len: i32,
+) -> Result<(), FieldTooLong>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+    H: WireHeader,
+{
+    out.clear();
+    let est = REQ_HEADER_LEN
+        + special_env.len() * 48
+        + env.len() * 48
+        + tail_bytes.len()
+        + headers.len() * 64
+        + HEADER_INDEX_LEN;
+    out.reserve(est);
+    out.put_bytes(0, PACKET_HEADER_LEN);
+    if let Err(err) = try_build_begin_request_into_with_tail(
+        out,
+        env,
+        Some((tail_bytes, tail_count)),
+        special_env,
+        headers,
+        req_body_len,
+    ) {
+        out.clear();
+        return Err(err);
+    }
+    let total = (out.len() as u32).to_le_bytes();
+    if let Some(hdr) = out.get_mut(..PACKET_HEADER_LEN) {
+        hdr.copy_from_slice(&[
+            VERSION_B0,
+            VERSION_B1,
+            PacketType::BeginRequest as u8,
+            HOST_LSAPI_ENDIAN,
+            total[0],
+            total[1],
+            total[2],
+            total[3],
+        ]);
+    }
+    Ok(())
+}
+
 /// Core BEGIN_REQUEST body builder, writing into `out`. `out` may already hold the
 /// 8-byte packet header (framed form) or be empty (legacy body-only form). All
 /// LSAPI offsets are absolute *including* the packet header; `body_start` (the
@@ -263,6 +348,22 @@ fn build_begin_request_into<K, V, H>(
 fn try_build_begin_request_into<K, V, H>(
     out: &mut BytesMut,
     env: &[(K, V)],
+    special_env: &[(SpecialEnvType, String, String)],
+    headers: &[H],
+    req_body_len: i32,
+) -> Result<(), FieldTooLong>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+    H: WireHeader,
+{
+    try_build_begin_request_into_with_tail(out, env, None, special_env, headers, req_body_len)
+}
+
+fn try_build_begin_request_into_with_tail<K, V, H>(
+    out: &mut BytesMut,
+    env: &[(K, V)],
+    env_tail: Option<(&[u8], usize)>,
     special_env: &[(SpecialEnvType, String, String)],
     headers: &[H],
     req_body_len: i32,
@@ -320,11 +421,12 @@ where
     out.put_bytes(0, 4);
 
     // --- env table ---
+    let tail_len = env_tail.map_or(4, |(b, _)| b.len());
     let env_total_bytes: usize = env
         .iter()
         .map(|(k, v)| 4 + k.as_ref().len() + 1 + v.as_ref().len() + 1)
         .sum::<usize>()
-        + 4;
+        + tail_len;
     out.reserve(env_total_bytes);
     for (k, v) in env {
         let kb = k.as_ref().as_bytes();
@@ -370,8 +472,12 @@ where
             }
         }
     }
-    // env table terminator
-    out.put_bytes(0, 4);
+    // env table terminator (included in `env_tail` when pre-encoded)
+    if let Some((tail_bytes, _)) = env_tail {
+        out.extend_from_slice(tail_bytes);
+    } else {
+        out.put_bytes(0, 4);
+    }
 
     // --- 8-byte alignment for the http_header_index, measured on the whole packet ---
     let cur_abs = PACKET_HEADER_LEN + out.len() - body_start;
@@ -499,7 +605,7 @@ where
     fields[4] = query_string_off;
     fields[5] = request_method_off;
     fields[6] = unknown_cnt as i32;
-    fields[7] = env.len() as i32;
+    fields[7] = (env.len() + env_tail.map_or(0, |(_, count)| count)) as i32;
     fields[8] = special_env.len() as i32;
     for (i, f) in fields.iter().enumerate() {
         let at = header_fields_start + i * 4;

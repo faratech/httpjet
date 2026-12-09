@@ -17,7 +17,7 @@ use std::{
 use io_uring::{cqueue, opcode, types};
 
 use crate::driver::{
-    op::{MultiOp, OpAble},
+    op::{MultiOp, Op, OpAble},
     Inner, CURRENT,
 };
 
@@ -576,6 +576,57 @@ impl Drop for FixedFd {
     }
 }
 
+struct WriteFixed<T> {
+    slot: u32,
+    buf: T,
+}
+
+impl<T: crate::buf::IoBuf> OpAble for WriteFixed<T> {
+    fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        opcode::Write::new(
+            types::Fixed(self.slot),
+            self.buf.read_ptr(),
+            self.buf.bytes_init() as _,
+        )
+        .offset(-1i64 as _)
+        .build()
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_interest(&self) -> Option<(crate::driver::ready::Direction, usize)> {
+        None
+    }
+
+    #[cfg(all(any(feature = "legacy", feature = "poll-io"), unix))]
+    fn legacy_call(&mut self) -> io::Result<crate::driver::op::MaybeFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fixed-file write requires the io_uring driver",
+        ))
+    }
+}
+
+/// Submit an `IORING_OP_WRITE` targeting a registered fixed-file table `slot`
+/// (`IOSQE_FIXED_FILE`), avoiding kernel `fget`/`fdput` atomic refcount traffic.
+/// Cancellation-safe: `Op<WriteFixed<T>>` retains `buf` inside the driver slab
+/// until the kernel CQE completes even if the returned future is dropped early.
+pub async fn write_fixed<T: crate::buf::IoBuf>(slot: u32, buf: T) -> crate::BufResult<usize, T> {
+    match Op::submit_with(WriteFixed { slot, buf }) {
+        Ok(op) => {
+            let complete = op.await;
+            (
+                complete.meta.result.map(|v| v.into_inner() as usize),
+                complete.data.buf,
+            )
+        }
+        Err(err) => {
+            // `Op::submit_with` only fails on legacy/non-uring drivers, where
+            // `FixedFd::register` already fails; still return a clean error.
+            unreachable!("write_fixed requires io_uring driver: {err}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::io::AsRawFd;
@@ -635,6 +686,16 @@ mod tests {
                 .expect("next_chunk ok")
                 .expect("tcp bytes arrived");
             assert_eq!(&*chunk, b"GET / HTTP/1.1\r\n\r\n");
+
+            // 4. Fixed-file write (`IOSQE_FIXED_FILE`) over TCP.
+            let tcp_fixed = FixedFd::register(1, tcp_srv.as_raw_fd()).expect("register tcp fixed");
+            let (wr, _) = write_fixed(tcp_fixed.slot(), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()).await;
+            assert_eq!(wr.expect("write_fixed ok"), 19);
+            let mut reply = [0u8; 19];
+            use std::io::Read;
+            tcp_cli.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 200 OK\r\n\r\n");
+            drop(tcp_fixed);
         });
     }
 }

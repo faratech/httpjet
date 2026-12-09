@@ -571,3 +571,545 @@ async fn oncore_rewritten_front_controller_cgi_parity_and_flip() {
         );
     }
 }
+
+/// Path A Pillar 1: a small rewritten front-controller POST (`/threads/foo.123/add-reply?x=1`
+/// -> `/index.php`) qualifies for on-core `PreparedFastLsapi` under `early_bridge::Mode::On`
+/// with full CGI env parity (`SCRIPT_NAME`, `QUERY_STRING`, `REDIRECT_URL`), finishes on-core
+/// with `X-LiteSpeed-Cache-Control: no-cache` stripped on both 200 and 422, and still hands
+/// back to dispatch when `X-LiteSpeed-Purge` or a login-changing `Set-Cookie` is returned.
+#[tokio::test]
+async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() {
+    use http_body_util::BodyExt as _;
+    let root = temp_root("oncore-rewrite-fc-post");
+    std::fs::write(root.join("index.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteCond %{REQUEST_FILENAME} !-d\n\
+         RewriteRule ^.*$ index.php [NC,L]\n",
+    )
+    .unwrap();
+    let dir = temp_root("lsapi-echo-fc-post");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(echo_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    path_presence: true,
+                    private_enabled: true,
+                    private_session_cookie: "xf_session".into(),
+                    private_user_cookie: "xf_user".into(),
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            let vc = Arc::make_mut(vhost.config.as_mut().unwrap());
+            vc.index_files = vec!["index.php".into(), "index.html".into()];
+            vc.cache_policy = Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_private: true,
+                ..Default::default()
+            });
+        },
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+
+    let uri = "/threads/foo.123/add-reply?x=1";
+    let body_bytes = bytes::Bytes::from_static(b"message=hello&_xfToken=tok");
+    let make_post = |cookie: Option<&str>| {
+        let mut b = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(uri)
+            .header("host", CANON_HOST)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("content-length", body_bytes.len().to_string());
+        if let Some(c) = cookie {
+            b = b.header("cookie", c);
+        }
+        b.body(
+            http_body_util::Full::new(body_bytes.clone())
+                .map_err(|e| -> hj_core::body::BoxError { match e {} })
+                .boxed(),
+        )
+            .unwrap()
+    };
+
+    // 0. Capture ground-truth CGI env from full Tokio dispatch() (which also warms
+    //    `LsapiRegistry::default_monoio_target()`).
+    let (_, dispatch_env) = echoed(run(&state, make_post(None)).await).await;
+    assert_eq!(dispatch_env["REQUEST_METHOD"], "POST");
+    assert_eq!(dispatch_env["SCRIPT_NAME"], "/index.php");
+    assert_eq!(dispatch_env["QUERY_STRING"], "x=1");
+    assert_eq!(dispatch_env["REDIRECT_URL"], "/threads/foo.123/add-reply");
+
+    // 1. Both cookieless and member-cookied rewritten POSTs prepare on-core (second hit
+    //    also exercises `FAST_SCRIPT_ROUTE_MEMO` for POST).
+    for cookie in [
+        None,
+        None,
+        Some("xf_user=42; xf_session=sess_post_test"),
+        Some("xf_user=42; xf_session=sess_post_test"),
+    ] {
+        let req = make_post(cookie);
+        let mut lsapi_out = None;
+        let resp = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+        )
+        .await;
+        assert!(resp.is_none());
+        let prep = lsapi_out.unwrap_or_else(|| {
+            let bridges: Vec<_> = state
+                .metrics
+                .fast_bridge
+                .snapshot()
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            panic!("rewritten front-controller POST must prepare on-core (cookie={cookie:?}, bridges={bridges:?})");
+        });
+        assert_eq!(prep.script.script_name.as_deref(), Some("/index.php"));
+        assert_eq!(
+            prep.orig_path_override.as_deref(),
+            Some("/threads/foo.123/add-reply")
+        );
+        let ctx_env: BTreeMap<&str, &str> = prep
+            .ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(ctx_env.get("SCRIPT_NAME").copied(), Some("/index.php"));
+        assert_eq!(ctx_env.get("QUERY_STRING").copied(), Some("x=1"));
+        assert_eq!(
+            ctx_env.get("REDIRECT_URL").copied(),
+            Some("/threads/foo.123/add-reply")
+        );
+    }
+
+    // 2. Verify `finish_fast_lsapi` finishes 200 and 422 POSTs with `X-LiteSpeed-Cache-Control: no-cache`
+    //    on-core (stripping the control header), while handing back purge and login-change responses.
+    let run_finish = |resp: http::Response<Body>| async {
+        let req = make_post(Some("xf_user=42; xf_session=sess_post_test"));
+        let mut lsapi_out = None;
+        let _ = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+        )
+        .await;
+        let prep = lsapi_out.expect("POST prep");
+        crate::pipeline::oncore_lsapi::finish_fast_lsapi(
+            &state,
+            *prep,
+            &req,
+            resp,
+            std::time::Instant::now(),
+            Duration::ZERO,
+            Duration::from_micros(50),
+        )
+    };
+
+    for status in [200u16, 422u16] {
+        let resp = http::Response::builder()
+            .status(status)
+            .header("x-litespeed-cache-control", "no-cache")
+            .body(Body::Full(bytes::Bytes::from_static(b"{\"ok\":true}")))
+            .unwrap();
+        let finished = run_finish(resp)
+            .await
+            .unwrap_or_else(|_| panic!("POST {status} with non-purge control header must finish on-core"));
+        assert_eq!(finished.status().as_u16(), status);
+        assert!(
+            !finished.headers().contains_key("x-litespeed-cache-control"),
+            "control header must be stripped on-core"
+        );
+    }
+
+    let purge_resp = http::Response::builder()
+        .status(200)
+        .header("x-litespeed-purge", "tag=T123")
+        .body(Body::Empty)
+        .unwrap();
+    assert!(
+        run_finish(purge_resp).await.is_err(),
+        "POST with X-LiteSpeed-Purge must hand back to dispatch"
+    );
+
+    let logout_resp = http::Response::builder()
+        .status(200)
+        .header("set-cookie", "xf_user=deleted; Max-Age=0; path=/")
+        .body(Body::Empty)
+        .unwrap();
+    assert!(
+        run_finish(logout_resp).await.is_err(),
+        "POST changing login cookie must hand back to dispatch"
+    );
+}
+
+/// Path A Pillar 2: non-cacheable logged-in member GETs learn in a separate `member=true`
+/// `script_memo` cohort, run on-core when `!store.may_hold_path`, stay isolated from guest
+/// cacheability, and flip off + hand back on `X-LiteSpeed-Cache-Control: private` or `Set-Cookie`.
+#[tokio::test]
+async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
+    let root = temp_root("oncore-member-memo");
+    std::fs::write(root.join("index.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteCond %{REQUEST_FILENAME} !-d\n\
+         RewriteRule ^.*$ index.php [NC,L]\n",
+    )
+    .unwrap();
+    let dir = temp_root("lsapi-echo-member-memo");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(echo_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    path_presence: true,
+                    private_enabled: true,
+                    private_session_cookie: "xf_session".into(),
+                    private_user_cookie: "xf_user".into(),
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            let vc = Arc::make_mut(vhost.config.as_mut().unwrap());
+            vc.index_files = vec!["index.php".into(), "index.html".into()];
+            vc.cache_policy = Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_private: true,
+                ..Default::default()
+            });
+        },
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+
+    let path = "/conversations/popup";
+    let query = "_xfResponseType=json";
+    let uri = "/conversations/popup?_xfResponseType=json";
+    let member_cookie = "xf_user=99; xf_session=mem_sess_abc123";
+
+    let make_member_get = || {
+        http::Request::builder()
+            .method(http::Method::GET)
+            .uri(uri)
+            .header("host", CANON_HOST)
+            .header("cookie", member_cookie)
+            .body(hj_core::body::empty_incoming())
+            .unwrap()
+    };
+
+    // Drive 4 non-cacheable member GETs through full dispatch() to warm
+    // `default_monoio_target()` and exercise `lscache::learn_script_memo`
+    // end-to-end; guest cohort must stay unlearned.
+    for _ in 0..4 {
+        let _ = echoed(run(&state, make_member_get()).await).await;
+    }
+    assert!(crate::script_memo::allows_for(
+        state.generation,
+        VHOST,
+        path,
+        query,
+        true
+    ));
+    assert!(!crate::script_memo::allows_for(
+        state.generation,
+        VHOST,
+        path,
+        query,
+        false
+    ));
+
+    // Guest GET must NOT take the member-learned on-core path.
+    let guest_req = get(CANON_HOST, uri, None);
+    let mut guest_out = None;
+    let _ = crate::pipeline::fast_serve_inner(
+        &state,
+        LISTENER,
+        "127.0.0.1".parse().unwrap(),
+        "127.0.0.1:80".parse().unwrap(),
+        12345,
+        false,
+        false,
+        false,
+        hj_core::Proto::Http1,
+        None,
+        &guest_req,
+        false,
+        false,
+        Some(&mut guest_out),
+    )
+    .await;
+    assert!(
+        guest_out.is_none(),
+        "guest GET must not use member-learned script_memo entry"
+    );
+
+    // Member GET takes on-core path (twice to exercise FAST_SCRIPT_ROUTE_MEMO hit).
+    let mut last_prep = None;
+    for _ in 0..2 {
+        let req = make_member_get();
+        let mut lsapi_out = None;
+        let resp = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+        )
+        .await;
+        assert!(resp.is_none());
+        last_prep = Some(lsapi_out.unwrap_or_else(|| {
+            let bridges: Vec<_> = state
+                .metrics
+                .fast_bridge
+                .snapshot()
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            panic!("learned member GET must prepare on-core (bridges={bridges:?})");
+        }));
+    }
+
+    // If the member route starts opting into private cache, finish_fast_lsapi hands back
+    // and flips only the member cohort off.
+    let prep = last_prep.unwrap();
+    let req = make_member_get();
+    let priv_resp = http::Response::builder()
+        .status(200)
+        .header("x-litespeed-cache-control", "private, max-age=60")
+        .body(Body::Empty)
+        .unwrap();
+    assert!(
+        crate::pipeline::oncore_lsapi::finish_fast_lsapi(
+            &state,
+            *prep,
+            &req,
+            priv_resp,
+            std::time::Instant::now(),
+            Duration::ZERO,
+            Duration::from_micros(50),
+        )
+        .is_err(),
+        "member GET with private cache opt-in must hand back to dispatch"
+    );
+    assert!(
+        !crate::script_memo::allows_for(state.generation, VHOST, path, query, true),
+        "member cohort must flip off after private cache opt-in"
+    );
+}
+
+#[tokio::test]
+async fn query_agnostic_script_route_memo_promotes_and_injects_live_query() {
+    let root = temp_root("query-agnostic-script-memo");
+    std::fs::write(root.join("index.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "CacheLookup on\n\
+         RewriteEngine On\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteCond %{REQUEST_FILENAME} !-d\n\
+         RewriteRule ^.*$ index.php [NC,L]\n",
+    )
+    .unwrap();
+    let dir = temp_root("lsapi-echo-query-agnostic");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(echo_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root,
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    path_presence: true,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            let vc = Arc::make_mut(vhost.config.as_mut().unwrap());
+            vc.index_files = vec!["index.php".into(), "index.html".into()];
+            vc.cache_policy = Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                ..Default::default()
+            });
+        },
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+
+    let make_get = |token: &str| {
+        let uri = format!("/conversations/popup?_xfToken={token}");
+        get(CANON_HOST, &uri, None)
+    };
+
+    // 1. Send 4 distinct queries through full dispatch(): each returns a plain
+    //    uncached 200 and teaches `script_memo`; the 4th promotes `/conversations/popup`
+    //    to the query-agnostic wildcard tier.
+    for token in ["t1", "t2", "t3", "t4"] {
+        let (_, env) = echoed(run(&state, make_get(token)).await).await;
+        assert_eq!(env["SCRIPT_NAME"], "/index.php");
+        assert_eq!(env["QUERY_STRING"], format!("_xfToken={token}"));
+        assert_eq!(env["REDIRECT_URL"], "/conversations/popup");
+    }
+
+    // 2. Unseen queries `t5` (populates query-agnostic FAST_SCRIPT_ROUTE_MEMO) and
+    //    `t6` (hits FAST_SCRIPT_ROUTE_MEMO's wildcard slot) must both prepare on-core
+    //    and inject the LIVE `QUERY_STRING` (`_xfToken=t5`, `_xfToken=t6`).
+    let served_before = crate::script_memo::SERVED.load(std::sync::atomic::Ordering::Relaxed);
+    for token in ["t5", "t6"] {
+        let req = make_get(token);
+        let mut lsapi_out = None;
+        let resp = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+        )
+        .await;
+        assert!(resp.is_none());
+        let prep = lsapi_out.unwrap_or_else(|| {
+            panic!("promoted unique-query GET (_xfToken={token}) must prepare on-core");
+        });
+        let ctx_env: BTreeMap<&str, &str> = prep
+            .ctx
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(ctx_env.get("SCRIPT_NAME").copied(), Some("/index.php"));
+        assert_eq!(
+            ctx_env.get("QUERY_STRING").copied(),
+            Some(format!("_xfToken={token}").as_str())
+        );
+        assert_eq!(
+            ctx_env.get("REDIRECT_URL").copied(),
+            Some("/conversations/popup")
+        );
+
+        let plain_resp = http::Response::builder()
+            .status(200)
+            .body(Body::Empty)
+            .unwrap();
+        assert!(
+            crate::pipeline::oncore_lsapi::finish_fast_lsapi(
+                &state,
+                *prep,
+                &req,
+                plain_resp,
+                std::time::Instant::now(),
+                Duration::ZERO,
+                Duration::from_micros(50),
+            )
+            .is_ok(),
+            "plain 200 on promoted unique-query GET must finish on-core"
+        );
+    }
+    let served_after = crate::script_memo::SERVED.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        served_after >= served_before + 2,
+        "script_memo::SERVED must increment for both unseen queries ({served_before} -> {served_after})"
+    );
+}

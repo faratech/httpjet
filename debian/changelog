@@ -1,3 +1,50 @@
+httpjet (0.3.4-1) stable; urgency=medium
+
+  * HTTP/3 tail-latency & multi-packet throughput recovery:
+    - Double H3 ProvidedBufRing slots (256 x 64 KiB) to prevent -ENOBUFS
+      multishot thrashing while preserving full UDP_GRO super-packet safety.
+    - Refresh Instant::now() before drain_rx in pump() and right-size QUIC
+      burst geometry (H3_INITIAL_CWND = 48 * 1200, MAX_TX_DATAGRAMS = 32)
+      against default 208 KiB peer SO_RCVBUF to eliminate 25-29 ms 1-PTO
+      tail stalls.
+    - Raise H3_RAW_QPACK_MAX from 512 B to 3072 B (Box<[u8]>) so cookied and
+      full-header browser H3 GETs hit zero-decode inline H3_RAW_MEMO_HINTS.
+  * HTTP/2 cookied-cache warmup, browser Cookie fast-memo & inline 103 hints:
+    - Permit coalesced Cookie values up to 2048 B within the 3072 B total
+      RequestHeadTemplate cap and seed dynamic-HPACK templates on Stream 3
+      so first-flight cookied bursts enter borrowed_headers immediately.
+    - Replay 103 Early Hints shared responses directly inline in recv.rs
+      without Arc/Bytes cloning or ready_responses fallback.
+  * On-core PHP/LSAPI, mTLS handshakes & cold tmpfs hits:
+    - Extend HJ_ONCORE_FINISH (default 7 = 1|2|4) to finalize non-generated
+      3xx/4xx LSAPI POST responses on-core without Tokio handbacks (5xx,
+      purges, cache-control, and login changes stay on dispatch).
+    - Add lock-free thread-local TlsParams caching (tls_params_from_static_parts)
+      for plain TLS, mTLS, and QUIC handshakes.
+    - Raise diskstore single-read threshold to MMAP_BODY_MIN for single-read
+      cold tmpfs page-cache hits.
+  * Multi-core HTTP/3, H2/H1 framing & write batching:
+    - Add cBPF SO_ATTACH_REUSEPORT_CBPF steering across H3 workers, TLS/H2
+      write batching, H2 multi-frame direct-emit, H1 write_fixed, and prefilter
+      lock contention reductions.
+  * Member PHP, two-tier route memo & LSAPI fast paths:
+    - Partition script_memo by member cohort and add cookie_fingerprint to
+      FAST_SCRIPT_ROUTE_MEMO for on-core member GET/POST PHP dispatch.
+    - Add 4,096-slot PATH_SIGHTINGS query-agnostic route promotion and
+      uses_query_string/set_env_if_reads_query rewrite guards.
+    - Add --php-bin override for ServeArgs and LsphpArgs across boot, reload,
+      and `httpjet lsphp`.
+    - Pre-encode static CGI env tails on bridged handle_retaining_head, add
+      non-blocking unframed buffered LSAPI inline completion (up to 256 KiB,
+      INLINE_FILL_READS = 6), and replace split InlineEnd::Tail pumping with
+      unsplit drain_unsplit_tail.
+  * lsphp SAPI & Zend THP patches (packaging/lsphp/):
+    - Add lsapilib-perf.patch (non-blocking recv MSG_DONTWAIT fast path +
+      poll(2) in lsapi_wait_readable) and opcache-litespeed-hugepages.patch
+      (enable opcache.huge_code_pages 2 MiB THP mapping for litespeed SAPI).
+
+ -- httpjet <mjfara@gmail.com>  Tue, 08 Dec 2026 18:45:00 +0000
+
 httpjet (0.3.3-2) stable; urgency=medium
 
   * Security & CI hygiene:

@@ -898,6 +898,11 @@ impl LsphpSupervisor {
             cmd.env("PHP_LSAPI_MAX_REQUESTS", self.cfg.max_requests.to_string());
         }
         // Keep the listen socket; we want lsphp to accept on fd 0, not exit.
+        // Deliberately leave `LSAPI_MAX_BUSY_WORKER` at upstream lsapilib.c's
+        // `children / 2 + 1` default unless explicitly configured in `cfg.env`:
+        // httpjet maintains unshared per-core monoio LSAPI pools plus Tokio's
+        // bridged pool, so allowing >50% of workers to stay pinned in
+        // LSAPI_STATE_CONNECTED starves other cores and causes 503s under burst.
         cmd.env("LSAPI_KEEP_LISTEN", "1");
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);

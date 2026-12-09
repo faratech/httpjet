@@ -936,4 +936,335 @@ mod borrowed_h2_wire_regressions {
             "only the two warmups and /after use the handler"
         );
     }
+
+    #[cfg(all(feature = "monoio", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn borrowed_memo_batch_replays_103_early_hints_across_streams() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let _occupied: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let committed = Arc::new(AtomicUsize::new(0));
+        let body = Bytes::from_static(b"early-hints-body");
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("16"),
+        );
+        headers.insert(
+            http::header::LINK,
+            http::HeaderValue::from_static("</app.css>; rel=preload; as=style"),
+        );
+        let headers = Arc::new(headers);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            stream.write_all(&wire).unwrap();
+            let mut decoder = Decoder::new(4096, 65536);
+            let block = b"\x82\x87\x04\x06/hints\x01\x0bfirst.local";
+            // Warm up the template on streams 1 and 3.
+            for sid in [1, 3] {
+                let mut bytes = Vec::new();
+                frame::write_frame(
+                    &mut bytes,
+                    frame::kind::HEADERS,
+                    frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                    sid,
+                    block,
+                );
+                stream.write_all(&bytes).unwrap();
+                final_head(&mut stream, &mut decoder, sid, true);
+            }
+            // Send 4 identical streams (5, 7, 9, 11) in ONE TCP write so the
+            // server triggers ActiveMemoBatch intra-batch replay for 103+200+DATA.
+            let mut batch = Vec::new();
+            for sid in [5u32, 7, 9, 11] {
+                frame::write_frame(
+                    &mut batch,
+                    frame::kind::HEADERS,
+                    frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                    sid,
+                    block,
+                );
+            }
+            stream.write_all(&batch).unwrap();
+            for sid in [5u32, 7, 9, 11] {
+                // 1) 103 Early Hints HEADERS frame on this exact stream_id
+                let (h103, p103) = visible_frame(&mut stream);
+                assert_eq!((h103.kind, h103.stream_id), (frame::kind::HEADERS, sid));
+                assert_eq!(h103.flags & frame::flags::END_STREAM, 0);
+                let mut f103 = Vec::new();
+                decoder
+                    .decode(&p103, |n, v| f103.push((n.to_owned(), v.to_owned())))
+                    .unwrap();
+                assert!(
+                    f103.iter().any(|(n, v)| n == ":status" && v == "103"),
+                    "stream {sid} expected 103 status, got {f103:?}"
+                );
+                // 2) 200 OK HEADERS frame on this exact stream_id
+                let (h200, p200) = visible_frame(&mut stream);
+                assert_eq!((h200.kind, h200.stream_id), (frame::kind::HEADERS, sid));
+                assert_eq!(h200.flags & frame::flags::END_STREAM, 0);
+                let mut f200 = Vec::new();
+                decoder
+                    .decode(&p200, |n, v| f200.push((n.to_owned(), v.to_owned())))
+                    .unwrap();
+                assert!(
+                    f200.iter().any(|(n, v)| n == ":status" && v == "200"),
+                    "stream {sid} expected 200 status, got {f200:?}"
+                );
+                // 3) DATA frame with END_STREAM on this exact stream_id
+                let (hd, pd) = visible_frame(&mut stream);
+                assert_eq!((hd.kind, hd.stream_id), (frame::kind::DATA, sid));
+                assert_ne!(hd.flags & frame::flags::END_STREAM, 0);
+                assert_eq!(&pd[..], b"early-hints-body");
+            }
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+
+        let probe_hits = hits.clone();
+        let batch_committed = committed.clone();
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async move {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Config {
+                conn_idle_timeout: Some(Duration::from_secs(2)),
+                borrowed_memo_probe: Some(BorrowedMemoProbe(Arc::new(move |head, visit| {
+                    if head.uri.path() != "/hints" {
+                        return false;
+                    }
+                    probe_hits.fetch_add(1, Ordering::Relaxed);
+                    let _ = visit(&headers, &body, true);
+                    true
+                }))),
+                borrowed_memo_batch_commit: Some(BorrowedMemoBatchCommit(Arc::new(
+                    move |_tid, _now, count| {
+                        batch_committed.fetch_add(count as usize, Ordering::Relaxed);
+                        true
+                    },
+                ))),
+                ..Config::default()
+            };
+            serve_local_with_prefix(
+                stream,
+                Vec::new(),
+                move |_request: Request| std::future::ready(Response::new(Body::Empty)),
+                config,
+                None,
+                None,
+            )
+            .await
+        });
+        client.join().unwrap();
+        assert!(result.is_ok(), "H2 connection must close cleanly: {result:?}");
+        assert!(
+            hits.load(Ordering::Relaxed) >= 1,
+            "at least stream 5 must hit borrowed_memo_probe"
+        );
+        assert!(
+            hits.load(Ordering::Relaxed) < 4 || committed.load(Ordering::Relaxed) > 0,
+            "pipelined 103 Early Hints batch should replay via ActiveMemoBatch (hits={}, committed={})",
+            hits.load(Ordering::Relaxed),
+            committed.load(Ordering::Relaxed),
+        );
+    }
+
+    #[cfg(all(feature = "monoio", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn active_memo_batch_replays_multi_frame_direct_emit_and_overflow_to_outstream() {
+        use std::io::Write;
+        use std::time::Duration;
+        let _occupied: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut hmap = http::HeaderMap::new();
+        hmap.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("41472"),
+        );
+        hmap.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        hmap.insert(
+            http::header::LINK,
+            http::HeaderValue::from_static("</app.css>; rel=preload; as=style"),
+        );
+        let headers = Arc::new(hmap);
+        // 40.5 KiB (3 frames at 16 KiB max_frame_size); 10 pipelined streams = 405 KiB > 256 KiB DATA_BATCH_LIMIT.
+        let expected_body: Vec<u8> = (0..41_472).map(|i| (i % 251) as u8).collect();
+        let body = Bytes::from(expected_body.clone());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let committed = Arc::new(AtomicUsize::new(0));
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(crate::conn::PREFACE).unwrap();
+            // Grant large connection & stream windows so all 10 x 40.5 KiB streams flow freely.
+            let mut init = Vec::new();
+            let mut settings_payload = Vec::new();
+            settings_payload.extend_from_slice(&crate::frame::settings::INITIAL_WINDOW_SIZE.to_be_bytes());
+            settings_payload.extend_from_slice(&(1u32 << 20).to_be_bytes());
+            frame::write_frame(&mut init, frame::kind::SETTINGS, 0, 0, &settings_payload);
+            frame::write_window_update(&mut init, 0, 2 << 20);
+            stream.write_all(&init).unwrap();
+
+            // Static / without-indexing HPACK block (`:method GET`, `:scheme https`,
+            // `:path /cached-40k`, `:authority example.test`) so `stable_request`
+            // admits the template without dynamic-table mutations.
+            let block = b"\x82\x87\x04\x0b/cached-40k\x01\x0cexample.test";
+            let mut decoder = Decoder::new(4096, 65536);
+            // Warm up the template on streams 1 and 3 sequentially.
+            for sid in [1u32, 3u32] {
+                let mut warm = Vec::new();
+                frame::write_frame(
+                    &mut warm,
+                    frame::kind::HEADERS,
+                    frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                    sid,
+                    block,
+                );
+                stream.write_all(&warm).unwrap();
+                final_head(&mut stream, &mut decoder, sid, true);
+            }
+            let mut received: std::collections::HashMap<u32, (bool, bool, Vec<u8>, bool)> =
+                std::collections::HashMap::new();
+            let drain_until = |stream: &mut std::net::TcpStream,
+                               decoder: &mut Decoder,
+                               received: &mut std::collections::HashMap<u32, (bool, bool, Vec<u8>, bool)>,
+                               expected_sids: &[u32]| {
+                while !expected_sids
+                    .iter()
+                    .all(|sid| received.get(sid).is_some_and(|e| e.3))
+                {
+                    let (fh, fp) = visible_frame(stream);
+                    let entry = received.entry(fh.stream_id).or_default();
+                    if fh.kind == frame::kind::HEADERS {
+                        let mut fields = Vec::new();
+                        decoder
+                            .decode(&fp, |n, v| fields.push((n.to_owned(), v.to_owned())))
+                            .unwrap();
+                        if fields.iter().any(|(n, v)| n == ":status" && v == "103") {
+                            entry.0 = true;
+                        } else if fields.iter().any(|(n, v)| n == ":status" && v == "200") {
+                            entry.1 = true;
+                            if fh.flags & frame::flags::END_STREAM != 0 {
+                                entry.3 = true;
+                            }
+                        }
+                    } else if fh.kind == frame::kind::DATA {
+                        assert!(fh.length <= 16_384, "DATA frame exceeded max_frame_size");
+                        entry.2.extend_from_slice(&fp);
+                        if fh.flags & frame::flags::END_STREAM != 0 {
+                            entry.3 = true;
+                        }
+                    }
+                }
+            };
+
+            // Warm up enc's shared-response cache on stream 5, then pipeline 10 streams
+            // (7..=25) in ONE TCP write so streams 7..15 direct-emit multi-frame and
+            // streams 17..25 overflow seamlessly to OutStream inside ActiveMemoBatch.
+            let mut seed_frame = Vec::new();
+            frame::write_frame(
+                &mut seed_frame,
+                frame::kind::HEADERS,
+                frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                5,
+                block,
+            );
+            stream.write_all(&seed_frame).unwrap();
+            drain_until(&mut stream, &mut decoder, &mut received, &[5]);
+
+            let batch_sids: Vec<u32> = (0..10u32).map(|i| 7 + i * 2).collect();
+            let mut batch = Vec::new();
+            for &sid in &batch_sids {
+                frame::write_frame(
+                    &mut batch,
+                    frame::kind::HEADERS,
+                    frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                    sid,
+                    block,
+                );
+            }
+            stream.write_all(&batch).unwrap();
+            drain_until(&mut stream, &mut decoder, &mut received, &batch_sids);
+
+            for &sid in std::iter::once(&5u32).chain(batch_sids.iter()) {
+                let (got_103, got_200, got_body, done) = &received[&sid];
+                assert!(*got_103, "stream {sid} missing 103 Early Hints");
+                assert!(*got_200, "stream {sid} missing 200 OK");
+                assert!(*done, "stream {sid} missing END_STREAM");
+                assert_eq!(got_body.len(), expected_body.len(), "stream {sid} length mismatch");
+                assert_eq!(got_body, &expected_body, "stream {sid} body mismatch");
+            }
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+
+        let probe_hits = hits.clone();
+        let batch_committed = committed.clone();
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async move {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = Config {
+                conn_idle_timeout: Some(Duration::from_secs(2)),
+                borrowed_memo_probe: Some(BorrowedMemoProbe(Arc::new(move |head, visit| {
+                    if head.uri.path() != "/cached-40k" {
+                        return false;
+                    }
+                    probe_hits.fetch_add(1, Ordering::Relaxed);
+                    let _ = visit(&headers, &body, true);
+                    true
+                }))),
+                borrowed_memo_batch_commit: Some(BorrowedMemoBatchCommit(Arc::new(
+                    move |_tid, _now, count| {
+                        batch_committed.fetch_add(count as usize, Ordering::Relaxed);
+                        true
+                    },
+                ))),
+                ..Config::default()
+            };
+            serve_local_with_prefix(
+                stream,
+                Vec::new(),
+                move |_request: Request| std::future::ready(Response::new(Body::Empty)),
+                config,
+                None,
+                None,
+            )
+            .await
+        });
+        client.join().unwrap();
+        assert!(result.is_ok(), "H2 connection must close cleanly: {result:?}");
+        assert!(
+            hits.load(Ordering::Relaxed) <= 4 && committed.load(Ordering::Relaxed) >= 8,
+            "pipelined 40.5 KiB streams should replay via ActiveMemoBatch (hits={}, committed={})",
+            hits.load(Ordering::Relaxed),
+            committed.load(Ordering::Relaxed),
+        );
+    }
 }

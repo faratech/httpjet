@@ -975,6 +975,9 @@ pub struct Htaccess {
     /// Some `set_env_if` attribute reads the client/server address or the host,
     /// so the caller must format them for [`ReqAttrs`](crate::ReqAttrs).
     pub(crate) set_env_if_reads_conn: bool,
+    /// Some `set_env_if` attribute reads `Query_String`, so route memoization
+    /// cannot treat this `.htaccess` as query-agnostic.
+    pub set_env_if_reads_query: bool,
     /// Some `Allow from`/`Deny from` operand is `env=NAME`, so this file's access
     /// verdict depends on the request env.
     pub(crate) access_reads_env: bool,

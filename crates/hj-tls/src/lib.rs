@@ -1767,20 +1767,114 @@ pub fn tls_params_from_conn(conn: &rustls::ServerConnection) -> Option<TlsParams
         other => other.as_str().unwrap_or("TLS"),
     };
 
-    let cipher = conn
+    let cipher_static = conn
         .negotiated_cipher_suite()
-        .map(|cs| {
-            let suite = cs.suite();
-            suite
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{suite:?}"))
-        })
-        .unwrap_or_default();
-
+        .and_then(|cs| cs.suite().as_str());
     let leaf = conn.peer_certificates().and_then(|certs| certs.first());
 
+    if let Some(cipher) = cipher_static {
+        return Some(tls_params_from_static_parts(protocol, cipher, leaf));
+    }
+
+    let cipher = conn
+        .negotiated_cipher_suite()
+        .map(|cs| format!("{:?}", cs.suite()))
+        .unwrap_or_default();
+
     Some(tls_params_from_parts(protocol, cipher, leaf))
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+const LOCAL_TLS_MEMO_CAP: usize = 4;
+
+struct LocalPlainMemo {
+    protocol: &'static str,
+    cipher: &'static str,
+    params: TlsParams,
+}
+
+struct LocalCertMemo {
+    protocol: &'static str,
+    cipher: String,
+    leaf_hash: u64,
+    leaf: Box<[u8]>,
+    params: TlsParams,
+}
+
+thread_local! {
+    static LOCAL_PLAIN_MEMO: std::cell::RefCell<Vec<LocalPlainMemo>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static LOCAL_CERT_MEMO: std::cell::RefCell<Vec<LocalCertMemo>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lock-free, zero-allocation fast path for [`tls_params_from_parts`] when the
+/// cipher suite name is a `&'static str` (every standard rustls suite and QUIC).
+pub fn tls_params_from_static_parts(
+    protocol: &'static str,
+    cipher: &'static str,
+    leaf: Option<&CertificateDer<'_>>,
+) -> TlsParams {
+    let Some(leaf) = leaf else {
+        return LOCAL_PLAIN_MEMO.with(|cell| {
+            let mut memo = cell.borrow_mut();
+            if let Some(m) = memo
+                .iter()
+                .find(|m| m.protocol == protocol && m.cipher == cipher)
+            {
+                return m.params.clone();
+            }
+            let params = TlsParams::new(protocol, cipher.to_owned(), None);
+            if memo.len() >= LOCAL_TLS_MEMO_CAP {
+                memo.remove(0);
+            }
+            memo.push(LocalPlainMemo {
+                protocol,
+                cipher,
+                params: params.clone(),
+            });
+            params
+        });
+    };
+    let leaf_bytes = leaf.as_ref();
+    let leaf_hash = fnv1a_64(leaf_bytes);
+    if let Some(hit) = LOCAL_CERT_MEMO.with(|cell| {
+        let memo = cell.borrow();
+        memo.iter()
+            .find(|m| {
+                m.leaf_hash == leaf_hash
+                    && m.protocol == protocol
+                    && m.cipher == cipher
+                    && m.leaf.as_ref() == leaf_bytes
+            })
+            .map(|m| m.params.clone())
+    }) {
+        return hit;
+    }
+    let params = tls_params_from_parts_shared(protocol, cipher, leaf);
+    LOCAL_CERT_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        if memo.len() >= LOCAL_TLS_MEMO_CAP {
+            memo.remove(0);
+        }
+        memo.push(LocalCertMemo {
+            protocol,
+            cipher: cipher.to_owned(),
+            leaf_hash,
+            leaf: leaf_bytes.into(),
+            params: params.clone(),
+        });
+    });
+    params
 }
 
 /// Assemble [`TlsParams`] from already-extracted parts: the negotiated protocol
@@ -1799,6 +1893,43 @@ pub fn tls_params_from_parts(
     let Some(leaf) = leaf else {
         return TlsParams::new(protocol, cipher, None);
     };
+    let leaf_bytes = leaf.as_ref();
+    let leaf_hash = fnv1a_64(leaf_bytes);
+    if let Some(hit) = LOCAL_CERT_MEMO.with(|cell| {
+        let memo = cell.borrow();
+        memo.iter()
+            .find(|m| {
+                m.leaf_hash == leaf_hash
+                    && m.protocol == protocol
+                    && m.cipher == cipher
+                    && m.leaf.as_ref() == leaf_bytes
+            })
+            .map(|m| m.params.clone())
+    }) {
+        return hit;
+    }
+    let params = tls_params_from_parts_shared(protocol, &cipher, leaf);
+    LOCAL_CERT_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        if memo.len() >= LOCAL_TLS_MEMO_CAP {
+            memo.remove(0);
+        }
+        memo.push(LocalCertMemo {
+            protocol,
+            cipher,
+            leaf_hash,
+            leaf: leaf_bytes.into(),
+            params: params.clone(),
+        });
+    });
+    params
+}
+
+fn tls_params_from_parts_shared(
+    protocol: &'static str,
+    cipher: &str,
+    leaf: &CertificateDer<'_>,
+) -> TlsParams {
     {
         let memo = TLS_PARAMS_MEMO.lock();
         if let Some(m) = memo.iter().find(|m| {
@@ -1807,14 +1938,14 @@ pub fn tls_params_from_parts(
             return m.params.clone();
         }
     }
-    let params = TlsParams::new(protocol, cipher.clone(), parse_client_cert(leaf));
+    let params = TlsParams::new(protocol, cipher.to_owned(), parse_client_cert(leaf));
     let mut memo = TLS_PARAMS_MEMO.lock();
     if memo.len() >= TLS_PARAMS_MEMO_CAP {
         memo.remove(0);
     }
     memo.push(TlsParamsMemo {
         protocol,
-        cipher,
+        cipher: cipher.to_owned(),
         leaf: leaf.as_ref().to_vec(),
         params: params.clone(),
     });
@@ -3730,6 +3861,16 @@ mod resumption_tests {
                 .client_cert
                 .is_none()
         );
+        let static_plain1 =
+            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", None);
+        let static_plain2 =
+            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", None);
+        assert!(std::ptr::eq(&*static_plain1, &*static_plain2));
+        let static_cert1 =
+            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", Some(&a));
+        let static_cert2 =
+            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", Some(&a));
+        assert!(std::ptr::eq(&*static_cert1, &*static_cert2));
     }
 
     #[test]

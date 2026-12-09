@@ -1,0 +1,19 @@
+Enable opcache.huge_code_pages for the LiteSpeed SAPI (lsphp).
+
+Upstream ext/opcache/ZendAccelerator.c only invokes accel_move_code_to_huge_pages()
+for cli, cli-server, cgi-fcgi, and fpm-fcgi, omitting litespeed. Adding "litespeed"
+remaps lsphp's 2 MiB-aligned .text segment onto 2 MiB THP pages (madvise MADV_HUGEPAGE)
+when opcache.huge_code_pages=1, matching CLI/FPM and cutting iTLB misses.
+
+--- a/ext/opcache/ZendAccelerator.c
++++ b/ext/opcache/ZendAccelerator.c
+@@ -3455,7 +3455,8 @@
+ 	    (strcmp(sapi_module.name, "cli") == 0 ||
+ 	     strcmp(sapi_module.name, "cli-server") == 0 ||
+ 		 strcmp(sapi_module.name, "cgi-fcgi") == 0 ||
+-		 strcmp(sapi_module.name, "fpm-fcgi") == 0)) {
++		 strcmp(sapi_module.name, "fpm-fcgi") == 0 ||
++		 strcmp(sapi_module.name, "litespeed") == 0)) {
+ 		accel_move_code_to_huge_pages();
+ 	}
+ #endif

@@ -131,7 +131,9 @@ pub(crate) use begin_scan::{
 pub use builder::{
     FieldTooLong, SpecialEnvType, WireHeader, build_begin_request, build_begin_request_body,
     build_begin_request_framed, build_begin_request_framed_into,
+    encode_env_tail_bytes,
     try_build_begin_request_framed_into,
+    try_build_begin_request_framed_with_tail_into,
 };
 pub use frame::{
     LsapiCodec, LsapiFrame, RespHeader, parse_resp_header, parse_resp_header_into,

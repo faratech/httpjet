@@ -23,6 +23,7 @@ pub(crate) struct Coordinator {
     tcp_launch_policy: Option<crate::listener_plan::TcpLaunchPolicy>,
     uds_launch_policy: Option<crate::listener_plan::UdsLaunchPolicy>,
     holder: Arc<ArcSwap<ServerState>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     incarnation: String,
     writer: Mutex<()>,
     publication: std::sync::Mutex<Publication>,
@@ -188,6 +189,12 @@ impl Coordinator {
     pub(crate) fn revision(&self) -> String {
         format!("{}-{}", self.incarnation, self.holder.load().generation)
     }
+    pub(crate) fn serving_view(&self) -> crate::serving_generation::ServingView {
+        crate::serving_generation::ServingView::new_tracked(
+            self.holder.clone(),
+            self.epoch.clone(),
+        )
+    }
     pub(crate) fn new(holder: Arc<ArcSwap<ServerState>>) -> std::io::Result<Self> {
         let mut entropy = [0_u8; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
@@ -200,6 +207,7 @@ impl Coordinator {
             tcp_launch_policy: None,
             uds_launch_policy: None,
             holder,
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             incarnation,
             writer: Mutex::new(()),
             publication: std::sync::Mutex::new(Publication::default()),
@@ -672,9 +680,10 @@ impl Transaction<'_> {
         {
             return Err(PublishError::ResourceRequired);
         }
-        Ok(crate::serving_generation::ServingView::candidate(
+        Ok(crate::serving_generation::ServingView::candidate_tracked(
             self.owner.holder.clone(),
             next,
+            self.owner.epoch.clone(),
         ))
     }
 
@@ -816,6 +825,9 @@ impl Transaction<'_> {
             commit.publish_catalog();
         }
         self.owner.holder.store(next.clone());
+        self.owner
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.current.proxy.pool().stop_health_checks();
         next.proxy.pool().activate_health_checks();
         if let Some(mut resources) = resources {

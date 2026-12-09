@@ -1336,6 +1336,74 @@ mod h3_codec_tests {
     }
 
     #[test]
+    fn rx_packet_arena_reclaims_dropped_packets_and_isolates_retained_slices() {
+        let mut arena = RxPacketArena::default();
+        let ack = [0x40u8; 64];
+        let (first, b) = arena.stage(&ack);
+        assert_eq!(b, 1);
+        let first_ptr = first.as_ptr();
+        drop(first);
+        arena.reclaim(b);
+
+        // 1,000 consecutive dropped ACK packets reuse the exact same backing address.
+        for _ in 0..1000 {
+            let (pkt, bucket) = arena.stage(&ack);
+            assert_eq!(bucket, 1);
+            assert_eq!(pkt.as_ptr(), first_ptr);
+            assert_eq!(&pkt[..], &ack[..]);
+            drop(pkt);
+            arena.reclaim(bucket);
+        }
+
+        // Zero-gap mid-size buckets (`257..=512` -> bucket 3, `513..=1024` -> bucket 4)
+        // cover H3 request packets carrying User-Agent/Cookie/coalesced streams.
+        for (len, expected_bucket, cap_bound) in [(300usize, 3u8, 512usize), (420, 3, 512), (600, 4, 1024)] {
+            let mid = numbered(len);
+            let (p1, b1) = arena.stage(&mid);
+            assert_eq!(b1, expected_bucket);
+            let ptr1 = p1.as_ptr();
+            drop(p1);
+            arena.reclaim(b1);
+
+            let (p2, b2) = arena.stage(&mid);
+            assert_eq!(b2, expected_bucket);
+            assert_eq!(p2.as_ptr(), ptr1);
+            let retained_mid = p2.freeze();
+            arena.reclaim(b2);
+
+            let (p3, b3) = arena.stage(&mid);
+            assert_ne!(p3.as_ptr(), retained_mid.as_ptr());
+            drop(p3);
+            arena.reclaim(b3);
+
+            let owned_mid = retained_mid
+                .try_into_mut()
+                .expect("retained mid-size packet must be sole owner after arena reclaim");
+            assert_eq!(&owned_mid[..], &mid[..]);
+            assert!(owned_mid.capacity() <= cap_bound);
+        }
+
+        // Retaining a frozen slice forces reclaim() to release sole ownership
+        // (<= 1536 B, never shared with the next packet).
+        let payload = numbered(1200);
+        let (pkt, bucket) = arena.stage(&payload);
+        assert_eq!(bucket, 5);
+        let retained = pkt.freeze();
+        arena.reclaim(bucket);
+
+        let (next, next_bucket) = arena.stage(&payload);
+        assert_ne!(next.as_ptr(), retained.as_ptr());
+        drop(next);
+        arena.reclaim(next_bucket);
+
+        let owned = retained
+            .try_into_mut()
+            .expect("retained packet must be sole owner after arena reclaim");
+        assert_eq!(&owned[..], &payload[..]);
+        assert!(owned.capacity() <= 1536);
+    }
+
+    #[test]
     fn aggregate_request_buffer_is_charged_and_reclaimed() {
         let limits = H3RequestLimits {
             max_header_bytes: 16,
@@ -5496,6 +5564,81 @@ mod admission_tests {
         let addr = s1.local_addr().unwrap();
         let _s2 = reuseport_udp(addr).unwrap();
         assert!(attach_quic_dcid_reuseport_cbpf(&s1, 2));
+    }
+
+    #[test]
+    fn dcid_cbpf_routes_long_and_short_headers_across_four_workers() {
+        let mut socks = Vec::with_capacity(4);
+        let first = reuseport_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = first.local_addr().unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        socks.push(first);
+        for _ in 1..4 {
+            let s = reuseport_udp(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            socks.push(s);
+        }
+        assert!(attach_quic_dcid_reuseport_cbpf(&socks[0], socks.len()));
+
+        // One single client UDP socket simulating a multi-connection QUIC endpoint.
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buf = [0u8; 64];
+
+        // 1) Long-Header Initial packets with distinct DCID[0] spread deterministically
+        //    across all 4 workers (dcid0 % 4), even from one client UDP port.
+        let mut counts = [0usize; 4];
+        for dcid0 in 0u8..64 {
+            let pkt = [0xc0, 0x00, 0x00, 0x00, 0x01, 0x08, dcid0, 0xaa, 0xbb];
+            client.send_to(&pkt, addr).unwrap();
+            let expected = (dcid0 as usize) % 4;
+            let (n, _) = socks[expected]
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("Initial dcid0={dcid0} missed worker {expected}: {e}"));
+            assert_eq!(&buf[..n], &pkt);
+            counts[expected] += 1;
+        }
+        assert_eq!(counts, [16, 16, 16, 16]);
+
+        // 2) Long-Header Handshake packets (0xe0) echoing Server SCID[0] = W land on worker W.
+        for w in 0u8..4 {
+            let pkt = [0xe0, 0x00, 0x00, 0x00, 0x01, 0x08, w, 0x11, 0x22];
+            client.send_to(&pkt, addr).unwrap();
+            let (n, _) = socks[w as usize]
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("Handshake w={w} missed worker {w}: {e}"));
+            assert_eq!(&buf[..n], &pkt);
+        }
+
+        // 3) Short-Header 1-RTT packets (0x40) with DCID[0] = W land on worker W.
+        for w in 0u8..4 {
+            let pkt = [0x40, w, 0x33, 0x44, 0x55];
+            client.send_to(&pkt, addr).unwrap();
+            let (n, _) = socks[w as usize]
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("Short-Header w={w} missed worker {w}: {e}"));
+            assert_eq!(&buf[..n], &pkt);
+        }
+
+        // 4) Zero-length DCID Long Header and < 7 B Long Header fall back cleanly to rxhash.
+        for pkt in [
+            &[0xc0, 0x00, 0x00, 0x00, 0x01, 0x00][..],
+            &[0xc0, 0x00, 0x00, 0x01][..],
+        ] {
+            client.send_to(pkt, addr).unwrap();
+            let mut got = false;
+            for s in &socks {
+                s.set_nonblocking(true).unwrap();
+                if let Ok((n, _)) = s.recv_from(&mut buf) {
+                    assert_eq!(&buf[..n], pkt);
+                    got = true;
+                    break;
+                }
+            }
+            assert!(got, "fallback packet was not delivered to any worker");
+        }
     }
 
     #[test]

@@ -1069,6 +1069,10 @@ pub struct LsapiPool {
     /// worker core pops/pushes its own cache line without cross-core mutex
     /// ping-pong while remaining stealable by other workers and Tokio (#896).
     monoio_idle: [MonoioIdleShard; MONOIO_IDLE_SHARDS],
+    /// Non-empty shard bitmap for `monoio_idle` (bit `i` = shard `i` has >= 1
+    /// parked socket), letting both monoio workers and Tokio skip empty shards
+    /// in one `Acquire` load without touching 16 mutexes.
+    monoio_idle_mask: std::sync::atomic::AtomicU16,
 }
 
 const MONOIO_IDLE_SHARDS: usize = 16;
@@ -1117,6 +1121,7 @@ impl LsapiPool {
                     (max_conns / MONOIO_IDLE_SHARDS).max(2),
                 )))
             }),
+            monoio_idle_mask: std::sync::atomic::AtomicU16::new(0),
         }
     }
 
@@ -1186,6 +1191,10 @@ impl LsapiPool {
 
     pub fn max_conns(&self) -> usize {
         self.max_conns
+    }
+
+    pub fn idle_ttl_duration(&self) -> Duration {
+        self.idle_ttl
     }
 
     /// Non-blocking try-acquire for the shared `max_conns` semaphore used by
@@ -1265,13 +1274,37 @@ impl LsapiPool {
             return None;
         }
         let base = shard & (MONOIO_IDLE_SHARDS - 1);
-        for offset in 0..MONOIO_IDLE_SHARDS {
-            let idx = (base + offset) & (MONOIO_IDLE_SHARDS - 1);
+        let base_bit = 1u16 << base;
+        // Check the caller's own cache-padded shard first (uncontended),
+        // then re-read `monoio_idle_mask` after any drained shard so a
+        // concurrent push to another shard is never missed (#896).
+        let try_shard = |idx: usize| -> Option<std::os::unix::net::UnixStream> {
             let mut idle = self.monoio_idle[idx].0.lock();
             while let Some((stream, entry_gen, since)) = idle.pop() {
                 if entry_gen == generation && now.saturating_duration_since(since) < self.idle_ttl {
+                    if idle.is_empty() {
+                        self.monoio_idle_mask
+                            .fetch_and(!(1u16 << idx), Ordering::Release);
+                    }
                     return Some(stream);
                 }
+            }
+            self.monoio_idle_mask
+                .fetch_and(!(1u16 << idx), Ordering::Release);
+            None
+        };
+        loop {
+            let mask = self.monoio_idle_mask.load(Ordering::Acquire);
+            if mask == 0 {
+                break;
+            }
+            let idx = if (mask & base_bit) != 0 {
+                base
+            } else {
+                mask.trailing_zeros() as usize
+            };
+            if let Some(stream) = try_shard(idx) {
+                return Some(stream);
             }
         }
         // If Tokio's idle pool holds a live socket (e.g. from cache priming),
@@ -1349,12 +1382,20 @@ impl LsapiPool {
         if self.idle_ttl.is_zero() {
             return;
         }
-        let mut idle = self.monoio_idle[shard & (MONOIO_IDLE_SHARDS - 1)].0.lock();
+        let idx = shard & (MONOIO_IDLE_SHARDS - 1);
+        let mut idle = self.monoio_idle[idx].0.lock();
         if idle.first().is_some_and(|(_, g, _)| *g != generation) {
             idle.retain(|(_, entry_gen, _)| *entry_gen == generation);
         }
         if idle.len() < self.max_conns {
             idle.push((stream, generation, now));
+        }
+        if idle.is_empty() {
+            self.monoio_idle_mask
+                .fetch_and(!(1u16 << idx), Ordering::Release);
+        } else {
+            self.monoio_idle_mask
+                .fetch_or(1u16 << idx, Ordering::Release);
         }
     }
 
@@ -1459,8 +1500,11 @@ impl LsapiPool {
                 let mut idle = self.idle.lock();
                 idle.drain(..).collect::<Vec<_>>()
             };
-            for shard in &self.monoio_idle {
-                shard.0.lock().clear();
+            for (idx, shard) in self.monoio_idle.iter().enumerate() {
+                let mut idle = shard.0.lock();
+                idle.clear();
+                self.monoio_idle_mask
+                    .fetch_and(!(1u16 << idx), Ordering::Release);
             }
             let dropped = stale.len();
             discard_stale_entries(stale, self.external_generation.as_ref(), &self.counters);
@@ -1493,8 +1537,11 @@ impl LsapiPool {
     /// refuse to re-pool once the generation advances.
     pub fn clear(&self) {
         self.idle.lock().clear();
-        for shard in &self.monoio_idle {
-            shard.0.lock().clear();
+        for (idx, shard) in self.monoio_idle.iter().enumerate() {
+            let mut idle = shard.0.lock();
+            idle.clear();
+            self.monoio_idle_mask
+                .fetch_and(!(1u16 << idx), Ordering::Release);
         }
     }
 
@@ -1515,10 +1562,15 @@ impl LsapiPool {
         }
         *idle = retained;
         drop(idle);
-        for shard in &self.monoio_idle {
-            shard.0.lock().retain(|(_, entry_gen, since)| {
+        for (idx, shard) in self.monoio_idle.iter().enumerate() {
+            let mut idle = shard.0.lock();
+            idle.retain(|(_, entry_gen, since)| {
                 *entry_gen == cur && now.saturating_duration_since(*since) < ttl
             });
+            if idle.is_empty() {
+                self.monoio_idle_mask
+                    .fetch_and(!(1u16 << idx), Ordering::Release);
+            }
         }
         self.counters
             .stale_idle_drops
@@ -1626,14 +1678,23 @@ impl LsapiPool {
                     // live UDS sockets in `monoio_idle`, transfer one back to the
                     // Tokio pool so POST/streaming/bridged PHP requests never
                     // starve waiting for lsphp children pinned in `monoio_idle` (#896).
-                    for shard in &self.monoio_idle {
-                        let mut monoio_idle = shard.0.lock();
+                    loop {
+                        let mask = self.monoio_idle_mask.load(Ordering::Acquire);
+                        if mask == 0 {
+                            break;
+                        }
+                        let idx = mask.trailing_zeros() as usize;
+                        let mut monoio_idle = self.monoio_idle[idx].0.lock();
                         while let Some((std_stream, entry_gen, since)) = monoio_idle.pop() {
                             if entry_gen == acquire_gen
                                 && now.saturating_duration_since(since) < ttl
                                 && std_stream.set_nonblocking(true).is_ok()
                                 && let Ok(stream) = UnixStream::from_std(std_stream)
                             {
+                                if monoio_idle.is_empty() {
+                                    self.monoio_idle_mask
+                                        .fetch_and(!(1u16 << idx), Ordering::Release);
+                                }
                                 return Some(IdleEntry {
                                     stream,
                                     since,
@@ -1643,6 +1704,8 @@ impl LsapiPool {
                                 });
                             }
                         }
+                        self.monoio_idle_mask
+                            .fetch_and(!(1u16 << idx), Ordering::Release);
                     }
                     None
                 });

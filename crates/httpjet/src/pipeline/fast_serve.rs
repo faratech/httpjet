@@ -438,149 +438,167 @@ pub(super) async fn fast_serve_inner(
             ));
         }
     }
-    // Pre-rewrite 1-second route/policy memo for bodyless GET/HEAD PHP scripts:
-    // skips `.htaccess` chain cloning, `SetEnvIf`, and 806-line rewrite regex
-    // evaluation on repeated hits to `memo.eligible` script endpoints (`php-h1`,
-    // `php-h2`) while keeping ACL/geo, client-IP throttling, and `memo_script_get`
-    // page-cache presence checks live on every request.
+    // Pre-rewrite 1-second route/policy memo for bodyless GET/HEAD and small
+    // preread POST PHP scripts: skips `.htaccess` chain cloning, `SetEnvIf`,
+    // and 806-line rewrite regex evaluation on repeated hits to `memo.eligible`
+    // script endpoints while keeping ACL/geo, client-IP throttling, and
+    // `memo_script_get` page-cache presence checks live on every request.
+    let script_route_memo_method_ok = (matches!(method, http::Method::GET | http::Method::HEAD)
+        && hj_core::body::is_empty_incoming(req.body())
+        && !req.headers().contains_key(http::header::CONTENT_LENGTH)
+        && !req.headers().contains_key(http::header::TRANSFER_ENCODING))
+        || (post_oncore && !req.headers().contains_key(http::header::TRANSFER_ENCODING));
     if lsapi_out.is_some()
-        && matches!(method, http::Method::GET | http::Method::HEAD)
+        && script_route_memo_method_ok
+        && !multi_cookie
         && !has_conditional_or_auth
         && memo_inline_ok
         && state.extensions.is_empty()
         && oncore_lsapi_enabled()
-        && hj_core::body::is_empty_incoming(req.body())
-        && !req.headers().contains_key(http::header::CONTENT_LENGTH)
-        && !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+        && let Some(cookie_hash) = oncore_lsapi::cookie_fingerprint(req.headers())
     {
         let raw_path = req.uri().path();
         let raw_query = req.uri().query().unwrap_or("");
         let host_bytes = route_key.unwrap_or("").as_bytes();
         let state_ptr = std::ptr::from_ref(&**state) as usize;
-        let key_hash = fast_script_route_hash(
-            state.generation,
-            effective_https,
-            trusted_proxy,
-            listener,
-            vhost_name,
-            host_src,
-            host_bytes,
-            &method,
-            raw_path,
-            raw_query,
-        );
-        let slot_idx = (key_hash as usize) & (FAST_SCRIPT_ROUTE_SLOTS - 1);
         enum ScriptRouteProbe {
             Miss,
             AclBridge,
             Hit(Box<PreparedFastLsapi>),
         }
-        let probed = FAST_SCRIPT_ROUTE_MEMO.with(|cell| {
-            let table = cell.borrow();
-            let Some(entry) = table.get(slot_idx).and_then(Option::as_ref) else {
-                return ScriptRouteProbe::Miss;
-            };
-            if entry.state_ptr != state_ptr
-                || entry.generation != state.generation
-                || req_start >= entry.expires
-                || entry.key_hash != key_hash
-                || entry.https != effective_https
-                || entry.trusted_proxy != trusted_proxy
-                || entry.host_src != host_src
-                || entry.method != method
-                || entry.listener.as_ref() != listener
-                || entry.vhost_name.as_ref() != vhost_name
-                || entry.host.as_ref() != host_bytes
-                || entry.raw_path.as_ref() != raw_path
-                || entry.raw_query.as_ref() != raw_query
-                || !entry
-                    .vary
-                    .iter()
-                    .all(|v| v.matches_headers_cookieless(req.headers(), &state.ua_classify))
-            {
-                return ScriptRouteProbe::Miss;
-            }
-            if entry.has_cache_policy {
-                let member = has_cookie
-                    && state.page_cache.as_ref().is_some_and(|store| {
-                        let cfg = store.config();
-                        cookie_header_joined(req.headers()).is_some_and(|c| {
-                            has_member_session_cookie(
-                                &c,
-                                &cfg.private_session_cookie,
-                                &cfg.private_user_cookie,
-                            )
-                        })
-                    });
-                if !memo_script_get(state, vhost_name, &entry.orig_path, raw_query, member) {
+        let probe_for_query = |probe_query: &str, require_agnostic: bool| -> ScriptRouteProbe {
+            let key_hash = fast_script_route_hash(
+                state.generation,
+                effective_https,
+                trusted_proxy,
+                listener,
+                vhost_name,
+                host_src,
+                host_bytes,
+                &method,
+                raw_path,
+                probe_query,
+                cookie_hash,
+            );
+            let slot_idx = (key_hash as usize) & (FAST_SCRIPT_ROUTE_SLOTS - 1);
+            FAST_SCRIPT_ROUTE_MEMO.with(|cell| {
+                let table = cell.borrow();
+                let Some(entry) = table.get(slot_idx).and_then(Option::as_ref) else {
+                    return ScriptRouteProbe::Miss;
+                };
+                if entry.state_ptr != state_ptr
+                    || entry.generation != state.generation
+                    || req_start >= entry.expires
+                    || entry.key_hash != key_hash
+                    || entry.cookie_hash != cookie_hash
+                    || entry.https != effective_https
+                    || entry.trusted_proxy != trusted_proxy
+                    || entry.host_src != host_src
+                    || entry.method != method
+                    || entry.listener.as_ref() != listener
+                    || entry.vhost_name.as_ref() != vhost_name
+                    || entry.host.as_ref() != host_bytes
+                    || entry.raw_path.as_ref() != raw_path
+                    || entry.raw_query.as_ref() != probe_query
+                    || (require_agnostic && !entry.query_agnostic)
+                    || !entry
+                        .vary
+                        .iter()
+                        .all(|v| v.matches_headers_cookieless(req.headers(), &state.ua_classify))
+                {
                     return ScriptRouteProbe::Miss;
                 }
-            }
-            let mtls_ok = mtls_ok(client_auth_requested, is_tls, tls);
-            let client_ip = state.acl.resolve_client_ip_with_trust(
-                peer_ip,
-                trusted_proxy,
-                req.headers(),
-                state.server.use_ip_in_proxy_header,
-                mtls_ok,
-            );
-            if !state
-                .acl
-                .check_client_after_peer(peer_ip, true, client_ip)
-                .is_allowed()
-                || !state.geo.allows(client_ip)
-            {
-                return ScriptRouteProbe::AclBridge;
-            }
-            if !state.client_throttle.would_allow(client_ip) {
-                return ScriptRouteProbe::Miss;
-            }
-            let env_cap =
-                usize::from(seen_ae) + usize::from(effective_https) + entry.extra_env.len();
-            let mut env = if env_cap > 0 {
-                Vec::with_capacity(env_cap)
-            } else {
-                Vec::new()
-            };
-            if seen_ae && let Ok(ae) = std::str::from_utf8(ae_bytes) {
-                env.push(("HTTP_ACCEPT_ENCODING".to_string(), ae.to_string()));
-            }
-            let mut ctx = ReqCtx {
-                server: state.server.clone(),
-                vhost_name: entry.vhost_name.as_ref().to_owned(),
-                vhost: Arc::clone(&entry.vhost_cfg),
-                peer_ip,
-                client_ip,
-                is_tls: effective_https,
-                peer_unix,
-                protocol: proto,
-                forwarding_trusted: forwarding_trusted(trusted_proxy, client_auth_requested, tls),
-                trusted_proxy,
-                env,
-                local_addr,
-                peer_port,
-                tls: tls.cloned(),
-                request_time: std::time::SystemTime::now(),
-                request_id: hj_core::reqid::next(),
-                redirect_guard: None,
-            };
-            seed_server_env(&mut ctx);
-            for (k, v) in entry.extra_env.iter() {
-                ctx.set_env(k.clone(), v.clone());
-            }
-            let orig_path_override =
-                (entry.orig_path.as_ref() != raw_path).then(|| entry.orig_path.to_string());
-            ScriptRouteProbe::Hit(Box::new(PreparedFastLsapi {
-                target: Arc::clone(&entry.target),
-                ctx,
-                proto,
-                req_start,
-                chain: Arc::clone(&entry.chain),
-                orig_path_override,
-                vhost_idx: entry.vhost_idx,
-                script: Arc::clone(&entry.script),
-            }))
-        });
+                if entry.has_cache_policy && method != http::Method::POST {
+                    if !memo_script_get(
+                        state,
+                        vhost_name,
+                        &entry.orig_path,
+                        raw_query,
+                        entry.member_cookie,
+                    ) {
+                        return ScriptRouteProbe::Miss;
+                    }
+                }
+                let mtls_ok = mtls_ok(client_auth_requested, is_tls, tls);
+                let client_ip = state.acl.resolve_client_ip_with_trust(
+                    peer_ip,
+                    trusted_proxy,
+                    req.headers(),
+                    state.server.use_ip_in_proxy_header,
+                    mtls_ok,
+                );
+                if !state
+                    .acl
+                    .check_client_after_peer(peer_ip, true, client_ip)
+                    .is_allowed()
+                    || !state.geo.allows(client_ip)
+                {
+                    return ScriptRouteProbe::AclBridge;
+                }
+                if !state.client_throttle.would_allow(client_ip) {
+                    return ScriptRouteProbe::Miss;
+                }
+                let env_cap = usize::from(seen_ae)
+                    + usize::from(effective_https)
+                    + entry.extra_env.len()
+                    + usize::from(entry.rewrote_query_passthrough);
+                let mut env = if env_cap > 0 {
+                    Vec::with_capacity(env_cap)
+                } else {
+                    Vec::new()
+                };
+                if seen_ae && let Ok(ae) = std::str::from_utf8(ae_bytes) {
+                    env.push(("HTTP_ACCEPT_ENCODING".to_string(), ae.to_string()));
+                }
+                let mut ctx = ReqCtx {
+                    server: state.server.clone(),
+                    vhost_name: entry.vhost_name.as_ref().to_owned(),
+                    vhost: Arc::clone(&entry.vhost_cfg),
+                    peer_ip,
+                    client_ip,
+                    is_tls: effective_https,
+                    peer_unix,
+                    protocol: proto,
+                    forwarding_trusted: forwarding_trusted(
+                        trusted_proxy,
+                        client_auth_requested,
+                        tls,
+                    ),
+                    trusted_proxy,
+                    env,
+                    local_addr,
+                    peer_port,
+                    tls: tls.cloned(),
+                    request_time: std::time::SystemTime::now(),
+                    request_id: hj_core::reqid::next(),
+                    redirect_guard: None,
+                };
+                seed_server_env(&mut ctx);
+                for (k, v) in entry.extra_env.iter() {
+                    ctx.set_env(k.clone(), v.clone());
+                }
+                if entry.rewrote_query_passthrough {
+                    ctx.set_env("QUERY_STRING", raw_query.to_owned());
+                }
+                let orig_path_override = (entry.has_orig_path_override
+                    || entry.orig_path.as_ref() != raw_path)
+                    .then(|| entry.orig_path.to_string());
+                ScriptRouteProbe::Hit(Box::new(PreparedFastLsapi {
+                    target: Arc::clone(&entry.target),
+                    ctx,
+                    proto,
+                    req_start,
+                    chain: Arc::clone(&entry.chain),
+                    orig_path_override,
+                    vhost_idx: entry.vhost_idx,
+                    script: Arc::clone(&entry.script),
+                }))
+            })
+        };
+        let probed = match probe_for_query(raw_query, false) {
+            ScriptRouteProbe::Miss if !raw_query.is_empty() => probe_for_query("", true),
+            other => other,
+        };
         match probed {
             ScriptRouteProbe::Hit(prep) => {
                 if let Some(slot) = lsapi_out {
@@ -644,10 +662,10 @@ pub(super) async fn fast_serve_inner(
         && (is_script || looks_like_route(&orig_path))
         && memo_script_get(state, vhost_name, &orig_path, orig_query, member_cookie);
     let oncore_script = learned_script_get
-        || (is_script
-            && lsapi_out.is_some()
+        || (lsapi_out.is_some()
             && oncore_lsapi_enabled()
-            && (post_oncore || !vhost_has_cache_policy(state, vhost_name, vhost_cfg)));
+            && ((post_oncore && (is_script || looks_like_route(&orig_path)))
+                || (is_script && !vhost_has_cache_policy(state, vhost_name, vhost_cfg))));
     let early_script_cache_absent = early_eligible
         && !post_oncore
         && is_script
@@ -671,14 +689,17 @@ pub(super) async fn fast_serve_inner(
     // last segment carries a script suffix (`/index.php`, `/css.php`) bridges the same way:
     // its SetEnvIf, access, rewrite and target-policy work is all repeated by dispatch().
     let cookied_page_cache_active = state.page_cache.is_some();
+    let cookied_oncore_lsapi = lsapi_out.is_some() && oncore_lsapi_enabled();
     if has_cookie
         && !cookied_page_cache_active
+        && !cookied_oncore_lsapi
         && suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path)
     {
         return bridge(state, FastBridge::CookiedScript);
     }
     if has_cookie
         && !cookied_page_cache_active
+        && !cookied_oncore_lsapi
         && looks_like_route(&orig_path)
         && matching_static_context_vhost(vhost_cfg, &orig_path).is_none()
         && !docroot_target_may_exist(state, &vhost_cfg.doc_root, &orig_path)

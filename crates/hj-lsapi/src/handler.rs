@@ -112,10 +112,10 @@ const IDEMPOTENT_RETRY_MAX: u32 = 2;
 // exactly as before.
 const INLINE_BODY_CAP: usize = 256 * 1024;
 
-/// Non-blocking socket reads the inline drain may add to complete a declared-length
-/// body (#987): each takes up to a 64 KiB read buffer's spare room, so four cover
-/// INLINE_BODY_CAP behind the header read.
-const INLINE_FILL_READS: u32 = 4;
+/// Non-blocking socket reads the inline drain may add to complete a buffered
+/// response body (#987): each takes up to a 64 KiB read buffer's spare room, so
+/// six cover INLINE_BODY_CAP behind the header read plus a trailing RESP_END.
+const INLINE_FILL_READS: u32 = 6;
 
 /// Largest single-chunk inline body copied out of its read buffer. A small copy
 /// lands in a densely used size class and frees the pooled read buffer at once; a
@@ -531,6 +531,105 @@ pub struct LiveResume {
     pub carried_body: bool,
 }
 
+struct PreencodedEnvTail {
+    bytes: Box<[u8]>,
+    count: usize,
+}
+
+fn build_preencoded_env_tails(
+    base_env: &[(String, String)],
+    full_header_env: bool,
+) -> Option<[PreencodedEnvTail; 8]> {
+    if full_header_env {
+        return None;
+    }
+    // Only pre-encode when `base_env` has no duplicate keys and does not collide
+    // with any prefix CGI var (so appending `base_env` after the prefix is
+    // strictly equivalent to `upsert`).
+    const PREFIX_VARS: &[&str] = &[
+        "GATEWAY_INTERFACE",
+        "REQUEST_METHOD",
+        "SCRIPT_FILENAME",
+        "SCRIPT_NAME",
+        "QUERY_STRING",
+        "REQUEST_URI",
+        "PATH_INFO",
+        "DOCUMENT_ROOT",
+        "PATH_TRANSLATED",
+        "REMOTE_ADDR",
+        "REMOTE_PORT",
+        "SERVER_NAME",
+        "SERVER_SOFTWARE",
+        "SERVER_ADDR",
+        "SERVER_PORT",
+        "REQUEST_TIME",
+        "REQUEST_TIME_FLOAT",
+        "CONTENT_TYPE",
+        "CONTENT_LENGTH",
+        "HTTP_HOST",
+        "HTTP_X_PURPOSE",
+        "HTTP_ACCEPT_ENCODING",
+    ];
+    for (i, (k, _)) in base_env.iter().enumerate() {
+        if k.starts_with("SSL_")
+            || k.starts_with("HTTP_")
+            || PREFIX_VARS.contains(&k.as_str())
+            || base_env[..i].iter().any(|(prev, _)| prev == k)
+        {
+            return None;
+        }
+    }
+    let protos = [
+        hj_core::Proto::Http10,
+        hj_core::Proto::Http1,
+        hj_core::Proto::Http2,
+        hj_core::Proto::Http3,
+    ];
+    let mut out = Vec::with_capacity(8);
+    for proto in protos {
+        for is_tls in [false, true] {
+            let mut entries: Vec<(&str, &str)> = Vec::with_capacity(base_env.len() + 5);
+            entries.push(("HTTP_ACCEPT_ENCODING", "identity"));
+            let mut has_proto = false;
+            let mut has_https = false;
+            let mut has_scheme = false;
+            let mut has_redirect = false;
+            for (k, v) in base_env {
+                match k.as_str() {
+                    "SERVER_PROTOCOL" => has_proto = true,
+                    "HTTPS" => has_https = true,
+                    "REQUEST_SCHEME" => has_scheme = true,
+                    "REDIRECT_STATUS" => has_redirect = true,
+                    _ => {}
+                }
+                entries.push((k.as_str(), v.as_str()));
+            }
+            if !has_proto {
+                entries.push(("SERVER_PROTOCOL", proto.as_str()));
+            }
+            if is_tls {
+                if !has_https {
+                    entries.push(("HTTPS", "on"));
+                }
+                if !has_scheme {
+                    entries.push(("REQUEST_SCHEME", "https"));
+                }
+            } else if !has_scheme {
+                entries.push(("REQUEST_SCHEME", "http"));
+            }
+            if !has_redirect {
+                entries.push(("REDIRECT_STATUS", "200"));
+            }
+            let bytes = crate::proto::encode_env_tail_bytes(&entries).ok()?;
+            out.push(PreencodedEnvTail {
+                bytes,
+                count: entries.len(),
+            });
+        }
+    }
+    out.try_into().ok()
+}
+
 /// LSAPI terminal handler. Construct one per lsphp socket (shared via `Arc`).
 pub struct Lsapi {
     pool: Arc<LsapiPool>,
@@ -558,6 +657,8 @@ pub struct Lsapi {
     /// Send every header's `HTTP_*` copy in the env table too, not only the ones
     /// lsphp cannot take from the header block ([`CgiEnvBuilder::header_block`]).
     full_header_env: bool,
+    /// Pre-encoded static CGI env wire tails for the 8 `(Proto × is_tls)` slots.
+    preencoded_tails: std::sync::OnceLock<Option<[PreencodedEnvTail; 8]>>,
 }
 
 /// `HJ_LSAPI_FULL_HEADER_ENV=1` restores every header's `HTTP_*` env copy: the kill
@@ -595,7 +696,23 @@ impl Lsapi {
             max_process_time: None,
             body_budget: Arc::new(BodyBufferBudget::new(DEFAULT_BODY_BUFFER_MEM)),
             full_header_env: full_header_env_from_env(),
+            preencoded_tails: std::sync::OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn preencoded_tail(&self, proto: hj_core::Proto, is_tls: bool) -> Option<&PreencodedEnvTail> {
+        let tails = self
+            .preencoded_tails
+            .get_or_init(|| build_preencoded_env_tails(&self.base_env, self.full_header_env))
+            .as_ref()?;
+        let proto_idx = match proto {
+            hj_core::Proto::Http10 => 0,
+            hj_core::Proto::Http1 => 1,
+            hj_core::Proto::Http2 => 2,
+            hj_core::Proto::Http3 => 3,
+        };
+        tails.get(proto_idx * 2 + usize::from(is_tls))
     }
 
     /// Override the `HJ_LSAPI_FULL_HEADER_ENV` kill switch for this handler.
@@ -872,11 +989,35 @@ impl Lsapi {
             builder = builder.path_info(pi.as_str());
         }
         let mut scratch = crate::cgi::CgiStackScratch::new();
+        let tail = self.preencoded_tail(ctx.protocol, ctx.is_tls);
         with_tls_begin_scratch(|env, headers| {
-            builder.build_with_content_length_scratch_into(req, ctx, None, &mut scratch, env);
+            let used_tail = if tail.is_some() {
+                builder.build_prefix_for_preencoded_tail_into(req, ctx, None, &mut scratch, env)
+            } else {
+                builder.build_with_content_length_scratch_into(req, ctx, None, &mut scratch, env);
+                false
+            };
             collect_wire_headers_into(req, None, ctx.forwarding_trusted, headers);
-            crate::proto::try_build_begin_request_framed_into(out, env, &ls.special_env, headers, 0)
-                .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
+            if used_tail && let Some(tail) = tail {
+                crate::proto::try_build_begin_request_framed_with_tail_into(
+                    out,
+                    env,
+                    &tail.bytes,
+                    tail.count,
+                    &ls.special_env,
+                    headers,
+                    0,
+                )
+            } else {
+                crate::proto::try_build_begin_request_framed_into(
+                    out,
+                    env,
+                    &ls.special_env,
+                    headers,
+                    0,
+                )
+            }
+            .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
         })
     }
 
@@ -919,22 +1060,46 @@ impl Lsapi {
         }
         let length = body_len.to_string();
         let mut scratch = crate::cgi::CgiStackScratch::new();
+        let tail = self.preencoded_tail(ctx.protocol, ctx.is_tls);
         with_tls_begin_scratch(|env, headers| {
-            builder.build_with_content_length_scratch_into(
-                req,
-                ctx,
-                Some(length.as_str()),
-                &mut scratch,
-                env,
-            );
+            let used_tail = if tail.is_some() {
+                builder.build_prefix_for_preencoded_tail_into(
+                    req,
+                    ctx,
+                    Some(length.as_str()),
+                    &mut scratch,
+                    env,
+                )
+            } else {
+                builder.build_with_content_length_scratch_into(
+                    req,
+                    ctx,
+                    Some(length.as_str()),
+                    &mut scratch,
+                    env,
+                );
+                false
+            };
             collect_wire_headers_into(req, Some(length.as_str()), ctx.forwarding_trusted, headers);
-            crate::proto::try_build_begin_request_framed_into(
-                out,
-                env,
-                &ls.special_env,
-                headers,
-                body_len as i32,
-            )
+            if used_tail && let Some(tail) = tail {
+                crate::proto::try_build_begin_request_framed_with_tail_into(
+                    out,
+                    env,
+                    &tail.bytes,
+                    tail.count,
+                    &ls.special_env,
+                    headers,
+                    body_len as i32,
+                )
+            } else {
+                crate::proto::try_build_begin_request_framed_into(
+                    out,
+                    env,
+                    &ls.special_env,
+                    headers,
+                    body_len as i32,
+                )
+            }
             .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
         })?;
         Ok(true)
@@ -1076,14 +1241,26 @@ impl Lsapi {
             };
 
             let mut scratch = crate::cgi::CgiStackScratch::new();
+            let tail = self.preencoded_tail(ctx.protocol, ctx.is_tls);
             let encode_res = with_tls_begin_scratch(|env, headers| {
-                builder.build_with_content_length_scratch_into(
-                    &req,
-                    ctx,
-                    buffered_len,
-                    &mut scratch,
-                    env,
-                );
+                let used_tail = if tail.is_some() {
+                    builder.build_prefix_for_preencoded_tail_into(
+                        &req,
+                        ctx,
+                        buffered_len,
+                        &mut scratch,
+                        env,
+                    )
+                } else {
+                    builder.build_with_content_length_scratch_into(
+                        &req,
+                        ctx,
+                        buffered_len,
+                        &mut scratch,
+                        env,
+                    );
+                    false
+                };
                 collect_wire_headers_into(&req, buffered_len, ctx.forwarding_trusted, headers);
                 // (#3 LSAPI u16 length truncation) Reject fail-closed with 431 BEFORE
                 // assembling the frame.
@@ -1100,13 +1277,25 @@ impl Lsapi {
                 {
                     return Err(HandlerError::PayloadTooLarge);
                 }
-                crate::proto::try_build_begin_request_framed_into(
-                    &mut begin,
-                    env,
-                    special_env,
-                    headers,
-                    body_len,
-                )
+                if used_tail && let Some(tail) = tail {
+                    crate::proto::try_build_begin_request_framed_with_tail_into(
+                        &mut begin,
+                        env,
+                        &tail.bytes,
+                        tail.count,
+                        special_env,
+                        headers,
+                        body_len,
+                    )
+                } else {
+                    crate::proto::try_build_begin_request_framed_into(
+                        &mut begin,
+                        env,
+                        special_env,
+                        headers,
+                        body_len,
+                    )
+                }
                 .map_err(|_| HandlerError::RequestHeaderFieldsTooLarge)
             });
             if let Err(err) = encode_res {
@@ -2092,7 +2281,7 @@ impl Lsapi {
         enum InlineEnd {
             Repool,
             Poison,
-            Tail(u64),
+            Tail,
         }
         let inline_end: Option<InlineEnd> = loop {
             match reader.try_parse() {
@@ -2121,10 +2310,32 @@ impl Lsapi {
                 Ok(None) => {
                     if let Some(len) = complete_at {
                         if prelude_len as u64 >= len {
-                            break Some(InlineEnd::Tail(len));
+                            reader.expect_body(0);
+                            if fills < INLINE_FILL_READS && reader.try_fill_stream(conn.stream_mut())
+                            {
+                                fills += 1;
+                                continue;
+                            }
+                            break Some(InlineEnd::Tail);
                         }
                         reader.expect_body((len - prelude_len as u64) as usize);
                         if fills < INLINE_FILL_READS && reader.try_fill_stream(conn.stream_mut()) {
+                            fills += 1;
+                            continue;
+                        }
+                    } else if enforced_len.is_none()
+                        && !unbuffered
+                        && prelude_len <= INLINE_BODY_CAP
+                        && fills < INLINE_FILL_READS
+                    {
+                        // Unframed PHP responses (omitted Content-Length) often sit
+                        // completely in the UDS kernel buffer behind the initial header
+                        // read. Drain only what is already readable (non-blocking) up to
+                        // INLINE_BODY_CAP; if EAGAIN hits before RESP_END, fall through
+                        // immediately to the streaming pump without waiting.
+                        let budget = (INLINE_BODY_CAP - prelude_len).min(PacketReader::READ_CHUNK);
+                        reader.expect_body(budget);
+                        if reader.try_fill_stream(conn.stream_mut()) {
                             fills += 1;
                             continue;
                         }
@@ -2186,29 +2397,14 @@ impl Lsapi {
                     drop(conn);
                     ResponseBodyPath::Inline
                 }
-                InlineEnd::Tail(len) => {
-                    let (read_half, write_half, guard) = conn.into_split();
-                    if carried_body {
-                        if body_preread {
-                            guard.mark_preread_body();
-                        } else {
-                            guard.mark_carried_body();
-                        }
-                    }
-                    guard.deposit_write(write_half);
-                    let cancel = Arc::new(tokio::sync::Notify::new());
-                    tokio::spawn(pump_body(
-                        ResponseTail {
-                            read_half,
-                            reader,
-                            guard: Arc::new(guard),
-                            cancel,
-                            declared_len: enforced_len,
-                        },
-                        None,
-                        Vec::new(),
-                        len,
+                InlineEnd::Tail => {
+                    tokio::spawn(drain_unsplit_tail(
+                        conn,
+                        reader,
+                        Arc::clone(&self.pool),
                         over_delivered,
+                        carried_body,
+                        body_preread,
                     ));
                     ResponseBodyPath::InlineTail
                 }
@@ -2548,10 +2744,26 @@ impl Lsapi {
                 Ok(None) => {
                     if let Some(len) = complete_at {
                         if prelude_len as u64 >= len {
+                            reader.expect_body(0);
+                            if fills < INLINE_FILL_READS && reader.try_fill(&read_half) {
+                                fills += 1;
+                                continue;
+                            }
                             break Some(InlineEnd::Tail(len));
                         }
                         reader.expect_body((len - prelude_len as u64) as usize);
                         if fills < INLINE_FILL_READS && reader.try_fill(&read_half) {
+                            fills += 1;
+                            continue;
+                        }
+                    } else if enforced_len.is_none()
+                        && !unbuffered
+                        && prelude_len <= INLINE_BODY_CAP
+                        && fills < INLINE_FILL_READS
+                    {
+                        let budget = (INLINE_BODY_CAP - prelude_len).min(PacketReader::READ_CHUNK);
+                        reader.expect_body(budget);
+                        if reader.try_fill(&read_half) {
                             fills += 1;
                             continue;
                         }
@@ -2877,6 +3089,53 @@ struct ResponseTail {
     guard: Arc<ReturnGuard>,
     cancel: Arc<tokio::sync::Notify>,
     declared_len: Option<u64>,
+}
+
+/// Drain post-body LSAPI frames (`STDERR_STREAM`, trailing `RESP_STREAM`
+/// over-delivery, and `RESP_END`) on an unsplit [`crate::pool::PooledConn`]
+/// after an inline response has already delivered its declared `Content-Length`.
+///
+/// Avoids `UnixStream::into_split`, `ReturnGuard`, `Arc<Mutex>`, and `Arc<Notify>`
+/// for bodyless/preread responses whose body finishes before `RESP_END`.
+async fn drain_unsplit_tail(
+    mut conn: crate::pool::PooledConn,
+    mut reader: PacketReader,
+    pool: Arc<LsapiPool>,
+    mut over_delivered: bool,
+    carried_body: bool,
+    body_preread: bool,
+) {
+    loop {
+        match reader.next(conn.stream_mut()).await {
+            Ok(Some(frame)) => match frame.ptype {
+                PacketType::RespStream => {
+                    if !frame.body.is_empty() {
+                        over_delivered = true;
+                    }
+                }
+                PacketType::StderrStream => log_stderr(&frame.body),
+                PacketType::ReqReceived => {}
+                PacketType::RespEnd => break,
+                PacketType::ConnClose | PacketType::InternalError => {
+                    conn.poison();
+                    return;
+                }
+                _ => {}
+            },
+            Ok(None) | Err(_) => {
+                conn.poison();
+                return;
+            }
+        }
+    }
+    if !over_delivered && !reader.has_buffered() && (!carried_body || body_preread) {
+        conn.request_complete();
+    } else {
+        if carried_body && !body_preread && !over_delivered && !reader.has_buffered() {
+            pool.note_body_conn_close();
+        }
+        conn.poison();
+    }
 }
 
 /// Pump RESP_STREAM packets into the channel body, ending on RESP_END/close.
@@ -4674,5 +4933,354 @@ mod worker_pid_tests {
         assert_eq!(lsapi_worker_pid(&frame), None);
         assert_eq!(lsapi_worker_pid(b"\0PIDshort"), None);
         assert_eq!(lsapi_worker_pid(b"stderr!"), None);
+    }
+
+    #[test]
+    fn preencoded_env_tail_matches_full_begin_request_byte_for_byte() {
+        use super::*;
+        let pool = Arc::new(LsapiPool::new(
+            "/tmp/unused-lsapi-tail-test.sock",
+            4,
+            Duration::from_secs(5),
+        ));
+        let handler = Lsapi::new(pool)
+            .full_header_env(false)
+            .base_env([
+                ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
+                ("LSAPI_CHILDREN".to_string(), "16".to_string()),
+            ]);
+        let ls = LsapiScript {
+            script: PathBuf::from("/var/www/index.php"),
+            script_name: Some("/index.php".to_string()),
+            path_info: None,
+            special_env: vec![(
+                SpecialEnvType::User,
+                "memory_limit".to_string(),
+                "256M".to_string(),
+            )],
+        };
+        let server = Arc::new(hj_core::config::ServerConfig::default());
+        let vhost = Arc::new(hj_core::config::VHostConfig::default());
+
+        for proto in [
+            hj_core::Proto::Http10,
+            hj_core::Proto::Http1,
+            hj_core::Proto::Http2,
+            hj_core::Proto::Http3,
+        ] {
+            for is_tls in [false, true] {
+                for (extra_ctx_env, dup_ae) in [(false, false), (true, false), (false, true)] {
+                    let mut req = http::Request::builder()
+                        .method("GET")
+                        .uri("/index.php?a=1&b=2")
+                        .header("host", "example.com")
+                        .header("accept-encoding", "gzip, br, zstd")
+                        .header("cookie", "xf_session=abc")
+                        .body(empty_incoming_body())
+                        .unwrap();
+                    if dup_ae {
+                        req.headers_mut().append(
+                            http::header::ACCEPT_ENCODING,
+                            http::HeaderValue::from_static("deflate"),
+                        );
+                    }
+                    let mut ctx = ReqCtx {
+                        server: Arc::clone(&server),
+                        vhost_name: "example.com".to_string(),
+                        vhost: Arc::clone(&vhost),
+                        peer_ip: "127.0.0.1".parse().unwrap(),
+                        client_ip: "127.0.0.1".parse().unwrap(),
+                        is_tls,
+                        protocol: proto,
+                        trusted_proxy: false,
+                        forwarding_trusted: false,
+                        env: Vec::new(),
+                        local_addr: "127.0.0.1:443".parse().unwrap(),
+                        peer_port: 54321,
+                        request_time: std::time::SystemTime::now(),
+                        request_id: hj_core::reqid::next(),
+                        tls: None,
+                        peer_unix: false,
+                        redirect_guard: None,
+                    };
+                    if extra_ctx_env {
+                        ctx.env.push(("CUSTOM_REWRITE_VAR".to_string(), "yes".to_string()));
+                    }
+
+                    let mut fast_out = bytes::BytesMut::new();
+                    handler
+                        .encode_bodyless_begin_request(&req, &ctx, &ls, &mut fast_out)
+                        .unwrap();
+
+                    let mut full_out = bytes::BytesMut::new();
+                    let mut builder = CgiEnvBuilder::new(&ls.script)
+                        .extra_ref(&handler.base_env)
+                        .header_block(true);
+                    if let Some(sn) = &ls.script_name {
+                        builder = builder.script_name(sn.as_str());
+                    }
+                    let mut scratch = crate::cgi::CgiStackScratch::new();
+                    let mut env = Vec::new();
+                    let mut wire_headers = Vec::new();
+                    builder.build_with_content_length_scratch_into(
+                        &req,
+                        &ctx,
+                        None,
+                        &mut scratch,
+                        &mut env,
+                    );
+                    collect_wire_headers_into(&req, None, ctx.forwarding_trusted, &mut wire_headers);
+                    crate::proto::try_build_begin_request_framed_into(
+                        &mut full_out,
+                        &env,
+                        &ls.special_env,
+                        &wire_headers,
+                        0,
+                    )
+                    .unwrap();
+
+                    assert_eq!(
+                        &fast_out[..],
+                        &full_out[..],
+                        "mismatch for proto={proto:?} is_tls={is_tls} extra_ctx_env={extra_ctx_env} dup_ae={dup_ae}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave5_inline_tests {
+    use super::*;
+    use bytes::BufMut;
+    use tokio::net::UnixListener;
+
+    fn tmp_sock(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "hj-lsapi-w5-{tag}-{}-{n}.sock",
+            std::process::id()
+        ))
+    }
+
+    fn put_packet(dst: &mut bytes::BytesMut, ptype: PacketType, body: &[u8]) {
+        let total = (PACKET_HEADER_LEN + body.len()) as u32;
+        dst.put_u8(VERSION_B0);
+        dst.put_u8(VERSION_B1);
+        dst.put_u8(ptype as u8);
+        dst.put_u8(HOST_LSAPI_ENDIAN);
+        dst.put_slice(&total.to_ne_bytes());
+        dst.put_slice(body);
+    }
+
+    fn resp_header_packet(status: u32, raw_headers: &[&str]) -> bytes::BytesMut {
+        let mut hlen_buf = bytes::BytesMut::new();
+        let mut hbytes = bytes::BytesMut::new();
+        for h in raw_headers {
+            let b = h.as_bytes();
+            let len_with_nul = (b.len() + 1) as i16;
+            hlen_buf.put_slice(&len_with_nul.to_ne_bytes());
+            hbytes.put_slice(b);
+            hbytes.put_u8(0);
+        }
+        let mut payload = bytes::BytesMut::new();
+        payload.put_slice(&(raw_headers.len() as i32).to_ne_bytes());
+        payload.put_slice(&(status as i32).to_ne_bytes());
+        payload.put_slice(&hlen_buf);
+        payload.put_slice(&hbytes);
+        let mut out = bytes::BytesMut::new();
+        put_packet(&mut out, PacketType::RespHeader, &payload);
+        out
+    }
+
+    async fn read_one_packet(s: &mut tokio::net::UnixStream) -> u8 {
+        let mut hdr = [0u8; PACKET_HEADER_LEN];
+        s.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let mut rest = vec![0u8; len.saturating_sub(PACKET_HEADER_LEN)];
+        s.read_exact(&mut rest).await.unwrap();
+        hdr[2]
+    }
+
+    /// Pillar 1: an unframed (no Content-Length) 48 KiB response already buffered
+    /// on the UDS socket completes inline as Body::Full and repools unsplit.
+    #[tokio::test]
+    async fn unframed_buffered_48k_completes_inline_and_repools() {
+        let path = tmp_sock("unframed-48k");
+        let listener = UnixListener::bind(&path).unwrap();
+        let body: Vec<u8> = (0..48 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = body.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let ptype = read_one_packet(&mut s).await;
+            assert_eq!(ptype, PacketType::BeginRequest as u8);
+            let mut out = resp_header_packet(200, &["Content-Type: text/html; charset=utf-8"]);
+            for chunk in body.chunks(16 * 1024) {
+                put_packet(&mut out, PacketType::RespStream, chunk);
+            }
+            put_packet(&mut out, PacketType::RespEnd, b"");
+            s.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
+        let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(5));
+        let mut conn = pool.acquire().await.unwrap();
+        let mut begin = bytes::BytesMut::new();
+        put_packet(&mut begin, PacketType::BeginRequest, &[0u8; 24]);
+        conn.stream_mut().write_all(&begin).await.unwrap();
+        conn.stream_mut().flush().await.unwrap();
+
+        let resp = handler
+            .read_response_unsplit(
+                conn,
+                false,
+                false,
+                Duration::ZERO,
+                Instant::now(),
+                false,
+                None,
+            )
+            .await
+            .ok()
+            .expect("unframed 48 KiB read_response_unsplit failed");
+        let hj_core::Body::Full(bytes) = resp.into_body() else {
+            panic!("buffered unframed 48 KiB response should inline into Body::Full");
+        };
+        assert_eq!(&bytes[..], &expected[..]);
+        assert_eq!(pool.idle_count(), 1, "unsplit socket should repool cleanly");
+        let stats = pool.stats();
+        assert_eq!((stats.inline_bodies, stats.streamed_bodies), (1, 0));
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Pillar 1 guardrail: X-Accel-Buffering: no bypasses unframed inline draining
+    /// and stays on Body::Stream even when bytes are already buffered.
+    #[tokio::test]
+    async fn unframed_accel_buffering_no_stays_streamed() {
+        let path = tmp_sock("accel-no");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let ptype = read_one_packet(&mut s).await;
+            assert_eq!(ptype, PacketType::BeginRequest as u8);
+            let mut out = resp_header_packet(
+                200,
+                &["Content-Type: text/event-stream", "X-Accel-Buffering: no"],
+            );
+            // Send first 12 KiB chunk (> 8 KiB initial header read) and hold RESP_END
+            // until after the first chunk is queued, simulating progressive streaming.
+            put_packet(&mut out, PacketType::RespStream, &vec![b'a'; 12 * 1024]);
+            s.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut tail = bytes::BytesMut::new();
+            put_packet(&mut tail, PacketType::RespEnd, b"");
+            s.write_all(&tail).await.unwrap();
+        });
+
+        let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
+        let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(5));
+        let mut conn = pool.acquire().await.unwrap();
+        let mut begin = bytes::BytesMut::new();
+        put_packet(&mut begin, PacketType::BeginRequest, &[0u8; 24]);
+        conn.stream_mut().write_all(&begin).await.unwrap();
+        conn.stream_mut().flush().await.unwrap();
+
+        let resp = handler
+            .read_response_unsplit(
+                conn,
+                false,
+                false,
+                Duration::ZERO,
+                Instant::now(),
+                false,
+                None,
+            )
+            .await
+            .ok()
+            .expect("accel-buffering:no read_response_unsplit failed");
+        let hj_core::Body::Stream(stream) = resp.into_body() else {
+            panic!("X-Accel-Buffering: no must stay streamed");
+        };
+        let stats = pool.stats();
+        assert_eq!((stats.inline_bodies, stats.streamed_bodies), (0, 1));
+
+        let collected = http_body_util::BodyExt::collect(stream)
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(collected.len(), 12 * 1024);
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Pillar 2: deferred RESP_END after declared Content-Length uses drain_unsplit_tail
+    /// and returns the unsplit connection cleanly to the idle pool once RESP_END arrives.
+    #[tokio::test]
+    async fn deferred_resp_end_uses_drain_unsplit_tail_and_repools() {
+        let path = tmp_sock("unsplit-tail");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let ptype = read_one_packet(&mut s).await;
+            assert_eq!(ptype, PacketType::BeginRequest as u8);
+            let mut out = resp_header_packet(200, &["Content-Length: 5"]);
+            put_packet(&mut out, PacketType::RespStream, b"hello");
+            s.write_all(&out).await.unwrap();
+            end_rx.await.unwrap();
+            let mut tail = bytes::BytesMut::new();
+            put_packet(&mut tail, PacketType::StderrStream, b"post-flush log");
+            put_packet(&mut tail, PacketType::RespEnd, b"");
+            s.write_all(&tail).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
+        let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(5));
+        let mut conn = pool.acquire().await.unwrap();
+        let mut begin = bytes::BytesMut::new();
+        put_packet(&mut begin, PacketType::BeginRequest, &[0u8; 24]);
+        conn.stream_mut().write_all(&begin).await.unwrap();
+        conn.stream_mut().flush().await.unwrap();
+
+        let resp = handler
+            .read_response_unsplit(
+                conn,
+                false,
+                false,
+                Duration::ZERO,
+                Instant::now(),
+                false,
+                None,
+            )
+            .await
+            .ok()
+            .expect("deferred tail read_response_unsplit failed");
+        let hj_core::Body::Full(bytes) = resp.into_body() else {
+            panic!("declared-length buffered response should return Body::Full");
+        };
+        assert_eq!(&bytes[..], b"hello");
+        assert_eq!(pool.idle_count(), 0, "still draining until RESP_END");
+        assert_eq!(pool.stats().inline_tail_drains, 1);
+
+        end_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.idle_count() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pool.idle_count(), 1, "drain_unsplit_tail must repool socket");
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

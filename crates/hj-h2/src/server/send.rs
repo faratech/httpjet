@@ -179,6 +179,70 @@ pub(super) fn begin_response(
     );
 }
 
+/// Upper bound on complete in-memory response bodies emitted directly into
+/// `OutQueue` (up to 3 standard 16 KiB HTTP/2 DATA frames, capped at 44 KiB)
+/// without round-robin interleaving across sibling streams. Covers cached
+/// HTML/JSON pages (`cache-h2` / `cache-cookie-h2` 40.5 KiB) while leaving
+/// `64 KiB` (`big-h2`) and larger / streaming bodies on 16 KiB round-robin
+/// fairness.
+pub(super) const DIRECT_EMIT_MAX_BYTES: usize = 45_056;
+
+/// Emit `1..=N` `mf`-sized DATA frames for an already-registered `backing`
+/// slice directly into `out`, marking the final frame `END_STREAM`.
+#[inline]
+fn emit_direct_backing_frames(
+    out: &mut OutQueue,
+    stream_id: u32,
+    backing: usize,
+    total: usize,
+    mf: usize,
+) {
+    let mut off = 0usize;
+    while off < total {
+        let chunk_len = (total - off).min(mf);
+        let is_last = off + chunk_len == total;
+        let dflags = if is_last { flags::END_STREAM } else { 0 };
+        out.frames(|b| {
+            FrameHeader {
+                length: chunk_len as u32,
+                kind: kind::DATA,
+                flags: dflags,
+                stream_id,
+            }
+            .write(b)
+        });
+        out.body_slice(backing, off, chunk_len);
+        off += chunk_len;
+    }
+}
+
+/// Emit `1..=N` `mf`-sized DATA frames for an owned `Bytes` body directly into
+/// `out`, preserving the zero-backing single-frame fast path when `bytes.len() <= mf`.
+#[inline]
+pub(super) fn emit_direct_data_frames(
+    out: &mut OutQueue,
+    stream_id: u32,
+    bytes: Bytes,
+    mf: usize,
+) {
+    let total = bytes.len();
+    if total <= mf {
+        out.frames(|b| {
+            FrameHeader {
+                length: total as u32,
+                kind: kind::DATA,
+                flags: flags::END_STREAM,
+                stream_id,
+            }
+            .write(b)
+        });
+        out.body(bytes);
+    } else {
+        let backing = out.push_body_backing_dedup(&bytes);
+        emit_direct_backing_frames(out, stream_id, backing, total, mf);
+    }
+}
+
 pub(super) fn begin_ready_response(
     stream_id: u32,
     is_head: bool,
@@ -225,22 +289,13 @@ pub(super) fn begin_ready_response(
                 let window = (peer.initial_window + credit).min(i32::MAX as i64);
                 let total = bytes.len();
                 if outstreams.is_empty()
-                    && total <= mf
+                    && total <= DIRECT_EMIT_MAX_BYTES
                     && total <= out.remaining_data_for(total)
                     && (total as i64) <= (*send_conn).min(window)
                 {
                     out.reserve_bulk_headroom(total);
                     out.frames(|b| write_field_block(b, stream_id, 0, wire, mf));
-                    out.frames(|b| {
-                        FrameHeader {
-                            length: total as u32,
-                            kind: kind::DATA,
-                            flags: flags::END_STREAM,
-                            stream_id,
-                        }
-                        .write(b)
-                    });
-                    out.body(bytes);
+                    emit_direct_data_frames(out, stream_id, bytes, mf);
                     *send_conn -= total as i64;
                     return;
                 }
@@ -313,22 +368,13 @@ pub(super) fn begin_ready_response(
                 let window = (peer.initial_window + credit).min(i32::MAX as i64);
                 let total = bytes.len();
                 if outstreams.is_empty()
-                    && total <= mf
+                    && total <= DIRECT_EMIT_MAX_BYTES
                     && total <= out.remaining_data_for(total)
                     && (total as i64) <= (*send_conn).min(window)
                 {
                     out.reserve_bulk_headroom(total);
                     out.frames(|b| write_field_block(b, stream_id, 0, wire, mf));
-                    out.frames(|b| {
-                        FrameHeader {
-                            length: total as u32,
-                            kind: kind::DATA,
-                            flags: flags::END_STREAM,
-                            stream_id,
-                        }
-                        .write(b)
-                    });
-                    out.body(bytes);
+                    emit_direct_data_frames(out, stream_id, bytes, mf);
                     *send_conn -= total as i64;
                     return;
                 }
@@ -655,28 +701,21 @@ pub(super) fn begin_ready_response(
             if bytes.is_empty() {
                 headers_only(out, completion.take());
             } else if outstreams.is_empty()
-                && bytes.len() <= mf
+                && bytes.len() <= DIRECT_EMIT_MAX_BYTES
                 && bytes.len() <= out.remaining_data_for(bytes.len())
                 && (bytes.len() as i64) <= (*send_conn).min(window)
             {
-                // Single-frame direct-emit fast path: when no other stream is queued
-                // and the body fits in one DATA frame, emit HEADERS + DATA(END_STREAM)
-                // directly without inserting/removing an OutStream.
+                // Direct-emit fast path: when no other stream is queued and the
+                // complete in-memory body fits within `DIRECT_EMIT_MAX_BYTES` (<= 64 KiB),
+                // emit HEADERS + 1..=4 DATA frames (END_STREAM on last) directly without
+                // inserting/removing an OutStream.
                 let total = bytes.len();
                 out.reserve_bulk_headroom(total);
                 emit_headers(out, 0);
-                out.frames(|b| {
-                    FrameHeader {
-                        length: total as u32,
-                        kind: kind::DATA,
-                        flags: flags::END_STREAM,
-                        stream_id,
-                    }
-                    .write(b)
-                });
-                out.body(bytes);
+                emit_direct_data_frames(out, stream_id, bytes, mf);
                 *send_conn -= total as i64;
                 if let Some(completion) = completion.take() {
+                    completion.add_sent(total as u64);
                     out.completions.push(completion);
                 }
             } else {

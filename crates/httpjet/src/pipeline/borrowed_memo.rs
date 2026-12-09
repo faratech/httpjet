@@ -614,7 +614,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
 }
 
 const H3_RAW_MEMO_SLOTS: usize = 256;
-const H3_RAW_QPACK_MAX: usize = 512;
+const H3_RAW_QPACK_MAX: usize = 3072;
 
 /// Thread-local 64-slot direct-mapped H3 memo hint keyed by exact validated raw
 /// QPACK field-section bytes (`raw_qpack == field`). Populated only AFTER full
@@ -624,7 +624,7 @@ const H3_RAW_QPACK_MAX: usize = 512;
 /// `Recycled<F>` boxing, and zero `flume` completion-channel hops.
 struct H3RawMemoHint {
     raw_hash: u64,
-    raw_qpack: Vec<u8>,
+    raw_qpack: Box<[u8]>,
     state_ptr: usize,
     generation: u64,
     listener: Box<str>,
@@ -744,7 +744,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
             || hint.purge_epoch != purge_epoch
             || hint.listener.as_ref() != listener
             || hint.response_epoch.as_deref() != state.response_cache_epoch.as_deref()
-            || hint.raw_qpack.as_slice() != raw_qpack
+            || &*hint.raw_qpack != raw_qpack
         {
             if hint.state_ptr == state_ptr && hint.pending_hits > 0 {
                 flush_h3_raw_memo_hint(state, hint);
@@ -1261,7 +1261,7 @@ fn probe_borrowed_memo_inner(
                     }
                     *slot = Some(H3RawMemoHint {
                         raw_hash,
-                        raw_qpack: raw.to_vec(),
+                        raw_qpack: raw.into(),
                         state_ptr,
                         generation: state.generation,
                         listener: listener.into(),

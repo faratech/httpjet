@@ -47,7 +47,7 @@ unsafe impl IoBufMut for DeframerIoBuf {
 const TLS_WRITE_BUFFER_IDLE: usize = 68 * 1024;
 const TLS_WRITE_BUFFER_BURST: usize = 512 * 1024;
 /// Idle-size write buffers kept warm per thread (see [`take_idle_box`]).
-const IDLE_BUFFER_POOL_CAP: usize = 64;
+const IDLE_BUFFER_POOL_CAP: usize = 128;
 
 thread_local! {
     static IDLE_BUFFERS: RefCell<Vec<Box<[MaybeUninit<u8>]>>> = const { RefCell::new(Vec::new()) };

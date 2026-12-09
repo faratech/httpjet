@@ -379,12 +379,23 @@ fn gzip_file(src: &Path) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&dst)?;
-    // Level 1 + SIMD `zlib-rs` + 128 KiB read buffering on a `SCHED_IDLE` thread:
-    // ~16x fewer read syscalls and ~4x faster deflate, never preempting serving cores.
+    // Level 1 + SIMD `zlib-rs` + 128 KiB read/write buffering on a `SCHED_IDLE` thread:
+    // ~16x fewer read/write syscalls and ~4x faster deflate, never preempting serving cores.
     let mut reader = BufReader::with_capacity(GZIP_READ_BUF_CAPACITY, input);
-    let mut encoder = GzEncoder::new(out, Compression::fast());
+    let writer = BufWriter::with_capacity(GZIP_READ_BUF_CAPACITY, out);
+    let mut encoder = GzEncoder::new(writer, Compression::fast());
     copy(&mut reader, &mut encoder)?;
-    encoder.finish()?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `writer.get_ref()` owns the open archive fd; advising DONTNEED
+        // keeps bursty rolled log archives from evicting hot static/tmpfs pages.
+        unsafe {
+            let _ = libc::posix_fadvise(writer.get_ref().as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
     std::fs::remove_file(src)?;
     Ok(())
 }

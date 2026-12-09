@@ -1,0 +1,143 @@
+--- a/sapi/litespeed/lsapilib.c
++++ b/sapi/litespeed/lsapilib.c
+@@ -49,6 +49,7 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <limits.h>
+ #include <sys/stat.h>
+ #include <sched.h>
+@@ -3138,6 +3139,37 @@
+ }
+ 
+ 
++/* Wait up to timeout_ms for fd to become readable.
++ * Uses poll(2) directly when g_fnSelect is standard select(2), avoiding
++ * FD_ZERO's 128-byte memset and FD_SETSIZE (1024) stack-overflow UB. */
++static int lsapi_wait_readable( int fd, int timeout_ms )
++{
++    if ( g_fnSelect == select )
++    {
++        struct pollfd pfd;
++        pfd.fd = fd;
++        pfd.events = POLLIN;
++        pfd.revents = 0;
++        return poll( &pfd, 1, timeout_ms );
++    }
++    else
++    {
++        fd_set readfds;
++        struct timeval timeout;
++        if ( fd < 0 || fd >= FD_SETSIZE )
++        {
++            errno = EBADF;
++            return -1;
++        }
++        FD_ZERO( &readfds );
++        FD_SET( fd, &readfds );
++        timeout.tv_sec = timeout_ms / 1000;
++        timeout.tv_usec = (timeout_ms % 1000) * 1000;
++        return (*g_fnSelect)( fd + 1, &readfds, NULL, NULL, &timeout );
++    }
++}
++
++
+ static int lsapi_prefork_server_accept( lsapi_prefork_server * pServer,
+                                         LSAPI_Request * pReq )
+ {
+@@ -3211,11 +3243,7 @@
+ //                  s_total_pages, *s_avail_pages, *s_avail_pages * 100 / s_total_pages);
+ 
+ #endif
+-        FD_ZERO( &readfds );
+-        FD_SET( pServer->m_fd, &readfds );
+-        timeout.tv_sec = 1;
+-        timeout.tv_usec = 0;
+-        ret = (*g_fnSelect)(pServer->m_fd+1, &readfds, NULL, NULL, &timeout);
++        ret = lsapi_wait_readable( pServer->m_fd, 1000 );
+         if (ret == 1 )
+         {
+             int accepting = 0;
+@@ -3484,11 +3512,7 @@
+ //                  s_total_pages, *s_avail_pages, *s_avail_pages * 100 / s_total_pages);
+ 
+ #endif
+-        FD_ZERO(&readfds);
+-        FD_SET(pServer->m_fd, &readfds);
+-        timeout.tv_sec = 1;
+-        timeout.tv_usec = 0;
+-        ret = (*g_fnSelect)(pServer->m_fd+1, &readfds, NULL, NULL, &timeout);
++        ret = lsapi_wait_readable( pServer->m_fd, 1000 );
+         if (ret == 1 )
+         {
+             int accepting = 0;
+@@ -3608,6 +3632,31 @@
+             break;
+         }
+         wait_secs = 0;
++        /* Keep-alive fast path: try one non-blocking recv directly into m_pReqBuf
++         * before entering poll(2). When the next BEGIN_REQUEST is already queued
++         * on the persistent Unix socket, this eliminates both poll(2) and the
++         * initial read(2) inside readReq(). */
++        if ( fd == pReq->m_fd && s_req_processed > 0
++             && pReq->m_pReqBuf && pReq->m_reqBufSize >= 8192
++             && pReq->m_bufRead == 0 )
++        {
++            if ( !g_running )
++                return -1;
++            if ( s_worker_status && s_worker_status->m_iKillSent )
++                return -1;
++            ssize_t fast_n = recv( fd, pReq->m_pReqBuf, pReq->m_reqBufSize, MSG_DONTWAIT );
++            if ( fast_n > 0 )
++            {
++                pReq->m_bufRead = (int)fast_n;
++                goto do_read_req;
++            }
++            if ( fast_n == 0 || (fast_n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) )
++            {
++                lsapi_close_connection(pReq);
++                LSAPI_Reset_r( pReq );
++                continue;
++            }
++        }
+         while( 1 )
+         {
+             if ( !g_running )
+@@ -3615,10 +3664,6 @@
+             if (s_req_processed && s_worker_status
+                 && s_worker_status->m_iKillSent)
+                 return -1;
+-            FD_ZERO( &readfds );
+-            FD_SET( fd, &readfds );
+-            timeout.tv_sec = 1;
+-            timeout.tv_usec = 0;
+             if (fd == pReq->m_fdListen)
+             {
+                 if (s_worker_status)
+@@ -3627,7 +3672,7 @@
+                 if (s_accepting_workers)
+                     __atomic_fetch_add(s_accepting_workers, 1, __ATOMIC_SEQ_CST);
+             }
+-            ret = (*g_fnSelect)(fd+1, &readfds, NULL, NULL, &timeout);
++            ret = lsapi_wait_readable( fd, 1000 );
+             if (fd == pReq->m_fdListen)
+             {
+                 if (s_accepting_workers)
+@@ -3714,6 +3759,7 @@
+             }
+         }
+ 
++do_read_req:
+         if ( !readReq( pReq ) )
+         {
+             if ( s_worker_status )
+@@ -4078,8 +4124,6 @@
+         {
+             n = atoi(p);
+             s_max_busy_workers = n;
+-            if (n >= 0)
+-                LSAPI_No_Check_ppid();
+         }
+ 
+ 

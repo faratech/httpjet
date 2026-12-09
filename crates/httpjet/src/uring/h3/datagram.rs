@@ -260,12 +260,13 @@ impl IoUringDatagram {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             // `flush_with` only calls this with a non-empty queue of at most `limit`
-            // (<= MAX_SEND_BATCH) transmits; unused array slots repeat the last one.
+            // (<= SendBatch::Sixteen) transmits; unused array slots repeat the last one.
+            const MAX_QUEUE_BATCH: usize = SendBatch::Sixteen as usize;
             let Some(last) = pending.last() else {
                 return Ok(0);
             };
-            let count = pending.len().min(quinn_udp::MAX_SEND_BATCH);
-            let transmits: [Transmit<'_>; quinn_udp::MAX_SEND_BATCH] =
+            let count = pending.len().min(MAX_QUEUE_BATCH);
+            let transmits: [Transmit<'_>; MAX_QUEUE_BATCH] =
                 std::array::from_fn(|i| pending.get(i).unwrap_or(last).borrowed());
             self.state.try_send_batch(
                 UdpSockRef::from(&fd),
@@ -343,9 +344,10 @@ impl IoUringDatagram {
         if std::env::var_os("HJ_H3_PBUF_RING").as_deref() == Some(std::ffi::OsStr::new("0")) {
             return None;
         }
-        // 128 x 64 KiB (8 MiB per H3 worker) accommodates concurrent UDP_GRO
-        // super-packet bursts without triggering ENOBUFS multishot termination.
-        let ring = monoio::buf_ring::ProvidedBufRing::register(128, 65_536, 1).ok()?;
+        // 256 x 64 KiB (16 MiB per H3 worker) accommodates full UDP_GRO
+        // super-packets while doubling slot headroom so 96-conn bursts do not
+        // exhaust the ring and trigger ENOBUFS multishot termination.
+        let ring = monoio::buf_ring::ProvidedBufRing::register(256, 65_536, 1).ok()?;
         let stream = self.open_recvmsg_multi_on(&ring)?;
         Some((ring, stream))
     }

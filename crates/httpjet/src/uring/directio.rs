@@ -361,6 +361,9 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 return (Ok(0), buf);
             }
             if len <= RING_WRITE_MAX {
+                if let Some(ref ff) = self.fixed_fd {
+                    return monoio::buf_ring::write_fixed(ff.0.slot(), buf).await;
+                }
                 return self.inner.write(buf).await;
             }
             loop {

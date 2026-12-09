@@ -974,7 +974,7 @@ impl DiskStore {
     pub fn read_body(&self, path: &Path, expected_len: u32) -> Result<Bytes, ReadError> {
         let (mut f, metadata) = self.open_path_with_metadata(path, false)?;
         let file_len = metadata.len();
-        const SMALL_SINGLE_READ_MAX: u64 = 24 * 1024;
+        const SMALL_SINGLE_READ_MAX: u64 = MMAP_BODY_MIN + 4096;
         if (expected_len as u64) < MMAP_BODY_MIN
             && file_len >= HEADER_LEN
             && file_len <= SMALL_SINGLE_READ_MAX

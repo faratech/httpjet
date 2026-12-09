@@ -230,6 +230,7 @@ pub(super) struct BatchSeed {
     pub(super) template_id: u64,
     pub(super) resp_start: usize,
     pub(super) resp_end: usize,
+    pub(super) second_hdr_off: usize,
     pub(super) data_hdr_off: usize,
     pub(super) body_len: usize,
     pub(super) shared_body: Option<Bytes>,
@@ -844,9 +845,12 @@ where
                         let tid = head.template_id;
                         let hit = (probe.0)(&head, &mut |headers, body, batch_eligible| {
                             if let Some(ctx) = inline_send.as_mut()
-                                && let Some(wire) = enc.replay_shared_response(headers)
+                                && let Some((hints, wire)) =
+                                    enc.replay_shared_response_with_hints(headers)
                             {
                                 let mf = (peer.max_frame_size as usize).max(1);
+                                let has_hints = !hints.is_empty();
+                                let hint_cap = if has_hints { 9 + hints.len() } else { 0 };
                                 let total = body.len();
                                 #[cfg(feature = "monoio")]
                                 if let Some(timing) = out.timing.as_mut()
@@ -856,10 +860,15 @@ where
                                 }
                                 if total == 0 {
                                     let mut resp_start = 0usize;
+                                    let mut second_hdr_off = 0usize;
                                     let mut resp_end = 0usize;
                                     out.frames(|b| {
-                                        b.reserve(9 + wire.len());
+                                        b.reserve(hint_cap + 9 + wire.len());
                                         resp_start = b.len();
+                                        if has_hints {
+                                            super::send::write_field_block(b, sid, 0, hints, mf);
+                                            second_hdr_off = b.len();
+                                        }
                                         super::send::write_field_block(
                                             b,
                                             sid,
@@ -872,12 +881,14 @@ where
                                     if batch_eligible
                                         && tid != 0
                                         && wire.len() <= mf
+                                        && (!has_hints || hints.len() <= mf)
                                         && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
                                     {
                                         *seed_slot = Some(BatchSeed {
                                             template_id: tid,
                                             resp_start,
                                             resp_end,
+                                            second_hdr_off,
                                             data_hdr_off: 0,
                                             body_len: 0,
                                             shared_body: None,
@@ -900,11 +911,18 @@ where
                                 {
                                     if total <= 2048 {
                                         let mut resp_start = 0usize;
+                                        let mut second_hdr_off = 0usize;
                                         let mut data_hdr_off = 0usize;
                                         let mut resp_end = 0usize;
                                         out.frames(|b| {
-                                            b.reserve(18 + wire.len() + total);
+                                            b.reserve(hint_cap + 18 + wire.len() + total);
                                             resp_start = b.len();
+                                            if has_hints {
+                                                super::send::write_field_block(
+                                                    b, sid, 0, hints, mf,
+                                                );
+                                                second_hdr_off = b.len();
+                                            }
                                             super::send::write_field_block(b, sid, 0, wire, mf);
                                             data_hdr_off = b.len();
                                             FrameHeader {
@@ -922,12 +940,14 @@ where
                                         if batch_eligible
                                             && tid != 0
                                             && wire.len() <= mf
+                                            && (!has_hints || hints.len() <= mf)
                                             && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
                                         {
                                             *seed_slot = Some(BatchSeed {
                                                 template_id: tid,
                                                 resp_start,
                                                 resp_end,
+                                                second_hdr_off,
                                                 data_hdr_off,
                                                 body_len: total,
                                                 shared_body: None,
@@ -939,11 +959,16 @@ where
                                     }
                                     out.reserve_bulk_headroom(total);
                                     let mut resp_start = 0usize;
+                                    let mut second_hdr_off = 0usize;
                                     let mut data_hdr_off = 0usize;
                                     let mut resp_end = 0usize;
                                     out.frames(|b| {
-                                        b.reserve(18 + wire.len());
+                                        b.reserve(hint_cap + 18 + wire.len());
                                         resp_start = b.len();
+                                        if has_hints {
+                                            super::send::write_field_block(b, sid, 0, hints, mf);
+                                            second_hdr_off = b.len();
+                                        }
                                         super::send::write_field_block(b, sid, 0, wire, mf);
                                         data_hdr_off = b.len();
                                         FrameHeader {
@@ -961,12 +986,14 @@ where
                                     if batch_eligible
                                         && tid != 0
                                         && wire.len() <= mf
+                                        && (!has_hints || hints.len() <= mf)
                                         && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
                                     {
                                         *seed_slot = Some(BatchSeed {
                                             template_id: tid,
                                             resp_start,
                                             resp_end,
+                                            second_hdr_off,
                                             data_hdr_off,
                                             body_len: total,
                                             shared_body: None,
@@ -976,15 +1003,20 @@ where
                                     }
                                     return false;
                                 }
-                                // Multi-frame or queued body (e.g. 64 KiB `big-h2`): emit
-                                // HEADERS directly and register the OutStream in place,
-                                // avoiding `Arc::clone(headers)`, `ready_responses`, and a
-                                // duplicate `replay_shared_response` lookup.
+                                // Multi-frame or queued body (e.g. 64 KiB `big-h2` or 40 KiB
+                                // XenForo pages with 103 Early Hints): emit HEADERS directly and
+                                // register the OutStream in place, avoiding `Arc::clone(headers)`,
+                                // `ready_responses`, and a duplicate lookup.
                                 let mut resp_start = 0usize;
+                                let mut second_hdr_off = 0usize;
                                 let mut resp_end = 0usize;
                                 out.frames(|b| {
-                                    b.reserve(9 + wire.len());
+                                    b.reserve(hint_cap + 9 + wire.len());
                                     resp_start = b.len();
+                                    if has_hints {
+                                        super::send::write_field_block(b, sid, 0, hints, mf);
+                                        second_hdr_off = b.len();
+                                    }
                                     super::send::write_field_block(b, sid, 0, wire, mf);
                                     resp_end = b.len();
                                 });
@@ -1010,12 +1042,14 @@ where
                                 if batch_eligible
                                     && tid != 0
                                     && wire.len() <= mf
+                                    && (!has_hints || hints.len() <= mf)
                                     && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
                                 {
                                     *seed_slot = Some(BatchSeed {
                                         template_id: tid,
                                         resp_start,
                                         resp_end,
+                                        second_hdr_off,
                                         data_hdr_off: 0,
                                         body_len: total,
                                         shared_body: Some(body.clone()),
@@ -1051,7 +1085,7 @@ where
                     ..Default::default()
                 };
                 #[cfg(target_arch = "x86_64")]
-                let decoded = recv.stable_request.decode(dec, &mut st, block, hint);
+                let decoded = recv.stable_request.decode(dec, &mut st, block, hint, sid);
                 #[cfg(target_arch = "aarch64")]
                 let decoded = {
                     if let Some(sampled) = recv.sampled_request.as_mut() {
@@ -1594,7 +1628,10 @@ impl RequestHeadTemplate {
         if needed == 0 || needed > 16 {
             return;
         }
-        if self.headers.iter().any(|(_, v)| v.len() > 512) {
+        if self.headers.iter().any(|(k, v)| {
+            let cap = if k == http::header::COOKIE { 2048 } else { 512 };
+            v.len() > cap
+        }) {
             return;
         }
         let bound_slots = needed.max(6);
@@ -1660,6 +1697,7 @@ impl StableRequestHead {
         st: &mut StreamState,
         block: &[u8],
         header_count_hint: usize,
+        sid: u32,
     ) -> Decoded {
         let revision = dec.table_revision();
         let table_unchanged = revision == self.table_revision;
@@ -1679,11 +1717,13 @@ impl StableRequestHead {
         let result = decode_block_from(dec, st, block);
         self.template = None;
         self.len = 0;
+        let post_revision = dec.table_revision();
         if !matches!(result, Decoded::Ok)
             || block.is_empty()
             || block.len() > STABLE_HEAD_BYTES
-            || dec.table_revision() != revision
+            || post_revision != revision
         {
+            self.table_revision = post_revision;
             self.last_hash = None;
             return result;
         }
@@ -1694,7 +1734,10 @@ impl StableRequestHead {
         let mut hasher = rustc_hash::FxHasher::default();
         hasher.write(block);
         let hash = hasher.finish();
-        let repeated = table_unchanged && self.last_hash == Some(hash);
+        // After an initial Stream-1 dynamic HPACK insert (`revision > 0`), seed the
+        // template immediately on Stream 3 (`sid <= 3`) instead of waiting two more
+        // streams so first-flight bursts enter `borrowed_headers` and batch replay.
+        let repeated = table_unchanged && (self.last_hash == Some(hash) || (revision > 0 && sid <= 3));
         self.last_hash = Some(hash);
         self.table_revision = revision;
         if repeated
@@ -2174,9 +2217,9 @@ mod pseudo_header_tests {
     fn borrowed_h2_head_preserves_host_exact_scope_and_retention_bound() {
         let (mut decoder, block) = borrowed_benchmark_fixture();
         let mut cache = StableRequestHead::default();
-        for _ in 0..2 {
+        for sid in [5, 7] {
             assert!(matches!(
-                cache.decode(&mut decoder, &mut StreamState::default(), &block, 4),
+                cache.decode(&mut decoder, &mut StreamState::default(), &block, 4, sid),
                 Decoded::Ok
             ));
         }
@@ -2206,10 +2249,10 @@ mod pseudo_header_tests {
         let (mut decoder, block) =
             borrowed_field_fixture(&[(":authority", "first.local"), ("x-large", &large)]);
         let mut cache = StableRequestHead::default();
-        for _ in 0..2 {
+        for sid in [5, 7] {
             let mut request = StreamState::default();
             assert!(matches!(
-                cache.decode(&mut decoder, &mut request, &block, 4),
+                cache.decode(&mut decoder, &mut request, &block, 4, sid),
                 Decoded::Ok
             ));
             assert!(
@@ -2232,7 +2275,7 @@ mod pseudo_header_tests {
         let identity = cache.template.as_deref().unwrap() as *const RequestHeadTemplate;
         let mut ordinary = StreamState::default();
         assert!(matches!(
-            cache.decode(&mut decoder, &mut ordinary, &block, 4),
+            cache.decode(&mut decoder, &mut ordinary, &block, 4, 9),
             Decoded::Ok
         ));
         assert_eq!(
@@ -2320,9 +2363,9 @@ mod pseudo_header_tests {
             ("cookie", "xf_push_notice_dismiss=1"),
         ]);
         let mut cache = StableRequestHead::default();
-        for _ in 0..2 {
+        for sid in [5, 7] {
             assert!(matches!(
-                cache.decode(&mut decoder, &mut StreamState::default(), &block, 4),
+                cache.decode(&mut decoder, &mut StreamState::default(), &block, 4, sid),
                 Decoded::Ok
             ));
         }
@@ -2345,9 +2388,9 @@ mod pseudo_header_tests {
             ("x-dup", "two"),
         ]);
         let mut dup_cache = StableRequestHead::default();
-        for _ in 0..2 {
+        for sid in [5, 7] {
             assert!(matches!(
-                dup_cache.decode(&mut dup_decoder, &mut StreamState::default(), &dup_block, 4),
+                dup_cache.decode(&mut dup_decoder, &mut StreamState::default(), &dup_block, 4, sid),
                 Decoded::Ok
             ));
         }
@@ -2358,6 +2401,38 @@ mod pseudo_header_tests {
             dup_cache.borrowed(&dup_decoder, &dup_block).is_none(),
             "duplicate non-cookie fields must stay off borrowed_headers"
         );
+
+        // Coalesced browser Cookie headers > 512 B (up to 2048 B within the 3072 B
+        // total template cap) must still activate borrowed_headers.
+        let c1 = format!("xf_style_id=2; cf_clearance={}", "a".repeat(300));
+        let c2 = format!("xf_session_extra={}", "b".repeat(300));
+        let (mut big_cookie_dec, big_cookie_block) = borrowed_field_fixture(&[
+            (":authority", "first.local"),
+            ("cookie", &c1),
+            ("cookie", &c2),
+        ]);
+        let mut big_cookie_cache = StableRequestHead::default();
+        for sid in [5, 7] {
+            assert!(matches!(
+                big_cookie_cache.decode(
+                    &mut big_cookie_dec,
+                    &mut StreamState::default(),
+                    &big_cookie_block,
+                    4,
+                    sid
+                ),
+                Decoded::Ok
+            ));
+        }
+        big_cookie_cache
+            .template
+            .as_deref_mut()
+            .expect("coalesced >512B cookie template must build")
+            .prepare_borrowed_headers();
+        let (view, _) = big_cookie_cache
+            .borrowed(&big_cookie_dec, &big_cookie_block)
+            .expect("coalesced >512B Cookie header must activate borrowed_headers");
+        assert!(view.headers[http::header::COOKIE].len() > 600);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2370,10 +2445,10 @@ mod pseudo_header_tests {
         decoder
             .decode_octets(b"\x41\x0bfirst.local", |_, _| {})
             .unwrap();
-        for _ in 0..3 {
+        for sid in [5, 7, 9] {
             let mut request = StreamState::default();
             assert!(matches!(
-                cached.decode(&mut decoder, &mut request, &block, 4),
+                cached.decode(&mut decoder, &mut request, &block, 4, sid),
                 Decoded::Ok
             ));
             assert_eq!(request.authority.unwrap(), "first.local");
@@ -2385,7 +2460,7 @@ mod pseudo_header_tests {
             .unwrap();
         let mut request = StreamState::default();
         assert!(matches!(
-            cached.decode(&mut decoder, &mut request, &block, 4),
+            cached.decode(&mut decoder, &mut request, &block, 4, 11),
             Decoded::Ok
         ));
         assert_eq!(request.authority.unwrap(), "second.local");
@@ -2393,7 +2468,7 @@ mod pseudo_header_tests {
         decoder.decode_octets(&[0x20], |_, _| {}).unwrap(); // evict all
         let mut request = StreamState::default();
         assert!(matches!(
-            cached.decode(&mut decoder, &mut request, &block, 4),
+            cached.decode(&mut decoder, &mut request, &block, 4, 13),
             Decoded::Compression
         ));
         assert!(cached.template.is_none());

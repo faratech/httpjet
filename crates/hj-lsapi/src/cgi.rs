@@ -294,7 +294,28 @@ impl<'a> CgiEnvBuilder<'a> {
         'a: 'r,
     {
         out.clear();
-        self.build_inner_into(req, ctx, content_length, Some(scratch), out);
+        let _ = self.build_inner_into(req, ctx, content_length, Some(scratch), out, false);
+    }
+
+    /// Like [`Self::build_with_content_length_scratch_into`], but omits the
+    /// invariant tail (`HTTP_ACCEPT_ENCODING`, `base_env`, `SERVER_PROTOCOL`,
+    /// `HTTPS`, `REQUEST_SCHEME`, `REDIRECT_STATUS`) when no inbound header or
+    /// `ctx.env` entry can interact with it, returning `true` so the caller can
+    /// append a pre-encoded static wire tail in one copy. Returns `false` if the
+    /// full env table was emitted into `out`.
+    pub fn build_prefix_for_preencoded_tail_into<'r>(
+        self,
+        req: &'r Request,
+        ctx: &'r ReqCtx,
+        content_length: Option<&'r str>,
+        scratch: &'r mut CgiStackScratch,
+        out: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
+    ) -> bool
+    where
+        'a: 'r,
+    {
+        out.clear();
+        self.build_inner_into(req, ctx, content_length, Some(scratch), out, true)
     }
 
     fn build_inner<'r>(
@@ -309,7 +330,7 @@ impl<'a> CgiEnvBuilder<'a> {
     {
         let mut env: Vec<(Cow<'r, str>, Cow<'r, str>)> =
             Vec::with_capacity(24 + req.headers().len());
-        self.build_inner_into(req, ctx, content_length, scratch, &mut env);
+        let _ = self.build_inner_into(req, ctx, content_length, scratch, &mut env, false);
         env
     }
 
@@ -320,7 +341,9 @@ impl<'a> CgiEnvBuilder<'a> {
         content_length: Option<&'r str>,
         mut scratch: Option<&'r mut CgiStackScratch>,
         env: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
-    ) where
+        skip_static_tail: bool,
+    ) -> bool
+    where
         'a: 'r,
     {
         let min_cap = 24 + req.headers().len();
@@ -697,8 +720,10 @@ impl<'a> CgiEnvBuilder<'a> {
 
         // Env set by rewrite [E=...] flags (exposed as $_SERVER in PHP too).
         // Borrowed from `ctx.env` (lives as long as `ctx`).
+        let mut any_ctx_env_kept = false;
         for (k, v) in &ctx.env {
             if k == AUTH_USER_ENV {
+                any_ctx_env_kept = true;
                 upsert(env, Cow::Borrowed("REMOTE_USER"), Cow::Borrowed(v.as_str()));
                 upsert(env, Cow::Borrowed("AUTH_TYPE"), Cow::Borrowed("Basic"));
                 continue;
@@ -706,8 +731,18 @@ impl<'a> CgiEnvBuilder<'a> {
             if ctx_env_override_denied(k) {
                 continue;
             }
+            any_ctx_env_kept = true;
             seen_flags |= special_env_bit(k);
             upsert(env, Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()));
+        }
+
+        if skip_static_tail
+            && self.header_block
+            && self.extra.is_empty()
+            && seen_flags == 0
+            && !any_ctx_env_kept
+        {
+            return true;
         }
 
         // Tell PHP the client accepts only identity: both PHP-side compressors key
@@ -771,6 +806,7 @@ impl<'a> CgiEnvBuilder<'a> {
         if seen_flags & SEEN_REDIRECT == 0 {
             env.push((Cow::Borrowed("REDIRECT_STATUS"), Cow::Borrowed("200")));
         }
+        false
     }
 }
 
