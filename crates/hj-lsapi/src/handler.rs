@@ -2311,7 +2311,8 @@ impl Lsapi {
                     if let Some(len) = complete_at {
                         if prelude_len as u64 >= len {
                             reader.expect_body(0);
-                            if fills < INLINE_FILL_READS && reader.try_fill_stream(conn.stream_mut())
+                            if fills < INLINE_FILL_READS
+                                && reader.try_fill_stream(conn.stream_mut())
                             {
                                 fills += 1;
                                 continue;
@@ -4943,12 +4944,13 @@ mod worker_pid_tests {
             4,
             Duration::from_secs(5),
         ));
-        let handler = Lsapi::new(pool)
-            .full_header_env(false)
-            .base_env([
-                ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
-                ("LSAPI_CHILDREN".to_string(), "16".to_string()),
-            ]);
+        let handler = Lsapi::new(pool).full_header_env(false).base_env([
+            (
+                "PATH".to_string(),
+                "/usr/local/bin:/usr/bin:/bin".to_string(),
+            ),
+            ("LSAPI_CHILDREN".to_string(), "16".to_string()),
+        ]);
         let ls = LsapiScript {
             script: PathBuf::from("/var/www/index.php"),
             script_name: Some("/index.php".to_string()),
@@ -5004,7 +5006,8 @@ mod worker_pid_tests {
                         redirect_guard: None,
                     };
                     if extra_ctx_env {
-                        ctx.env.push(("CUSTOM_REWRITE_VAR".to_string(), "yes".to_string()));
+                        ctx.env
+                            .push(("CUSTOM_REWRITE_VAR".to_string(), "yes".to_string()));
                     }
 
                     let mut fast_out = bytes::BytesMut::new();
@@ -5029,7 +5032,12 @@ mod worker_pid_tests {
                         &mut scratch,
                         &mut env,
                     );
-                    collect_wire_headers_into(&req, None, ctx.forwarding_trusted, &mut wire_headers);
+                    collect_wire_headers_into(
+                        &req,
+                        None,
+                        ctx.forwarding_trusted,
+                        &mut wire_headers,
+                    );
                     crate::proto::try_build_begin_request_framed_into(
                         &mut full_out,
                         &env,
@@ -5061,10 +5069,7 @@ mod wave5_inline_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hj-lsapi-w5-{tag}-{}-{n}.sock",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("hj-lsapi-w5-{tag}-{}-{n}.sock", std::process::id()))
     }
 
     fn put_packet(dst: &mut bytes::BytesMut, ptype: PacketType, body: &[u8]) {
@@ -5278,7 +5283,11 @@ mod wave5_inline_tests {
         while pool.idle_count() < 1 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(pool.idle_count(), 1, "drain_unsplit_tail must repool socket");
+        assert_eq!(
+            pool.idle_count(),
+            1,
+            "drain_unsplit_tail must repool socket"
+        );
 
         server.await.unwrap();
         let _ = std::fs::remove_file(&path);

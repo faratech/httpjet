@@ -1072,7 +1072,10 @@ mod borrowed_h2_wire_regressions {
             .await
         });
         client.join().unwrap();
-        assert!(result.is_ok(), "H2 connection must close cleanly: {result:?}");
+        assert!(
+            result.is_ok(),
+            "H2 connection must close cleanly: {result:?}"
+        );
         assert!(
             hits.load(Ordering::Relaxed) >= 1,
             "at least stream 5 must hit borrowed_memo_probe"
@@ -1123,7 +1126,8 @@ mod borrowed_h2_wire_regressions {
             // Grant large connection & stream windows so all 10 x 40.5 KiB streams flow freely.
             let mut init = Vec::new();
             let mut settings_payload = Vec::new();
-            settings_payload.extend_from_slice(&crate::frame::settings::INITIAL_WINDOW_SIZE.to_be_bytes());
+            settings_payload
+                .extend_from_slice(&crate::frame::settings::INITIAL_WINDOW_SIZE.to_be_bytes());
             settings_payload.extend_from_slice(&(1u32 << 20).to_be_bytes());
             frame::write_frame(&mut init, frame::kind::SETTINGS, 0, 0, &settings_payload);
             frame::write_window_update(&mut init, 0, 2 << 20);
@@ -1149,38 +1153,39 @@ mod borrowed_h2_wire_regressions {
             }
             let mut received: std::collections::HashMap<u32, (bool, bool, Vec<u8>, bool)> =
                 std::collections::HashMap::new();
-            let drain_until = |stream: &mut std::net::TcpStream,
-                               decoder: &mut Decoder,
-                               received: &mut std::collections::HashMap<u32, (bool, bool, Vec<u8>, bool)>,
-                               expected_sids: &[u32]| {
-                while !expected_sids
-                    .iter()
-                    .all(|sid| received.get(sid).is_some_and(|e| e.3))
-                {
-                    let (fh, fp) = visible_frame(stream);
-                    let entry = received.entry(fh.stream_id).or_default();
-                    if fh.kind == frame::kind::HEADERS {
-                        let mut fields = Vec::new();
-                        decoder
-                            .decode(&fp, |n, v| fields.push((n.to_owned(), v.to_owned())))
-                            .unwrap();
-                        if fields.iter().any(|(n, v)| n == ":status" && v == "103") {
-                            entry.0 = true;
-                        } else if fields.iter().any(|(n, v)| n == ":status" && v == "200") {
-                            entry.1 = true;
+            let drain_until =
+                |stream: &mut std::net::TcpStream,
+                 decoder: &mut Decoder,
+                 received: &mut std::collections::HashMap<u32, (bool, bool, Vec<u8>, bool)>,
+                 expected_sids: &[u32]| {
+                    while !expected_sids
+                        .iter()
+                        .all(|sid| received.get(sid).is_some_and(|e| e.3))
+                    {
+                        let (fh, fp) = visible_frame(stream);
+                        let entry = received.entry(fh.stream_id).or_default();
+                        if fh.kind == frame::kind::HEADERS {
+                            let mut fields = Vec::new();
+                            decoder
+                                .decode(&fp, |n, v| fields.push((n.to_owned(), v.to_owned())))
+                                .unwrap();
+                            if fields.iter().any(|(n, v)| n == ":status" && v == "103") {
+                                entry.0 = true;
+                            } else if fields.iter().any(|(n, v)| n == ":status" && v == "200") {
+                                entry.1 = true;
+                                if fh.flags & frame::flags::END_STREAM != 0 {
+                                    entry.3 = true;
+                                }
+                            }
+                        } else if fh.kind == frame::kind::DATA {
+                            assert!(fh.length <= 16_384, "DATA frame exceeded max_frame_size");
+                            entry.2.extend_from_slice(&fp);
                             if fh.flags & frame::flags::END_STREAM != 0 {
                                 entry.3 = true;
                             }
                         }
-                    } else if fh.kind == frame::kind::DATA {
-                        assert!(fh.length <= 16_384, "DATA frame exceeded max_frame_size");
-                        entry.2.extend_from_slice(&fp);
-                        if fh.flags & frame::flags::END_STREAM != 0 {
-                            entry.3 = true;
-                        }
                     }
-                }
-            };
+                };
 
             // Warm up enc's shared-response cache on stream 5, then pipeline 10 streams
             // (7..=25) in ONE TCP write so streams 7..15 direct-emit multi-frame and
@@ -1215,7 +1220,11 @@ mod borrowed_h2_wire_regressions {
                 assert!(*got_103, "stream {sid} missing 103 Early Hints");
                 assert!(*got_200, "stream {sid} missing 200 OK");
                 assert!(*done, "stream {sid} missing END_STREAM");
-                assert_eq!(got_body.len(), expected_body.len(), "stream {sid} length mismatch");
+                assert_eq!(
+                    got_body.len(),
+                    expected_body.len(),
+                    "stream {sid} length mismatch"
+                );
                 assert_eq!(got_body, &expected_body, "stream {sid} body mismatch");
             }
             stream.shutdown(std::net::Shutdown::Both).unwrap();
@@ -1259,7 +1268,10 @@ mod borrowed_h2_wire_regressions {
             .await
         });
         client.join().unwrap();
-        assert!(result.is_ok(), "H2 connection must close cleanly: {result:?}");
+        assert!(
+            result.is_ok(),
+            "H2 connection must close cleanly: {result:?}"
+        );
         assert!(
             hits.load(Ordering::Relaxed) <= 4 && committed.load(Ordering::Relaxed) >= 8,
             "pipelined 40.5 KiB streams should replay via ActiveMemoBatch (hits={}, committed={})",

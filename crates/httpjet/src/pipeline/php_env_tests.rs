@@ -653,7 +653,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
                 .map_err(|e| -> hj_core::body::BoxError { match e {} })
                 .boxed(),
         )
-            .unwrap()
+        .unwrap()
     };
 
     // 0. Capture ground-truth CGI env from full Tokio dispatch() (which also warms
@@ -760,9 +760,9 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
             .header("x-litespeed-cache-control", "no-cache")
             .body(Body::Full(bytes::Bytes::from_static(b"{\"ok\":true}")))
             .unwrap();
-        let finished = run_finish(resp)
-            .await
-            .unwrap_or_else(|_| panic!("POST {status} with non-purge control header must finish on-core"));
+        let finished = run_finish(resp).await.unwrap_or_else(|_| {
+            panic!("POST {status} with non-purge control header must finish on-core")
+        });
         assert_eq!(finished.status().as_u16(), status);
         assert!(
             !finished.headers().contains_key("x-litespeed-cache-control"),

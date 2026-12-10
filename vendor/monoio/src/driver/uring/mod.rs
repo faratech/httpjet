@@ -26,6 +26,7 @@ use crate::utils::slab::Slab;
 
 pub mod buf_ring;
 mod lifecycle;
+pub use lifecycle::dropped_multishot_accepts;
 #[cfg(feature = "sync")]
 mod waker;
 #[cfg(feature = "sync")]

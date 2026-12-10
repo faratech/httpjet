@@ -4302,6 +4302,7 @@ async fn prewarm_access_files(state: &Arc<ServerState>) {
         }
     }
     if files.is_empty() {
+        hj_rewrite::settle_prefilter_builds(memtrim::lower_background_thread_priority);
         return;
     }
     let started = std::time::Instant::now();
@@ -4315,9 +4316,12 @@ async fn prewarm_access_files(state: &Arc<ServerState>) {
         }
         // Build docroot dense DFA prefilters before accepting connections so
         // `hj-prefilter` never contends with live serving cores right after boot.
+        // Each load also queued its file for that thread, which may hold some of
+        // them: wait for it, and only then lower its priority for later builds.
         for ht in &parsed {
             ht.build_prefilter();
         }
+        hj_rewrite::settle_prefilter_builds(memtrim::lower_background_thread_priority);
         parsed.len()
     });
     match tokio::time::timeout(ACCESS_FILE_PREWARM_BUDGET, warmed).await {

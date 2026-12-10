@@ -190,10 +190,7 @@ impl Coordinator {
         format!("{}-{}", self.incarnation, self.holder.load().generation)
     }
     pub(crate) fn serving_view(&self) -> crate::serving_generation::ServingView {
-        crate::serving_generation::ServingView::new_tracked(
-            self.holder.clone(),
-            self.epoch.clone(),
-        )
+        crate::serving_generation::ServingView::new_tracked(self.holder.clone(), self.epoch.clone())
     }
     pub(crate) fn new(holder: Arc<ArcSwap<ServerState>>) -> std::io::Result<Self> {
         let mut entropy = [0_u8; 16];

@@ -141,9 +141,7 @@ impl ShardedCounter {
         let shards: Box<[CounterShard; 64]> =
             Box::new(std::array::from_fn(|_| CounterShard::default()));
         if val != 0 {
-            shards[0]
-                .0
-                .store(val, std::sync::atomic::Ordering::Relaxed);
+            shards[0].0.store(val, std::sync::atomic::Ordering::Relaxed);
         }
         Self(shards)
     }

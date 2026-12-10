@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use hj_core::config::{Listener, MimeMap, ServerConfig, Tuning, VHostConfig, VHostDecl};
 
-pub fn make_server(listeners: Vec<Listener>, vhosts: BTreeMap<String, VHostDecl>) -> Arc<ServerConfig> {
+pub fn make_server(
+    listeners: Vec<Listener>,
+    vhosts: BTreeMap<String, VHostDecl>,
+) -> Arc<ServerConfig> {
     Arc::new(ServerConfig {
         server_root: PathBuf::from("/tmp"),
         server_name: "test".into(),

@@ -1,3 +1,22 @@
+httpjet (0.3.4-2) stable; urgency=medium
+
+  * Connection acceptance:
+    - Keep every connection a multishot accept delivers. The vendored io_uring
+      driver held at most 64 accepted descriptors between two polls of the
+      accept stream and closed the rest, so a burst of a few hundred
+      connections to one listener was reset before any request was served
+      (h2load -c1000 over loopback lost 1-26% of its connections, on TLS and
+      plain HTTP alike). The limit is now 4,096, the accept backlog httpjet
+      asks the kernel for, and httpjet_accept_queue_drops_total counts any
+      connection that is still closed there.
+  * Startup:
+    - Finish boot-time rewrite prefilter builds before the listeners accept,
+      and run the builds queued afterwards at idle priority. The priority
+      hook was installed after the builder thread had started, so it never
+      applied.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 10 Dec 2026 04:31:42 +0000
+
 httpjet (0.3.4-1) stable; urgency=medium
 
   * HTTP/3 tail-latency & multi-packet throughput recovery:

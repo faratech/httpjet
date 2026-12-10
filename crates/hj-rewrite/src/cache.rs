@@ -215,34 +215,62 @@ pub struct HtaccessCache {
 /// Stripes of [`HtaccessCache::parse_locks`].
 const PARSE_LOCK_STRIPES: usize = 64;
 
+/// The hook the `hj-prefilter` thread runs before a build once startup has settled (the
+/// server lowers the thread's scheduling priority with it; `hj-rewrite` has no `unsafe`).
+static PREFILTER_SETTLED: OnceLock<fn()> = OnceLock::new();
+
+enum PrefilterJob {
+    Build(Weak<Htaccess>),
+    /// Every build queued before this one is done: report it.
+    Settle(mpsc::SyncSender<()>),
+}
+
+static PREFILTER_BUILDER: OnceLock<Option<mpsc::Sender<PrefilterJob>>> = OnceLock::new();
+
+/// Wait until every prefilter build queued so far has finished, then have the
+/// `hj-prefilter` thread run `settled` before any later build.
+///
+/// A server calls this once, after it parsed its access files and before it accepts:
+/// the builds it asked for run at normal priority and are done when this returns, and
+/// the builds that requests queue later run after `settled` (a lowered priority), so
+/// they never take a CPU from a serving thread.
+pub fn settle_prefilter_builds(settled: fn()) {
+    if let Some(Some(jobs)) = PREFILTER_BUILDER.get() {
+        let (done, wait) = mpsc::sync_channel(1);
+        if jobs.send(PrefilterJob::Settle(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+    let _ = PREFILTER_SETTLED.set(settled);
+}
+
 /// Hand a freshly parsed access file to the thread that builds deferred rewrite
 /// prefilters, one at a time and off the request path. The job holds only a weak
 /// reference, so an entry replaced before its turn is skipped.
-static PREFILTER_THREAD_INIT: OnceLock<fn()> = OnceLock::new();
-
-/// Register an optional hook invoked once on the background `hj-prefilter` thread
-/// before it compiles regex prefilters (e.g. lowering its OS scheduling priority to
-/// `SCHED_IDLE` without adding `unsafe` to `hj-rewrite`).
-pub fn set_prefilter_thread_init(init: fn()) {
-    let _ = PREFILTER_THREAD_INIT.set(init);
-}
-
 fn queue_prefilter_build(parsed: &Arc<Htaccess>) {
-    static BUILDER: OnceLock<Option<mpsc::Sender<Weak<Htaccess>>>> = OnceLock::new();
     if !parsed.prefilter_pending() {
         return;
     }
-    let builder = BUILDER.get_or_init(|| {
-        let (jobs, queue) = mpsc::channel::<Weak<Htaccess>>();
+    let builder = PREFILTER_BUILDER.get_or_init(|| {
+        let (jobs, queue) = mpsc::channel::<PrefilterJob>();
         std::thread::Builder::new()
             .name("hj-prefilter".into())
             .spawn(move || {
-                if let Some(init) = PREFILTER_THREAD_INIT.get() {
-                    init();
-                }
+                let mut settled = false;
                 for job in queue {
-                    if let Some(parsed) = job.upgrade() {
-                        parsed.build_prefilter();
+                    match job {
+                        PrefilterJob::Build(parsed) => {
+                            if !settled && let Some(hook) = PREFILTER_SETTLED.get() {
+                                hook();
+                                settled = true;
+                            }
+                            if let Some(parsed) = parsed.upgrade() {
+                                parsed.build_prefilter();
+                            }
+                        }
+                        PrefilterJob::Settle(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             })
@@ -250,7 +278,10 @@ fn queue_prefilter_build(parsed: &Arc<Htaccess>) {
             .map(|_| jobs)
     });
     match builder {
-        Some(jobs) if jobs.send(Arc::downgrade(parsed)).is_ok() => {}
+        Some(jobs)
+            if jobs
+                .send(PrefilterJob::Build(Arc::downgrade(parsed)))
+                .is_ok() => {}
         // No builder thread: build here, as an eager parse would have.
         _ => parsed.build_prefilter(),
     }

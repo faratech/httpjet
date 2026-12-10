@@ -1368,7 +1368,6 @@ fn per_core_https(
     binding: ListenerBinding,
     accept_stopped: worker_group::AcceptRetirement,
 ) {
-    hj_rewrite::set_prefilter_thread_init(crate::memtrim::lower_background_thread_priority);
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
     let _pinned_burst = crate::memtrim::pin_burst_pages(64, 8192, 4);
@@ -1723,7 +1722,6 @@ fn per_core_bridged(
     binding: ListenerBinding,
     accept_stopped: worker_group::AcceptRetirement,
 ) {
-    hj_rewrite::set_prefilter_thread_init(crate::memtrim::lower_background_thread_priority);
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
     let _pinned_burst = crate::memtrim::pin_burst_pages(64, 8192, 4);

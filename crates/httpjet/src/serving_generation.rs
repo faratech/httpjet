@@ -50,10 +50,7 @@ impl ServingView {
         }
     }
 
-    pub(crate) fn new_tracked(
-        live: Arc<ArcSwap<ServerState>>,
-        epoch: Arc<AtomicU64>,
-    ) -> Self {
+    pub(crate) fn new_tracked(live: Arc<ArcSwap<ServerState>>, epoch: Arc<AtomicU64>) -> Self {
         Self {
             pinned: live.load_full(),
             live,

@@ -375,10 +375,7 @@ fn gzip_file(src: &Path) -> io::Result<()> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(src)?;
-    let out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dst)?;
+    let out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
     // Level 1 + SIMD `zlib-rs` + 128 KiB read/write buffering on a `SCHED_IDLE` thread:
     // ~16x fewer read/write syscalls and ~4x faster deflate, never preempting serving cores.
     let mut reader = BufReader::with_capacity(GZIP_READ_BUF_CAPACITY, input);
@@ -393,7 +390,12 @@ fn gzip_file(src: &Path) -> io::Result<()> {
         // SAFETY: `writer.get_ref()` owns the open archive fd; advising DONTNEED
         // keeps bursty rolled log archives from evicting hot static/tmpfs pages.
         unsafe {
-            let _ = libc::posix_fadvise(writer.get_ref().as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            let _ = libc::posix_fadvise(
+                writer.get_ref().as_raw_fd(),
+                0,
+                0,
+                libc::POSIX_FADV_DONTNEED,
+            );
         }
     }
     std::fs::remove_file(src)?;
@@ -691,9 +693,7 @@ fn run_with_archiver(
                 Err(_) => break,
             }
         }
-        if wrote_line
-            && let Some(w) = writer.as_mut()
-        {
+        if wrote_line && let Some(w) = writer.as_mut() {
             let _ = w.flush();
         }
         if let Some(w) = writer.as_mut() {

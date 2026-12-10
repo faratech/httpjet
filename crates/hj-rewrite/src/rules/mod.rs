@@ -1552,8 +1552,7 @@ mod lookahead_conjunction_tests {
         .unwrap();
         assert!(cond_qs.uses_query_string);
 
-        let subst_qs =
-            RuleSet::parse("RewriteEngine On\nRewriteRule ^a$ /b?x=1 [L]\n").unwrap();
+        let subst_qs = RuleSet::parse("RewriteEngine On\nRewriteRule ^a$ /b?x=1 [L]\n").unwrap();
         assert!(subst_qs.uses_query_string);
 
         let qsd = RuleSet::parse("RewriteEngine On\nRewriteRule ^a$ /b [QSD,L]\n").unwrap();

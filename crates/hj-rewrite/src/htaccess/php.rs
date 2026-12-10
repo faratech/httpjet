@@ -662,7 +662,12 @@ mod tests {
         };
         let root = parse("AddType application/manifest+json .webmanifest\nAddType video/webm webm");
         assert_eq!(
-            ct(std::slice::from_ref(&root), "/site.webmanifest", "site.webmanifest").as_deref(),
+            ct(
+                std::slice::from_ref(&root),
+                "/site.webmanifest",
+                "site.webmanifest"
+            )
+            .as_deref(),
             Some("application/manifest+json")
         );
         assert_eq!(

@@ -54,7 +54,24 @@ enum Lifecycle {
     },
 }
 
-const MAX_QUEUED_OWNED_COMPLETIONS: usize = 64;
+/// Descriptors a multishot accept may hold between two polls of its stream.
+///
+/// Each one is a connection the kernel has already established: closing it resets a
+/// client that did nothing wrong. One driver turn can deliver a whole completion queue
+/// of them (2,048 with the default ring), so the bound must sit above that. It exists
+/// only so a stream nobody polls cannot collect descriptors without limit, and it
+/// equals the largest accept backlog the kernel would have queued for the listener.
+/// At 64 a burst of a few hundred connections to one listener lost most of them.
+const MAX_QUEUED_OWNED_COMPLETIONS: usize = 4096;
+
+static DROPPED_OWNED_COMPLETIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Accepted connections this process closed unserved because a multishot accept
+/// stream already held its limit of them. Any value above zero is lost clients.
+pub fn dropped_multishot_accepts() -> u64 {
+    DROPPED_OWNED_COMPLETIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn queue_multi_completion(
     results: &mut VecDeque<(io::Result<MaybeFd>, u32)>,
@@ -69,6 +86,8 @@ fn queue_multi_completion(
         || (result.is_err() && !io_uring::cqueue::more(flags))
     {
         results.push_back((result, flags));
+    } else if result.is_ok() {
+        DROPPED_OWNED_COMPLETIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -635,8 +654,43 @@ mod admission_tests {
         assert_eq!(results.len(), MAX_QUEUED_OWNED_COMPLETIONS);
         assert_ne!(unsafe { libc::fcntl(one, libc::F_GETFD) }, -1);
         assert_eq!(unsafe { libc::fcntl(two, libc::F_GETFD) }, -1);
+        assert!(dropped_multishot_accepts() >= 1, "a closed connection is counted");
         drop(results);
         assert_ne!(peer_one.as_raw_fd(), peer_two.as_raw_fd());
+    }
+    /// One driver turn can hand over a full completion queue of accepted connections
+    /// (2,048 with the default 1,024-entry ring): all of them must survive until the
+    /// stream is polled. With the limit at 64 the rest were closed (the 1,000-connection
+    /// benchmark rows lost a quarter of their connections to it).
+    #[test]
+    fn a_full_completion_queue_of_accepts_is_kept() {
+        let mut results = std::collections::VecDeque::new();
+        let mut peers = Vec::new();
+        for _ in 0..256 {
+            let (accepted, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peers.push(peer);
+            queue_multi_completion(
+                &mut results,
+                Ok(unsafe { MaybeFd::new_fd(accepted.into_raw_fd() as u32) }),
+                2,
+                true,
+            );
+        }
+        for _ in 256..2048 {
+            results.push_back((Err(io::Error::from(io::ErrorKind::WouldBlock)), 2));
+        }
+        let (last, last_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let last = last.into_raw_fd();
+        queue_multi_completion(
+            &mut results,
+            Ok(unsafe { MaybeFd::new_fd(last as u32) }),
+            2,
+            true,
+        );
+        assert_eq!(results.len(), 2049);
+        assert_ne!(unsafe { libc::fcntl(last, libc::F_GETFD) }, -1);
+        drop(results);
+        drop((peers, last_peer));
     }
     #[test]
     fn terminal_error_remains_observable_at_capacity() {

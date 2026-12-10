@@ -1357,7 +1357,9 @@ mod h3_codec_tests {
 
         // Zero-gap mid-size buckets (`257..=512` -> bucket 3, `513..=1024` -> bucket 4)
         // cover H3 request packets carrying User-Agent/Cookie/coalesced streams.
-        for (len, expected_bucket, cap_bound) in [(300usize, 3u8, 512usize), (420, 3, 512), (600, 4, 1024)] {
+        for (len, expected_bucket, cap_bound) in
+            [(300usize, 3u8, 512usize), (420, 3, 512), (600, 4, 1024)]
+        {
             let mid = numbered(len);
             let (p1, b1) = arena.stage(&mid);
             assert_eq!(b1, expected_bucket);

@@ -665,8 +665,7 @@ impl RuleSet {
         // (audit) Does anything read %{THE_REQUEST}? The pipeline only then pays to
         // attach the verbatim pre-decode target to the rewrite input.
         set.uses_the_request = rules_reference_the_request(&set.rules);
-        set.uses_query_string =
-            set.uses_the_request || rules_reference_query_string(&set.rules);
+        set.uses_query_string = set.uses_the_request || rules_reference_query_string(&set.rules);
         set.assign_id();
         Ok(set)
     }

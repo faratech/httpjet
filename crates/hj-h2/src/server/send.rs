@@ -219,12 +219,7 @@ fn emit_direct_backing_frames(
 /// Emit `1..=N` `mf`-sized DATA frames for an owned `Bytes` body directly into
 /// `out`, preserving the zero-backing single-frame fast path when `bytes.len() <= mf`.
 #[inline]
-pub(super) fn emit_direct_data_frames(
-    out: &mut OutQueue,
-    stream_id: u32,
-    bytes: Bytes,
-    mf: usize,
-) {
+pub(super) fn emit_direct_data_frames(out: &mut OutQueue, stream_id: u32, bytes: Bytes, mf: usize) {
     let total = bytes.len();
     if total <= mf {
         out.frames(|b| {

@@ -1572,7 +1572,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let logger = AccessLogger::spawn(dir.join("access.log"), LogFormat::Common, 0, 0, false);
         let mut buf = Vec::with_capacity(64 * 1024 + 512);
-        buf.extend_from_slice(b"127.0.0.1 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/2\" 200 1\n");
+        buf.extend_from_slice(
+            b"127.0.0.1 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/2\" 200 1\n",
+        );
         let orig_ptr = buf.as_ptr() as usize;
         logger.log_chunk(buf, 1);
 

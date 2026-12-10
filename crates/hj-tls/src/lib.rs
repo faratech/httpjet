@@ -3053,7 +3053,8 @@ mod tests {
             "0 intermediates (prod shape) ok"
         );
         assert!(
-            v.verify_client_cert(&leaf, std::slice::from_ref(&leaf), now).is_ok(),
+            v.verify_client_cert(&leaf, std::slice::from_ref(&leaf), now)
+                .is_ok(),
             "1 intermediate == depth ok"
         );
         assert!(

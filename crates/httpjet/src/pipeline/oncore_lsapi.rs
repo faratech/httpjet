@@ -290,21 +290,20 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
         ) {
             Ok(done) => Some(done),
             Err(response) => {
-                req.extensions_mut()
-                    .insert(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                req.extensions_mut().insert(hj_lsapi::LsapiResume::new(
+                    hj_lsapi::LsapiOutcome::Done {
                         response,
                         elapsed,
                         acquire: std::time::Duration::ZERO,
-                    }));
+                    },
+                ));
                 None
             }
         },
         Err(err) => {
-            req.extensions_mut()
-                .insert(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Failed {
-                    err,
-                    elapsed,
-                }));
+            req.extensions_mut().insert(hj_lsapi::LsapiResume::new(
+                hj_lsapi::LsapiOutcome::Failed { err, elapsed },
+            ));
             None
         }
     }
@@ -705,9 +704,7 @@ pub(super) fn maybe_store_fast_script_route(
         .env
         .iter()
         .filter(|(k, _)| {
-            k != "HTTP_ACCEPT_ENCODING"
-                && k != "HTTPS"
-                && (!query_agnostic || k != "QUERY_STRING")
+            k != "HTTP_ACCEPT_ENCODING" && k != "HTTPS" && (!query_agnostic || k != "QUERY_STRING")
         })
         .cloned()
         .collect();

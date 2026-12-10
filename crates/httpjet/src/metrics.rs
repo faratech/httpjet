@@ -1703,6 +1703,12 @@ fn render_metrics(
         purge.received.to_string(),
     );
     metric(
+        "httpjet_accept_queue_drops_total",
+        "counter",
+        "Accepted connections closed unserved because a worker's accept queue was full. Any value above zero is lost clients.",
+        monoio::dropped_multishot_accepts().to_string(),
+    );
+    metric(
         "httpjet_fast_memo_hits_total",
         "counter",
         "Finished-response memo hits served on the on-core fast path (#349).",

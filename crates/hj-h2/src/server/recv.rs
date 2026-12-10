@@ -1737,7 +1737,8 @@ impl StableRequestHead {
         // After an initial Stream-1 dynamic HPACK insert (`revision > 0`), seed the
         // template immediately on Stream 3 (`sid <= 3`) instead of waiting two more
         // streams so first-flight bursts enter `borrowed_headers` and batch replay.
-        let repeated = table_unchanged && (self.last_hash == Some(hash) || (revision > 0 && sid <= 3));
+        let repeated =
+            table_unchanged && (self.last_hash == Some(hash) || (revision > 0 && sid <= 3));
         self.last_hash = Some(hash);
         self.table_revision = revision;
         if repeated
@@ -2390,7 +2391,13 @@ mod pseudo_header_tests {
         let mut dup_cache = StableRequestHead::default();
         for sid in [5, 7] {
             assert!(matches!(
-                dup_cache.decode(&mut dup_decoder, &mut StreamState::default(), &dup_block, 4, sid),
+                dup_cache.decode(
+                    &mut dup_decoder,
+                    &mut StreamState::default(),
+                    &dup_block,
+                    4,
+                    sid
+                ),
                 Decoded::Ok
             ));
         }
