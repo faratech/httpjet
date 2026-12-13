@@ -380,46 +380,32 @@ pub fn coalesce_cookie_crumbs(headers: &mut HeaderMap) {
 /// prefix is ignored on both sides). Single-sourced so the static handler and the
 /// page cache cannot drift on validator semantics.
 pub fn if_none_match_matches(if_none_match: &str, etag: &str) -> bool {
-    fn norm(s: &str) -> &str {
-        s.trim().trim_start_matches("W/").trim()
-    }
-    let inm = if_none_match.trim();
-    if inm == "*" {
-        return true;
-    }
-    let want = norm(etag);
-    // A LiteSpeed `fileETag=28` ETag ends in `;;;"`; the compress transform rewrites the SERVED
-    // copy's variant slot to `;gz"` / `;br"` / `;zs"`, and that tagged value is what the client
-    // caches and returns in If-None-Match. Accept a same-length `;<codec>"` slot as matching the
-    // base `;;;"` (compare the core, ignoring the trailing 4-char slot) so a conditional GET on a
-    // COMPRESSED static asset still revalidates to 304 instead of a full retransmit — mirroring
-    // OpenLiteSpeed's `testMod` (`len -= 3`). Gated on the unambiguous `;;;"` shape, so weak
-    // page-cache validators (`W/"pc…"`) and arbitrary app ETags only ever match exactly.
-    let want_is_ls = want.as_bytes().ends_with(b";;;\"");
-    let want_core = if want_is_ls {
-        &want[..want.len() - 4]
-    } else {
-        want
-    };
-    inm.split(',').any(|tok| {
-        let t = norm(tok);
-        if t == want {
-            return true;
-        }
-        if want_is_ls && t.len() == want.len() {
-            let tb = t.as_bytes();
-            // candidate carries a `;XX"` variant slot (`;` + 2 chars + close-quote) of equal length
-            if tb.len() >= 4 && tb[tb.len() - 1] == b'"' && tb[tb.len() - 4] == b';' {
-                return t[..t.len() - 4] == *want_core;
-            }
-        }
-        false
-    })
+    let value = if_none_match.trim();
+    let etag = etag.trim();
+    let wanted = etag.strip_prefix("W/").unwrap_or(etag);
+    value == "*"
+        || value.strip_prefix("W/").unwrap_or(value) == wanted
+        || value.contains(',')
+            && entity_tags(value).any(|item| item.strip_prefix("W/").unwrap_or(item) == wanted)
 }
 
-/// The `If-None-Match` token that matched `etag` only through its variant slot
-/// (`"<core>;gz"` against `"<core>;;;"`), stripped of any weak prefix. A 304
-/// echoes it: the compressed 200 the client revalidates carried that tag.
+/// Iterate the comma-separated validators. Commas inside opaque tags are data.
+pub fn entity_tags(value: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    value
+        .split(move |ch| match ch {
+            '"' => {
+                quoted = !quoted;
+                false
+            }
+            ',' => !quoted,
+            _ => false,
+        })
+        .map(str::trim)
+}
+
+/// Identify a historical LiteSpeed compression-slot spelling for diagnostics.
+/// RFC validator comparisons must use the ETag of the selected representation.
 pub fn matched_etag_variant<'a>(inm: &'a str, etag: &str) -> Option<&'a str> {
     let core = etag.strip_suffix(";;;\"")?;
     inm.split(',')
@@ -623,21 +609,18 @@ mod tests {
         assert!(if_none_match_matches("\"x\", \"abc\"", "\"abc\"")); // list member
         assert!(if_none_match_matches("W/\"x\" , W/\"abc\" ", "W/\"abc\"")); // weak both sides
         assert!(!if_none_match_matches("\"other\"", "\"abc\""));
+        assert!(if_none_match_matches("W/\"a,b\", \"c\"", "\"a,b\""));
+        assert!(!if_none_match_matches("\"a,b\"", "\"b\""));
     }
 
     #[test]
-    fn if_none_match_compressed_variant_slot_matches_base() {
-        // The compress transform tags the served ETag; the client caches `;gz`/`;br`/`;zs` and
-        // revalidates against the freshly re-derived base `;;;` — all must match (→ 304).
-        let base = "\"400-6a1ce183-3e6b8b;;;\"";
-        assert!(if_none_match_matches("\"400-6a1ce183-3e6b8b;gz\"", base));
-        assert!(if_none_match_matches("\"400-6a1ce183-3e6b8b;br\"", base));
-        assert!(if_none_match_matches("\"400-6a1ce183-3e6b8b;zs\"", base));
-        assert!(if_none_match_matches(base, base)); // identity still matches
-        assert!(if_none_match_matches(
-            "W/\"x\", \"400-6a1ce183-3e6b8b;gz\"",
-            base
-        )); // list member
+    fn if_none_match_keeps_content_codings_distinct() {
+        let base = "\"asset;;;\"";
+        for tag in ["\"asset;gz\"", "\"asset;br\"", "\"asset;zs\""] {
+            assert!(!if_none_match_matches(tag, base));
+            assert!(!if_none_match_matches(base, tag));
+            assert!(if_none_match_matches(tag, tag));
+        }
     }
 
     #[test]

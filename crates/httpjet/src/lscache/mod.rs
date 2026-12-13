@@ -78,13 +78,13 @@ const HDR_XF_SHELL_AGE: HeaderName = HeaderName::from_static("x-wf-shell-age");
 /// mangle a `[::1]:443` Host header to `[` (or empty) and feed that to the
 /// self-redirect cache guard.
 pub fn request_host(req: &Request, ctx: &ReqCtx) -> String {
-    request_host_from_head(req.headers(), req.uri(), ctx)
+    request_host_from_head(req.headers(), req.uri(), &ctx.vhost_name)
 }
 
 pub(super) fn request_host_from_head(
     headers: &http::HeaderMap,
     uri: &http::Uri,
-    ctx: &ReqCtx,
+    vhost_name: &str,
 ) -> String {
     // SAME precedence as pipeline::dispatch's `route_key` (Host header first, then the URI
     // authority): the two MUST agree, else a request whose Host and absolute-form authority
@@ -96,13 +96,13 @@ pub(super) fn request_host_from_head(
         .get(http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| uri.host())
-        .unwrap_or(&ctx.vhost_name);
+        .unwrap_or(vhost_name);
     let h = hj_core::host_without_port(raw);
     // A port-only or empty authority (e.g. a bare ":443" Host) normalizes to "" — fall back
     // to the resolved vhost name so the self-redirect guard + the identity guard never run
     // against an empty host (which would make a self-redirect look like a different host).
     if h.is_empty() {
-        ctx.vhost_name.to_ascii_lowercase()
+        vhost_name.to_ascii_lowercase()
     } else {
         h
     }
@@ -583,6 +583,7 @@ pub struct CacheCtx<'a> {
     /// is excluded before dispatch cannot accidentally populate an empty key.
     pub enabled: bool,
     pub method: &'a Method,
+    /// Port-free, ASCII-lowercased request authority returned by `request_host`.
     pub host: &'a str,
     pub cookie: Option<&'a str>,
     pub identity: &'a str,
@@ -759,24 +760,20 @@ impl LookupCounters {
 /// cookie (`private_session_cookie`, `private_user_cookie`, or any entry in
 /// `private_cookies`), using PHP's `$_COOKIE` name mangling (#616/#656).
 fn has_any_private_or_member_cookie(raw: &str, cfg: &hj_pagecache::StoreConfig) -> bool {
-    if crate::pipeline::has_member_session_cookie(
-        raw,
-        &cfg.private_session_cookie,
-        &cfg.private_user_cookie,
-    ) {
-        return true;
-    }
-    if cfg.private_cookies.is_empty() {
-        return false;
-    }
+    let sess = cfg.private_session_cookie.trim();
+    let user = cfg.private_user_cookie.trim();
     raw.split(';').any(|kv| {
         let name = kv.split('=').next().unwrap_or("").trim();
         let Some(parsed) = hj_pagecache::php_cookie_name(name) else {
             return false;
         };
-        cfg.private_cookies
-            .iter()
-            .any(|p| !p.trim().is_empty() && parsed.name().eq_ignore_ascii_case(p.trim()))
+        let n = parsed.name();
+        (!sess.is_empty() && n.eq_ignore_ascii_case(sess))
+            || (!user.is_empty() && n.eq_ignore_ascii_case(user))
+            || cfg.private_cookies.iter().any(|p| {
+                let p = p.trim();
+                !p.is_empty() && n.eq_ignore_ascii_case(p)
+            })
     })
 }
 
@@ -799,14 +796,14 @@ pub(crate) fn guest_cookie_vary_for_memo(
     if raw.len() > 1024 {
         return None;
     }
-    if has_any_private_or_member_cookie(raw, cfg) {
-        return None;
-    }
-    Some(compute_vary_value_with_defaults(
-        Some(raw),
+    hj_pagecache::key::compute_guest_vary_value_with_defaults(
+        raw,
+        &cfg.private_session_cookie,
+        &cfg.private_user_cookie,
+        &cfg.private_cookies,
         &cfg.vary_cookies,
         &cfg.vary_defaults,
-    ))
+    )
 }
 
 /// Multi-header counterpart to [`guest_cookie_vary_for_memo`] for RFC 7540 §8.1.2.5 /
@@ -822,31 +819,52 @@ pub(crate) fn guest_cookie_vary_for_memo_headers(
     if !cfg.response_memo {
         return None;
     }
-    let mut joined = String::new();
-    let mut count = 0usize;
-    for val in headers.get_all(http::header::COOKIE) {
-        let raw = val.to_str().ok()?;
-        let added = raw.len() + if count > 0 { 2 } else { 0 };
-        if joined.len().saturating_add(added) > 1024 {
-            return None;
-        }
-        if has_any_private_or_member_cookie(raw, cfg) {
-            return None;
-        }
-        if count > 0 {
-            joined.push_str("; ");
-        }
-        joined.push_str(raw);
-        count += 1;
-    }
-    if count == 0 {
+    let mut iter = headers.get_all(http::header::COOKIE).iter();
+    let first = iter.next()?.to_str().ok()?;
+    if first.len() > 1024 {
         return None;
     }
-    Some(compute_vary_value_with_defaults(
-        Some(&joined),
+    // Single-header fast path (99%+ of requests): zero `joined` String allocation,
+    // single scan over `first.split(';')`.
+    let Some(second) = iter.next() else {
+        return hj_pagecache::key::compute_guest_vary_value_with_defaults(
+            first,
+            &cfg.private_session_cookie,
+            &cfg.private_user_cookie,
+            &cfg.private_cookies,
+            &cfg.vary_cookies,
+            &cfg.vary_defaults,
+        );
+    };
+    let second_raw = second.to_str().ok()?;
+    if first
+        .len()
+        .saturating_add(2)
+        .saturating_add(second_raw.len())
+        > 1024
+    {
+        return None;
+    }
+    let mut joined = String::with_capacity(first.len() + 2 + second_raw.len());
+    joined.push_str(first);
+    joined.push_str("; ");
+    joined.push_str(second_raw);
+    for val in iter {
+        let raw = val.to_str().ok()?;
+        if joined.len().saturating_add(2).saturating_add(raw.len()) > 1024 {
+            return None;
+        }
+        joined.push_str("; ");
+        joined.push_str(raw);
+    }
+    hj_pagecache::key::compute_guest_vary_value_with_defaults(
+        &joined,
+        &cfg.private_session_cookie,
+        &cfg.private_user_cookie,
+        &cfg.private_cookies,
         &cfg.vary_cookies,
         &cfg.vary_defaults,
-    ))
+    )
 }
 
 pub(crate) fn response_variant_codec(response: &Response) -> Option<u8> {
@@ -934,11 +952,25 @@ fn response_memo_deadline(stored_at: Instant, ttl: Duration, now: Instant) -> Op
     response_memo_deadlines(stored_at, ttl, now).map(|(_, deadline, _)| deadline)
 }
 
+/// Response scope to use when negotiating a cached conditional request.
+#[derive(Clone, Copy)]
+pub(crate) struct CachePrecondition<'a> {
+    pub headers: &'a HeaderMap,
+    pub response_chain: &'a [Arc<Htaccess>],
+    pub response_rel: &'a str,
+}
+
+/// Earlier preconditions that require the origin to evaluate the request.
+pub(crate) fn origin_preconditions(headers: &HeaderMap) -> bool {
+    headers.contains_key(http::header::IF_MATCH)
+        || headers.contains_key(http::header::IF_UNMODIFIED_SINCE)
+}
+
 pub fn cache_lookup(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    if_none_match: Option<&str>,
+    if_none_match: Option<CachePrecondition<'_>>,
     force_miss: bool,
     gates: Option<&SharedCacheGates>,
 ) -> CacheOutcome {
@@ -950,7 +982,7 @@ pub fn cache_lookup(
         force_miss,
         gates,
         LookupMode::Full,
-        false,
+        None,
     );
     state
         .metrics
@@ -966,17 +998,19 @@ pub fn cache_lookup_fast_path(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    if_none_match: Option<&str>,
+    if_none_match: Option<CachePrecondition<'_>>,
 ) -> CacheOutcome {
-    cache_lookup_fast_path_with_memo(state, ctx, cc, if_none_match, false)
+    cache_lookup_fast_path_with_memo(state, ctx, cc, if_none_match, None)
 }
 
+/// A file limit requests a public memo lease. The limit applies only to
+/// file-backed hits, leaving the ordinary buffered page policy unchanged.
 pub(crate) fn cache_lookup_fast_path_with_memo(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    if_none_match: Option<&str>,
-    memo_requested: bool,
+    if_none_match: Option<CachePrecondition<'_>>,
+    memo_file_limit: Option<u64>,
 ) -> CacheOutcome {
     let outcome = lookup(
         state,
@@ -986,7 +1020,7 @@ pub(crate) fn cache_lookup_fast_path_with_memo(
         false,
         None,
         LookupMode::FastPath,
-        memo_requested,
+        memo_file_limit,
     );
     state
         .metrics
@@ -1000,11 +1034,11 @@ fn lookup(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    if_none_match: Option<&str>,
+    if_none_match: Option<CachePrecondition<'_>>,
     force_miss: bool,
     gates: Option<&SharedCacheGates>,
     mode: LookupMode,
-    memo_requested: bool,
+    memo_file_limit: Option<u64>,
 ) -> CacheOutcome {
     if !cc.enabled {
         return CacheOutcome::Bypass;
@@ -1126,9 +1160,20 @@ fn lookup(
         PrivateRoute::Private { owner, .. } => *owner,
         _ => 0,
     };
-    let host_cow = key_host_cow(ctx, cc);
+    let alias = cache_alias_host(&ctx.vhost_name, cc.host, cc.host_foreign);
+    let namespace = canonical_cache_namespace(ctx);
+    let host_cow = match (alias, namespace) {
+        (Some(host), _) => {
+            // Both dispatchers build CacheCtx with request_host_from_head, which
+            // has already normalized the authority, including mixed-case aliases.
+            debug_assert!(!host.bytes().any(|byte| byte.is_ascii_uppercase()));
+            Cow::Borrowed(host)
+        }
+        (None, Some(namespace)) => Cow::Borrowed(namespace.host.as_str()),
+        (None, None) => lowercase_cache_host(&ctx.vhost_name),
+    };
     let base_key_ref = hj_pagecache::PageCacheKeyRef {
-        vhost_id: vhost_id_hash(&ctx.vhost_name),
+        vhost_id: namespace.map_or_else(|| vhost_id_hash(&ctx.vhost_name), |entry| entry.vhost_id),
         secure: ctx.is_tls,
         host: &host_cow,
         path: cc.req_path,
@@ -1136,7 +1181,18 @@ fn lookup(
         vary_value: &full_vary_cow,
         private_owner,
     };
-    let key_hash = hj_pagecache::key_hash_ref(&base_key_ref);
+    let key_hash = match namespace {
+        Some(namespace) => {
+            let scheme = usize::from(ctx.is_tls);
+            let prefix = if alias.is_none() {
+                namespace.canonical_hash_prefix[scheme]
+            } else {
+                hj_pagecache::key_hash_host_prefix(namespace.vhost_hash_prefix[scheme], &host_cow)
+            };
+            hj_pagecache::key_hash_ref_with_prefix(&base_key_ref, prefix)
+        }
+        None => hj_pagecache::key_hash_ref(&base_key_ref),
+    };
     let varied_owned_key: hj_pagecache::PageCacheKey;
     let resolved_identity: Cow<'_, str>;
     let (key_ref, key_hash, identity, varied_base) = if !url_vary_may_apply(cc, store, key_hash) {
@@ -1155,24 +1211,22 @@ fn lookup(
             r.varied_base,
         )
     };
-    // (W-TinyLFU) Record this cacheable lookup in the admission sketch — true access frequency
-    // (hit OR miss), so the store-admission gate can reject one-hit-wonders. Cheap atomic bumps.
-    // The fast path records only the hits it serves (see `LookupMode`).
-    if mode == LookupMode::Full {
-        state.page_cache_admission.record(key_hash);
-    }
-    // A background refresh re-runs the request only to RENDER + store: it has passed the
-    // same bypass gates and computed the same key as a real request, but must not serve the
-    // stale entry (that would loop). Returning Miss drives the single-flight render + store.
+    // A refresh renders and stores without reading the stale entry. It still
+    // accounts for exactly one full lookup in the admission sketch.
     if force_miss {
+        if mode == LookupMode::Full {
+            state.page_cache_admission.record(key_hash);
+        }
         return CacheOutcome::Miss(key_hash);
     }
-    let memo_epoch =
-        (memo_requested && mode == LookupMode::FastPath && store.config().response_memo)
-            .then(|| store.memo_epoch());
+    let memo = memo_file_limit
+        .filter(|_| mode == LookupMode::FastPath && store.config().response_memo)
+        .map(|limit| (store.memo_epoch(), limit));
     let now = Instant::now();
     let probed = match mode {
-        LookupMode::Full => store.get_entry_hashed_ref(key_hash, &key_ref, identity, now),
+        LookupMode::Full => state.page_cache_admission.record_lookup(key_hash, || {
+            store.get_entry_hashed_ref(key_hash, &key_ref, identity, now)
+        }),
         LookupMode::FastPath => {
             store.get_entry_hashed_uncounted_ref(key_hash, &key_ref, identity, now)
         }
@@ -1293,40 +1347,36 @@ fn lookup(
         };
     }
     // Conditional revalidation: when CF's edge copy goes stale-but-revalidatable it sends
-    // a conditional GET (If-None-Match) to the origin. If it matches our stored validator,
-    // answer 304 (validators only) instead of re-shipping the full 50–200 KB HTML body
+    // a conditional GET (If-None-Match) to the origin. A match against the negotiated
+    // representation's validator returns 304 instead of re-shipping the full HTML body
     // across the CF→origin hop. The store path synthesizes a weak ETag when the backend
     // gives none (XenForo pages usually don't), so this is what makes CF revalidation cheap.
     // RFC 9110 §13.2.1: preconditions are ignored when the response would not be 2xx.
-    if let (Some(inm), Some(etag), true) = (
-        if_none_match,
-        hit::entry_etag(&entry),
-        (200..300).contains(&entry.status),
-    ) {
-        if hit::if_none_match_matches(inm, etag) {
-            let mut resp = hit::not_modified(
-                &entry,
-                etag,
-                now,
-                inm,
-                AcceptEncoding::parse(egress_ae(state, ctx)),
-                &state.compress,
-            );
-            // Apply the SAME private-tier guarantees as the 200 hit below: a private-routed
-            // 304 must match its owner (else degrade to a miss, never cross-serve), and must
-            // NEVER advertise a shared-cacheable Cache-Control — force `private, no-store` so
-            // a 304's validators/freshness can't be stored/replayed by Cloudflare cross-user.
-            if let PrivateRoute::Private { owner, .. } = &route {
-                if entry.scope != (hj_pagecache::PageScope::Private { owner_hash: *owner }) {
-                    return CacheOutcome::Miss(key_hash);
-                }
-                force_cache_control(resp.headers_mut(), "private, no-store");
-                strip_shared_cdn_cache_directives(resp.headers_mut());
+    if let Some(mut resp) = if_none_match.and_then(|condition| {
+        hit::not_modified(
+            &entry,
+            now,
+            condition,
+            cc.req_path,
+            AcceptEncoding::parse(egress_ae(state, ctx)),
+            &state.compress,
+            Some(store),
+        )
+    }) {
+        // Apply the SAME private-tier guarantees as the 200 hit below: a private-routed
+        // 304 must match its owner (else degrade to a miss, never cross-serve), and must
+        // NEVER advertise a shared-cacheable Cache-Control — force `private, no-store` so
+        // a 304's validators/freshness can't be stored/replayed by Cloudflare cross-user.
+        if let PrivateRoute::Private { owner, .. } = &route {
+            if entry.scope != (hj_pagecache::PageScope::Private { owner_hash: *owner }) {
+                return CacheOutcome::Miss(key_hash);
             }
-            maybe_spawn_finalize(state, ctx, &key_ref, key_hash, &entry);
-            record_fast_path_hit(state, store, mode, key_hash);
-            return CacheOutcome::Hit(resp);
+            force_cache_control(resp.headers_mut(), "private, no-store");
+            strip_shared_cdn_cache_directives(resp.headers_mut());
         }
+        maybe_spawn_finalize(state, ctx, &key_ref, key_hash, &entry);
+        record_fast_path_hit(state, store, mode, key_hash);
+        return CacheOutcome::Hit(resp);
     }
     // (PC1) The client's Accept-Encoding (or forced zstd for a CF peer) selects a variant.
     let accept_encoding = AcceptEncoding::parse(egress_ae(state, ctx));
@@ -1421,7 +1471,7 @@ fn lookup(
             // replace and unlink its pathname. The response keeps that inode alive.
             maybe_spawn_finalize(state, ctx, &key_ref, key_hash, &entry);
             record_fast_path_hit(state, store, mode, key_hash);
-            if let Some(purge_epoch) = memo_epoch
+            if let Some((purge_epoch, file_limit)) = memo
                 && method == Method::GET
                 && varied_base.is_none()
                 && cc.cookie.is_none_or(|raw| {
@@ -1430,8 +1480,11 @@ fn lookup(
                 && matches!(route, PrivateRoute::Public)
                 && matches!(entry.scope, hj_pagecache::PageScope::Public)
                 && resp.status() == StatusCode::OK
-                && matches!(resp.body(), Body::Full(body)
-                    if body.len() <= crate::pipeline::fast_memo::MAX_BODY)
+                && crate::pipeline::fast_memo::page_body_eligible(
+                    &entry,
+                    &resp,
+                    store.config().hot_mem_bytes.min(file_limit),
+                )
                 && let Some((fresh_until, deadline, initial_age_secs)) =
                     response_memo_deadlines(entry.stored_at, entry.ttl, now)
                 && let Some(lease) = store.lease_snapshot_hashed(key_hash, &entry)
@@ -1561,7 +1614,7 @@ fn build_hit_response_with_successor_retry(
         || stored_file_body(store, candidate, Some(&snapshot_failures)),
     ) {
         store.settle_body_read_failures(snapshot_failures, false);
-        return Some(response);
+        return Some(pin_shared_key(response, entry));
     }
 
     // Remove a genuinely broken current version, but never a replacement
@@ -1610,6 +1663,13 @@ fn build_hit_response_with_successor_retry(
         // The successor itself failed to resolve. Retire it only if this exact
         // snapshot is still current; another enrichment remains untouched.
         store.invalidate_entry_if_current(key, entry);
+    }
+    response.map(|response| pin_shared_key(response, entry))
+}
+
+fn pin_shared_key(mut response: Response, entry: &Arc<CachedResponse>) -> Response {
+    if let Some(key) = response.extensions_mut().get_mut::<PageHitSharedKey>() {
+        key.entry = Some(Arc::downgrade(entry));
     }
     response
 }
@@ -2274,11 +2334,37 @@ pub(crate) fn cache_alias_host<'a>(
 fn key_host_cow<'a>(ctx: &'a ReqCtx, cc: &'a CacheCtx<'_>) -> Cow<'a, str> {
     let raw =
         cache_alias_host(&ctx.vhost_name, cc.host, cc.host_foreign).unwrap_or(&ctx.vhost_name);
-    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(raw.to_ascii_lowercase())
+    lowercase_cache_host(raw)
+}
+
+fn lowercase_cache_host(host: &str) -> Cow<'_, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(raw)
+        Cow::Borrowed(host)
     }
+}
+
+fn canonical_cache_namespace(
+    ctx: &ReqCtx,
+) -> Option<&hj_config::model::CanonicalPageCacheNamespace> {
+    let namespace = ctx.vhost.page_cache_namespace.get_or_init(|| {
+        let vhost_id = vhost_id_hash(&ctx.vhost_name);
+        let host = ctx.vhost_name.to_ascii_lowercase();
+        let vhost_hash_prefix =
+            [false, true].map(|tls| hj_pagecache::key_hash_vhost_prefix(vhost_id, tls));
+        let canonical_hash_prefix =
+            vhost_hash_prefix.map(|prefix| hj_pagecache::key_hash_host_prefix(prefix, &host));
+        hj_config::model::CanonicalPageCacheNamespace {
+            vhost_name: ctx.vhost_name.clone(),
+            host,
+            vhost_id,
+            vhost_hash_prefix,
+            canonical_hash_prefix,
+        }
+    });
+    // A VHostConfig may be shared by callers under different names.
+    (namespace.vhost_name == ctx.vhost_name).then_some(namespace)
 }
 
 fn key_host(ctx: &ReqCtx, cc: &CacheCtx<'_>) -> String {
@@ -3271,7 +3357,7 @@ fn capsule_public_fallback_lookup(
     store: &hj_pagecache::PageStore,
     now: Instant,
     dedicated_key_hash: u64,
-    if_none_match: Option<&str>,
+    if_none_match: Option<CachePrecondition<'_>>,
 ) -> CacheOutcome {
     if !capsule_public_fallback_allowed(state, cc, store) {
         return CacheOutcome::Miss(dedicated_key_hash);
@@ -3299,58 +3385,54 @@ fn capsule_public_fallback_lookup(
     }
 
     // RFC 9110 §13.2.1: preconditions are ignored when the response would not be 2xx.
-    if let (Some(inm), Some(etag), true) = (
-        if_none_match,
-        hit::entry_etag(&entry),
-        (200..300).contains(&entry.status),
-    ) {
-        if hit::if_none_match_matches(inm, etag) {
-            let mut resp = hit::not_modified(
-                &entry,
-                etag,
-                now,
-                inm,
-                AcceptEncoding::parse(egress_ae(state, ctx)),
-                &state.compress,
-            );
-            mark_capsule(
-                resp.headers_mut(),
-                if stale {
-                    "hit,stale-public-fallback"
-                } else {
-                    "hit,public-fallback"
-                },
-            );
-            mark_hot_path(
-                resp.headers_mut(),
-                if stale { "l2-stale" } else { "l1-fresh" },
-            );
-            let age_secs = mark_shell_age(resp.headers_mut(), &entry, now);
+    if let Some(mut resp) = if_none_match.and_then(|condition| {
+        hit::not_modified(
+            &entry,
+            now,
+            condition,
+            cc.req_path,
+            AcceptEncoding::parse(egress_ae(state, ctx)),
+            &state.compress,
+            Some(store),
+        )
+    }) {
+        mark_capsule(
+            resp.headers_mut(),
             if stale {
-                apply_stale_cf_egress(resp.headers_mut());
-            }
-            apply_capsule_member_egress(resp.headers_mut());
-            if !stale {
-                maybe_spawn_finalize(state, ctx, &key, key_hash, &entry);
-            }
-            // The public-fallback path is reachable only by a member candidate
-            // (capsule_public_fallback_allowed gates on capsule_member_candidate).
-            record_capsule_hit(
-                state,
-                if stale {
-                    "public_fallback_stale"
-                } else {
-                    "public_fallback"
-                },
-                true,
-                age_secs,
-            );
-            return if stale {
-                CacheOutcome::CapsuleStaleHit(resp, key_hash)
+                "hit,stale-public-fallback"
             } else {
-                CacheOutcome::Hit(resp)
-            };
+                "hit,public-fallback"
+            },
+        );
+        mark_hot_path(
+            resp.headers_mut(),
+            if stale { "l2-stale" } else { "l1-fresh" },
+        );
+        let age_secs = mark_shell_age(resp.headers_mut(), &entry, now);
+        if stale {
+            apply_stale_cf_egress(resp.headers_mut());
         }
+        apply_capsule_member_egress(resp.headers_mut());
+        if !stale {
+            maybe_spawn_finalize(state, ctx, &key, key_hash, &entry);
+        }
+        // The public-fallback path is reachable only by a member candidate
+        // (capsule_public_fallback_allowed gates on capsule_member_candidate).
+        record_capsule_hit(
+            state,
+            if stale {
+                "public_fallback_stale"
+            } else {
+                "public_fallback"
+            },
+            true,
+            age_secs,
+        );
+        return if stale {
+            CacheOutcome::CapsuleStaleHit(resp, key_hash)
+        } else {
+            CacheOutcome::Hit(resp)
+        };
     }
 
     let accept_encoding = AcceptEncoding::parse(egress_ae(state, ctx));
@@ -3481,7 +3563,7 @@ pub fn capsule_lookup(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
-    if_none_match: Option<&str>,
+    if_none_match: Option<CachePrecondition<'_>>,
     gates: Option<&SharedCacheGates>,
 ) -> CacheOutcome {
     if !cc.enabled {
@@ -3631,30 +3713,26 @@ pub fn capsule_lookup(
         return capsule_public_fallback_lookup(state, ctx, cc, store, now, key_hash, if_none_match);
     }
     // RFC 9110 §13.2.1: preconditions are ignored when the response would not be 2xx.
-    if let (Some(inm), Some(etag), true) = (
-        if_none_match,
-        hit::entry_etag(&entry),
-        (200..300).contains(&entry.status),
-    ) {
-        if hit::if_none_match_matches(inm, etag) {
-            let mut resp = hit::not_modified(
-                &entry,
-                etag,
-                now,
-                inm,
-                AcceptEncoding::parse(egress_ae(state, ctx)),
-                &state.compress,
-            );
-            mark_capsule(resp.headers_mut(), "hit");
-            mark_hot_path(resp.headers_mut(), "l1-fresh");
-            let age_secs = mark_shell_age(resp.headers_mut(), &entry, now);
-            if member {
-                apply_capsule_member_egress(resp.headers_mut());
-            }
-            maybe_spawn_finalize(state, ctx, &key, key_hash, &entry);
-            record_capsule_hit(state, "dedicated", member, age_secs);
-            return CacheOutcome::Hit(resp);
+    if let Some(mut resp) = if_none_match.and_then(|condition| {
+        hit::not_modified(
+            &entry,
+            now,
+            condition,
+            cc.req_path,
+            AcceptEncoding::parse(egress_ae(state, ctx)),
+            &state.compress,
+            Some(store),
+        )
+    }) {
+        mark_capsule(resp.headers_mut(), "hit");
+        mark_hot_path(resp.headers_mut(), "l1-fresh");
+        let age_secs = mark_shell_age(resp.headers_mut(), &entry, now);
+        if member {
+            apply_capsule_member_egress(resp.headers_mut());
         }
+        maybe_spawn_finalize(state, ctx, &key, key_hash, &entry);
+        record_capsule_hit(state, "dedicated", member, age_secs);
+        return CacheOutcome::Hit(resp);
     }
     let accept_encoding = AcceptEncoding::parse(egress_ae(state, ctx));
     let capsule_shell = capsule_entry_shell_capable(&entry);
@@ -3769,12 +3847,15 @@ fn stale_if_error_fallback(
     } = resolved_cache_key(state, ctx, cc, store, route)?;
     let identity: &str = &identity;
     let now = Instant::now();
-    let mut entry = match store.get_entry_hashed(key_hash, &key, identity, now) {
+    let mut entry = match store.get_entry_hashed_uncounted(key_hash, &key, identity, now) {
         hj_pagecache::EntryState::Fresh(e)
         | hj_pagecache::EntryState::Stale(e)
         | hj_pagecache::EntryState::ErrorOnly(e) => e,
         hj_pagecache::EntryState::Miss => return None,
     };
+    if !matches!(entry.scope, hj_pagecache::PageScope::Public) {
+        return None;
+    }
     // A fresh opt-in 404/410 stored while this render failed must never stand in
     // for the 5xx (#783).
     if entry.status >= 400 {
@@ -3796,7 +3877,8 @@ fn stale_if_error_fallback(
         AcceptEncoding::parse(egress_ae(state, ctx)),
         method == Method::HEAD,
         |candidate| {
-            candidate.status < 400
+            matches!(candidate.scope, hj_pagecache::PageScope::Public)
+                && candidate.status < 400
                 && (candidate.dict_gen == 0 || matching_dict(state, candidate.dict_gen).is_some())
                 && !entry_is_self_redirect(candidate, ctx.is_tls, host, req_path, req_query)
         },
@@ -4326,6 +4408,13 @@ pub async fn cache_store_leading(
     // cacheable-vs-why-bypassed mix (decides the private-cache go/no-go).
     state.telemetry.record_cache_disposition(&disposition);
     learn_script_memo(state, ctx, cc, &disposition, parts.status, &parts.headers);
+    // Purges, session invalidation and script learning are complete. An
+    // explicit bypass needs no store route or vary key. Keep server errors
+    // on the normal path so they can still select a stale response.
+    if status < 500 && matches!(disposition, Disposition::Bypass(_)) {
+        strip_control_headers(&mut parts.headers);
+        return Response::from_parts(parts, body);
+    }
     let is_sse = parts
         .headers
         .get(CONTENT_TYPE)
@@ -5821,7 +5910,11 @@ struct FillPump {
 
 impl FillPump {
     fn abandon(&mut self, why: FillEnd) {
-        self.commit = None;
+        if let Some(commit) = self.commit.take()
+            && let Some(store) = commit.state.page_cache.as_deref()
+        {
+            retire_superseded_url_vary(store, &commit.entry.url_vary);
+        }
         self.encoded = None;
         fill_copy(&self.copy).abandon(why);
     }

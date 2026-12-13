@@ -20,6 +20,7 @@ hyper = { workspace = true }
 h2 = "0.4"
 hyper-util = { workspace = true }
 parking_lot = { workspace = true }
+hashbrown = { workspace = true }
 # TCP keepalive on dialed-upstream + WebSocket sockets so a silently dead peer
 # is reaped instead of pinning a maxConns permit / relay task / fds forever.
 socket2 = { workspace = true }

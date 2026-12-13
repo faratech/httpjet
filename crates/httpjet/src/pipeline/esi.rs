@@ -142,16 +142,24 @@ pub(crate) fn prepare_cached_template(
         return Err(Error::Limit);
     }
     let parsed = parse(bytes)?;
-    let mut inline = parsed
-        .into_iter()
-        .filter_map(|element| match element {
-            Element::Inline(range) => Some(range),
-            _ => None,
-        })
-        .peekable();
-    if inline.peek().is_none() {
-        return Ok(None);
+    let stored_includes = include_signature(&parsed);
+    // An inline block inside a quoted attribute of a valid tag is not parsed as one,
+    // so it would be stored whole, seed value included: no stored template may hold
+    // inline markup at all.
+    if !parsed
+        .iter()
+        .any(|element| matches!(element, Element::Inline(_)))
+    {
+        return if holds_inline_markup(bytes) {
+            Err(Error::Markup)
+        } else {
+            Ok(None)
+        };
     }
+    let inline = parsed.into_iter().filter_map(|element| match element {
+        Element::Inline(range) => Some(range),
+        _ => None,
+    });
     let mut lease = BodyBufferLease::new(budget.clone());
     if !lease.reserve(bytes.len() as u64) {
         return Err(Error::Limit);
@@ -166,10 +174,43 @@ pub(crate) fn prepare_cached_template(
         offset = block.end;
     }
     sanitized.extend_from_slice(&bytes[offset..]);
+    // Text that was malformed only because an inline block sat inside it can become a
+    // valid tag once that block is replaced: the stored copy must parse to exactly the
+    // includes this one did, and to no inline block.
+    let reparsed = parse_with(&sanitized, false)?;
+    if holds_inline_markup(&sanitized) || include_signature(&reparsed) != stored_includes {
+        return Err(Error::Markup);
+    }
     Ok(Some(lease.into_bytes(sanitized)))
 }
 
+fn holds_inline_markup(bytes: &[u8]) -> bool {
+    [b"<esi:inline".as_slice(), b"<esi_inline"]
+        .iter()
+        .any(|needle| memchr::memmem::find(bytes, needle).is_some())
+}
+
+fn include_signature(elements: &[Element<'_>]) -> Vec<(String, Option<String>, bool, bool, bool)> {
+    elements
+        .iter()
+        .filter_map(|element| match element {
+            Element::Include(include) => Some((
+                include.src.to_string(),
+                include.alt.as_ref().map(ToString::to_string),
+                include.continue_on_error,
+                include.public,
+                include.cacheable,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 fn parse(bytes: &[u8]) -> Result<Vec<Element<'_>>, Error> {
+    parse_with(bytes, true)
+}
+
+fn parse_with(bytes: &[u8], count: bool) -> Result<Vec<Element<'_>>, Error> {
     let mut rest = bytes;
     let mut elements = Vec::new();
     let mut includes = 0;
@@ -191,51 +232,28 @@ fn parse(bytes: &[u8]) -> Result<Vec<Element<'_>>, Error> {
                     .map(|body| (body, b"</esi_remove>".as_slice()))
             });
         if let Some((body, closing)) = removed {
-            let end = find(body, closing).ok_or(Error::Markup)?;
-            if next_tag(&body[..end]).is_some() {
-                return Err(Error::Markup);
-            }
+            let end = closing_tag(body, closing)?;
             rest = &body[end + closing.len()..];
         } else {
-            let end = tag_end(tag)?;
-            let text = std::str::from_utf8(&tag[..end]).map_err(|_| Error::Markup)?;
-            let (text, inline_close) = if let Some(body) = text.strip_prefix("<esi:") {
-                (body, b"</esi:inline>".as_slice())
-            } else {
-                (
-                    text.strip_prefix("<esi_").ok_or(Error::Markup)?,
-                    b"</esi_inline>".as_slice(),
-                )
-            };
-            let (name, attributes) = text.split_once(char::is_whitespace).ok_or(Error::Markup)?;
-            if name == "inline" {
-                validate_inline(attributes)?;
-                let body = &tag[end + 1..];
-                let closing_start = find(body, inline_close).ok_or(Error::Markup)?;
-                let start = bytes.len() - tag.len();
-                let length = end + 1 + closing_start + inline_close.len();
-                if next_tag(&body[..closing_start]).is_some() {
-                    return Err(Error::Markup);
+            match parse_tag(bytes, tag, &mut includes) {
+                Ok((element, next)) => {
+                    elements.extend(element);
+                    rest = next;
                 }
-                elements.push(Element::Inline(start..start + length));
-                rest = &tag[length..];
-                continue;
-            }
-            let attributes = attributes.strip_suffix('/').ok_or(Error::Markup)?;
-            match name {
-                "comment" => {
-                    parse_attributes(attributes)?;
-                }
-                "include" => {
-                    includes += 1;
-                    if includes > MAX_INCLUDES {
-                        return Err(Error::Limit);
+                // Markup the application did not mean as ESI (user text that happens to
+                // contain `<esi:`) stays text instead of failing the whole page. Only
+                // `inline` and `remove` still fail closed: taking a broken `inline` as text
+                // would leave its private seed value in a stored template.
+                Err(Error::Markup) if !is_structural(tag) => {
+                    if count {
+                        MARKUP_IGNORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    elements.push(Element::Include(parse_include(attributes)?));
+                    let (lt, after) = tag.split_at_checked(1).ok_or(Error::Markup)?;
+                    elements.push(Element::Literal(lt));
+                    rest = after;
                 }
-                _ => return Err(Error::Markup),
+                Err(error) => return Err(error),
             }
-            rest = &tag[end + 1..];
         }
     }
     if !rest.is_empty() {
@@ -244,20 +262,93 @@ fn parse(bytes: &[u8]) -> Result<Vec<Element<'_>>, Error> {
     Ok(elements)
 }
 
+/// Total ESI-looking tags kept as text because they were not valid ESI markup.
+pub(crate) static MARKUP_IGNORED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `inline` and `remove` delimit content that must never be served or stored as text.
+fn is_structural(tag: &[u8]) -> bool {
+    let name = tag
+        .strip_prefix(b"<esi:")
+        .or_else(|| tag.strip_prefix(b"<esi_"))
+        .unwrap_or_default();
+    let len = name
+        .iter()
+        .take_while(|byte| byte.is_ascii_lowercase())
+        .count();
+    matches!(name.get(..len), Some(b"inline" | b"remove"))
+}
+
+/// One ESI tag other than `remove` at the start of `tag`: the element it adds, if
+/// any, and the bytes after it.
+fn parse_tag<'a>(
+    bytes: &'a [u8],
+    tag: &'a [u8],
+    includes: &mut usize,
+) -> Result<(Option<Element<'a>>, &'a [u8]), Error> {
+    let end = tag_end(tag)?;
+    let text = std::str::from_utf8(&tag[..end]).map_err(|_| Error::Markup)?;
+    let (text, inline_close) = if let Some(body) = text.strip_prefix("<esi:") {
+        (body, b"</esi:inline>".as_slice())
+    } else {
+        (
+            text.strip_prefix("<esi_").ok_or(Error::Markup)?,
+            b"</esi_inline>".as_slice(),
+        )
+    };
+    let (name, attributes) = text.split_once(char::is_whitespace).ok_or(Error::Markup)?;
+    if name == "inline" {
+        validate_inline(attributes)?;
+        let body = &tag[end + 1..];
+        let closing_start = closing_tag(body, inline_close)?;
+        let start = bytes.len() - tag.len();
+        let length = end + 1 + closing_start + inline_close.len();
+        return Ok((Some(Element::Inline(start..start + length)), &tag[length..]));
+    }
+    let attributes = attributes.strip_suffix('/').ok_or(Error::Markup)?;
+    let after = tag.get(end + 1..).ok_or(Error::Markup)?;
+    match name {
+        "comment" => {
+            parse_attributes(attributes)?;
+            Ok((None, after))
+        }
+        "include" => {
+            *includes += 1;
+            if *includes > MAX_INCLUDES {
+                return Err(Error::Limit);
+            }
+            Ok((Some(Element::Include(parse_include(attributes)?)), after))
+        }
+        _ => Err(Error::Markup),
+    }
+}
+
 fn next_tag(data: &[u8]) -> Option<usize> {
-    data.iter().enumerate().find_map(|(i, byte)| {
-        (*byte == b'<'
-            && (data[i..].starts_with(b"<esi:")
-                || data[i..].starts_with(b"</esi:")
-                || data[i..].starts_with(b"<esi_")
-                || data[i..].starts_with(b"</esi_")))
-        .then_some(i)
+    // Search for the shared name first. Ordinary HTML has many opening and
+    // closing angle brackets, but few occurrences of the byte string "esi".
+    static NAME: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"esi"));
+    NAME.find_iter(data).find_map(|name| {
+        if !matches!(data.get(name + 3), Some(b':' | b'_')) {
+            return None;
+        }
+        let before = &data[..name];
+        if before.ends_with(b"<") {
+            Some(name - 1)
+        } else if before.ends_with(b"</") {
+            Some(name - 2)
+        } else {
+            None
+        }
     })
 }
 
-fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
-    data.windows(needle.len())
-        .position(|window| window == needle)
+fn closing_tag(body: &[u8], closing: &[u8]) -> Result<usize, Error> {
+    // Nested ESI markup is invalid in both remove and inline elements.
+    // The first delimiter in the body must therefore be the exact closer.
+    next_tag(body)
+        .filter(|&at| body[at..].starts_with(closing))
+        .ok_or(Error::Markup)
 }
 
 fn tag_end(tag: &[u8]) -> Result<usize, Error> {
@@ -554,6 +645,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tag_offsets_require_an_exact_delimited_name() {
+        for tag in [b"<esi:".as_slice(), b"</esi:", b"<esi_", b"</esi_"] {
+            let mut bytes = b"esi:name <design> <esiX </ESI: <es <e/esi_ ".to_vec();
+            let start = bytes.len();
+            bytes.extend_from_slice(tag);
+            assert_eq!(next_tag(&bytes), Some(start));
+            assert_eq!(next_tag(&bytes[..bytes.len() - 1]), None);
+        }
+        assert_eq!(next_tag(b"esi:<esi</esi"), None);
+        assert_eq!(
+            closing_tag(b"<b>seed</b></esi_inline>", b"</esi_inline>").ok(),
+            Some(11)
+        );
+        for wrong in [
+            b"seed</esi:inline>".as_slice(),
+            b"<esi:comment/>seed</esi_inline>",
+            b"seed</esi_inline extra></esi_inline>",
+        ] {
+            assert!(closing_tag(wrong, b"</esi_inline>").is_err());
+        }
+    }
+
+    #[test]
     fn accepts_litespeed_tag_aliases_and_quoted_query_arguments() {
         let elements = parse(br#"<esi_remove>fallback</esi_remove><esi_include src="/path?a=1&amp;b=2" cache-tag="fragment" cache-control="public"/>"#).unwrap();
         let [Element::Include(include)] = elements.as_slice() else {
@@ -591,6 +705,86 @@ mod tests {
         assert!(
             parse(br#"<esi:inline name="/nonce"><esi:include src="/other"/></esi:inline>"#)
                 .is_err()
+        );
+    }
+
+    /// #1408: user text containing `<esi:` must not fail the page; it stays text.
+    #[test]
+    fn stray_and_malformed_tags_stay_text_but_structural_ones_fail_closed() {
+        for text in [
+            br#"a <esi:x b"#.as_slice(),
+            br#"<esi:"#,
+            br#"</esi:include> stray"#,
+            br#"<esi:include src='/x' bogus>"#,
+            br#"<esi:comment>"#,
+            br#"{"q":"<esi_vars>"}"#,
+        ] {
+            let elements = parse(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            let mut rebuilt = Vec::new();
+            for element in elements {
+                let Element::Literal(bytes) = element else {
+                    panic!("{text:?} produced a non-literal element");
+                };
+                rebuilt.extend_from_slice(bytes);
+            }
+            assert_eq!(rebuilt, text, "the text must pass through unchanged");
+        }
+        let mixed = parse(br#"<esi:x <esi:include src="/a"/>"#).unwrap();
+        assert!(matches!(mixed.last(), Some(Element::Include(_))));
+        for structural in [
+            br#"<esi:inline name="/n">secret"#.as_slice(),
+            br#"<esi:inline>secret</esi:inline>"#,
+            br#"<esi:remove>unclosed"#,
+            br#"<esi_remove x="1">a</esi_remove>"#,
+        ] {
+            assert!(
+                parse(structural).is_err(),
+                "{structural:?} must fail closed"
+            );
+        }
+    }
+
+    /// Review of #1408: a tag malformed only because an inline block sits inside it
+    /// must not turn into an include once the stored copy replaces that block.
+    #[test]
+    fn a_stored_template_never_gains_an_include_its_store_time_parse_lacked() {
+        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 20));
+        let template = br#"<esi:include src="/account/x" cache-tag='<esi:inline name="/n">Bob's</esi:inline>'/>"#;
+        let at_store = parse(template).unwrap();
+        assert!(include_signature(&at_store).is_empty());
+        let swapped = br#"<esi:include src="/account/x" cache-tag='<esi:comment text=""/>'/>"#;
+        assert_eq!(
+            include_signature(&parse(swapped).unwrap()).len(),
+            1,
+            "the swap really produces an include, so the check is what refuses it"
+        );
+        assert!(
+            prepare_cached_template(template, &budget).is_err(),
+            "a template that re-parses differently must not be stored"
+        );
+        let padded = [
+            b"<esi:include src=\"/a\" cache-tag='".as_slice(),
+            &vec![b'x'; 4000],
+            br#"<esi:inline name="/n">"#,
+            &vec![b'y'; 200],
+            br#"</esi:inline>'/>"#,
+        ]
+        .concat();
+        assert!(include_signature(&parse(&padded).unwrap()).is_empty());
+        assert!(
+            prepare_cached_template(&padded, &budget).is_err(),
+            "shrinking the tag under MAX_TAG_BYTES must not create an include"
+        );
+        let quoted = br#"<esi:comment text='<esi:inline name="/n">SECRET</esi:inline>'/>"#;
+        assert!(
+            prepare_cached_template(quoted, &budget).is_err(),
+            "an inline block hidden in an attribute must not be stored with its seed"
+        );
+        assert!(
+            prepare_cached_template(br#"<p>plain <esi:include src="/a"/></p>"#, &budget)
+                .unwrap()
+                .is_none(),
+            "a template without inline markup is stored as it is"
         );
     }
 }

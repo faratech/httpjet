@@ -358,7 +358,11 @@ impl RewriteOutcomeCache {
             .filter_map(|e| (e.value().at.elapsed() >= ttl).then(|| *e.key()))
             .collect();
         for hash in expired {
-            if self.map.remove(&hash).is_some() {
+            if self
+                .map
+                .remove_if(&hash, |_, v| v.at.elapsed() >= ttl)
+                .is_some()
+            {
                 self.count.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -655,6 +659,11 @@ fn run_rewrite_rules(
 ) -> RwResult {
     #[cfg(feature = "otel")]
     let _trace_stage = crate::otel::stage(crate::otel::StageKind::Rewrite);
+    let inline = state.inline_rules.get(&ctx.vhost_name);
+    if inline.is_none_or(|rs| rs.is_noop()) && chain.iter().all(|(_, ht)| ht.rules.is_noop()) {
+        // Directory headers, SetEnvIf and mod_alias run outside this function.
+        return RwResult::Unchanged { env: Vec::new() };
+    }
     if !state.rewrite_outcomes.enabled() {
         // `--rewrite-outcome-ttl-ms 0`: the cache is off entirely — no key build,
         // no counters (disabled is not "uncacheable").
@@ -670,7 +679,6 @@ fn run_rewrite_rules(
             trace,
         );
     }
-    let inline = state.inline_rules.get(&ctx.vhost_name);
     let cacheable = inline.is_none_or(|rs| rs.path_cacheable)
         && chain.iter().all(|(_, ht)| ht.rules.path_cacheable);
     // The `%{ENV:REDIRECT_STATUS}`-style constant-empty classification only holds
@@ -873,18 +881,32 @@ fn run_rewrite_rules(
             trace,
         );
     }
-    let hash =
-        RewriteOutcomeCache::parts_hash(vhost, https, port, method, host_s, path, query, &key_vars);
-    if let Some(hit) = state.rewrite_outcomes.probe(hash, &|k| {
+    // Only the rewrite decision can be shared. Page-cache and response
+    // keys, handler inputs, and the size guard above keep the actual query.
+    let literal = inline.is_none_or(|rs| rs.literal_routes)
+        && chain
+            .iter()
+            .all(|(_, ht)| ht.rules.literal_routes && !ht.set_env_if_reads_query);
+    let key_query = if literal { "" } else { query };
+    let hash = RewriteOutcomeCache::parts_hash(
+        vhost, https, port, method, host_s, path, key_query, &key_vars,
+    );
+    if let Some(mut hit) = state.rewrite_outcomes.probe(hash, &|k| {
         k.vhost == vhost
             && k.https == https
             && k.port == port
             && k.method == method
             && k.host == host_s
             && k.path == path
-            && k.query == query
+            && k.query == key_query
             && k.key_vars == *key_vars
     }) {
+        if literal
+            && !query.is_empty()
+            && let RwResult::Rewritten { query: current, .. } = &mut hit
+        {
+            *current = Some(query.to_owned());
+        }
         state
             .metrics
             .rewrite_outcome_hits
@@ -912,6 +934,25 @@ fn run_rewrite_rules(
     if trace.needs_dispatch(chain, &result) {
         return result;
     }
+    // Check the actual outcome as well. No caller's query is retained in
+    // an entry that another query can match.
+    let cached = if literal {
+        match &result {
+            RwResult::Unchanged { env } if env.is_empty() => result.clone(),
+            RwResult::Rewritten {
+                path,
+                query: q,
+                env,
+            } if env.is_empty() && q.as_deref().unwrap_or("") == query => RwResult::Rewritten {
+                path: path.clone(),
+                query: None,
+                env: Vec::new(),
+            },
+            _ => return result,
+        }
+    } else {
+        result.clone()
+    };
     let key = OutcomeKey {
         vhost: vhost.to_string(),
         https,
@@ -919,12 +960,10 @@ fn run_rewrite_rules(
         method: method.to_string(),
         host: host_s.to_string(),
         path: path.to_string(),
-        query: query.to_string(),
+        query: key_query.to_string(),
         key_vars: key_vars.clone(),
     };
-    state
-        .rewrite_outcomes
-        .insert_hashed(hash, key, result.clone());
+    state.rewrite_outcomes.insert_hashed(hash, key, cached);
     result
 }
 
@@ -2036,25 +2075,32 @@ mod tests {
 
     #[test]
     fn outcome_cache_sweeps_expired_entries_long_before_the_cap() {
-        let c = Arc::new(RewriteOutcomeCache::new(Duration::from_millis(20)));
-        for i in 0..OUTCOME_SWEEP_FLOOR + 100 {
+        let c = Arc::new(RewriteOutcomeCache::new(Duration::from_millis(500)));
+        // Start the sweep clock even when this test runs by itself. Stay
+        // below the trigger while filling: on a slower build an early sweep
+        // can remove a few entries and strand the rest below the floor.
+        let _ = prune_epoch();
+        for i in 0..OUTCOME_SWEEP_FLOOR - 1 {
             c.insert(okey(&format!("/u{i}")), RwResult::Gone { env: Vec::new() });
         }
-        std::thread::sleep(Duration::from_millis(40));
-        // Past the floor, the next insert starts a sweep on a detached thread.
+        std::thread::sleep(c.ttl);
+        c.insert(okey("/keep"), RwResult::Gone { env: Vec::new() });
+        assert_eq!(c.count.load(Ordering::Relaxed), OUTCOME_SWEEP_FLOOR);
+        // At the floor, the next insert starts the first background sweep.
         c.insert(okey("/fresh"), RwResult::Gone { env: Vec::new() });
         for _ in 0..400 {
-            if c.count.load(Ordering::Relaxed) < 100 {
+            if c.count.load(Ordering::Relaxed) == 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let left = c.count.load(Ordering::Relaxed);
-        assert!(left < 100, "expired outcomes stayed resident: {left}");
-        assert!(
-            matches!(c.get(&okey("/fresh")), Some(RwResult::Gone { .. })),
-            "a live entry survives the sweep"
-        );
+        assert_eq!(c.count.load(Ordering::Relaxed), 2);
+        for path in ["/keep", "/fresh"] {
+            assert!(
+                matches!(c.get(&okey(path)), Some(RwResult::Gone { .. })),
+                "live entry {path} must survive the sweep"
+            );
+        }
     }
 
     #[test]
@@ -2325,6 +2371,87 @@ mod tests {
             1,
             "flush drops the old entries, admits the new"
         );
+    }
+
+    #[tokio::test]
+    async fn literal_rewrites_reuse_only_the_route_and_preserve_each_query() {
+        let root = std::env::temp_dir().join(format!("hj-fixed-route-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = super::super::e2e::build_state(root.clone());
+        let mut ctx = super::super::tests::bare_ctx_for_headers();
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            doc_root: root.clone(),
+            ..Default::default()
+        });
+        let parse = |rules: &str| {
+            [(
+                root.clone(),
+                Arc::new(Htaccess::parse(&format!("RewriteEngine On\n{rules}\n")).unwrap()),
+            )]
+        };
+        let hits = || state.metrics.rewrite_outcome_hits.load(Ordering::Relaxed);
+        let run = |chain: &[(PathBuf, Arc<Htaccess>)], query: &str, ua: &'static str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::USER_AGENT, http::HeaderValue::from_static(ua));
+            let target = format!("/source?{query}");
+            let execute = |cached| {
+                let f = if cached {
+                    run_rewrite_rules
+                } else {
+                    run_rewrite_inner
+                };
+                f(
+                    &state,
+                    &ctx,
+                    "GET",
+                    &headers,
+                    &target,
+                    chain,
+                    "/source",
+                    query,
+                    &mut RewriteTrace::default(),
+                )
+            };
+            let result = execute(true);
+            assert_eq!(result, execute(false), "{query:?} {ua}");
+            result
+        };
+        let chain =
+            parse("RewriteCond %{HTTP_USER_AGENT} ^Reader$\nRewriteRule ^source$ /target.php [L]");
+        for (n, query) in ["a=1", "q=%26&z=one+two", "", "a=2&a=3"].iter().enumerate() {
+            assert_eq!(
+                run(&chain, query, "Reader"),
+                RwResult::Rewritten {
+                    path: "/target.php".into(),
+                    query: (!query.is_empty()).then(|| (*query).to_owned()),
+                    env: Vec::new(),
+                }
+            );
+            assert_eq!(hits(), n as u64);
+        }
+        assert!(matches!(
+            run(&chain, "a=1", "Bot"),
+            RwResult::Unchanged { .. }
+        ));
+        assert_eq!(hits(), 3);
+
+        for src in [
+            "RewriteCond %{QUERY_STRING} a=1\nRewriteRule ^source$ /match [L]",
+            "RewriteRule ^source$ /target.php?fixed=1 [QSA,L]",
+            "RewriteRule ^source$ /target.php [QSD,L]",
+            "RewriteRule ^source$ /target.php [R=302,L]",
+            "RewriteRule ^(.*)$ /$1.php [L]",
+            "RewriteRule ^source$ - [E=view:sample]",
+            "SetEnvIf Query_String a=1 flag\nRewriteRule ^source$ /target.php [L]",
+        ] {
+            let chain = parse(src);
+            let before = hits();
+            for query in ["a=1", "b=2", ""] {
+                run(&chain, query, "Reader");
+            }
+            assert_eq!(hits(), before, "{src}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

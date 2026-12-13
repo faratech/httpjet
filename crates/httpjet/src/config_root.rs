@@ -6,22 +6,38 @@ pub(crate) fn resolve(
     environment: Option<OsString>,
     installed: &Path,
 ) -> anyhow::Result<PathBuf> {
-    if let Some(root) = explicit {
-        return Ok(root);
-    }
-    if let Some(root) = environment {
+    let root = if let Some(root) = explicit {
+        root
+    } else if let Some(root) = environment {
         anyhow::ensure!(!root.is_empty(), "HTTPJET_ROOT must not be empty");
-        return Ok(PathBuf::from(root));
-    }
-    if installed.join("conf/httpd_config.xml").is_file() {
-        return Ok(installed.to_path_buf());
-    }
-    Ok(PathBuf::from("/usr/local/lsws"))
+        PathBuf::from(root)
+    } else if installed.join("conf/httpd_config.xml").is_file() {
+        installed.to_path_buf()
+    } else {
+        PathBuf::from("/usr/local/lsws")
+    };
+    // Keep startup, offline checks and SIGHUP reload anchored to the launch directory.
+    Ok(std::path::absolute(root)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_explicit_and_environment_roots_are_anchored() {
+        let relative = Path::new("examples/litespeed");
+        let expected = std::env::current_dir().unwrap().join(relative);
+        let installed = Path::new("/installed");
+        assert_eq!(
+            resolve(Some(relative.into()), None, installed).unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve(None, Some(relative.into()), installed).unwrap(),
+            expected
+        );
+    }
 
     #[test]
     fn explicit_root_takes_precedence_over_environment_and_installation() {

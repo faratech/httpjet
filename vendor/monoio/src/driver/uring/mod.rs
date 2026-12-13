@@ -86,6 +86,9 @@ pub(crate) struct UringInner {
     ext_arg: bool,
     // Opt-in only; the ring's kernel feature bit controls compatibility.
     no_iowait: bool,
+
+    /// httpjet patch: registered fixed-file slots and the ones waiting to be cleared.
+    pub(crate) fixed: Rc<buf_ring::FixedTable>,
 }
 
 // When dropping the driver, all in-flight operations must have completed. This
@@ -200,6 +203,7 @@ impl IoUringDriver {
             timespec: Timespec::new(),
             ext_arg: uring.params().is_feature_ext_arg(),
             no_iowait: no_iowait_enabled(uring.params()),
+            fixed: Rc::default(),
             uring,
         }));
 
@@ -233,6 +237,7 @@ impl IoUringDriver {
             timespec: Timespec::new(),
             ext_arg: uring.params().is_feature_ext_arg(),
             no_iowait: no_iowait_enabled(uring.params()),
+            fixed: Rc::default(),
             uring,
             shared_waker: std::sync::Arc::new(waker::EventWaker::new(waker)),
             eventfd_installed: false,
@@ -304,6 +309,9 @@ impl IoUringDriver {
 
     fn inner_park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let inner = unsafe { &mut *self.inner.get() };
+        // A socket closed since the last turn is held open by its table entry until
+        // the entry is cleared; clear it before sleeping, not after the next wake.
+        inner.clear_retired_fixed();
 
         #[allow(unused_mut)]
         let mut need_wait = true;
@@ -492,7 +500,22 @@ impl UringInner {
                 _ => unsafe { self.ops.complete(index as _, resultify(&cqe), cqe.flags()) },
             }
         }
+        self.clear_retired_fixed();
         Ok(())
+    }
+
+    /// httpjet patch: unregister fixed-file slots whose last holder is gone. A slot is
+    /// retired only once no operation naming it can still reach the kernel (a dropped
+    /// operation keeps its handle in the slab until its completion), so clearing it here
+    /// can never redirect a queued entry, and the pool may hand the slot out again.
+    fn clear_retired_fixed(&mut self) {
+        while let Some((slot, release)) = self.fixed.next_retired() {
+            let _ = self.uring.submitter().register_files_update(slot, &[-1]);
+            self.fixed.unregistered(slot);
+            if let Some(release) = release {
+                release(slot);
+            }
+        }
     }
 
     fn submit(&mut self) -> io::Result<()> {
@@ -621,10 +644,14 @@ impl UringInner {
     /// httpjet patch (#334): consumer of a multishot op is going away —
     /// discard queued results (closing owned fds) and cancel the armed SQE if
     /// it has not terminated yet (its terminal CQE then frees the slot).
-    pub(crate) fn drop_multi_op(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
+    pub(crate) fn drop_multi_op<T: 'static>(
+        this: &Rc<UnsafeCell<UringInner>>,
+        index: usize,
+        data: &mut Option<T>,
+    ) {
         let inner = unsafe { &mut *this.get() };
         if let Some(lifecycle) = inner.ops.slab.get(index) {
-            let terminal = lifecycle.detach_multi();
+            let terminal = lifecycle.detach_multi(data);
             if !terminal {
                 unsafe {
                     let cancel = opcode::AsyncCancel::new(index as u64)
@@ -747,6 +774,11 @@ impl Drop for UringInner {
     fn drop(&mut self) {
         // no need to wait for completion, as the kernel will clean up the ring asynchronically.
         let _ = self.uring.submitter().submit();
+        // httpjet patch: a registered file would otherwise stay open until that
+        // asynchronous cleanup, so a listener's socket outlived its stopped worker.
+        if self.fixed.any_registered() {
+            let _ = self.uring.submitter().unregister_files();
+        }
         unsafe {
             ManuallyDrop::drop(&mut self.uring);
         }

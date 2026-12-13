@@ -14,7 +14,11 @@ cp "$(dirname "$SRC")"/lsapilib.h "$(dirname "$SRC")"/lsapidef.h "$WORK"/
 cp "$SRC" "$WORK"/lsapilib-orig.c
 cp "$SRC" "$WORK"/lsapilib.c
 (cd "$WORK" && patch -s -p3 lsapilib.c < "$HERE/../lsapilib-hardening.patch" && mv lsapilib.c lsapilib-patched.c)
-for v in orig patched; do
+# The perf patch must be safe on its own and in either order with the hardening patch.
+cp "$SRC" "$WORK"/lsapilib.c
+(cd "$WORK" && patch -s -p3 lsapilib.c < "$HERE/../lsapilib-perf.patch" && cp lsapilib.c lsapilib-perf.c &&
+  patch -s -p3 lsapilib.c < "$HERE/../lsapilib-hardening.patch" && mv lsapilib.c lsapilib-both.c)
+for v in orig patched perf both; do
   gcc -O1 -g -fsanitize=address -I"$WORK" -o "$WORK/harness-$v" "$WORK/harness.c" "$WORK/lsapilib-$v.c" -ldl
 done
 python3 -I "$WORK/test_lsapilib.py"

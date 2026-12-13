@@ -51,7 +51,10 @@ pub fn load_report(server_root: impl AsRef<Path>) -> Result<(ServerConfig, Vec<S
         let cfg = load_toml(path)?;
         return Ok((cfg, Vec::new()));
     }
-    let server_root = path.to_path_buf();
+    let server_root = std::path::absolute(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let main_xml = server_root.join("conf/httpd_config.xml");
     if !main_xml.exists() {
         let root_toml = server_root.join("httpjet.toml");
@@ -230,6 +233,45 @@ struct VhostInherit {
     disabled: std::collections::BTreeSet<String>,
     /// The server `<htAccess><allowOverride>` (only 31 loads, #1028).
     allow_override: Option<u32>,
+    autoindex: XmlAutoindex,
+}
+
+#[derive(Default)]
+struct XmlAutoindex {
+    enabled: bool,
+    uri: Option<(PathBuf, String)>,
+}
+
+fn autoindex_enabled(path: &Path, value: Option<&str>) -> Result<Option<bool>> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "-1" => Ok(None),
+        "0" | "off" | "false" | "no" => Ok(Some(false)),
+        "1" | "on" | "true" | "yes" => Ok(Some(true)),
+        _ => Err(ConfigError::InvalidValue {
+            path: path.to_path_buf(),
+            directive: "autoIndex",
+            value: value.into(),
+            reason: "expected on, off or inherit (-1)".into(),
+        }),
+    }
+}
+
+fn reject_custom_autoindex_uri(path: &Path, uri: Option<&str>) -> Result<()> {
+    if let Some(uri) = uri
+        && uri != "/_autoindex/default.php"
+    {
+        return Err(ConfigError::InvalidValue {
+            path: path.to_path_buf(),
+            directive: "autoIndexURI",
+            value: uri.into(),
+            reason: "custom LiteSpeed directory index scripts are unsupported".into(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_server_parts(
@@ -301,14 +343,30 @@ fn parse_server_parts(
         strict,
     )?;
 
+    let autoindex = XmlAutoindex {
+        enabled: autoindex_enabled(
+            path,
+            raw.index
+                .as_ref()
+                .and_then(|i| i.auto_index.as_deref())
+                .or(raw.auto_index.as_deref()),
+        )?
+        .unwrap_or(false),
+        uri: nonempty(raw.index.as_ref().and_then(|i| i.auto_index_uri.clone()))
+            .or_else(|| nonempty(raw.auto_index_uri))
+            .map(|uri| (path.to_path_buf(), uri)),
+    };
+
     let cfg = ServerConfig {
         server_root: server_root.to_path_buf(),
         server_name: hostname,
         user: nonempty(raw.user).unwrap_or_else(|| "nobody".into()),
         group: nonempty(raw.group).unwrap_or_else(|| "nobody".into()),
         index_files: raw
-            .index_files
-            .as_deref()
+            .index
+            .as_ref()
+            .and_then(|index| index.index_files.as_deref())
+            .or(raw.index_files.as_deref())
             .map(split_list)
             .unwrap_or_else(|| vec!["index.html".into()]),
         tuning,
@@ -335,6 +393,7 @@ fn parse_server_parts(
             script_handlers,
             disabled,
             allow_override,
+            autoindex,
         },
     ))
 }

@@ -426,13 +426,13 @@ fn upgrade_server(
     setsockopt(fd, SOL_TCP, TCP_ULP, c"tls".as_ptr() as *const _, 3)?;
     set_tls_key(fd, TLS_TX, kind, &tx_secret, tx_seq)?;
     set_tls_key(fd, TLS_RX, kind, &rx_secret, rx_seq)?;
-    // Make the fd non-blocking so the direct-write fast path (KtlsStream::write) can fall
-    // back to the io_uring write on EAGAIN instead of blocking the core. io_uring ops are
-    // unaffected by O_NONBLOCK (they wait via the ring).
+    // Ensure the fd is non-blocking so the direct-write fast path (KtlsStream::write) can fall
+    // back to the io_uring write on EAGAIN instead of blocking the core. Skip F_SETFL when the
+    // accepted socket already has O_NONBLOCK.
     // SAFETY: plain fcntl on our owned socket fd.
     unsafe {
         let fl = libc::fcntl(fd, libc::F_GETFL);
-        if fl >= 0 {
+        if fl >= 0 && (fl & libc::O_NONBLOCK) == 0 {
             let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
         }
     }
@@ -717,16 +717,19 @@ impl<S: AsyncWriteRent> AsyncWriteRent for KtlsStream<S> {
             if len == 0 {
                 return (Ok(0), buf);
             }
-            // SAFETY: `buf` owns `len` initialized bytes at `read_ptr()` for this call.
-            let n = unsafe { libc::write(fd, buf.read_ptr() as *const libc::c_void, len) };
-            if n >= 0 {
-                return (Ok(n as usize), buf);
-            }
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                // On Linux EAGAIN == EWOULDBLOCK (same errno), so one arm covers both.
-                Some(libc::EAGAIN) | Some(libc::EINTR) => self.inner.write(buf).await,
-                _ => (Err(err), buf),
+            loop {
+                // SAFETY: `buf` owns `len` initialized bytes at `read_ptr()` for this call.
+                let n = unsafe { libc::write(fd, buf.read_ptr() as *const libc::c_void, len) };
+                if n >= 0 {
+                    return (Ok(n as usize), buf);
+                }
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // On Linux EAGAIN == EWOULDBLOCK (same errno), so one arm covers both.
+                    Some(libc::EAGAIN) => return self.inner.write(buf).await,
+                    _ => return (Err(err), buf),
+                }
             }
         }
     }
@@ -741,15 +744,18 @@ impl<S: AsyncWriteRent> AsyncWriteRent for KtlsStream<S> {
                 return (Ok(0), buf_vec);
             }
             let count = iov_len.min(1024) as libc::c_int;
-            // SAFETY: `buf_vec` owns `iov_len` valid `libc::iovec` descriptors for this call.
-            let n = unsafe { libc::writev(fd, buf_vec.read_iovec_ptr(), count) };
-            if n >= 0 {
-                return (Ok(n as usize), buf_vec);
-            }
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EAGAIN) | Some(libc::EINTR) => self.inner.writev(buf_vec).await,
-                _ => (Err(err), buf_vec),
+            loop {
+                // SAFETY: `buf_vec` owns `iov_len` valid `libc::iovec` descriptors for this call.
+                let n = unsafe { libc::writev(fd, buf_vec.read_iovec_ptr(), count) };
+                if n >= 0 {
+                    return (Ok(n as usize), buf_vec);
+                }
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => return self.inner.writev(buf_vec).await,
+                    _ => return (Err(err), buf_vec),
+                }
             }
         }
     }

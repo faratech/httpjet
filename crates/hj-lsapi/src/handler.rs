@@ -1058,7 +1058,18 @@ impl Lsapi {
         if let Some(pi) = &ls.path_info {
             builder = builder.path_info(pi.as_str());
         }
-        let length = body_len.to_string();
+        let mut len_buf = [0u8; 20];
+        let mut len_i = len_buf.len();
+        let mut rem = body_len;
+        loop {
+            len_i -= 1;
+            len_buf[len_i] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+            if rem == 0 {
+                break;
+            }
+        }
+        let length = std::str::from_utf8(&len_buf[len_i..]).unwrap_or("0");
         let mut scratch = crate::cgi::CgiStackScratch::new();
         let tail = self.preencoded_tail(ctx.protocol, ctx.is_tls);
         with_tls_begin_scratch(|env, headers| {
@@ -1066,7 +1077,7 @@ impl Lsapi {
                 builder.build_prefix_for_preencoded_tail_into(
                     req,
                     ctx,
-                    Some(length.as_str()),
+                    Some(length),
                     &mut scratch,
                     env,
                 )
@@ -1074,13 +1085,13 @@ impl Lsapi {
                 builder.build_with_content_length_scratch_into(
                     req,
                     ctx,
-                    Some(length.as_str()),
+                    Some(length),
                     &mut scratch,
                     env,
                 );
                 false
             };
-            collect_wire_headers_into(req, Some(length.as_str()), ctx.forwarding_trusted, headers);
+            collect_wire_headers_into(req, Some(length), ctx.forwarding_trusted, headers);
             if used_tail && let Some(tail) = tail {
                 crate::proto::try_build_begin_request_framed_with_tail_into(
                     out,
@@ -1262,16 +1273,9 @@ impl Lsapi {
                     false
                 };
                 collect_wire_headers_into(&req, buffered_len, ctx.forwarding_trusted, headers);
-                // (#3 LSAPI u16 length truncation) Reject fail-closed with 431 BEFORE
-                // assembling the frame.
-                if lsapi_fields_overflow_u16(env)
-                    || lsapi_fields_overflow_u16(headers)
-                    || lsapi_special_env_overflow_u16(special_env)
-                {
-                    return Err(HandlerError::RequestHeaderFieldsTooLarge);
-                }
                 // EARLY 413: if the client DECLARED a Content-Length over the cap, reject
-                // it before touching the pool.
+                // it before touching the pool. (u16 field limits are checked inline inside
+                // `try_build_begin_request_framed_*_into`.)
                 if let Some(len) = declared_len
                     && (len > self.max_body || len > i32::MAX as u64)
                 {
@@ -1628,11 +1632,9 @@ impl Lsapi {
                 attempt <= IDEMPOTENT_RETRY_MAX && !self.supervisor_is_bad()
             }
             RetryKind::StaleReuse => {
-                // A dead pooled socket usually means its whole family died (master
-                // crash, hard restart): drop every idle socket so the retry dials
-                // fresh instead of walking through more dead ones. No restart nudge,
-                // the backend is reachable.
-                self.pool.clear();
+                // Single recycled idle socket failed on BEGIN_REQUEST write:
+                // retry on a fresh dial without flushing healthy sibling sockets
+                // across the pool or nudging the supervisor.
                 attempt <= IDEMPOTENT_RETRY_MAX && !self.supervisor_is_bad()
             }
             RetryKind::PreFlush => attempt == 1 && self.retry && self.recover_before_retry().await,
@@ -1695,6 +1697,8 @@ impl Lsapi {
                     if kind.is_reset_replay() {
                         tokio::time::sleep(IDEMPOTENT_RETRY_BACKOFF).await;
                         fresh = true;
+                    } else if matches!(kind, RetryKind::StaleReuse) {
+                        fresh = true;
                     }
                     last_retry = Some(kind);
                     body = b; // replay the body for the next attempt
@@ -1756,6 +1760,8 @@ impl Lsapi {
                     }
                     if kind.is_reset_replay() {
                         tokio::time::sleep(IDEMPOTENT_RETRY_BACKOFF).await;
+                        fresh = true;
+                    } else if matches!(kind, RetryKind::StaleReuse) {
                         fresh = true;
                     }
                     last_retry = Some(kind);
@@ -3416,33 +3422,16 @@ async fn collect_to_cap(
 /// known header's value) with a big-endian u16 that INCLUDES the trailing NUL.
 /// A field byte-length of `u16::MAX` (65535) or more would make `len + 1` (the
 /// NUL-inclusive prefix) wrap, silently truncating the prefix while the full
-/// bytes are still written — desyncing lsphp's parser. So the largest safe field
-/// byte-length is `u16::MAX - 1`.
+#[cfg(test)]
 const LSAPI_MAX_FIELD_LEN: usize = (u16::MAX as usize) - 1;
 
-/// True if any `(key, value)` in `fields` has a key OR value whose byte length
-/// would overflow the LSAPI u16 length prefix (see [`LSAPI_MAX_FIELD_LEN`]).
+#[cfg(test)]
 fn lsapi_fields_overflow_u16<F: WireHeader>(fields: &[F]) -> bool {
     fields
         .iter()
         .any(|f| f.name().len() > LSAPI_MAX_FIELD_LEN || f.value().len() > LSAPI_MAX_FIELD_LEN)
 }
 
-/// As [`lsapi_fields_overflow_u16`] but for the special-env (php.ini override)
-/// table, whose wire key is prefixed with two control bytes (`\x01` + the
-/// permission byte) before the name. The encoded keyLen is `2 + name + 1`, so the
-/// name's own byte budget is two smaller than a regular field. In practice these
-/// come from operator-controlled `.htaccess`, but the guard keeps the u16 length
-/// prefix from silently wrapping (which would desync lsphp's parser) regardless.
-fn lsapi_special_env_overflow_u16(fields: &[(SpecialEnvType, String, String)]) -> bool {
-    fields.iter().any(|(_, name, value)| {
-        name.len() > LSAPI_MAX_FIELD_LEN - 2 || value.len() > LSAPI_MAX_FIELD_LEN
-    })
-}
-
-/// Insert or overwrite a `Content-Length` header in the wire-order header list so
-/// the synthesized concrete length is visible to lsphp's header index (and a `-2`
-/// re-read would still find it). Case-insensitive on the existing name.
 /// Collect the request headers in wire order for lsphp's LSAPI header index
 /// (the source of `getallheaders()` / `$_SERVER` HTTP_* on the SAPI side).
 ///

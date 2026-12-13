@@ -509,6 +509,7 @@ async fn oncore_rewritten_front_controller_cgi_parity_and_flip() {
             false,
             false,
             Some(&mut lsapi_out),
+            crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
         assert!(
@@ -689,6 +690,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
             false,
             false,
             Some(&mut lsapi_out),
+            crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
         assert!(resp.is_none());
@@ -740,6 +742,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
             false,
             false,
             Some(&mut lsapi_out),
+            crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
         let prep = lsapi_out.expect("POST prep");
@@ -852,9 +855,11 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         .early_bridge
         .set_mode(crate::pipeline::early_bridge::Mode::On);
 
-    let path = "/conversations/popup";
+    // A parallel test promotes the guest wildcard for /conversations/popup
+    // in the same process-wide table. Use an independent path for this cohort.
+    let path = "/conversations/member-popup";
     let query = "_xfResponseType=json";
-    let uri = "/conversations/popup?_xfResponseType=json";
+    let uri = "/conversations/member-popup?_xfResponseType=json";
     let member_cookie = "xf_user=99; xf_session=mem_sess_abc123";
 
     let make_member_get = || {
@@ -906,6 +911,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         false,
         false,
         Some(&mut guest_out),
+        crate::pipeline::fast_serve::PageFiles::Forward,
     )
     .await;
     assert!(
@@ -933,6 +939,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
             false,
             false,
             Some(&mut lsapi_out),
+            crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
         assert!(resp.is_none());
@@ -1067,6 +1074,7 @@ async fn query_agnostic_script_route_memo_promotes_and_injects_live_query() {
             false,
             false,
             Some(&mut lsapi_out),
+            crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
         assert!(resp.is_none());

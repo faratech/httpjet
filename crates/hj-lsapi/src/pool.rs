@@ -1382,8 +1382,16 @@ impl LsapiPool {
         if self.idle_ttl.is_zero() {
             return;
         }
+        if self
+            .external_generation
+            .as_ref()
+            .is_some_and(|e| e.snapshot().is_retired())
+        {
+            return;
+        }
         let idx = shard & (MONOIO_IDLE_SHARDS - 1);
         let mut idle = self.monoio_idle[idx].0.lock();
+        let was_empty = idle.is_empty();
         if idle.first().is_some_and(|(_, g, _)| *g != generation) {
             idle.retain(|(_, entry_gen, _)| *entry_gen == generation);
         }
@@ -1391,9 +1399,11 @@ impl LsapiPool {
             idle.push((stream, generation, now));
         }
         if idle.is_empty() {
-            self.monoio_idle_mask
-                .fetch_and(!(1u16 << idx), Ordering::Release);
-        } else {
+            if !was_empty {
+                self.monoio_idle_mask
+                    .fetch_and(!(1u16 << idx), Ordering::Release);
+            }
+        } else if was_empty {
             self.monoio_idle_mask
                 .fetch_or(1u16 << idx, Ordering::Release);
         }
@@ -1524,12 +1534,28 @@ impl LsapiPool {
     }
 
     fn refresh_external_generation(&self) -> u64 {
-        refresh_generation(
+        let before = self.generation.load(Ordering::Acquire);
+        let after = refresh_generation(
             &self.idle,
             &self.generation,
             self.external_generation.as_ref(),
             &self.counters,
-        )
+        );
+        if after > before {
+            for (idx, shard) in self.monoio_idle.iter().enumerate() {
+                let mut idle = shard.0.lock();
+                if !idle.is_empty() {
+                    let dropped = idle.len();
+                    idle.clear();
+                    self.monoio_idle_mask
+                        .fetch_and(!(1u16 << idx), Ordering::Release);
+                    self.counters
+                        .stale_idle_drops
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        after
     }
 
     /// Drop every idle connection right now (e.g. the worker died / is being

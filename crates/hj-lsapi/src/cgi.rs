@@ -728,7 +728,11 @@ impl<'a> CgiEnvBuilder<'a> {
                 upsert(env, Cow::Borrowed("AUTH_TYPE"), Cow::Borrowed("Basic"));
                 continue;
             }
-            if ctx_env_override_denied(k) {
+            if ctx_env_override_denied(k) || k == "HTTP_ACCEPT_ENCODING" {
+                // `HTTP_ACCEPT_ENCODING` is always forced to `"identity"` below
+                // (and in `PreencodedEnvTail`), so skipping the real value
+                // snapshotted in `ctx.env` for `hj-compress` keeps the
+                // pre-encoded tail active on ~99.9% of requests.
                 continue;
             }
             any_ctx_env_kept = true;

@@ -18,7 +18,8 @@
 //! of records between two agings, not from the cache's byte budget (see [`AdmissionFilter::new`]).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Counters probed per key. 4 is the classic TinyLFU choice.
 const DEPTH: usize = 4;
@@ -42,11 +43,18 @@ const MAX_COUNTERS: u64 = 1 << 26;
 /// Bounds the aging work any single request can be charged to a few µs instead of one
 /// unlucky request sweeping the whole sketch inline.
 const MIN_AGE_CHUNK_BLOCKS: u64 = 64;
+const BACKGROUND_CHUNK_BLOCKS: u64 = 256;
+
+/// The low half of the aging state counts unclaimed blocks and the high half
+/// counts claimed blocks that still need to finish.
+const AGE_REMAINING_MASK: u64 = u32::MAX as u64;
+const AGE_CLAIMED_SHIFT: u32 = 32;
+const AGE_ARMING: u64 = u64::MAX;
 
 /// Per-thread record() calls accumulated before one flush to the shared `ops` counter.
 /// record() runs on EVERY cacheable lookup on every worker; without batching, the `ops`
-/// RMW plus `age_remaining`'s probe line are the two hottest cross-core cache lines in
-/// the process. Batching shifts aging-cadence accuracy by at most one batch per thread,
+/// RMW would make that line one of the hottest cross-core cache lines in the process.
+/// Batching shifts aging-cadence accuracy by at most one batch per thread,
 /// which the sketch's documented approximation tolerance covers.
 const OPS_FLUSH_EVERY: u32 = 128;
 
@@ -63,13 +71,36 @@ thread_local! {
 #[repr(align(64))]
 struct Padded(AtomicU64);
 
-/// One cache line of counters.
+/// One cache line of independent byte counters.
 #[repr(align(64))]
 struct Block([AtomicU8; BLOCK]);
 
 impl Block {
     fn new() -> Self {
         Block([const { AtomicU8::new(0) }; BLOCK])
+    }
+
+    #[inline]
+    fn get_byte(&self, slot: usize) -> u8 {
+        self.0[slot].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn inc_byte(&self, slot: usize) {
+        let counter = &self.0[slot];
+        let count = counter.load(Ordering::Relaxed);
+        // A concurrent update can affect this counter's estimate only. Each
+        // store targets a single byte, so unrelated slots retain their counts.
+        if count < u8::MAX {
+            counter.store(count + 1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn age_all(&self) {
+        for counter in &self.0 {
+            counter.store(counter.load(Ordering::Relaxed) >> 1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -79,13 +110,16 @@ pub struct AdmissionFilter {
     /// `64 - log2(blocks.len())`: the block index is the top bits of the mixed key.
     block_shift: u32,
     sample: u64, // age (halve every counter) after this many record() ops
-    /// Blocks halved per flushing `record()` while an aging pass is draining; sized so a
+    /// Blocks halved per aging step while a pass is draining; sized so a
     /// pass finishes within a quarter of the period.
     age_chunk: u64,
     ops: Padded,
-    /// Blocks still to halve in the in-flight aging pass (0 = no pass active).
-    /// Claimed in `age_chunk` slices by flushing `record()` calls.
-    age_remaining: Padded,
+    /// Unclaimed and in-flight blocks of the current pass. Both counts must
+    /// reach zero before another pass may begin.
+    age_state: Padded,
+    /// The serving process can schedule the scan on its blocking pool.
+    aging_wakeup: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    aging_worker_scheduled: AtomicBool,
     /// Aging passes started since this filter was created.
     agings: AtomicU64,
 }
@@ -118,7 +152,9 @@ impl AdmissionFilter {
             sample,
             age_chunk,
             ops: Padded(AtomicU64::new(0)),
-            age_remaining: Padded(AtomicU64::new(0)),
+            age_state: Padded(AtomicU64::new(0)),
+            aging_wakeup: OnceLock::new(),
+            aging_worker_scheduled: AtomicBool::new(false),
             agings: AtomicU64::new(0),
         }
     }
@@ -142,94 +178,165 @@ impl AdmissionFilter {
         )
     }
 
+    /// Count one access and run its independent cache lookup. ARM can fetch the
+    /// counter line while the lookup visits its shard. Speculative probes that
+    /// only count successful hits must still use `record` after accepting a hit.
+    #[inline]
+    pub fn record_lookup<T>(&self, key: u64, lookup: impl FnOnce() -> T) -> T {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (block, _) = self.slots(key);
+            // SAFETY: PRFM is a non-mutating prefetch hint. Its address is an
+            // in-bounds counter block borrowed for the duration of the operation.
+            unsafe {
+                std::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) std::ptr::from_ref(block),
+                    options(readonly, nostack, preserves_flags));
+            }
+            let result = lookup();
+            self.record(key);
+            result
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.record(key);
+            lookup()
+        }
+    }
+
     /// Record one access of `key` (call on every cacheable lookup). Saturating per counter;
     /// halves the whole sketch every `sample` ops so once-hot-now-cold keys decay.
+    #[inline]
     pub fn record(&self, key: u64) {
         let (block, slots) = self.slots(key);
         for slot in slots {
-            let c = &block.0[slot];
-            let cur = c.load(Ordering::Relaxed);
-            if cur < u8::MAX {
-                c.store(cur + 1, Ordering::Relaxed);
-            }
+            block.inc_byte(slot);
         }
-        // Approximate aging, batched per thread: only every OPS_FLUSH_EVERY-th record()
-        // touches the shared `ops`/`age_remaining` lines (the counter CAS loops above stay
-        // exact). The op that crosses `sample` wins a CAS to reset the counter and ARMS an
-        // incremental halving pass; flushing callers each claim one `age_chunk` slice until
-        // the pass drains. Concurrent records during the halve are fine (a sketch is an
-        // estimate); no lock, and no single request sweeps the whole sketch.
+        // Account for records once per batch. The flush that reaches `sample`
+        // can arm a pass. Standalone users advance it in bounded slices.
         OPS_BATCH.with(|b| {
             let n = b.get() + 1;
-            if n < OPS_FLUSH_EVERY {
-                b.set(n);
-                return;
+            b.set(n % OPS_FLUSH_EVERY);
+            if n == OPS_FLUSH_EVERY {
+                self.flush_ops();
             }
-            b.set(0);
-            self.flush_ops();
         });
     }
 
     /// Account OPS_FLUSH_EVERY batched records against the shared op counter and run the
     /// aging trigger/claim step once for the whole batch.
+    #[inline(never)]
     fn flush_ops(&self) {
         let n = self
             .ops
             .0
             .fetch_add(OPS_FLUSH_EVERY as u64, Ordering::Relaxed)
             + OPS_FLUSH_EVERY as u64;
-        if n >= self.sample
-            && self
-                .ops
-                .0
-                .compare_exchange(n, 0, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            // No-op if a previous pass is still draining: the sketch decays a touch later,
-            // which the estimate tolerates; overlapping passes would double-halve instead.
-            if self
-                .age_remaining
-                .0
-                .compare_exchange(
-                    0,
-                    self.blocks.len() as u64,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                self.agings.fetch_add(1, Ordering::Relaxed);
+        let armed = n >= self.sample && self.try_arm_aging();
+        let Some(wakeup) = self.aging_wakeup.get() else {
+            self.age_step(self.age_chunk);
+            return;
+        };
+        if armed {
+            if !self.aging_worker_scheduled.swap(true, Ordering::AcqRel) {
+                wakeup();
+            }
+            return;
+        }
+        // The blocking worker normally finishes before assistance is needed.
+        // Advance one bounded slice if we fall behind a half-period deadline.
+        let state = self.age_state.0.load(Ordering::Relaxed);
+        let remaining = state & AGE_REMAINING_MASK;
+        if state != AGE_ARMING && remaining != 0 {
+            let blocks = self.blocks.len() as u64;
+            let progress_target = blocks * n.min(self.sample).saturating_mul(2) / self.sample;
+            let completed = blocks - remaining - (state >> AGE_CLAIMED_SHIFT);
+            if completed < progress_target {
+                self.age_step(self.age_chunk);
             }
         }
-        self.age_step();
     }
 
-    /// Claim and halve one `age_chunk` slice of the in-flight aging pass, if any.
-    /// Concurrent flushing callers claim disjoint slices (the `age_remaining` CAS hands out
-    /// ranges back-to-front), so the pass parallelizes safely.
-    fn age_step(&self) {
-        let mut rem = self.age_remaining.0.load(Ordering::Relaxed);
+    fn try_arm_aging(&self) -> bool {
+        if self.age_state.0.load(Ordering::Relaxed) != 0
+            || self
+                .age_state
+                .0
+                .compare_exchange(0, AGE_ARMING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        // Another thread may have armed and completed the pass corresponding
+        // to the triggering count. Recheck after claiming the arming state.
+        if self.ops.0.load(Ordering::Relaxed) < self.sample {
+            self.age_state.0.store(0, Ordering::Release);
+            return false;
+        }
+        self.ops.0.fetch_sub(self.sample, Ordering::Relaxed);
+        self.agings.fetch_add(1, Ordering::Relaxed);
+        self.age_state
+            .0
+            .store(self.blocks.len() as u64, Ordering::Release);
+        true
+    }
+
+    /// Install a callback that schedules [`Self::drain_aging`] off the request
+    /// path. When a new pass arms, the callback runs only if a worker is
+    /// neither scheduled nor already draining. It should return promptly.
+    /// Returns false if a callback is already installed.
+    pub fn set_aging_wakeup(&self, wakeup: impl Fn() + Send + Sync + 'static) -> bool {
+        self.aging_wakeup.set(Box::new(wakeup)).is_ok()
+    }
+
+    /// Drain aging work on a blocking worker.
+    pub fn drain_aging(&self) {
         loop {
-            if rem == 0 {
+            while self.age_step(BACKGROUND_CHUNK_BLOCKS) {}
+            // A pass that armed while we were draining saw the scheduled
+            // flag and skipped its wakeup. Acquire that arm before checking
+            // for remaining work. If a new worker wins the flag, let it drain.
+            self.aging_worker_scheduled.swap(false, Ordering::AcqRel);
+            let state = self.age_state.0.load(Ordering::Acquire);
+            if state == AGE_ARMING || state & AGE_REMAINING_MASK == 0 {
                 return;
             }
-            let claim = rem.min(self.age_chunk);
-            match self.age_remaining.0.compare_exchange_weak(
-                rem,
-                rem - claim,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
+            if self
+                .aging_worker_scheduled
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Claim and halve one slice. The claim keeps the slice marked in flight
+    /// until its updates finish, even if another worker has claimed the last slice.
+    #[inline(never)]
+    fn age_step(&self, limit: u64) -> bool {
+        let mut state = self.age_state.0.load(Ordering::Acquire);
+        loop {
+            let remaining = state & AGE_REMAINING_MASK;
+            if state == AGE_ARMING || remaining == 0 {
+                return false;
+            }
+            let claim = remaining.min(limit);
+            let claimed = claim << AGE_CLAIMED_SHIFT;
+            match self.age_state.0.compare_exchange_weak(
+                state,
+                state - claim + claimed,
+                Ordering::Acquire,
+                Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let start = (self.blocks.len() as u64 - rem) as usize;
+                    let start = self.blocks.len() - remaining as usize;
                     for block in &self.blocks[start..start + claim as usize] {
-                        for c in &block.0 {
-                            c.store(c.load(Ordering::Relaxed) >> 1, Ordering::Relaxed);
-                        }
+                        block.age_all();
                     }
-                    return;
+                    self.age_state.0.fetch_sub(claimed, Ordering::Release);
+                    return true;
                 }
-                Err(v) => rem = v,
+                Err(current) => state = current,
             }
         }
     }
@@ -239,7 +346,7 @@ impl AdmissionFilter {
         let (block, slots) = self.slots(key);
         let mut m = u8::MAX;
         for slot in slots {
-            m = m.min(block.0[slot].load(Ordering::Relaxed));
+            m = m.min(block.get_byte(slot));
             if m == 0 {
                 break;
             }
@@ -269,9 +376,9 @@ impl AdmissionFilter {
         let stride = (self.blocks.len() / OCCUPANCY_SAMPLE_BLOCKS).max(1);
         let (mut seen, mut nonzero) = (0u64, 0u64);
         for block in self.blocks.iter().step_by(stride) {
-            for c in &block.0 {
+            for slot in 0..BLOCK {
                 seen += 1;
-                nonzero += u64::from(c.load(Ordering::Relaxed) != 0);
+                nonzero += u64::from(block.get_byte(slot) != 0);
             }
         }
         nonzero as f64 / seen as f64
@@ -319,6 +426,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_updates_to_distinct_slots_are_preserved() {
+        let block = Block::new();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for slot in 0..8 {
+                let (block, start) = (&block, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..(100 + slot) {
+                        block.inc_byte(slot);
+                    }
+                });
+            }
+        });
+        for slot in 0..8 {
+            assert_eq!(block.get_byte(slot), 100 + slot as u8);
+        }
+
+        for _ in 0..u8::MAX {
+            block.inc_byte(0);
+        }
+        assert_eq!(block.get_byte(0), u8::MAX);
+        assert_eq!(block.get_byte(1), 101);
+    }
+
+    #[test]
     fn aging_halves_counts() {
         let mut f = AdmissionFilter::new(128 * 1024 * 1024);
         f.sample = 8; // force an early aging pass
@@ -332,9 +465,7 @@ mod tests {
         for _ in 0..(2 * OPS_FLUSH_EVERY) {
             f.record(101);
         }
-        while f.age_remaining.0.load(Ordering::Relaxed) > 0 {
-            f.age_step();
-        }
+        f.drain_aging();
         assert_eq!(f.estimate(7), 2, "aged: 4 >> 1 == 2");
         assert!(f.aging_passes() >= 1);
     }
@@ -347,7 +478,7 @@ mod tests {
             f.record(7); // exactly one flush fires (batch full)
         }
         let blocks = f.blocks.len() as u64;
-        let rem = f.age_remaining.0.load(Ordering::Relaxed);
+        let rem = f.age_state.0.load(Ordering::Relaxed);
         // The arming flush also claimed the first chunk — but no more: the rest
         // of the pass is paid by later flushes, never one inline full sweep.
         assert_eq!(
@@ -355,6 +486,70 @@ mod tests {
             blocks - f.age_chunk.min(blocks),
             "exactly one chunk claimed"
         );
+    }
+
+    #[test]
+    fn late_aging_slice_keeps_the_next_pass_pending() {
+        let mut filter = AdmissionFilter::new(128 << 20);
+        filter.sample = u64::from(OPS_FLUSH_EVERY);
+        filter.flush_ops();
+        assert_eq!(filter.aging_passes(), 1);
+
+        // Simulate a worker that claimed the last slice and has yet to finish.
+        let claimed = 1 << AGE_CLAIMED_SHIFT;
+        filter.age_state.0.store(claimed, Ordering::Relaxed);
+        filter.flush_ops();
+        assert_eq!(filter.aging_passes(), 1);
+        assert_eq!(filter.ops.0.load(Ordering::Relaxed), filter.sample);
+
+        filter.age_state.0.fetch_sub(claimed, Ordering::Release);
+        filter.flush_ops();
+        assert_eq!(filter.aging_passes(), 2);
+        assert_eq!(filter.ops.0.load(Ordering::Relaxed), filter.sample);
+        filter.drain_aging();
+        assert_eq!(filter.age_state.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn foreground_completion_coalesces_pending_worker_wakeups() {
+        let mut filter = AdmissionFilter::new(128 << 20);
+        filter.sample = u64::from(OPS_FLUSH_EVERY);
+        let wakes = std::sync::Arc::new(AtomicU64::new(0));
+        let wake_counter = wakes.clone();
+        assert!(filter.set_aging_wakeup(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        for _ in 0..3 {
+            filter.flush_ops();
+            while filter.age_step(filter.age_chunk) {}
+        }
+        assert_eq!(filter.aging_passes(), 3);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        filter.drain_aging();
+        filter.flush_ops();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn concurrent_records_advance_aging_without_a_wakeup() {
+        let filter = AdmissionFilter::new(128 << 20);
+        std::thread::scope(|scope| {
+            for worker in 0..4u64 {
+                let filter = &filter;
+                scope.spawn(move || {
+                    let mut seed = worker;
+                    for _ in 0..(1 << 16) {
+                        filter.record(splitmix(&mut seed));
+                    }
+                });
+            }
+        });
+        assert_eq!(filter.aging_passes(), 3);
+        filter.drain_aging();
+        assert_eq!(filter.age_state.0.load(Ordering::Relaxed), 0);
+        assert_eq!(filter.counters(), 2 << 20);
     }
 
     #[test]
@@ -373,10 +568,10 @@ mod tests {
     fn an_aging_pass_ends_well_inside_its_period() {
         for mem in [16u64 << 20, 128 << 20, 1 << 30, 3 << 30, 64 << 30] {
             let f = AdmissionFilter::new(mem);
-            let flushes = (f.blocks.len() as u64).div_ceil(f.age_chunk);
+            let steps = (f.blocks.len() as u64).div_ceil(f.age_chunk);
             assert!(
-                flushes * u64::from(OPS_FLUSH_EVERY) <= f.sample / 2,
-                "cache of {mem} bytes: a pass takes {flushes} flushes, period is {} records",
+                steps * u64::from(OPS_FLUSH_EVERY) <= f.sample / 2,
+                "cache of {mem} bytes: a pass takes {steps} steps, period is {} records",
                 f.sample
             );
             assert!(f.counters() >= f.sample * COUNTERS_PER_PERIOD_RECORD);

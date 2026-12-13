@@ -179,13 +179,14 @@ impl GzipEnc {
                     }
                 }
                 FlushCompress::Sync => {
-                    if input.is_empty()
-                        && status == FlateStatus::Ok
-                        && self.sink.capacity() - self.sink.len() >= 1024
-                    {
+                    if status == FlateStatus::StreamEnd {
                         break;
                     }
-                    if status == FlateStatus::StreamEnd {
+                    if input.is_empty()
+                        && ((status == FlateStatus::Ok
+                            && self.sink.capacity() - self.sink.len() >= 1024)
+                            || (produced == 0 && status == FlateStatus::BufError))
+                    {
                         break;
                     }
                 }
@@ -385,7 +386,9 @@ pub(crate) async fn encode_in_slices(
     let mut out = Vec::with_capacity(input.len() / 4 + 64);
     let mut slices = input.chunks(ENCODE_SLICE).peekable();
     while let Some(slice) = slices.next() {
-        out.extend_from_slice(&encoder.write_unflushed(slice).ok()?);
+        let chunk = encoder.write_unflushed(slice).ok()?;
+        out.extend_from_slice(&chunk);
+        STREAM_OUT.give_buf(chunk, STREAM_OUT_KEEP);
         if slices.peek().is_some() {
             // Not a bare self-wake: that re-queues this task on its own worker ahead of
             // requests arriving from other threads, which the worker then reaches only
@@ -393,7 +396,9 @@ pub(crate) async fn encode_in_slices(
             tokio::task::yield_now().await;
         }
     }
-    out.extend_from_slice(&encoder.finish().ok()?);
+    let tail = encoder.finish().ok()?;
+    out.extend_from_slice(&tail);
+    STREAM_OUT.give_buf(tail, STREAM_OUT_KEEP);
     Some(out)
 }
 

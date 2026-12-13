@@ -3,23 +3,6 @@ use super::*;
 const VIRTUAL_PREFIX_CHAIN_SLOTS: usize = 32;
 const REWRITE_TARGET_OK_SLOTS: usize = 32;
 
-enum ChainWithDirs {
-    Owned(Vec<(PathBuf, Arc<Htaccess>)>),
-    Shared(Arc<[(PathBuf, Arc<Htaccess>)]>),
-}
-
-impl std::ops::Deref for ChainWithDirs {
-    type Target = [(PathBuf, Arc<Htaccess>)];
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(v) => v.as_slice(),
-            Self::Shared(a) => a,
-        }
-    }
-}
-
 struct VirtualPrefixChainEntry {
     state_ptr: usize,
     generation: u64,
@@ -27,8 +10,7 @@ struct VirtualPrefixChainEntry {
     key_hash: u64,
     vhost_name: Box<str>,
     first_seg: Box<str>,
-    chain_with_dirs: Arc<[(PathBuf, Arc<Htaccess>)]>,
-    chain: Arc<[Arc<Htaccess>]>,
+    chain: hj_rewrite::HtaccessChain,
 }
 
 struct RewriteTargetOkEntry {
@@ -118,6 +100,7 @@ pub(crate) async fn fast_serve(
         false,
         false,
         None,
+        PageFiles::Forward,
     )
     .await
 }
@@ -126,38 +109,39 @@ pub(crate) async fn fast_serve(
 /// static files, page-cache hits, and fast-memo hits on-core, while declining
 /// scripts immediately (`--fast-early-bridge`) so high-concurrency QUIC cores
 /// do not contend with on-core `monoio_lsapi` tasks.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fast_serve_uring(
     state: &Arc<ServerState>,
     listener: &str,
-    peer_ip: IpAddr,
-    local_addr: std::net::SocketAddr,
-    peer_port: u16,
-    is_tls: bool,
-    client_auth_requested: bool,
-    peer_unix: bool,
-    proto: Proto,
-    tls: Option<&hj_core::TlsParams>,
+    conn: &crate::uring::bridge::BridgeCtx,
     req: &Request,
     skip_memo_probe: bool,
 ) -> Option<Response> {
     fast_serve_inner(
         state,
         listener,
-        peer_ip,
-        local_addr,
-        peer_port,
-        is_tls,
-        client_auth_requested,
-        peer_unix,
-        proto,
-        tls,
+        conn.peer.ip(),
+        conn.local,
+        conn.peer.port(),
+        conn.is_tls,
+        conn.client_auth_requested,
+        conn.peer_unix,
+        conn.proto,
+        conn.tls.as_ref(),
         req,
         !state.request_id_header,
         skip_memo_probe,
         None,
+        PageFiles::OnCore(conn, 0),
     )
     .await
+}
+
+/// A bridged request runs on Tokio and must retain its own file
+/// forwarder. Only the monoio callers have a local ring for file reads.
+pub(super) enum PageFiles<'a> {
+    Forward,
+    /// Connection and observed HTTP/2 stream peak (zero when unknown).
+    OnCore(&'a crate::uring::bridge::BridgeCtx, usize),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,6 +160,7 @@ pub(super) async fn fast_serve_inner(
     use_shared_headers: bool,
     skip_memo_probe: bool,
     mut lsapi_out: Option<&mut Option<Box<PreparedFastLsapi>>>,
+    file_io: PageFiles<'_>,
 ) -> Option<Response> {
     let proto = effective_proto(proto, req);
     let req_start = std::time::Instant::now();
@@ -193,8 +178,34 @@ pub(super) async fn fast_serve_inner(
     if state.extensions.has_pre_handlers() {
         return bridge(state, FastBridge::PreHandler);
     }
-    if req.headers().contains_key(http::header::RANGE) {
-        return bridge(state, FastBridge::Range);
+    // A single static byte range can reuse the validated identity body on
+    // this worker. Never let it probe the finished-response, page or script
+    // caches. Leave multipart assembly and preconditions that can produce
+    // a 412 to dispatch.
+    let range_header = req.headers().get(http::header::RANGE);
+    let range_request = range_header.is_some();
+    if let Some(range) = range_header {
+        if req.method() != http::Method::GET
+            || !range.as_bytes().starts_with(b"bytes=")
+            || range.as_bytes().contains(&b',')
+            // Avoid a router and static-cache probe for the common script
+            // suffixes. This is only a decline hint. Dispatch still resolves
+            // per-host overrides, including mappings back to static files.
+            || req
+                .uri()
+                .path()
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| state.php_suffixes.contains(ext))
+            || req
+                .headers()
+                .get_all(http::header::RANGE)
+                .iter()
+                .nth(1)
+                .is_some()
+        {
+            return bridge(state, FastBridge::Range);
+        }
+        lsapi_out = None;
     }
     if req
         .extensions()
@@ -277,6 +288,13 @@ pub(super) async fn fast_serve_inner(
         has_cc_or_pragma,
         has_disqualifying_borrowed_hdr: _,
     } = memo_request_facts(req.headers());
+    if range_request
+        && has_conditional_or_auth
+        && (req.headers().contains_key(http::header::AUTHORIZATION)
+            || lscache::origin_preconditions(req.headers()))
+    {
+        return bridge(state, FastBridge::Range);
+    }
     let has_cookie = cookie_hdr.is_some();
     let (route_key, host_src): (Option<&str>, fast_memo::HostSource) = match host_hdr {
         Some(h) => (Some(h), fast_memo::HostSource::Header),
@@ -294,6 +312,36 @@ pub(super) async fn fast_serve_inner(
     else {
         return bridge(state, FastBridge::NoVhost);
     };
+    let mut range_connection = None;
+    if let Some(range) = range_header {
+        // Only retry a large file here after the forwarder completed a
+        // nonblocking read. The hint never substitutes for resolving the
+        // target, running policy and checking the requested range below.
+        if let PageFiles::OnCore(connection, _) = file_io
+            && !connection.direct_file_egress
+            && state.extensions.is_empty()
+            && state
+                .early_bridge
+                .recent_range(state.generation, vhost_name, req.uri().path())
+            && hj_static::single_range_fits(
+                range.as_bytes(),
+                crate::uring::bridge::FILE_CHUNK as u64,
+            )
+        {
+            range_connection = Some(connection);
+        }
+        if range_connection.is_none() {
+            let candidate = vhost_cfg
+                .doc_root
+                .join(req.uri().path().trim_start_matches('/'));
+            if !state
+                .static_cache
+                .may_hold_static(lscache::vhost_id_hash(vhost_name), &candidate)
+            {
+                return bridge(state, FastBridge::Range);
+            }
+        }
+    }
     if vhost_cfg.disabled
         || state.server.health_path.as_deref() == Some(req.uri().path())
         || vhost_cfg.has_native_middleware()
@@ -339,12 +387,13 @@ pub(super) async fn fast_serve_inner(
     } else {
         cookie_hdr.and_then(|c| lscache::guest_cookie_vary_for_memo(state, c))
     };
-    let memo_eligible_req = memo_request_eligible(
-        state,
-        &method,
-        has_cookie && guest_cookie_vary.is_none(),
-        has_conditional_or_auth,
-    );
+    let memo_eligible_req = !range_request
+        && memo_request_eligible(
+            state,
+            &method,
+            has_cookie && guest_cookie_vary.is_none(),
+            has_conditional_or_auth,
+        );
     let memo_inm_probe_req = inm_only.filter(|_| {
         fast_memo::enabled()
             && state.extensions.is_empty()
@@ -355,6 +404,11 @@ pub(super) async fn fast_serve_inner(
     // the probe entirely. Its keyable vars become vary items at the store site.
     let memo_inline = state.inline_rules.get(vhost_name);
     let memo_inline_ok = memo_inline.is_none_or(|rs| rs.path_cacheable);
+    let stream_peak = match file_io {
+        PageFiles::OnCore(_, peak) => peak,
+        PageFiles::Forward => 0,
+    };
+    let allow_file_replay = fast_memo::allow_file_replay(proto, stream_peak);
     let allow_page_responses = state
         .page_cache
         .as_ref()
@@ -369,11 +423,12 @@ pub(super) async fn fast_serve_inner(
         let mk = fast_memo::MemoKey {
             generation: state.generation,
             allow_page_responses,
+            allow_file_replay,
             response_epoch: state.response_cache_epoch.as_deref(),
             purge_epoch: memo_purge_epoch,
             listener,
             https: effective_https,
-            h3: proto == Proto::Http3,
+            proto,
             trusted_proxy,
             vhost: vhost_name,
             host_src,
@@ -666,18 +721,18 @@ pub(super) async fn fast_serve_inner(
             && oncore_lsapi_enabled()
             && ((post_oncore && (is_script || looks_like_route(&orig_path)))
                 || (is_script && !vhost_has_cache_policy(state, vhost_name, vhost_cfg))));
-    let early_script_cache_absent = early_eligible
-        && !post_oncore
-        && is_script
-        && early_cache_decline(state, vhost_name, &orig_path, false).is_some();
+    // Probe once. A GET behind a cache policy needs full dispatch on a
+    // definite miss unless the script memo allows inline LSAPI. A POST or
+    // uncached script that can still execute here must keep that opportunity.
+    let script_decline = if early_eligible && !post_oncore && is_script {
+        early_cache_decline(state, vhost_name, &orig_path)
+    } else {
+        None
+    };
     if mode == early_bridge::Mode::Scripts
-        && lsapi_out.is_none()
-        && early_eligible
-        && is_script
-        && let Some(why) = early_cache_decline(state, vhost_name, &orig_path, false)
+        && !oncore_script
+        && let Some(why) = script_decline
     {
-        // A script cannot use the static path, and the presence filter rules
-        // out an on-core page-cache hit. The bridge applies the full policy.
         return bridge(state, why);
     }
     // A cookied request skips the page-cache branch, so only the static branch below can
@@ -690,11 +745,7 @@ pub(super) async fn fast_serve_inner(
     // its SetEnvIf, access, rewrite and target-policy work is all repeated by dispatch().
     let cookied_page_cache_active = state.page_cache.is_some();
     let cookied_oncore_lsapi = lsapi_out.is_some() && oncore_lsapi_enabled();
-    if has_cookie
-        && !cookied_page_cache_active
-        && !cookied_oncore_lsapi
-        && suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, &orig_path)
-    {
+    if has_cookie && !cookied_page_cache_active && !cookied_oncore_lsapi && is_script {
         return bridge(state, FastBridge::CookiedScript);
     }
     if has_cookie
@@ -705,6 +756,54 @@ pub(super) async fn fast_serve_inner(
         && !docroot_target_may_exist(state, &vhost_cfg.doc_root, &orig_path)
     {
         return bridge(state, FastBridge::CookiedNoTarget);
+    }
+    // Exact routes cannot be foreign. Defer both host allocation and the
+    // request context until the request actually needs the on-core prefix.
+    let req_host = (!route_exact)
+        .then(|| lscache::request_host_from_head(req.headers(), req.uri(), vhost_name));
+    let host_foreign = req_host
+        .as_ref()
+        .is_some_and(|h| !h.eq_ignore_ascii_case(vhost_name));
+    let mut early_predicted = false;
+    if matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
+        && early_eligible
+        && !oncore_script
+    {
+        // A literal script already probed the presence filter above.
+        // A static miss is only a routing hint. The full dispatcher opens
+        // a newly created file and still runs custom error documents.
+        let decline = if host_foreign {
+            Some(FastBridge::EarlyNoCache)
+        } else if is_script {
+            script_decline
+        } else if looks_like_route(&orig_path) {
+            early_cache_decline(state, vhost_name, &orig_path).filter(|_| {
+                matching_static_context_vhost(vhost_cfg, &orig_path).is_none()
+                    && !docroot_target_may_exist(state, &vhost_cfg.doc_root, &orig_path)
+                    && !state.early_bridge.may_be_static_alias(
+                        state.generation,
+                        vhost_name,
+                        &orig_path,
+                    )
+            })
+        } else if !has_cookie
+            && !range_request
+            && method == http::Method::GET
+            && state
+                .early_bridge
+                .recent_static_miss(state.generation, vhost_name, &orig_path)
+        {
+            early_cache_decline(state, vhost_name, &orig_path)
+        } else {
+            None
+        };
+        if let Some(why) = decline {
+            if mode == early_bridge::Mode::On {
+                return bridge(state, why);
+            }
+            state.early_bridge.predict(why);
+            early_predicted = true;
+        }
     }
     let mut ctx = ReqCtx {
         server: state.server.clone(),
@@ -725,22 +824,7 @@ pub(super) async fn fast_serve_inner(
         request_id: hj_core::reqid::next(),
         redirect_guard: None,
     };
-    let req_host = lscache::request_host(req, &ctx);
-    let host_foreign = !route_exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name);
-    // (--fast-early-bridge) The same certainty for a cookieless request, once the page cache
-    // provably cannot answer it either.
-    let mut early_predicted = false;
-    if matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
-        && early_eligible
-        && !oncore_script
-        && let Some(why) = early_bridge_reason(state, &ctx, &orig_path, host_foreign)
-    {
-        if mode == early_bridge::Mode::On {
-            return bridge(state, why);
-        }
-        state.early_bridge.predict(why);
-        early_predicted = true;
-    }
+    let req_host = req_host.unwrap_or_else(|| lscache::request_host(req, &ctx));
 
     // ---- SYNC PREFIX (shared by both branches): reproduce dispatch()'s pre-backend
     // state with the SAME helpers in the SAME order — per-dir `.htaccess` chain
@@ -751,7 +835,15 @@ pub(super) async fn fast_serve_inner(
         .vhost
         .overrides_enabled(ctx.vhost.rewrite.auto_load_htaccess);
     let mut orig_virtual_prefix = false;
-    let (chain_with_dirs, chain, mut policy_deadline) = if htaccess_enabled {
+    let (chain, mut policy_deadline) = if htaccess_enabled {
+        let load_chain = || {
+            state.rewrite_cache.load_shared_chain_at(
+                &ctx.vhost.doc_root,
+                &orig_path,
+                ctx.vhost.access_file_name_or_default(),
+                req_start,
+            )
+        };
         let virtual_first_seg = orig_path
             .strip_prefix('/')
             .and_then(|s| s.split_once('/'))
@@ -775,29 +867,17 @@ pub(super) async fn fast_serve_inner(
                     && entry.vhost_name.as_ref() == ctx.vhost_name
                     && entry.first_seg.as_ref() == first_seg
                 {
-                    Some((
-                        Arc::clone(&entry.chain_with_dirs),
-                        Arc::clone(&entry.chain),
-                        entry.expires,
-                    ))
+                    Some((entry.chain.clone(), entry.expires))
                 } else {
                     None
                 }
             });
-            if let Some((cwd, ch, deadline)) = cached {
+            if let Some(hit) = cached {
                 orig_virtual_prefix = true;
-                (ChainWithDirs::Shared(cwd), ch, deadline)
+                hit
             } else {
-                let (cwd_vec, deadline) = state.rewrite_cache.load_chain_with_dirs_and_deadline_at(
-                    &ctx.vhost.doc_root,
-                    &orig_path,
-                    ctx.vhost.access_file_name_or_default(),
-                    req_start,
-                );
-                let ch: Arc<[std::sync::Arc<Htaccess>]> =
-                    cwd_vec.iter().map(|(_, h)| h.clone()).collect();
-                if cwd_vec.len() <= 1 {
-                    let cwd_arc: Arc<[(PathBuf, Arc<Htaccess>)]> = cwd_vec.into();
+                let (chain, deadline) = load_chain();
+                if chain.files.len() <= 1 {
                     let expires = deadline.min(req_start + std::time::Duration::from_secs(1));
                     if expires > req_start {
                         VHOST_VIRTUAL_PREFIX_CHAIN.with(|cell| {
@@ -809,36 +889,26 @@ pub(super) async fn fast_serve_inner(
                                     key_hash,
                                     vhost_name: ctx.vhost_name.as_str().into(),
                                     first_seg: first_seg.into(),
-                                    chain_with_dirs: Arc::clone(&cwd_arc),
-                                    chain: Arc::clone(&ch),
+                                    chain: chain.clone(),
                                 });
                             }
                         });
                     }
                     orig_virtual_prefix = true;
-                    (ChainWithDirs::Shared(cwd_arc), ch, deadline)
-                } else {
-                    (ChainWithDirs::Owned(cwd_vec), ch, deadline)
                 }
+                (chain, deadline)
             }
         } else {
-            let (cwd_vec, deadline) = state.rewrite_cache.load_chain_with_dirs_and_deadline_at(
-                &ctx.vhost.doc_root,
-                &orig_path,
-                ctx.vhost.access_file_name_or_default(),
-                req_start,
-            );
-            let ch: Arc<[std::sync::Arc<Htaccess>]> =
-                cwd_vec.iter().map(|(_, h)| h.clone()).collect();
-            (ChainWithDirs::Owned(cwd_vec), ch, deadline)
+            load_chain()
         }
     } else {
         (
-            ChainWithDirs::Owned(Vec::new()),
-            Arc::from([]),
+            hj_rewrite::HtaccessChain::default(),
             req_start + std::time::Duration::from_secs(1),
         )
     };
+    let chain_with_dirs = chain.with_dirs;
+    let chain = chain.files;
     // (Tier 1.3) An auth-protected tree never serves on-core: dispatch() enforces
     // the 401 challenge / credential verification before anything else.
     if chain.iter().any(|h| h.has_auth()) {
@@ -955,6 +1025,9 @@ pub(super) async fn fast_serve_inner(
         }
         rw
     };
+    if range_request && !matches!(rw, RwResult::Unchanged { .. }) {
+        return bridge(state, FastBridge::Range);
+    }
     let cache_vary_env;
     let rewrite_env_empty;
     let mut rewritten_query = None;
@@ -1082,15 +1155,16 @@ pub(super) async fn fast_serve_inner(
                 && resp.headers().contains_key(http::header::LOCATION)
                 && !resp.headers().contains_key(http::header::SET_COOKIE)
                 && let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
-                && fast_memo::store_until_opts(
+                && fast_memo::store_until(
                     &fast_memo::MemoKey {
                         generation: state.generation,
                         allow_page_responses,
+                        allow_file_replay,
                         response_epoch: state.response_cache_epoch.as_deref(),
                         purge_epoch: memo_purge_epoch,
                         listener,
                         https: effective_https,
-                        h3: proto == Proto::Http3,
+                        proto,
                         trusted_proxy,
                         vhost: &ctx.vhost_name,
                         host_src,
@@ -1105,8 +1179,6 @@ pub(super) async fn fast_serve_inner(
                     &resp,
                     req_start,
                     policy_deadline,
-                    false,
-                    false,
                 )
             {
                 state
@@ -1147,9 +1219,10 @@ pub(super) async fn fast_serve_inner(
     // can hit on-core without bridging to Tokio. `fast_memo` stays cookieless-only.
     // (#857) `needs_dispatch` above guarantees `chain_with_dirs` is every chain
     // whose rules ran, so it is the whole input set of this request's response.
-    let page_cache_branch = state.page_cache.is_some()
+    let page_cache_branch = !range_request
+        && state.page_cache.is_some()
         && !post_oncore
-        && !early_script_cache_absent
+        && script_decline.is_none()
         && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
         && lscache::raw_host_is_cache_canonical(req, ctx.is_tls)
         && !rewrite_glue::page_cache_unkeyed(state, &ctx, chain.iter().map(|h| &**h));
@@ -1305,7 +1378,12 @@ pub(super) async fn fast_serve_inner(
     memo_store_ok &= target_policy.memo_ok;
 
     // ---- Branch 1: GUEST cookieless page-cache HIT (B1) ----
-    if page_cache_branch {
+    'page_hit: {
+        if !page_cache_branch
+            || (has_conditional_or_auth && lscache::origin_preconditions(req.headers()))
+        {
+            break 'page_hit;
+        }
         set_redirect_guard(&mut ctx, req.uri(), &req_host);
         let rewritten = *route_path != *orig_path;
         let post_rewrite_ok = if rewrite_env_empty && memo_chain_ok {
@@ -1392,6 +1470,28 @@ pub(super) async fn fast_serve_inner(
         if !post_rewrite_ok {
             return bridge(state, FastBridge::PostRewrite);
         }
+        // The fast-path lookup records the hit it returns; an over-rate client must
+        // not reach it, or its 429 would count as a cache hit (#838).
+        if !state.client_throttle.would_allow(ctx.client_ip) {
+            return bridge(state, FastBridge::Throttle);
+        }
+        // An ordinary asset still needs all routing and target checks above.
+        // If no page for this path can be resident, skip only the uncounted
+        // lookup and its key, identity and vary construction. Guest validation
+        // covers every Cookie field. Keep the normal lookup for private or
+        // unclassified cookies, a possible hit, or a disabled filter.
+        if (!has_cookie || guest_cookie_vary.is_some())
+            && !is_script
+            && !local_rewrite
+            && !proxy_rewrite
+            && !looks_like_route(&orig_path)
+            && matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Scripts)
+            && state.page_cache.as_ref().is_some_and(|store| {
+                !store.may_hold_path(lscache::vhost_id_hash(vhost_name), &orig_path)
+            })
+        {
+            break 'page_hit;
+        }
         let identity = cache_identity_for(
             ctx.is_tls,
             &ctx.vhost_name,
@@ -1422,7 +1522,7 @@ pub(super) async fn fast_serve_inner(
             chain: &chain,
             // Only a store reads the render epoch, and this branch never stores.
             render_epoch: 0,
-            // Range requests already returned early at the top of `fast_serve`.
+            // Range requests cannot enter the page-cache branch.
             has_range: false,
             host_foreign,
             // Cookieless requests know the public vary value is ""; cookied requests
@@ -1433,25 +1533,19 @@ pub(super) async fn fast_serve_inner(
             header_vary: header_vary.as_deref(),
             env_vary: cache_vary_env,
         };
-        let inm = if has_conditional_or_auth {
-            req.headers()
-                .get(http::header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
-        } else {
-            None
-        };
-        // The fast-path lookup records the hit it returns; an over-rate client must
-        // not reach it, or its 429 would count as a cache hit (#838).
-        if !state.client_throttle.would_allow(ctx.client_ip) {
-            return bridge(state, FastBridge::Throttle);
-        }
-        if let lscache::CacheOutcome::Hit(mut resp) = lscache::cache_lookup_fast_path_with_memo(
-            state,
-            &ctx,
-            &cc,
-            inm,
-            allow_page_responses && memo_store_ok && (!has_cookie || guest_cookie_vary.is_some()),
-        ) {
+        let inm = (has_conditional_or_auth
+            && req.headers().contains_key(http::header::IF_NONE_MATCH))
+        .then_some(lscache::CachePrecondition {
+            headers: req.headers(),
+            response_chain: &chain,
+            response_rel: &route_rel,
+        });
+        let memo_limit =
+            (allow_page_responses && memo_store_ok && (!has_cookie || guest_cookie_vary.is_some()))
+                .then(|| fast_memo::file_page_limit(proto, stream_peak));
+        if let lscache::CacheOutcome::Hit(mut resp) =
+            lscache::cache_lookup_fast_path_with_memo(state, &ctx, &cc, inm, memo_limit)
+        {
             attach_directory_response_policy(&chain, &route_rel, None, &orig_path, &mut resp);
             stamp_bandwidth(
                 &ctx,
@@ -1479,12 +1573,16 @@ pub(super) async fn fast_serve_inner(
                 state.early_bridge.forfeit(early_bridge::Branch::PageCache);
             }
             // A public cookieless or guest-cookied page-cache hit may be memoized while its memo lease holds.
+            // Keep revalidation on the normal page-cache path for file hits.
+            // Promoting their bytes speeds up full GETs, but synthesizing 304s
+            // from that memo slows concurrent HTTP/3 revalidations.
             let inm_synth_ok = resp.status() == StatusCode::OK
+                && matches!(resp.body(), Body::Full(_))
                 && resp.headers().contains_key(http::header::ETAG)
                 && !chain
                     .iter()
                     .any(|h| h.response_headers_have_status_guards());
-            if allow_page_responses
+            let mut memo_candidate = allow_page_responses
                 && memo_store_ok
                 && (!has_cookie || guest_cookie_vary.is_some())
                 && matches!(
@@ -1503,7 +1601,21 @@ pub(super) async fn fast_serve_inner(
                 && resp
                     .extensions()
                     .get::<lscache::PublicResponseMemo>()
-                    .is_some()
+                    .is_some();
+            let file_page = matches!(resp.body(), Body::File(_));
+            if memo_candidate && matches!(file_io, PageFiles::OnCore(..)) && file_page {
+                Box::pin(fast_memo::serve_plain_page(
+                    state,
+                    allow_file_replay,
+                    &mut resp,
+                ))
+                .await;
+                // A first read can be Full even for a file whose later
+                // replies need the HTTP/2 stream scheduler.
+                memo_candidate &= allow_file_replay;
+            }
+            if memo_candidate
+                && matches!(resp.body(), Body::Full(_))
                 && fast_memo::page_hit_seen_recently(
                     &[
                         ctx.vhost_name.as_bytes(),
@@ -1522,11 +1634,12 @@ pub(super) async fn fast_serve_inner(
                     &fast_memo::MemoKey {
                         generation: state.generation,
                         allow_page_responses,
+                        allow_file_replay,
                         response_epoch: state.response_cache_epoch.as_deref(),
                         purge_epoch: memo_purge_epoch,
                         listener,
                         https: effective_https,
-                        h3: proto == Proto::Http3,
+                        proto,
                         trusted_proxy,
                         vhost: &ctx.vhost_name,
                         host_src,
@@ -1541,8 +1654,11 @@ pub(super) async fn fast_serve_inner(
                     &resp,
                     req_start,
                     policy_deadline,
-                    inm_synth_ok,
-                    false,
+                    fast_memo::ReplayOptions {
+                        inm_synthesizable: inm_synth_ok,
+                        promoted_file: file_page,
+                        ..Default::default()
+                    },
                 )
             {
                 state
@@ -1693,16 +1809,38 @@ pub(super) async fn fast_serve_inner(
         }
         return bridge(state, why);
     }
+    let standards_rewrite = local_rewrite
+        && state
+            .page_cache
+            .as_ref()
+            .is_some_and(|store| store.config().is_standards_vhost(&ctx.vhost_name));
     let rewritten_target = if local_rewrite {
-        // Private cache hits, standards-mode stores and upgrade routing still
-        // belong to dispatch. Public LSCache hits ran above.
         if is_websocket_upgrade(req.headers())
             || !state.extensions.is_empty()
-            || state.page_cache.as_ref().is_some_and(|store| {
-                has_cookie || store.config().is_standards_vhost(&ctx.vhost_name)
-            })
+            || (has_cookie && state.page_cache.is_some())
         {
             return bridge(state, FastBridge::Rewritten);
+        }
+        if standards_rewrite {
+            // A resident/stale page and an uncached file both need dispatch.
+            // Check only for a possible resident file here. The static handler
+            // below still resolves the actual target and validates its version.
+            let id = lscache::vhost_id_hash(&ctx.vhost_name);
+            if method != http::Method::GET
+                || has_conditional_or_auth
+                || state
+                    .page_cache
+                    .as_ref()
+                    .is_some_and(|store| store.may_hold_path(id, &orig_path))
+                || !state.static_cache.may_hold_static(
+                    id,
+                    &ctx.vhost.doc_root.join(route_path.trim_start_matches('/')),
+                )
+            {
+                return bridge(state, FastBridge::Rewritten);
+            }
+            // Always reconsider response-side cache opt-ins on the next GET.
+            memo_store_ok = false;
         }
         let policy = scoped_auth::target_policy(
             state,
@@ -1749,6 +1887,9 @@ pub(super) async fn fast_serve_inner(
     let (static_type, file_etag) =
         static_file_overrides(&chain, &route_path, ctx.server.tuning.file_etag);
     let static_filter = sub_filter_matches(&ctx, &orig_path);
+    if range_request && static_filter {
+        return bridge(state, FastBridge::Range);
+    }
     let static_overrides = hj_static::StaticRequestOverrides {
         doc_root: static_location_override(&ctx, &route_path)
             .map(|(root, uri)| (root.as_path(), uri)),
@@ -1811,7 +1952,32 @@ pub(super) async fn fast_serve_inner(
         }
         break resp;
     };
+    // The static handler checks the selected file's validators before
+    // it selects the byte slice. A matching validator needs no body.
+    // Keep ignored ranges and failed If-Range on full dispatch.
+    if range_request
+        && !matches!(
+            resp.status(),
+            StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        return bridge(state, FastBridge::Range);
+    }
     if !matches!(resp.status().as_u16(), 200 | 206 | 304) {
+        if resp.status() == StatusCode::NOT_FOUND
+            && matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
+            && method == http::Method::GET
+            && !has_cookie
+            && !is_script
+            && !local_rewrite
+            && !proxy_rewrite
+            && !looks_like_route(&orig_path)
+            && matching_static_context_vhost(vhost_cfg, &orig_path).is_none()
+        {
+            state
+                .early_bridge
+                .remember_static_miss(state.generation, vhost_name, &orig_path);
+        }
         return bridge(state, FastBridge::StaticStatus); // 404/403/416 → the ErrorDocument renders on tokio
     }
     if resolved_static_target_is_script(state, &ctx, &route_path, &chain, &resp) {
@@ -1824,6 +1990,19 @@ pub(super) async fn fast_serve_inner(
         apply_static_context_headers(extra, &mut resp);
     }
     let index_basename = served_index_basename(&route_path, &resp);
+    settle_static_preconditions(
+        state,
+        &ctx,
+        req.headers(),
+        &chain,
+        &route_rel,
+        index_basename.as_deref(),
+        &orig_path,
+        &mut resp,
+    );
+    if resp.status() == StatusCode::PRECONDITION_FAILED {
+        return bridge(state, FastBridge::StaticStatus);
+    }
     let served_precompressed_sibling = resp
         .extensions()
         .get::<hj_static::PrecompressedSiblingSelected>()
@@ -1831,16 +2010,22 @@ pub(super) async fn fast_serve_inner(
     // Rewritten files reuse the bytes filled by full dispatch. Keep cold
     // reads on that pipeline so a series of new aliases cannot add blocking
     // body reads to the connection worker.
-    let read_mode = if local_rewrite {
+    let read_mode = if local_rewrite || range_request {
         StaticReadMode::CacheOnly
     } else {
         StaticReadMode::Direct
     };
+    // Skip the extra snapshot and response extension for identity requests.
+    // This is only a retention hint. Final negotiation still runs below.
+    let track_encodings = (state.compress.cf_send_zstd() && ctx.trusted_proxy)
+        || (!ae_bytes.is_empty() && !ae_bytes.eq_ignore_ascii_case(b"identity"));
     let Some(mut resp) = buffer_static_file(
         state,
         lscache::vhost_id_hash(&ctx.vhost_name),
         resp,
         read_mode,
+        track_encodings,
+        range_connection,
     ) else {
         return bridge(state, FastBridge::StaticUnbuffered);
     };
@@ -1856,6 +2041,15 @@ pub(super) async fn fast_serve_inner(
         &mut resp,
     )
     .await;
+    // Standards-mode opt-ins are evaluated after the directory rules have
+    // run. An explicit Cache-Control or a login change still needs cache_store.
+    if standards_rewrite
+        && (resp.status() != StatusCode::OK
+            || resp.headers().contains_key(http::header::CACHE_CONTROL)
+            || resp.headers().contains_key(http::header::SET_COOKIE))
+    {
+        return bridge(state, FastBridge::Rewritten);
+    }
     // `Header set X-LiteSpeed-*` on a static file: a purge must run on every request,
     // so it bridges to the full pipeline (a memo replay would skip it). The cache
     // directives alone are stripped here: the static file is served from the static
@@ -1884,6 +2078,15 @@ pub(super) async fn fast_serve_inner(
     // so caching small static files is a no-op (no block_in_place) and compression
     // negotiates per AE.
     apply_response_transforms(state, &ctx, &mut resp, false).await;
+    // Match the file forwarder's framing after directory header rules.
+    if range_connection.is_some()
+        && resp.status() == StatusCode::PARTIAL_CONTENT
+        && let Body::Full(bytes) = resp.body()
+    {
+        let len = http::HeaderValue::from(bytes.len());
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        resp.headers_mut().insert(http::header::CONTENT_LENGTH, len);
+    }
     stamp_bandwidth(
         &ctx,
         &orig_path,
@@ -1901,11 +2104,12 @@ pub(super) async fn fast_serve_inner(
                     &fast_memo::MemoKey {
                         generation: state.generation,
                         allow_page_responses,
+                        allow_file_replay,
                         response_epoch: state.response_cache_epoch.as_deref(),
                         purge_epoch: memo_purge_epoch,
                         listener,
                         https: effective_https,
-                        h3: proto == Proto::Http3,
+                        proto,
                         trusted_proxy,
                         vhost: &ctx.vhost_name,
                         host_src,
@@ -1924,8 +2128,11 @@ pub(super) async fn fast_serve_inner(
                     &resp,
                     req_start,
                     policy_deadline,
-                    inm_synth_ok,
-                    served_precompressed_sibling,
+                    fast_memo::ReplayOptions {
+                        inm_synthesizable: inm_synth_ok,
+                        precompressed_sibling: served_precompressed_sibling,
+                        ..Default::default()
+                    },
                 )
             {
                 state
@@ -1952,35 +2159,13 @@ pub(super) async fn fast_serve_inner(
     Some(record_fast_serve(state, &ctx, proto, req, req_start, resp))
 }
 
-/// (`--fast-early-bridge`) Why a cookieless request can be bridged before the prefix, if it can:
-/// the page cache cannot answer it (there is none, the host is foreign, or no entry can be
-/// resident for the path) and the static branch is certain to decline (the cookied gates'
-/// test). Reads no `.htaccess` chain. A path that may be cached returns at the filter probe,
-/// so an on-core hit pays one hash and one atomic load for the check.
-fn early_bridge_reason(
-    state: &ServerState,
-    ctx: &ReqCtx,
-    orig_path: &str,
-    host_foreign: bool,
-) -> Option<FastBridge> {
-    let why = early_cache_decline(state, &ctx.vhost_name, orig_path, host_foreign)?;
-    let static_declines = host_foreign
-        || suffix_routing::last_segment_is_script(state, ctx, orig_path)
-        || (looks_like_route(orig_path)
-            && matching_static_context(ctx, orig_path).is_none()
-            && !docroot_target_may_exist(state, &ctx.vhost.doc_root, orig_path));
-    static_declines.then_some(why)
-}
-
 pub(super) fn early_cache_decline(
     state: &ServerState,
     vhost_name: &str,
     orig_path: &str,
-    host_foreign: bool,
 ) -> Option<FastBridge> {
     match state.page_cache.as_ref() {
         None => Some(FastBridge::EarlyNoCache),
-        Some(_) if host_foreign => Some(FastBridge::EarlyNoCache),
         Some(store) if !store.may_hold_path(lscache::vhost_id_hash(vhost_name), orig_path) => {
             Some(FastBridge::EarlyCacheAbsent)
         }

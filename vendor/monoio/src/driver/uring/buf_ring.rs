@@ -4,7 +4,7 @@
 
 use std::{
     alloc::{alloc_zeroed, dealloc, Layout},
-    cell::Cell,
+    cell::{Cell, RefCell},
     future::poll_fn,
     io,
     ops::Deref,
@@ -144,8 +144,9 @@ impl ProvidedBufRing {
         self.local_tail.set(tail.wrapping_add(1));
     }
 
+    /// Publish the accumulated local ring tail to the kernel with `Release` ordering.
     #[inline]
-    fn publish_tail(&self) {
+    pub fn publish_tail(&self) {
         let tail = self.local_tail.get();
         // SAFETY: `BufRingEntry::tail` returns the shared atomic tail pointer
         // inside the first ring entry page.
@@ -160,6 +161,12 @@ impl ProvidedBufRing {
         debug_assert!(bid < self.ring_entries);
         self.push_entry(bid);
         self.publish_tail();
+    }
+
+    #[inline]
+    pub(crate) fn recycle_deferred(&self, bid: u16) {
+        debug_assert!(bid < self.ring_entries);
+        self.push_entry(bid);
     }
 
     #[inline]
@@ -202,6 +209,7 @@ pub struct BufRingLease {
     ring: Rc<ProvidedBufRing>,
     bid: u16,
     len: usize,
+    deferred: bool,
 }
 
 impl BufRingLease {
@@ -209,6 +217,15 @@ impl BufRingLease {
     #[inline]
     pub fn bid(&self) -> u16 {
         self.bid
+    }
+
+    /// Return the buffer to the ring's local tail without publishing the
+    /// atomic `Release` tail yet. The caller MUST call `ring.publish_tail()`
+    /// after finishing its drain batch.
+    #[inline]
+    pub fn recycle_deferred(mut self) {
+        self.ring.recycle_deferred(self.bid);
+        self.deferred = true;
     }
 }
 
@@ -223,20 +240,22 @@ impl Deref for BufRingLease {
 
 impl Drop for BufRingLease {
     fn drop(&mut self) {
-        self.ring.recycle(self.bid);
+        if !self.deferred {
+            self.ring.recycle(self.bid);
+        }
     }
 }
 
 struct RecvMultiOp {
     fd: RawFd,
-    fixed_slot: Option<u32>,
+    fixed: Option<FixedFd>,
     bgid: u16,
 }
 
 impl OpAble for RecvMultiOp {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        match self.fixed_slot {
-            Some(slot) => opcode::RecvMulti::new(types::Fixed(slot), self.bgid).build(),
+        match &self.fixed {
+            Some(fixed) => opcode::RecvMulti::new(types::Fixed(fixed.slot()), self.bgid).build(),
             None => opcode::RecvMulti::new(types::Fd(self.fd), self.bgid).build(),
         }
     }
@@ -280,7 +299,7 @@ impl RecvMultiStream {
         let op = MultiOp::submit_with(
             RecvMultiOp {
                 fd,
-                fixed_slot: None,
+                fixed: None,
                 bgid: ring.bgid(),
             },
             false,
@@ -291,11 +310,12 @@ impl RecvMultiStream {
 
     /// Arm a multishot receive operation against a registered [`FixedFd`] slot
     /// using `ring`, avoiding per-SQE kernel `fdget`/`fdput` atomic refcounts.
-    pub fn new_fixed(fixed_slot: u32, ring: Rc<ProvidedBufRing>) -> io::Result<Self> {
+    /// The operation keeps the slot registered until its terminal completion.
+    pub fn new_fixed(fixed: &FixedFd, ring: Rc<ProvidedBufRing>) -> io::Result<Self> {
         let op = MultiOp::submit_with(
             RecvMultiOp {
                 fd: -1,
-                fixed_slot: Some(fixed_slot),
+                fixed: Some(fixed.share()),
                 bgid: ring.bgid(),
             },
             false,
@@ -336,6 +356,7 @@ impl RecvMultiStream {
             ring: Rc::clone(&self.ring),
             bid,
             len: n,
+            deferred: false,
         }))
     }
 
@@ -350,7 +371,7 @@ impl RecvMultiStream {
 
 struct RecvMsgMultiOp {
     fd: RawFd,
-    fixed_slot: Option<u32>,
+    fixed: Option<FixedFd>,
     bgid: u16,
     msghdr: Box<libc::msghdr>,
 }
@@ -358,8 +379,10 @@ struct RecvMsgMultiOp {
 impl OpAble for RecvMsgMultiOp {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         let mh = self.msghdr.as_ref() as *const libc::msghdr;
-        match self.fixed_slot {
-            Some(slot) => opcode::RecvMsgMulti::new(types::Fixed(slot), mh, self.bgid).build(),
+        match &self.fixed {
+            Some(fixed) => {
+                opcode::RecvMsgMulti::new(types::Fixed(fixed.slot()), mh, self.bgid).build()
+            }
             None => opcode::RecvMsgMulti::new(types::Fd(self.fd), mh, self.bgid).build(),
         }
     }
@@ -402,7 +425,7 @@ impl RecvMsgMultiStream {
         let op = MultiOp::submit_with(
             RecvMsgMultiOp {
                 fd,
-                fixed_slot: None,
+                fixed: None,
                 bgid: ring.bgid(),
                 msghdr,
             },
@@ -415,7 +438,7 @@ impl RecvMsgMultiStream {
     /// Arm a multishot `recvmsg` operation against a registered [`FixedFd`]
     /// slot (eliminating per-SQE kernel `fget`/`fput` refcount traffic).
     pub fn new_fixed(
-        fixed_slot: u32,
+        fixed: &FixedFd,
         ring: Rc<ProvidedBufRing>,
         name_len: u32,
         control_len: usize,
@@ -426,7 +449,7 @@ impl RecvMsgMultiStream {
         let op = MultiOp::submit_with(
             RecvMsgMultiOp {
                 fd: -1,
-                fixed_slot: Some(fixed_slot),
+                fixed: Some(fixed.share()),
                 bgid: ring.bgid(),
                 msghdr,
             },
@@ -476,6 +499,7 @@ impl RecvMsgMultiStream {
             ring: Rc::clone(&self.ring),
             bid,
             len: n,
+            deferred: false,
         }))
     }
 
@@ -530,21 +554,107 @@ pub fn register_fixed_files(capacity: u32) -> io::Result<()> {
     })
 }
 
-/// RAII handle for one registered file descriptor slot in the current core's
-/// `io_uring` fixed-file table. Unregisters the slot (`-1`) on drop.
-pub struct FixedFd {
-    slot: u32,
+/// The registered fixed-file slots of one `io_uring` driver.
+///
+/// A slot is live from its registration until every [`FixedFd`] handle naming it,
+/// including the clones held by operations still known to the kernel, is gone. Only
+/// then is it retired, and the driver unregisters it at its next turn: a queued
+/// submission entry naming the slot can therefore never be resolved by the kernel
+/// against a socket registered there later.
+#[derive(Default)]
+pub(crate) struct FixedTable {
+    live: RefCell<Vec<bool>>,
+    retired: RefCell<Vec<(u32, Option<fn(u32)>)>>,
 }
 
+impl FixedTable {
+    fn claim(&self, slot: u32) -> bool {
+        let mut live = self.live.borrow_mut();
+        let index = slot as usize;
+        if live.len() <= index {
+            live.resize(index + 1, false);
+        }
+        let claimed = !live[index];
+        live[index] = true;
+        claimed
+    }
+
+    fn release(&self, slot: u32) {
+        if let Some(live) = self.live.borrow_mut().get_mut(slot as usize) {
+            *live = false;
+        }
+    }
+
+    /// The next slot whose last holder is gone, with its owner's release hook.
+    pub(crate) fn next_retired(&self) -> Option<(u32, Option<fn(u32)>)> {
+        self.retired.borrow_mut().pop()
+    }
+
+    /// Whether any slot was registered and not yet cleared.
+    pub(crate) fn any_registered(&self) -> bool {
+        self.live.borrow().iter().any(|live| *live)
+    }
+
+    /// Mark `slot` free again once its table entry has been cleared.
+    pub(crate) fn unregistered(&self, slot: u32) {
+        self.release(slot);
+    }
+}
+
+struct FixedSlot {
+    slot: u32,
+    release: Option<fn(u32)>,
+    table: Rc<FixedTable>,
+}
+
+impl Drop for FixedSlot {
+    fn drop(&mut self) {
+        // No syscall here: this can run inside the driver's completion loop, or after
+        // the runtime is gone. The driver clears the entry at its next turn.
+        self.table
+            .retired
+            .borrow_mut()
+            .push((self.slot, self.release));
+    }
+}
+
+/// Handle for one registered file descriptor slot in the current core's `io_uring`
+/// fixed-file table. Operations naming the slot hold a clone, so the slot stays
+/// registered to this descriptor until the last of them has completed.
+pub struct FixedFd(Rc<FixedSlot>);
+
 impl FixedFd {
-    /// Install `fd` into fixed-file table slot `slot`.
+    /// Install `fd` into fixed-file table slot `slot`. Fails with
+    /// [`io::ErrorKind::ResourceBusy`] while an earlier registration of `slot` is
+    /// still held.
     pub fn register(slot: u32, fd: RawFd) -> io::Result<Self> {
+        Self::register_inner(slot, fd, None)
+    }
+
+    /// Like [`register`](Self::register); `release` is called with `slot` once the
+    /// slot has been unregistered, so a caller-owned pool can hand it out again.
+    /// It runs inside the driver and must only touch thread-local state.
+    pub fn register_pooled(slot: u32, fd: RawFd, release: fn(u32)) -> io::Result<Self> {
+        Self::register_inner(slot, fd, Some(release))
+    }
+
+    fn register_inner(slot: u32, fd: RawFd, release: Option<fn(u32)>) -> io::Result<Self> {
         let fds = [fd];
-        CURRENT.with(|inner| match inner {
+        let table = CURRENT.with(|inner| match inner {
             Inner::Uring(u) => {
                 let u = unsafe { &mut *u.get() };
-                u.uring.submitter().register_files_update(slot, &fds)?;
-                Ok(())
+                let table = Rc::clone(&u.fixed);
+                if !table.claim(slot) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "fixed-file slot is still registered",
+                    ));
+                }
+                if let Err(error) = u.uring.submitter().register_files_update(slot, &fds) {
+                    table.release(slot);
+                    return Err(error);
+                }
+                Ok(table)
             }
             #[cfg(feature = "legacy")]
             Inner::Legacy(_) => Err(io::Error::new(
@@ -552,39 +662,34 @@ impl FixedFd {
                 "fixed files require the io_uring driver",
             )),
         })?;
-        Ok(Self { slot })
+        Ok(Self(Rc::new(FixedSlot {
+            slot,
+            release,
+            table,
+        })))
     }
 
     /// Return the fixed-file table index for `io_uring::types::Fixed(slot)`.
     #[inline]
     pub fn slot(&self) -> u32 {
-        self.slot
+        self.0.slot
     }
-}
 
-impl Drop for FixedFd {
-    fn drop(&mut self) {
-        let empty = [-1];
-        CURRENT.with(|inner| match inner {
-            Inner::Uring(u) => {
-                let u = unsafe { &mut *u.get() };
-                let _ = u.uring.submitter().register_files_update(self.slot, &empty);
-            }
-            #[cfg(feature = "legacy")]
-            Inner::Legacy(_) => {}
-        });
+    #[inline]
+    fn share(&self) -> Self {
+        Self(Rc::clone(&self.0))
     }
 }
 
 struct WriteFixed<T> {
-    slot: u32,
+    fixed: FixedFd,
     buf: T,
 }
 
 impl<T: crate::buf::IoBuf> OpAble for WriteFixed<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         opcode::Write::new(
-            types::Fixed(self.slot),
+            types::Fixed(self.fixed.slot()),
             self.buf.read_ptr(),
             self.buf.bytes_init() as _,
         )
@@ -608,10 +713,17 @@ impl<T: crate::buf::IoBuf> OpAble for WriteFixed<T> {
 
 /// Submit an `IORING_OP_WRITE` targeting a registered fixed-file table `slot`
 /// (`IOSQE_FIXED_FILE`), avoiding kernel `fget`/`fdput` atomic refcount traffic.
-/// Cancellation-safe: `Op<WriteFixed<T>>` retains `buf` inside the driver slab
-/// until the kernel CQE completes even if the returned future is dropped early.
-pub async fn write_fixed<T: crate::buf::IoBuf>(slot: u32, buf: T) -> crate::BufResult<usize, T> {
-    match Op::submit_with(WriteFixed { slot, buf }) {
+/// Cancellation-safe: `Op<WriteFixed<T>>` retains `buf` and the slot inside the
+/// driver slab until the kernel CQE completes even if the returned future is
+/// dropped early.
+pub async fn write_fixed<T: crate::buf::IoBuf>(
+    fixed: &FixedFd,
+    buf: T,
+) -> crate::BufResult<usize, T> {
+    match Op::submit_with(WriteFixed {
+        fixed: fixed.share(),
+        buf,
+    }) {
         Ok(op) => {
             let complete = op.await;
             (
@@ -623,6 +735,126 @@ pub async fn write_fixed<T: crate::buf::IoBuf>(slot: u32, buf: T) -> crate::BufR
             // `Op::submit_with` only fails on legacy/non-uring drivers, where
             // `FixedFd::register` already fails; still return a clean error.
             unreachable!("write_fixed requires io_uring driver: {err}");
+        }
+    }
+}
+
+/// High-resolution `IORING_OP_TIMEOUT` sleep that bypasses monoio's 1 ms
+/// hashed timer wheel. Intended for sub-millisecond QUIC pacing and ACK
+/// timers where 1 ms ceiling rounding stretches 100–500 µs waits to 1–2 ms.
+struct PreciseTimeout {
+    // Heap-pinned so that if the future is dropped while still in flight and
+    // moved into `Lifecycle::Ignored`, the kernel's pointer to `Timespec` stays valid.
+    ts: Box<types::Timespec>,
+}
+
+impl OpAble for PreciseTimeout {
+    fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        opcode::Timeout::new(&*self.ts as *const types::Timespec).build()
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_interest(&self) -> Option<(crate::driver::ready::Direction, usize)> {
+        None
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_call(&mut self) -> io::Result<crate::driver::op::MaybeFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sleep_precise requires io_uring",
+        ))
+    }
+}
+
+/// Submit any queued SQEs on the current io_uring driver without parking.
+/// A zero-cost no-op when the submission queue is already empty.
+#[inline]
+pub fn submit_if_pending() {
+    if !CURRENT.is_set() {
+        return;
+    }
+    CURRENT.with(|inner| match inner {
+        Inner::Uring(u) => {
+            let u = unsafe { &mut *u.get() };
+            if !u.uring.submission().is_empty() {
+                let _ = u.uring.submit();
+            }
+        }
+        #[cfg(feature = "legacy")]
+        Inner::Legacy(_) => {}
+    });
+}
+
+/// Eagerly submitted `IORING_OP_TIMEOUT` sleep (nanosecond resolution, bypassing
+/// monoio's 1 ms timer wheel). Submitting on construction prevents deadline
+/// overshoot when a higher-priority `biased; select!` arm delays the first poll,
+/// and the concrete type eliminates `Box<dyn Future>` allocation.
+pub struct PreciseSleep {
+    op: Option<Op<PreciseTimeout>>,
+    fallback: Option<crate::time::Sleep>,
+}
+
+impl PreciseSleep {
+    /// Arm a nanosecond-resolution `IORING_OP_TIMEOUT` immediately on the
+    /// current io_uring driver (falling back to `monoio::time::sleep` if
+    /// unavailable).
+    pub fn new(duration: std::time::Duration) -> Self {
+        if duration.is_zero() {
+            return Self {
+                op: None,
+                fallback: None,
+            };
+        }
+        let ts = Box::new(
+            types::Timespec::new()
+                .sec(duration.as_secs())
+                .nsec(duration.subsec_nanos()),
+        );
+        match Op::submit_with(PreciseTimeout { ts }) {
+            Ok(op) => Self {
+                op: Some(op),
+                fallback: None,
+            },
+            Err(_) => Self {
+                op: None,
+                fallback: Some(crate::time::sleep(duration)),
+            },
+        }
+    }
+}
+
+impl std::future::Future for PreciseSleep {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: we only project to `op` or `fallback` without moving `self`.
+        let this = unsafe { self.get_unchecked_mut() };
+        if let Some(op) = this.op.as_mut() {
+            // SAFETY: `op` is structurally pinned inside `self`.
+            let op = unsafe { std::pin::Pin::new_unchecked(op) };
+            match op.poll(cx) {
+                std::task::Poll::Ready(_) => {
+                    this.op = None;
+                    std::task::Poll::Ready(())
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        } else if let Some(fb) = this.fallback.as_mut() {
+            // SAFETY: `fb` is structurally pinned inside `self`.
+            let fb = unsafe { std::pin::Pin::new_unchecked(fb) };
+            match fb.poll(cx) {
+                std::task::Poll::Ready(()) => {
+                    this.fallback = None;
+                    std::task::Poll::Ready(())
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        } else {
+            std::task::Poll::Ready(())
         }
     }
 }
@@ -675,9 +907,8 @@ mod tests {
             let mut tcp_cli = std::net::TcpStream::connect(tcp_addr).unwrap();
             let (tcp_srv, _) = tcp_listener.accept().unwrap();
             let tcp_ring = ProvidedBufRing::register(32, 4096, 2).expect("register tcp buf_ring");
-            let mut recv_stream =
-                RecvMultiStream::new(tcp_srv.as_raw_fd(), Rc::clone(&tcp_ring))
-                    .expect("arm recv_multi");
+            let mut recv_stream = RecvMultiStream::new(tcp_srv.as_raw_fd(), Rc::clone(&tcp_ring))
+                .expect("arm recv_multi");
             use std::io::Write;
             tcp_cli.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
             let chunk = recv_stream
@@ -689,7 +920,7 @@ mod tests {
 
             // 4. Fixed-file write (`IOSQE_FIXED_FILE`) over TCP.
             let tcp_fixed = FixedFd::register(1, tcp_srv.as_raw_fd()).expect("register tcp fixed");
-            let (wr, _) = write_fixed(tcp_fixed.slot(), b"HTTP/1.1 200 OK\r\n\r\n".to_vec()).await;
+            let (wr, _) = write_fixed(&tcp_fixed, b"HTTP/1.1 200 OK\r\n\r\n".to_vec()).await;
             assert_eq!(wr.expect("write_fixed ok"), 19);
             let mut reply = [0u8; 19];
             use std::io::Read;
@@ -697,5 +928,140 @@ mod tests {
             assert_eq!(&reply, b"HTTP/1.1 200 OK\r\n\r\n");
             drop(tcp_fixed);
         });
+    }
+
+    fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> bool {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.poll(&mut cx).is_pending()
+    }
+
+    fn timer_runtime() -> crate::Runtime<crate::time::TimeDriver<crate::IoUringDriver>> {
+        crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap()
+    }
+
+    fn nonblocking_pair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        (ours, peer)
+    }
+
+    // A write queued for one socket and dropped before the ring was entered must
+    // never reach whichever socket is registered in the same slot afterwards.
+    #[test]
+    fn queued_write_fixed_never_reaches_slot_successor() {
+        timer_runtime().block_on(async {
+            register_fixed_files(4).expect("register_files_sparse");
+            let (a, _a_peer) = nonblocking_pair();
+            let (b, b_peer) = nonblocking_pair();
+            let fixed_a = FixedFd::register(0, a.as_raw_fd()).unwrap();
+            {
+                let fut = write_fixed(&fixed_a, b"LEAK".to_vec());
+                let mut fut = std::pin::pin!(fut);
+                assert!(poll_once(fut.as_mut()), "the write must still be queued");
+            }
+            drop(fixed_a);
+            // While the dropped write still names the slot, it cannot be taken.
+            let early = FixedFd::register(0, b.as_raw_fd());
+            assert!(matches!(&early, Err(e) if e.kind() == io::ErrorKind::ResourceBusy));
+            crate::time::sleep(std::time::Duration::from_millis(20)).await;
+            // After the write completed (to A) and the driver cleared the slot, the
+            // successor really is registered there and still receives nothing.
+            let fixed_b = FixedFd::register(0, b.as_raw_fd()).expect("slot cleared");
+            crate::time::sleep(std::time::Duration::from_millis(20)).await;
+            use std::io::Read;
+            let mut buf = [0u8; 16];
+            let got = (&b_peer).read(&mut buf);
+            assert!(
+                matches!(&got, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "the successor's peer received {got:?}"
+            );
+            let mut a_buf = [0u8; 16];
+            assert_eq!((&_a_peer).read(&mut a_buf).unwrap(), 4, "the write went to A");
+            drop(fixed_b);
+        });
+    }
+
+    // A receive armed for one socket and dropped before the ring was entered must
+    // not consume bytes meant for the socket registered in the same slot next.
+    #[test]
+    fn queued_recv_multi_fixed_does_not_consume_successor_bytes() {
+        timer_runtime().block_on(async {
+            register_fixed_files(4).expect("register_files_sparse");
+            let ring = ProvidedBufRing::register(8, 4096, 7).expect("register buf_ring");
+            let (a, _a_peer) = nonblocking_pair();
+            let (b, b_peer) = nonblocking_pair();
+            let fixed_a = FixedFd::register(0, a.as_raw_fd()).unwrap();
+            drop(RecvMultiStream::new_fixed(&fixed_a, Rc::clone(&ring)).unwrap());
+            drop(fixed_a);
+            let early = FixedFd::register(0, b.as_raw_fd());
+            assert!(matches!(&early, Err(e) if e.kind() == io::ErrorKind::ResourceBusy));
+            crate::time::sleep(std::time::Duration::from_millis(20)).await;
+            let fixed_b = FixedFd::register(0, b.as_raw_fd()).expect("slot cleared");
+            use std::io::{Read, Write};
+            (&b_peer).write_all(b"HELLO").unwrap();
+            crate::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut buf = [0u8; 16];
+            let n = (&b).read(&mut buf).unwrap_or(0);
+            assert_eq!(&buf[..n], b"HELLO", "the successor lost its own bytes");
+            drop(fixed_b);
+        });
+    }
+
+    thread_local! {
+        static RELEASED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn release_to_test_pool(slot: u32) {
+        RELEASED.with(|r| r.borrow_mut().push(slot));
+    }
+
+    // Closing a connection must still close its socket promptly: the table entry
+    // holds the file open, so it is cleared within one driver turn of the last
+    // holder going away, and only then is the slot handed back.
+    #[test]
+    fn a_closed_slot_is_released_and_its_peer_sees_eof_within_one_turn() {
+        timer_runtime().block_on(async {
+            register_fixed_files(4).expect("register_files_sparse");
+            let ring = ProvidedBufRing::register(8, 4096, 9).expect("register buf_ring");
+            let (a, a_peer) = nonblocking_pair();
+            let fixed = FixedFd::register_pooled(2, a.as_raw_fd(), release_to_test_pool).unwrap();
+            let stream = RecvMultiStream::new_fixed(&fixed, Rc::clone(&ring)).unwrap();
+            crate::time::sleep(std::time::Duration::from_millis(5)).await;
+            drop(stream);
+            drop(fixed);
+            assert!(
+                RELEASED.with(|r| r.borrow().is_empty()),
+                "released too early"
+            );
+            drop(a);
+            crate::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(RELEASED.with(|r| r.borrow().clone()), vec![2]);
+            use std::io::Read;
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                (&a_peer).read(&mut buf).unwrap(),
+                0,
+                "the peer must see EOF"
+            );
+            let (b, _b_peer) = nonblocking_pair();
+            drop(FixedFd::register(2, b.as_raw_fd()).expect("the slot is free again"));
+        });
+    }
+
+    #[test]
+    fn a_handle_that_outlives_its_runtime_drops_without_panicking() {
+        let (a, _peer) = nonblocking_pair();
+        let fixed = timer_runtime().block_on(async {
+            register_fixed_files(4).expect("register_files_sparse");
+            FixedFd::register(1, a.as_raw_fd()).unwrap()
+        });
+        drop(fixed);
     }
 }

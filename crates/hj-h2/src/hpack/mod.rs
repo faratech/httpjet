@@ -361,7 +361,7 @@ pub struct Encoder {
     /// is below the currently active `max_size` (RFC 7541 §4.2 intermediate-minimum rule).
     pending_min_size: Option<usize>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    shared_responses: [Option<SharedHeaderBlock>; 4],
+    shared_responses: [Option<SharedHeaderBlock>; 16],
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     shared_response_next: usize,
 }
@@ -398,7 +398,7 @@ impl Default for Encoder {
             pending_size_update: None,
             pending_min_size: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            shared_responses: [const { None }; 4],
+            shared_responses: [const { None }; 16],
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             shared_response_next: 0,
         }
@@ -425,7 +425,7 @@ impl Encoder {
         })
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn replay_shared_response(&self, headers: &Arc<http::HeaderMap>) -> Option<&[u8]> {
         self.replay_shared_response_with_status(http::StatusCode::OK, headers)
             .and_then(|(hints, wire)| hints.is_empty().then_some(wire))
@@ -481,7 +481,7 @@ impl Encoder {
         None
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn remember_shared_response(
         &mut self,
         headers: &Arc<http::HeaderMap>,
@@ -831,13 +831,13 @@ enum DynValue {
 }
 
 impl DynValue {
-    fn from_bytes(bytes: Box<[u8]>) -> Self {
+    fn from_slice(bytes: &[u8]) -> Self {
         let edge_ws = matches!(bytes.first(), Some(b' ' | b'\t'))
             || matches!(bytes.last(), Some(b' ' | b'\t'));
-        if !edge_ws && let Ok(v) = http::HeaderValue::from_bytes(&bytes) {
+        if !edge_ws && let Ok(v) = http::HeaderValue::from_bytes(bytes) {
             DynValue::Valid(v)
         } else {
-            DynValue::Raw(bytes)
+            DynValue::Raw(bytes.into())
         }
     }
 
@@ -1073,13 +1073,22 @@ impl Decoder {
                     emit_checked(n, hdr, v, hv)?;
                 } else if b & 0x40 != 0 {
                     // §6.2.1 Literal with incremental indexing (6-bit name index prefix).
-                    let (n, hdr, v) = self.read_literal(buf, &mut pos, 6)?;
+                    // Decode into reusable scratch first so valid values allocate once
+                    // directly inside `http::HeaderValue::from_bytes` instead of
+                    // `Vec -> Box<[u8]> -> Bytes`.
+                    let name_idx =
+                        integer::decode(buf, &mut pos, 6).ok_or(Error::Truncated)? as usize;
+                    let (n, hdr): (Box<[u8]>, Option<http::HeaderName>) = if name_idx == 0 {
+                        let raw = decode_string_into(buf, &mut pos, nb)?;
+                        let hdr = validate_request_header_name(raw);
+                        (raw.into(), hdr)
+                    } else {
+                        let (nr, hr) = self.entry_name_ref(name_idx).ok_or(Error::BadIndex)?;
+                        (nr.into(), hr)
+                    };
+                    let val = decode_string_into(buf, &mut pos, vb)?;
                     seen_field = true;
-                    // Own once and pre-validate `HeaderValue` before emitting so both the
-                    // emitted request header and the dynamic table share one refcounted Bytes
-                    // allocation with a single validation pass.
-                    let n: Box<[u8]> = n.into_owned().into();
-                    let dyn_val = DynValue::from_bytes(v.into_owned().into());
+                    let dyn_val = DynValue::from_slice(val);
                     emit_checked(&n, hdr.clone(), dyn_val.as_bytes(), dyn_val.header_value())?;
                     self.insert_dyn(n, dyn_val, hdr);
                 } else if b & 0x20 != 0 {

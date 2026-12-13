@@ -14,7 +14,7 @@ pub(crate) enum FastBridge {
     Waf,
     /// A trusted pre-handler extension is registered.
     PreHandler,
-    /// An HTTP `Range` request requires the bridged static/handler path.
+    /// A range request requires dispatch for conditions, routing or multipart assembly.
     Range,
     /// A streaming request body cannot run on the inline fast path.
     StreamingRequest,

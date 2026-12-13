@@ -46,10 +46,23 @@ def t3(s):
     try: return probe.read_response(s)[2]
     except Exception as e: return repr(e)
 
-for v in ("orig", "patched"):
+def t4(s):
+    # A keep-alive request whose header arrives split: the perf patch's non-blocking
+    # receive takes the first bytes, then readReq must not read the header again.
+    s.sendall(frame("/first", "0"))
+    probe.read_response(s)
+    f = frame("/second", "0")
+    s.sendall(f[:4]); time.sleep(0.6); s.sendall(f[4:])
+    try: return probe.read_response(s)[2]
+    except Exception as e: return repr(e)
+
+VARIANTS = [v for v in ("orig", "patched", "perf", "both") if os.path.exists(f"{D}/harness-{v}")]
+for v in VARIANTS:
     _, ran, rc, asan = case(v, "t1", t1)
     print(f"{v:8} T1 forged tail executed={'/evil' in ran} ran={ran}")
     _, ran, rc, asan = case(v, "t2", t2)
     print(f"{v:8} T2 negative count: asan_error={asan} exit={rc}")
     out, ran, rc, asan = case(v, "t3", t3)
     print(f"{v:8} T3 header split across writes: served={out == b'/split'} out={out!r}")
+    out, ran, rc, asan = case(v, "t4", t4)
+    print(f"{v:8} T4 keep-alive header split: served={out == b'/second'} asan_error={asan} out={out!r}")

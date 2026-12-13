@@ -71,6 +71,33 @@ pub(crate) fn collect(
         let Some(vhost) = declaration.config.as_ref() else {
             continue;
         };
+        if vhost.autoindex && !vhost.disabled {
+            for context in vhost.contexts.iter().filter(|context| {
+                context.enabled
+                    && context.kind == hj_config::ContextKind::Static
+                    && context.allow_browse
+                    && context.location.as_ref().is_some_and(|location| {
+                        location != &vhost.doc_root || !context.uri.trim_matches('/').is_empty()
+                    })
+                    && !vhost
+                        .autoindex_off_contexts
+                        .iter()
+                        .any(|scope| crate::pipeline::context_uri_matches(&context.uri, scope))
+            }) {
+                diagnostics.push(Diagnostic {
+                    severity: "warning",
+                    code: "xml_autoindex_mapped_context",
+                    file: declaration.config_file.clone(),
+                    line: 1,
+                    directive: "autoIndex".into(),
+                    action: String::new(),
+                    explanation: format!(
+                        "directory listings stay off under the static location mapping {:?}",
+                        context.uri
+                    ),
+                });
+            }
+        }
         if !vhost.overrides_enabled(vhost.rewrite.auto_load_htaccess) {
             continue;
         }

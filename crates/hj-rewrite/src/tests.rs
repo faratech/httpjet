@@ -2796,8 +2796,32 @@ mod path_cacheable_gate {
         assert!(other.assumed_empty_env.is_empty());
     }
 
+    fn assert_forum_key_inputs(rs: &RuleSet) {
+        assert!(rs.cache_key_vars.contains(&CacheKeyVar::UserAgent));
+        assert!(rs.cache_key_vars.contains(&CacheKeyVar::Origin));
+        assert_eq!(rs.assumed_empty_env, vec!["REDIRECT_STATUS".to_string()]);
+        assert!(rs.ua_classify_eligible());
+        assert!(rs.ua_cond_count() >= 1);
+    }
+
     #[test]
-    fn real_pure_vhost_is_cacheable_real_uncacheable() {
+    fn forum_conditions_share_a_cache_key_with_classifiable_user_agents() {
+        let rs = RuleSet::parse(
+            "RewriteEngine On\n\
+             RewriteCond %{HTTP_USER_AGENT} ^ExampleCrawler$ [NC]\n\
+             RewriteRule .* - [E=KNOWN_CRAWLER:1]\n\
+             RewriteCond %{HTTP:Origin} ^https://example[.]org$\n\
+             RewriteRule .* - [E=CORS_PREFLIGHT:1]\n\
+             RewriteCond %{ENV:REDIRECT_STATUS} ^(403|5)\n\
+             RewriteRule .* - [E=no-cache:1]",
+        )
+        .unwrap();
+        assert!(rs.path_cacheable);
+        assert_forum_key_inputs(&rs);
+    }
+
+    #[test]
+    fn live_rewrite_chains_remain_cacheable() {
         // Ground-truth from the live config: moontimenow is pure; public_html
         // (windowsforum) is cacheable since the 2026-07-16 deploy replaced the
         // admin-cookie `RewriteCond %{HTTP_COOKIE}` with SetEnvIf — UA and
@@ -2820,16 +2844,10 @@ mod path_cacheable_gate {
             );
             let rs = RuleSet::parse(&rewrite).unwrap();
             assert!(rs.path_cacheable, "live (deployed) chain must be cacheable");
-            assert!(rs.cache_key_vars.contains(&CacheKeyVar::UserAgent));
-            assert!(rs.cache_key_vars.contains(&CacheKeyVar::Origin));
-            assert_eq!(rs.assumed_empty_env, vec!["REDIRECT_STATUS".to_string()]);
-            // And the UA read (the KNOWN_CRAWLER block: one exact-UA regex cond,
-            // no %N anywhere) is bitmap-classifiable.
-            assert!(
-                rs.ua_classify_eligible(),
-                "live UA block must be ua-classify eligible"
-            );
-            assert!(rs.ua_cond_count() >= 1);
+            // The same document root may hold a different site's rules.
+            if rewrite.contains("E=KNOWN_CRAWLER:") {
+                assert_forum_key_inputs(&rs);
+            }
 
             // Regression: ONE cookie cond re-poisons the whole chain.
             let poisoned = format!(

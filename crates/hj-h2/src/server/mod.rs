@@ -285,17 +285,50 @@ pub(super) fn record_peer_settings(initial_window: u64, header_table: u64, max_f
 static HEADER_BLOCKS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+const HEADER_BLOCK_FLUSH_BATCH: u64 = 64;
+
+thread_local! {
+    static LOCAL_HEADER_BLOCKS: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[inline]
+pub(super) fn flush_local_header_blocks() {
+    let _ = LOCAL_HEADER_BLOCKS.try_with(|cell| {
+        let (b, w, d) = cell.replace((0, 0, 0));
+        if b != 0 {
+            HEADER_BLOCKS[0].fetch_add(b, Ordering::Relaxed);
+            HEADER_BLOCKS[1].fetch_add(w, Ordering::Relaxed);
+            HEADER_BLOCKS[2].fetch_add(d, Ordering::Relaxed);
+        }
+    });
+}
+
 /// Count one decoded request header block: its HPACK bytes and the name and value bytes
 /// it decoded to. Their ratio is how well the peer compresses, which is what a larger
 /// advertised table (`ServerConfig::header_table_size`) would change.
+/// Batched in a thread-local accumulator to avoid cross-core cache-line bouncing on every
+/// non-template H2 request.
 pub(super) fn record_header_block(wire: usize, decoded: usize) {
-    HEADER_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
-    HEADER_BLOCKS[1].fetch_add(wire as u64, Ordering::Relaxed);
-    HEADER_BLOCKS[2].fetch_add(decoded as u64, Ordering::Relaxed);
+    LOCAL_HEADER_BLOCKS.with(|cell| {
+        let (b, w, d) = cell.get();
+        let nb = b + 1;
+        let nw = w + wire as u64;
+        let nd = d + decoded as u64;
+        if nb >= HEADER_BLOCK_FLUSH_BATCH {
+            cell.set((0, 0, 0));
+            HEADER_BLOCKS[0].fetch_add(nb, Ordering::Relaxed);
+            HEADER_BLOCKS[1].fetch_add(nw, Ordering::Relaxed);
+            HEADER_BLOCKS[2].fetch_add(nd, Ordering::Relaxed);
+        } else {
+            cell.set((nb, nw, nd));
+        }
+    });
 }
 
 /// `(blocks, hpack_bytes, decoded_bytes)` over all request header blocks decoded so far.
 pub fn header_block_counts() -> (u64, u64, u64) {
+    flush_local_header_blocks();
     (
         HEADER_BLOCKS[0].load(Ordering::Relaxed),
         HEADER_BLOCKS[1].load(Ordering::Relaxed),
@@ -332,7 +365,7 @@ const GOAWAY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Default [`Config::shutdown_idle_stream_timeout`].
 const SHUTDOWN_IDLE_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-const H2_READ_CHUNK: usize = 8 * 1024;
+const H2_READ_CHUNK: usize = 16 * 1024;
 const H2_INBUF_SHRINK_TRIGGER: usize = 64 * 1024;
 
 /// Warm input buffers of connections that went idle, per thread. An idle connection
@@ -2388,7 +2421,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
             }
             *seg_idx = cur_idx;
             *seg_off = 0;
-            Ok(*seg_idx >= q.segs.len())
+            Ok(true)
         }
 
         let mut seg_idx = 0usize;
@@ -2397,12 +2430,21 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
         while seg_idx < q.segs.len() {
             let prev_idx = seg_idx;
             let prev_off = seg_off;
-            match stage_from_outqueue(stream, q, &mut seg_idx, &mut seg_off) {
-                Ok(_) => {}
-                Err(e) => {
-                    flush_err = Some(e);
-                    break;
+            // Stage consecutive 64-slice chunks into rustls until either all
+            // segments are staged or rustls's write buffer is full (`Ok(false)`),
+            // avoiding split `sendmsg` syscalls and partial TLS records under m=32.
+            while seg_idx < q.segs.len() {
+                match stage_from_outqueue(stream, q, &mut seg_idx, &mut seg_off) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        flush_err = Some(e);
+                        break;
+                    }
                 }
+            }
+            if flush_err.is_some() {
+                break;
             }
             if let Err(e) = stream.flush_staged().await {
                 flush_err = Some(e);
@@ -2607,6 +2649,36 @@ where
     S: Fn(Request) -> F,
     F: Future<Output = Response> + 'static,
 {
+    serve_local_with_stream_peak(
+        stream,
+        prefix,
+        |request, _| service(request),
+        config,
+        shutdown,
+        ktls_fd,
+    )
+    .await
+}
+
+/// Like [`serve_local_with_prefix`], with an estimate of the most streams
+/// the connection has had in progress at once. For scheduling only. This
+/// includes the new head and may count an upload in more than one stage.
+#[cfg(feature = "monoio")]
+pub async fn serve_local_with_stream_peak<IO, S, F>(
+    stream: IO,
+    prefix: Vec<u8>,
+    service: S,
+    config: Config,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+    ktls_fd: Option<i32>,
+) -> std::io::Result<()>
+where
+    IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
+    IO::OwnedRead: monoio::io::AsyncReadRent + 'static,
+    IO::OwnedWrite: monoio::io::AsyncWriteRent + 'static,
+    S: Fn(Request, usize) -> F,
+    F: Future<Output = Response> + 'static,
+{
     let end = ConnEndGuard::new();
     let result = serve_local_conn(stream, prefix, service, config, shutdown, ktls_fd, &end).await;
     if result.is_err() {
@@ -2629,7 +2701,7 @@ where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
     IO::OwnedRead: monoio::io::AsyncReadRent + 'static,
     IO::OwnedWrite: monoio::io::AsyncWriteRent + 'static,
-    S: Fn(Request) -> F,
+    S: Fn(Request, usize) -> F,
     F: Future<Output = Response> + 'static,
 {
     use futures_util::stream::StreamExt;
@@ -2697,13 +2769,16 @@ where
     // streams between flushes while still fitting multiple full 64 KiB
     // responses into one 16-record TLS `sendmsg` without 63K+1K splits.
     const DATA_BATCH_LIMIT: usize = 256 * 1024;
+    const TLS_RECORD: usize = 16 * 1024;
+    const TLS_BATCH: usize = 15 * TLS_RECORD;
+    const BUSY_TLS_BATCH: usize = 12 * TLS_RECORD;
     static LIMIT_DATA_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static MEASURE_SEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let bulk_headroom = cfg!(target_arch = "aarch64") && config.reserve_tls_framing;
     let batch = if config.reserve_tls_framing && !bulk_headroom {
         // 15 x 16 KiB = 240 KiB: exact 16 KiB frame alignment (no 12K+4K tail
         // split) while leaving full framing headroom inside a 16-record TLS write.
-        240 * 1024
+        TLS_BATCH
     } else {
         DATA_BATCH_LIMIT
     };
@@ -2777,6 +2852,7 @@ where
     };
     // Empty until the first streams arrive (see the tokio loop above).
     let mut streams: FxHashMap<u32, StreamState> = FxHashMap::default();
+    let mut stream_peak = 0;
     let mut inflight: Inflight<F> = Inflight::new();
     let mut outstreams: FxHashMap<u32, OutStream> = FxHashMap::default();
     let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
@@ -2864,6 +2940,7 @@ where
             extra_count: u64,
         }
         let mut active_batch: Option<ActiveMemoBatch> = None;
+        let mut heads_this_turn = 0;
         while reading && inbuf.len() - cursor >= FrameHeader::LEN {
             let Some(hdr) = FrameHeader::parse(&inbuf[cursor..]) else {
                 {
@@ -2894,6 +2971,15 @@ where
             let payload = cursor + FrameHeader::LEN..cursor + total;
             cursor += total;
             completed_frame = true;
+            // A response emitted inline can disappear from all stream
+            // collections before the next head in the same read. Include
+            // those requests when estimating the peak for this connection.
+            if hdr.kind == kind::HEADERS {
+                heads_this_turn += 1;
+                stream_peak = stream_peak
+                    .max(heads_this_turn)
+                    .max(1 + streams.len() + inflight.len() + outstreams.len());
+            }
 
             // Intra-batch fast loop: when Frame 1 already validated every guard
             // and this frame carries byte-identical HPACK HEADERS on a valid new
@@ -2992,6 +3078,7 @@ where
                                 0
                             };
                             let data_rel = batch.data_hdr_off.saturating_sub(batch.resp_start);
+                            let has_data = batch.data_hdr_off > 0;
                             out.reserve_bulk_headroom(body_len);
                             out.replay_inline_frame(
                                 batch.resp_start,
@@ -2999,9 +3086,19 @@ where
                                 hdr.stream_id,
                                 second_hdr_rel,
                                 data_rel,
-                                true,
+                                has_data,
                             );
-                            out.body_slice(backing, 0, body_len);
+                            if has_data {
+                                out.body_slice(backing, 0, body_len);
+                            } else {
+                                send::emit_direct_backing_frames(
+                                    &mut out,
+                                    hdr.stream_id,
+                                    backing,
+                                    body_len,
+                                    peer.max_frame_size as usize,
+                                );
+                            }
                             send_conn -= body_len as i64;
                             batch.extra_count += 1;
                             continue;
@@ -3075,7 +3172,7 @@ where
                 &mut recv,
                 outstreams_len,
                 accepting,
-                &service,
+                &|req| service(req, stream_peak),
                 &mut inflight,
                 &mut cancelled,
                 &mut inflight_sids,
@@ -3426,6 +3523,17 @@ where
         let (send_again, stall_deadline) = if outstreams.is_empty() {
             (false, None)
         } else {
+            // When more streams are ready than fit a default DATA frame
+            // each, give the receiver an earlier flush. Twelve records
+            // fit whole 64 KiB and 96 KiB bodies. Preserve the amount
+            // already used by direct responses in this turn.
+            if cfg!(target_arch = "x86_64")
+                && config.reserve_tls_framing
+                && send_schedule.ready.len() > TLS_BATCH / TLS_RECORD
+                && let Some(remaining) = out.data_remaining.as_mut()
+            {
+                *remaining = remaining.saturating_sub(TLS_BATCH - BUSY_TLS_BATCH);
+            }
             let send_again = pump_streams_merged(
                 &mut outstreams,
                 &mut send_schedule,
@@ -3438,8 +3546,12 @@ where
             );
             // Checked on every pass (not only by the timer arm below) so a peer that keeps
             // the biased, first-polled read arm ready cannot starve the deadline.
-            let stall_deadline = if outstreams.values().any(|st| st.stall.is_some()) {
-                reset_stalled_streams(&mut outstreams, &mut out, send_stall_timeout)
+            let stall_deadline = if send_schedule.has_stalled {
+                let dl = reset_stalled_streams(&mut outstreams, &mut out, send_stall_timeout);
+                if dl.is_none() {
+                    send_schedule.has_stalled = false;
+                }
+                dl
             } else {
                 None
             };
@@ -3485,61 +3597,66 @@ where
         // On shutdown: GOAWAY + stop accepting new streams, but keep reading so in-flight
         // response bodies still receive flow-control credit and finish (matches `serve`).
         let mut read_done: Option<(std::io::Result<usize>, Vec<u8>, IO::OwnedRead)> = None;
-        let frame_dl = if reading {
-            earliest(partial_frame_deadline, header_block_deadline)
-        } else {
-            None
-        };
-        let body_dl = if reading || rpc_deadline.is_some() {
-            let stream_body_dl = if streams.is_empty() {
-                None
-            } else {
-                streams
-                    .values()
-                    .filter_map(|st| st.body_deadline)
-                    .map(|dl| dl.into_std())
-                    .min()
-            };
-            earliest(stream_body_dl, rpc_deadline)
-        } else {
-            None
-        };
-        let peer_goaway_dl = if reading { peer_goaway_deadline } else { None };
         let mut nearest_deadline: Option<(std::time::Instant, ActiveDeadlineKind)> = None;
-        let mut consider = |dl: Option<std::time::Instant>, kind: ActiveDeadlineKind| {
-            if let Some(d) = dl
-                && nearest_deadline.is_none_or(|(cur, _)| d < cur)
-            {
-                nearest_deadline = Some((d, kind));
-            }
-        };
-        consider(frame_dl, ActiveDeadlineKind::Frame);
-        consider(body_dl, ActiveDeadlineKind::Body);
-        consider(stall_deadline, ActiveDeadlineKind::Stall);
-        consider(drain_idle_deadline, ActiveDeadlineKind::DrainIdle);
-        consider(peer_goaway_dl, ActiveDeadlineKind::PeerGoaway);
-        if let Some((target_dl, _)) = nearest_deadline {
-            let needs_rearm = match &deadline_sleep {
-                None => true,
-                Some((armed_dl, _)) => target_dl < *armed_dl,
+        if !send_again {
+            let frame_dl = if reading {
+                earliest(partial_frame_deadline, header_block_deadline)
+            } else {
+                None
             };
-            if needs_rearm {
-                let wait = target_dl.saturating_duration_since(std::time::Instant::now());
-                match deadline_sleep.as_mut() {
-                    Some((armed_dl, sleep)) => {
-                        *armed_dl = target_dl;
-                        sleep.as_mut().set(monoio::time::sleep(wait));
-                    }
-                    None => {
-                        deadline_sleep = Some((target_dl, Box::pin(monoio::time::sleep(wait))));
+            let body_dl = if reading || rpc_deadline.is_some() {
+                let stream_body_dl = if streams.is_empty() {
+                    None
+                } else {
+                    streams
+                        .values()
+                        .filter_map(|st| st.body_deadline)
+                        .map(|dl| dl.into_std())
+                        .min()
+                };
+                earliest(stream_body_dl, rpc_deadline)
+            } else {
+                None
+            };
+            let peer_goaway_dl = if reading { peer_goaway_deadline } else { None };
+            let mut consider = |dl: Option<std::time::Instant>, kind: ActiveDeadlineKind| {
+                if let Some(d) = dl
+                    && nearest_deadline.is_none_or(|(cur, _)| d < cur)
+                {
+                    nearest_deadline = Some((d, kind));
+                }
+            };
+            consider(frame_dl, ActiveDeadlineKind::Frame);
+            consider(body_dl, ActiveDeadlineKind::Body);
+            consider(stall_deadline, ActiveDeadlineKind::Stall);
+            consider(drain_idle_deadline, ActiveDeadlineKind::DrainIdle);
+            consider(peer_goaway_dl, ActiveDeadlineKind::PeerGoaway);
+            if let Some((target_dl, _)) = nearest_deadline {
+                let needs_rearm = match &deadline_sleep {
+                    None => true,
+                    Some((armed_dl, _)) => target_dl < *armed_dl,
+                };
+                if needs_rearm {
+                    let wait = target_dl.saturating_duration_since(std::time::Instant::now());
+                    match deadline_sleep.as_mut() {
+                        Some((armed_dl, sleep)) => {
+                            *armed_dl = target_dl;
+                            sleep.as_mut().set(monoio::time::sleep(wait));
+                        }
+                        None => {
+                            deadline_sleep = Some((target_dl, Box::pin(monoio::time::sleep(wait))));
+                        }
                     }
                 }
             }
         }
-        let stream_notify = recv
-            .streaming
-            .as_ref()
-            .map(|connection| connection.shared.clone());
+        let stream_notify = if send_again {
+            None
+        } else {
+            recv.streaming
+                .as_ref()
+                .map(|connection| connection.shared.clone())
+        };
         monoio::select! {
             biased;
             rb = read_fut.as_mut(), if reading => { read_done = Some(rb); }
@@ -3591,9 +3708,9 @@ where
             }
             Some((sid, body, res)) = pulls.next(), if !pulls.is_empty() => {
                 if !drain_idle.is_empty() {
-                drain_idle.remove(&sid);
-            }
-            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule, &mut enc, &peer);
+                    drain_idle.remove(&sid);
+                }
+                apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule, &mut enc, &peer);
             }
             _ = shutdown_fut.as_mut(), if !shutdown_drain => {
                 end.note(ConnEnd::Shutdown);

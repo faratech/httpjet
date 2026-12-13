@@ -143,7 +143,10 @@ impl CoreHandler {
         reusable_head: Option<&mut H1RequestHeadCache>,
     ) -> Option<bridge::BridgeResp> {
         if !upgrade {
-            match self.fast_local(state, ctx, &mut req, skip_memo_probe).await {
+            match self
+                .fast_local(state, ctx, &mut req, skip_memo_probe, 0)
+                .await
+            {
                 Some(FastLocal::Response(response)) => {
                     state
                         .telemetry
@@ -177,12 +180,20 @@ impl CoreHandler {
     }
 
     #[cfg(feature = "otel")]
-    async fn dispatch_h2(&self, ctx: &BridgeCtx, mut req: hj_core::Request) -> hj_core::Response {
+    async fn dispatch_h2(
+        &self,
+        ctx: &BridgeCtx,
+        mut req: hj_core::Request,
+        stream_peak: usize,
+    ) -> hj_core::Response {
         let state = self.holder.load_full();
         #[cfg(feature = "otel")]
         let trace = self.trace_request(&state, ctx, &mut req);
         let future = async {
-            match self.fast_local(&state, ctx, &mut req, false).await {
+            match self
+                .fast_local(&state, ctx, &mut req, false, stream_peak)
+                .await
+            {
                 Some(FastLocal::Response(response)) => return response,
                 Some(FastLocal::Executed(resume)) => {
                     req.extensions_mut().insert(resume);
@@ -213,21 +224,16 @@ impl CoreHandler {
         ctx: &BridgeCtx,
         req: &mut hj_core::Request,
         skip_memo_probe: bool,
+        stream_peak: usize,
     ) -> Option<FastLocal> {
         let mut resume = None;
         let response = crate::pipeline::fast_serve_uring_local(
             st,
             &self.listener_name,
-            ctx.peer.ip(),
-            ctx.local,
-            ctx.peer.port(),
-            ctx.is_tls,
-            ctx.client_auth_requested,
-            ctx.peer_unix,
-            ctx.proto,
-            ctx.tls.as_ref(),
+            ctx,
             req,
             skip_memo_probe,
+            stream_peak,
             &mut resume,
         )
         .await
@@ -254,26 +260,13 @@ impl CoreHandler {
         req: &hj_core::Request,
         skip_memo_probe: bool,
     ) -> Option<hj_core::Response> {
-        crate::pipeline::fast_serve_uring(
-            st,
-            listener_name,
-            ctx.peer.ip(),
-            ctx.local,
-            ctx.peer.port(),
-            ctx.is_tls,
-            ctx.client_auth_requested,
-            ctx.peer_unix,
-            ctx.proto,
-            ctx.tls.as_ref(),
-            req,
-            skip_memo_probe,
-        )
-        .await
-        .map(|response| {
-            #[cfg(feature = "otel")]
-            crate::otel::execution_path(true);
-            hj_core::stamp_date(response)
-        })
+        crate::pipeline::fast_serve_uring(st, listener_name, ctx, req, skip_memo_probe)
+            .await
+            .map(|response| {
+                #[cfg(feature = "otel")]
+                crate::otel::execution_path(true);
+                hj_core::stamp_date(response)
+            })
     }
 }
 
@@ -491,6 +484,7 @@ async fn accept_drain_loop<F, Fut>(
     } else {
         None
     };
+    let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     loop {
         crate::memtrim::collect_if_requested_on_thread();
         // The default multishot path does not allocate a cancellation handle
@@ -538,7 +532,7 @@ async fn accept_drain_loop<F, Fut>(
         });
         monoio::select! {
             biased;
-            _ = shutdown.cancelled() => {
+            _ = shutdown_fut.as_mut() => {
                 let pending = single_canceller.borrow_mut().take();
                 if let Some(canceller) = pending {
                     // Keep the accept future alive through cancellation. Dropping
@@ -1748,11 +1742,18 @@ fn per_core_bridged(
             return;
         }
         tracing::info!(core = core_idx, "uring serve: per-core runtime serving (H1/h2c → real pipeline)");
+        // Lazily initialize the 8 MiB ProvidedBufRing on the first accepted plain-HTTP
+        // connection so idle plain-HTTP cores incur zero extra RSS.
+        let plain_buf_ring_init = std::cell::Cell::new(false);
         accept_drain_loop(core_idx, listener, shutdown.clone(), false, core.clone(), accept_stopped, activation.raced_connections(), move |stream, peer| {
+            if !plain_buf_ring_init.replace(true) {
+                directio::init_tcp_buf_ring();
+            }
             let local = connection_local_addr(&stream, local);
             handle_conn_bridged(stream, peer, local, core.pin_connection(), shutdown.clone(), binding, false)
         })
         .await;
+        directio::clear_tcp_buf_ring();
     });
 }
 
@@ -2084,13 +2085,13 @@ async fn serve_h2_bridged<S>(
         )));
     }
     #[allow(unused_mut)]
-    let service = move |mut req: hj_core::Request| {
+    let service = move |mut req: hj_core::Request, stream_peak| {
         let dispatch = Arc::clone(&dispatch);
         #[cfg(feature = "otel")]
         {
             async move {
                 let (core, ctx) = dispatch.as_ref();
-                core.dispatch_h2(ctx, req).await
+                core.dispatch_h2(ctx, req, stream_peak).await
             }
         }
         #[cfg(not(feature = "otel"))]
@@ -2098,7 +2099,10 @@ async fn serve_h2_bridged<S>(
             async move {
                 let (core, ctx) = dispatch.as_ref();
                 let state = core.holder.load_full();
-                match core.fast_local(&state, ctx, &mut req, false).await {
+                match core
+                    .fast_local(&state, ctx, &mut req, false, stream_peak)
+                    .await
+                {
                     Some(FastLocal::Response(response)) => return response,
                     Some(FastLocal::Executed(resume)) => {
                         req.extensions_mut().insert(resume);
@@ -2113,7 +2117,7 @@ async fn serve_h2_bridged<S>(
     };
     // `ktls_fd` (Some only for a kTLS connection) lets the h2 flush writev plaintext directly
     // from the OutQueue to the kernel-TLS socket (zero-copy); None ⇒ the coalesce path.
-    if let Err(e) = hj_h2::server::serve_local_with_prefix(
+    if let Err(e) = hj_h2::server::serve_local_with_stream_peak(
         stream,
         prefix,
         service,
@@ -2399,7 +2403,13 @@ async fn handle_h1_bridged<S>(
         // probe `H1MemoHint` borrowing `entry.parsed` IN PLACE — avoiding 224B
         // of `Method + Uri + HeaderMap` stack/heap moves (`take` + `store_parts`)
         // and `ParsedReq` construction on every warm HTTP/1.1 request.
+        enum H1WarmHit {
+            Wire(Vec<u8>),
+            Full(h1_write_buffers::FullResponse),
+            Fallback(Arc<http::HeaderMap>, bytes::Bytes),
+        }
         let mut pre_skipped_memo = false;
+        let mut pre_warm_hit: Option<(usize, H1WarmHit)> = None;
         let can_stage_tls = stream.stages_borrowed_slices();
         if can_stage_tls
             && reuse_heads
@@ -2409,9 +2419,12 @@ async fn handle_h1_bridged<S>(
             && crate::pipeline::fast_memo::ENABLED.load(std::sync::atomic::Ordering::Relaxed)
         {
             // Zero-copy TLS H1 fast path + pipelined record coalescing: stage up to 16
-            // warm memo responses (<= 48 KiB) straight into `rustls` from borrowed
-            // `ResponseBuffers` / `Bytes` slices without moving `Vec<u8>` rentals, then
-            // flush the coalesced TLS record(s) in a single `flush_staged().await`.
+            // warm memo responses straight into `rustls` from borrowed `ResponseBuffers` /
+            // `Bytes` slices without moving `Vec<u8>` rentals, then flush the coalesced
+            // TLS record(s) in a single `flush_staged().await`. Single responses up to
+            // 66 KiB (`head + body <= 67_584`, matching rustls's 68 KiB write buffer limit)
+            // stage zero-copy; any unstageable first hit is captured directly into
+            // `pre_warm_hit` so it is never re-probed or double-counted.
             let mut read_off = 0usize;
             let mut staged_bytes = 0usize;
             let mut staged_count = 0u32;
@@ -2471,12 +2484,12 @@ async fn handle_h1_bridged<S>(
                             return;
                         }
                         if staged_bytes == 0
-                            && body.len() <= 49_152
                             && let Some(head) = response_buffers.borrow_shared_head_with_date(
                                 headers_arc,
                                 body.len(),
                                 date_bytes,
                             )
+                            && head.len().saturating_add(body.len()) <= 67_584
                         {
                             let want = head.len() + body.len();
                             let slices = [io::IoSlice::new(head), io::IoSlice::new(body)];
@@ -2484,12 +2497,49 @@ async fn handle_h1_bridged<S>(
                                 Ok(n) if n == want => {
                                     staged_bytes += n;
                                     staged_this = true;
+                                    return;
                                 }
-                                _ => stage_err = true,
+                                Ok(0) => {
+                                    // Pending post-handshake records (e.g. NewSessionTicket)
+                                    // left no room for an atomic stage; fall through to
+                                    // `pre_warm_hit` which flushes cleanly.
+                                }
+                                Ok(_) | Err(_) => {
+                                    stage_err = true;
+                                    return;
+                                }
                             }
-                        } else {
-                            stop_batch = true;
                         }
+                        if staged_count == 0 {
+                            if body.len() <= 15360 {
+                                if let Some(wire) = response_buffers.take_shared_wire_with_date(
+                                    headers_arc,
+                                    body,
+                                    date_bytes,
+                                ) {
+                                    pre_warm_hit = Some((head_len, H1WarmHit::Wire(wire)));
+                                    stop_batch = true;
+                                    return;
+                                }
+                            } else if let Some(head) = response_buffers.take_shared_head_with_date(
+                                headers_arc,
+                                body.len(),
+                                date_bytes,
+                            ) && let Ok(full) = response_buffers.full(head, body.clone())
+                            {
+                                pre_warm_hit = Some((head_len, H1WarmHit::Full(full)));
+                                stop_batch = true;
+                                return;
+                            }
+                            let mut shared_headers = Arc::clone(headers_arc);
+                            if let Some(new_date) = date_override {
+                                Arc::make_mut(&mut shared_headers)
+                                    .insert(http::header::DATE, new_date.clone());
+                            }
+                            pre_warm_hit =
+                                Some((head_len, H1WarmHit::Fallback(shared_headers, body.clone())));
+                        }
+                        stop_batch = true;
                     },
                 );
                 if staged_count == 0 && outcome == crate::pipeline::BorrowedMemoOutcome::Missed {
@@ -2532,7 +2582,9 @@ async fn handle_h1_bridged<S>(
                 continue;
             }
         }
-        if !pre_skipped_memo
+        let warm_hit_to_serve = if let Some(hit) = pre_warm_hit {
+            Some(hit)
+        } else if !pre_skipped_memo
             && reuse_heads
             && default_bw_rate == 0
             && throttle.is_none()
@@ -2542,11 +2594,6 @@ async fn handle_h1_bridged<S>(
             && let Some((head_len, method_ref, uri_ref, headers_ref, memo_slot)) =
                 head_cache.cache.borrow_warm_memo(&acc, max_head)
         {
-            enum H1WarmHit {
-                Wire(Vec<u8>),
-                Full(h1_write_buffers::FullResponse),
-                Fallback(Arc<http::HeaderMap>, bytes::Bytes),
-            }
             let mut warm_hit: Option<H1WarmHit> = None;
             let outcome = crate::pipeline::probe_borrowed_h1_memo_with_hint(
                 &state_guard,
@@ -2589,90 +2636,91 @@ async fn handle_h1_bridged<S>(
                 },
             );
             pre_skipped_memo = outcome == crate::pipeline::BorrowedMemoOutcome::Missed;
-            if let Some(warm_hit) = warm_hit {
-                served = served.saturating_add(1);
-                if head_len == acc.len() {
-                    acc.clear();
-                } else {
-                    acc.drain(..head_len);
-                }
-                let _ = state_guard;
-                match warm_hit {
-                    H1WarmHit::Wire(wire) => {
-                        let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
-                        let mut progress =
-                            SendProgress::with_slot(header_read_timeout, &mut send_slot);
-                        let write_res = progress.write_all(&mut stream, wire).await;
-                        response_buffers.send_slot = send_slot;
-                        match write_res {
-                            Ok(wire) => {
-                                response_buffers.recycle_shared_wire_fast(wire);
-                                continue;
-                            }
-                            Err(_) => {
-                                response_buffers.invalidate_after_wire_error();
-                                end.set(H1ConnEnd::IoError);
-                                return;
-                            }
+            warm_hit.map(|hit| (head_len, hit))
+        } else {
+            None
+        };
+        if let Some((head_len, warm_hit)) = warm_hit_to_serve {
+            served = served.saturating_add(1);
+            if head_len == acc.len() {
+                acc.clear();
+            } else {
+                acc.drain(..head_len);
+            }
+            let _ = state_guard;
+            match warm_hit {
+                H1WarmHit::Wire(wire) => {
+                    let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
+                    let mut progress = SendProgress::with_slot(header_read_timeout, &mut send_slot);
+                    let write_res = progress.write_all(&mut stream, wire).await;
+                    response_buffers.send_slot = send_slot;
+                    match write_res {
+                        Ok(wire) => {
+                            response_buffers.recycle_shared_wire_fast(wire);
+                            continue;
                         }
-                    }
-                    H1WarmHit::Full(full) => {
-                        let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
-                        let mut progress =
-                            SendProgress::with_slot(header_read_timeout, &mut send_slot);
-                        let write_res = progress.write_full(&mut stream, full).await;
-                        response_buffers.send_slot = send_slot;
-                        match write_res {
-                            Ok(returned) => {
-                                response_buffers.recycle_full_shared_head_fast(returned);
-                                continue;
-                            }
-                            Err(_) => {
-                                response_buffers.invalidate_after_wire_error();
-                                end.set(H1ConnEnd::IoError);
-                                return;
-                            }
-                        }
-                    }
-                    H1WarmHit::Fallback(shared_headers, body) => {
-                        let mut keep_alive_resp = true;
-                        if shutdown.is_cancelled() {
-                            keep_alive_resp = false;
-                        }
-                        let resp = bridge::BridgeResp {
-                            suppress_h2_hints: false,
-                            status: http::StatusCode::OK,
-                            headers: http::HeaderMap::new(),
-                            shared_headers: Some(shared_headers),
-                            body: bridge::BridgeBody::Full(body),
-                            bw_rate: None,
-                            completion: None,
-                        };
-                        let outcome = write_h1_response_reusing(
-                            &mut stream,
-                            resp,
-                            false,
-                            keep_alive_resp,
-                            false,
-                            &mut throttle,
-                            sendfile_fd,
-                            header_read_timeout,
-                            &shutdown,
-                            &mut response_buffers,
-                        )
-                        .await;
-                        if outcome.close {
-                            end.set(if outcome.failed {
-                                H1ConnEnd::IoError
-                            } else if shutdown.is_cancelled() {
-                                H1ConnEnd::Shutdown
-                            } else {
-                                H1ConnEnd::ResponseClose
-                            });
+                        Err(_) => {
+                            response_buffers.invalidate_after_wire_error();
+                            end.set(H1ConnEnd::IoError);
                             return;
                         }
-                        continue;
                     }
+                }
+                H1WarmHit::Full(full) => {
+                    let mut send_slot = std::mem::take(&mut response_buffers.send_slot);
+                    let mut progress = SendProgress::with_slot(header_read_timeout, &mut send_slot);
+                    let write_res = progress.write_full(&mut stream, full).await;
+                    response_buffers.send_slot = send_slot;
+                    match write_res {
+                        Ok(returned) => {
+                            response_buffers.recycle_full_shared_head_fast(returned);
+                            continue;
+                        }
+                        Err(_) => {
+                            response_buffers.invalidate_after_wire_error();
+                            end.set(H1ConnEnd::IoError);
+                            return;
+                        }
+                    }
+                }
+                H1WarmHit::Fallback(shared_headers, body) => {
+                    let mut keep_alive_resp = true;
+                    if shutdown.is_cancelled() {
+                        keep_alive_resp = false;
+                    }
+                    let resp = bridge::BridgeResp {
+                        suppress_h2_hints: false,
+                        status: http::StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        shared_headers: Some(shared_headers),
+                        body: bridge::BridgeBody::Full(body),
+                        bw_rate: None,
+                        completion: None,
+                    };
+                    let outcome = write_h1_response_reusing(
+                        &mut stream,
+                        resp,
+                        false,
+                        keep_alive_resp,
+                        false,
+                        &mut throttle,
+                        sendfile_fd,
+                        header_read_timeout,
+                        &shutdown,
+                        &mut response_buffers,
+                    )
+                    .await;
+                    if outcome.close {
+                        end.set(if outcome.failed {
+                            H1ConnEnd::IoError
+                        } else if shutdown.is_cancelled() {
+                            H1ConnEnd::Shutdown
+                        } else {
+                            H1ConnEnd::ResponseClose
+                        });
+                        return;
+                    }
+                    continue;
                 }
             }
         }
@@ -2680,25 +2728,31 @@ async fn handle_h1_bridged<S>(
         let mut request_start: Option<std::time::Instant> = None;
         let mut reused_head = false;
         let parsed = loop {
-            let step: ParsedReq =
-                if reuse_heads && let Some(parsed) = head_cache.cache.take(&acc, max_head) {
-                    reused_head = true;
-                    parsed
-                } else {
-                    let mut headers = [httparse::EMPTY_HEADER; MAX_REQUEST_HEADERS];
-                    let mut req = httparse::Request::new(&mut headers);
-                    match request_head_progress(req.parse(&acc), acc.len(), max_head) {
-                        RequestHeadProgress::Complete(head_len)
-                            if head_has_bare_lf(&acc[..head_len]) =>
-                        {
-                            ParsedReq::Bad
-                        }
-                        RequestHeadProgress::Complete(head_len) => materialize_head(&req, head_len),
-                        RequestHeadProgress::Partial => ParsedReq::Partial,
-                        RequestHeadProgress::TooLarge => ParsedReq::HeadersTooLarge,
-                        RequestHeadProgress::Bad => ParsedReq::Bad,
+            let step: ParsedReq = if reuse_heads
+                && let Some(parsed) = head_cache.cache.take(&acc, max_head)
+            {
+                reused_head = true;
+                parsed
+            } else {
+                let mut headers = [const { std::mem::MaybeUninit::<httparse::Header<'_>>::uninit() };
+                    MAX_REQUEST_HEADERS];
+                let mut req = httparse::Request::new(&mut []);
+                match request_head_progress(
+                    req.parse_with_uninit_headers(&acc, &mut headers),
+                    acc.len(),
+                    max_head,
+                ) {
+                    RequestHeadProgress::Complete(head_len)
+                        if head_has_bare_lf(&acc[..head_len]) =>
+                    {
+                        ParsedReq::Bad
                     }
-                };
+                    RequestHeadProgress::Complete(head_len) => materialize_head(&req, head_len),
+                    RequestHeadProgress::Partial => ParsedReq::Partial,
+                    RequestHeadProgress::TooLarge => ParsedReq::HeadersTooLarge,
+                    RequestHeadProgress::Bad => ParsedReq::Bad,
+                }
+            };
             match step {
                 ParsedReq::Done {
                     method,
@@ -4740,18 +4794,11 @@ impl<'a> SendProgress<'a> {
         };
         let mut write = std::pin::pin!(write);
         if let Some(slot) = self.slot.as_deref_mut() {
-            struct DisarmOnDrop<'s>(&'s mut write_watch::Slot, bool);
-            impl Drop for DisarmOnDrop<'_> {
-                fn drop(&mut self) {
-                    if self.1 {
-                        self.0.disarm();
-                    }
-                }
-            }
-            let mut guard = DisarmOnDrop(slot, false);
             let mut started: Option<std::time::Instant> = None;
             return std::future::poll_fn(|cx| {
-                if guard.1 && guard.0.expired() {
+                if let Some(s) = started
+                    && slot.poll_send_timeout(s, budget, cx.waker())
+                {
                     return std::task::Poll::Ready(Err(send_progress_timeout()));
                 }
                 match write.as_mut().poll(cx) {
@@ -4773,8 +4820,9 @@ impl<'a> SendProgress<'a> {
                                 std::time::Instant::now()
                             }
                         });
-                        guard.0.arm(s + budget, cx.waker());
-                        guard.1 = true;
+                        if slot.poll_send_timeout(s, budget, cx.waker()) {
+                            return std::task::Poll::Ready(Err(send_progress_timeout()));
+                        }
                         std::task::Poll::Pending
                     }
                 }
@@ -4949,6 +4997,65 @@ where
     .await
 }
 
+/// Stage `slices` (`<= 4` slices) into a `stages_borrowed_slices()` TLS stream
+/// and flush the encrypted records. Handles legal rustls short writes (e.g.
+/// pending post-handshake records or a 64 KiB buffer limit) by flushing staged
+/// ciphertext and looping over the remaining slice suffix instead of aborting
+/// the connection.
+async fn stage_and_flush_borrowed_slices<S: AsyncWriteRent>(
+    stream: &mut S,
+    progress: &mut SendProgress<'_>,
+    slices: &[&[u8]],
+    total_len: usize,
+) -> io::Result<()> {
+    let mut slice_idx = 0usize;
+    let mut slice_off = 0usize;
+    let mut remaining = total_len;
+    let mut zero_in_a_row = 0u8;
+    while remaining > 0 {
+        let mut io_buf = [io::IoSlice::new(&[]); 4];
+        let mut count = 0usize;
+        for (i, s) in slices.iter().enumerate().skip(slice_idx) {
+            let start = if i == slice_idx { slice_off } else { 0 };
+            if start < s.len() {
+                io_buf[count] = io::IoSlice::new(&s[start..]);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let n = stream.stage_borrowed_slices(&io_buf[..count])?;
+        if n == 0 {
+            zero_in_a_row += 1;
+            if zero_in_a_row > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "tls stage_borrowed_slices made no progress after flush",
+                ));
+            }
+            progress.flush_staged(stream, 1).await?;
+            continue;
+        }
+        zero_in_a_row = 0;
+        let mut adv = n;
+        while adv > 0 && slice_idx < slices.len() {
+            let avail = slices[slice_idx].len().saturating_sub(slice_off);
+            if adv < avail {
+                slice_off += adv;
+                adv = 0;
+            } else {
+                adv -= avail;
+                slice_idx += 1;
+                slice_off = 0;
+            }
+        }
+        remaining = remaining.saturating_sub(n);
+        progress.flush_staged(stream, n).await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_h1_response_reusing<S>(
     stream: &mut S,
@@ -5008,8 +5115,17 @@ where
                         let mut head = buffers.take_head();
                         head.clear();
                         let est = 512 + hdrs.len() * 64;
-                        if head.capacity() < est {
-                            head.reserve(est);
+                        let need = if !stream.stages_borrowed_slices()
+                            && !body_forbidden
+                            && !body.is_empty()
+                            && est.saturating_add(body.len()) <= SMALL_RESPONSE_LIMIT
+                        {
+                            est + body.len()
+                        } else {
+                            est
+                        };
+                        if head.capacity() < need {
+                            head.reserve(need);
                         }
                         if emit_103 {
                             append_103_early_hints(&mut head, hdrs);
@@ -5025,8 +5141,45 @@ where
                         head
                     };
                     let head_len = head.len();
-                    let small = head_len.saturating_add(body.len()) <= SMALL_RESPONSE_LIMIT;
-                    if body_forbidden || body.is_empty() || small {
+                    let wire_len = if body_forbidden {
+                        head_len
+                    } else {
+                        head_len.saturating_add(body.len())
+                    };
+                    let small = wire_len <= SMALL_RESPONSE_LIMIT;
+                    // Zero-copy TLS path for dynamic/PHP/cache-miss responses (and >15 KiB
+                    // shared responses up to 66 KiB): stage head + body directly into rustls
+                    // without copying body into `head` or allocating `FullResponse` iovecs.
+                    // Small shareable responses still prime `shared_wire` on the first hit.
+                    let prime_shared_wire = share.is_some() && small && !body_forbidden;
+                    if stream.stages_borrowed_slices() && !prime_shared_wire && wire_len <= 67_584 {
+                        let body_len = body.len();
+                        let flush_res = if body_forbidden || body.is_empty() {
+                            stage_and_flush_borrowed_slices(
+                                stream,
+                                &mut progress,
+                                &[&head],
+                                wire_len,
+                            )
+                            .await
+                        } else {
+                            stage_and_flush_borrowed_slices(
+                                stream,
+                                &mut progress,
+                                &[&head, &body],
+                                wire_len,
+                            )
+                            .await
+                        };
+                        if flush_res.is_ok() {
+                            if let Some(headers_arc) = share {
+                                buffers.recycle_shared_head(head, head_len, headers_arc, body_len);
+                            } else {
+                                buffers.recycle_head(head);
+                            }
+                        }
+                        flush_res
+                    } else if body_forbidden || body.is_empty() || small {
                         if !body_forbidden && !body.is_empty() {
                             head.extend_from_slice(&body);
                         }
@@ -5879,19 +6032,55 @@ where
                     }
                 }
                 let result = if chunked {
-                    let mut prefix = Vec::with_capacity(20);
-                    push_u64_hex(&mut prefix, b.len() as u64);
-                    prefix.extend_from_slice(b"\r\n");
-                    progress
-                        .write_vectored(
+                    if stream.stages_borrowed_slices() && b.len() <= 65_536 {
+                        let mut prefix = [0u8; 20];
+                        let mut plen = 0usize;
+                        {
+                            let mut tmp = [0u8; 16];
+                            let mut n = b.len() as u64;
+                            let mut i = 0usize;
+                            while n > 0 {
+                                let d = (n & 0xf) as u8;
+                                tmp[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+                                i += 1;
+                                n >>= 4;
+                            }
+                            if i == 0 {
+                                tmp[0] = b'0';
+                                i = 1;
+                            }
+                            while i > 0 {
+                                i -= 1;
+                                prefix[plen] = tmp[i];
+                                plen += 1;
+                            }
+                            prefix[plen] = b'\r';
+                            prefix[plen + 1] = b'\n';
+                            plen += 2;
+                        }
+                        let total_len = plen + b.len() + 2;
+                        stage_and_flush_borrowed_slices(
                             stream,
-                            vec![
-                                bytes::Bytes::from(prefix),
-                                b,
-                                bytes::Bytes::from_static(b"\r\n"),
-                            ],
+                            progress,
+                            &[&prefix[..plen], &b, b"\r\n"],
+                            total_len,
                         )
                         .await
+                    } else {
+                        let mut prefix = Vec::with_capacity(20);
+                        push_u64_hex(&mut prefix, b.len() as u64);
+                        prefix.extend_from_slice(b"\r\n");
+                        progress
+                            .write_vectored(
+                                stream,
+                                vec![
+                                    bytes::Bytes::from(prefix),
+                                    b,
+                                    bytes::Bytes::from_static(b"\r\n"),
+                                ],
+                            )
+                            .await
+                    }
                 } else {
                     progress.write_all(stream, b).await.map(drop)
                 };
@@ -6499,13 +6688,14 @@ async fn accept_drain_loop_unix(
             crate::memtrim::collect_after_connection_close();
         });
     };
+    let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     loop {
         crate::memtrim::collect_if_requested_on_thread();
         let canceller = monoio::io::Canceller::new();
         let mut accept = std::pin::pin!(listener.cancelable_accept(canceller.handle()));
         monoio::select! {
             biased;
-            _ = shutdown.cancelled() => {
+            _ = shutdown_fut.as_mut() => {
                 // Keep the accept op alive through cancellation: dropping it makes the
                 // driver discard an already-completed CQE without closing its fd, and
                 // that client would hang until process exit (#670). A stream accepted

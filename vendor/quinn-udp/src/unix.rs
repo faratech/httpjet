@@ -263,33 +263,39 @@ impl UdpSocketState {
             return send_with_flags(self, socket.0, &transmits[0], libc::MSG_DONTWAIT).map(|()| 1);
         }
         let mut destinations: [Option<socket2::SockAddr>; super::MAX_SEND_BATCH] =
-            std::array::from_fn(|_| None);
-        let mut headers = unsafe { mem::zeroed::<[libc::mmsghdr; super::MAX_SEND_BATCH]>() };
-        let mut vectors = unsafe { mem::zeroed::<[libc::iovec; super::MAX_SEND_BATCH]>() };
-        let mut controls = std::array::from_fn::<_, { super::MAX_SEND_BATCH }, _>(|_| {
-            cmsg::Aligned([0u8; cmsg::LEN])
-        });
+            [const { None }; super::MAX_SEND_BATCH];
+        let mut headers =
+            [const { MaybeUninit::<libc::mmsghdr>::uninit() }; super::MAX_SEND_BATCH];
+        let mut vectors = [const { MaybeUninit::<libc::iovec>::uninit() }; super::MAX_SEND_BATCH];
+        let mut controls = [const {
+            MaybeUninit::<cmsg::Aligned<[u8; cmsg::LEN]>>::uninit()
+        }; super::MAX_SEND_BATCH];
         for i in 0..count {
             let destination = destinations[i].insert(transmits[i].destination.into());
+            // SAFETY: zero-initializing `mmsghdr`, `iovec`, and `cmsg::Aligned` bytes is valid
+            // for only the `0..count` active entries before `prepare_msg` populates them.
+            let hdr = headers[i].write(unsafe { mem::zeroed() });
+            let vec = vectors[i].write(unsafe { mem::zeroed() });
+            let ctrl = controls[i].write(cmsg::Aligned([0u8; cmsg::LEN]));
             prepare_msg(
                 &transmits[i],
                 destination,
-                &mut headers[i].msg_hdr,
-                &mut vectors[i],
-                &mut controls[i],
+                &mut hdr.msg_hdr,
+                vec,
+                ctrl,
                 true,
                 self.sendmsg_einval(),
             );
         }
         loop {
-            // SAFETY: every header points to its stable stack-owned destination,
-            // iovec and aligned control array plus caller-borrowed payload. All
-            // arrays and payloads outlive this synchronous syscall. The kernel
-            // writes only msg_len/result metadata, never the borrowed payload.
+            // SAFETY: `headers[0..count]` are all initialized above and point to their
+            // stable stack-owned destination, iovec and aligned control array plus
+            // caller-borrowed payload. All arrays and payloads outlive this synchronous
+            // syscall. The kernel writes only msg_len/result metadata, never the payload.
             let sent = unsafe {
                 libc::sendmmsg(
                     socket.0.as_raw_fd(),
-                    headers.as_mut_ptr(),
+                    headers.as_mut_ptr().cast::<libc::mmsghdr>(),
                     count as _,
                     libc::MSG_DONTWAIT as _,
                 )

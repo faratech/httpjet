@@ -135,13 +135,34 @@ struct TlsHtaccessEntry {
 
 const TLS_HTACCESS_SLOTS: usize = 256;
 
+/// Two immutable views of one directory walk, both ordered outermost first.
+/// Rewrites use the directory names, while access and header rules only
+/// need the parsed files. Neither view holds a borrow of the worker cache.
+#[derive(Clone, Default)]
+pub struct HtaccessChain {
+    pub with_dirs: Arc<[(PathBuf, Arc<Htaccess>)]>,
+    pub files: Arc<[Arc<Htaccess>]>,
+}
+
+impl HtaccessChain {
+    fn new(entries: Vec<(PathBuf, Arc<Htaccess>)>) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        Self {
+            files: entries.iter().map(|(_, file)| file.clone()).collect(),
+            with_dirs: entries.into(),
+        }
+    }
+}
+
 struct TlsChainEntry {
     cache_id: u64,
     epoch: u64,
     docroot: PathBuf,
     dir_prefix: String,
     access_file_name: String,
-    chain: Vec<(PathBuf, Arc<Htaccess>)>,
+    chain: HtaccessChain,
     deadline: Instant,
 }
 
@@ -408,10 +429,10 @@ impl HtaccessCache {
         request_path: &str,
         access_file_name: &str,
     ) -> Vec<Arc<Htaccess>> {
-        self.load_chain_with_dirs(docroot, request_path, access_file_name)
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect()
+        self.load_shared_chain_at(docroot, request_path, access_file_name, Instant::now())
+            .0
+            .files
+            .to_vec()
     }
 
     /// Like [`load_chain_named`](Self::load_chain_named) but pairs each parsed
@@ -454,6 +475,20 @@ impl HtaccessCache {
         access_file_name: &str,
         now: Instant,
     ) -> (Vec<(PathBuf, Arc<Htaccess>)>, Instant) {
+        let (chain, deadline) =
+            self.load_shared_chain_at(docroot, request_path, access_file_name, now);
+        (chain.with_dirs.to_vec(), deadline)
+    }
+
+    /// Return the shared views and the earliest deadline of the consulted
+    /// directories, including missing files. A hit clones only the two Arcs.
+    pub fn load_shared_chain_at(
+        &self,
+        docroot: &Path,
+        request_path: &str,
+        access_file_name: &str,
+        now: Instant,
+    ) -> (HtaccessChain, Instant) {
         let dir_prefix = if request_path.ends_with('/') {
             request_path
         } else if let Some(idx) = request_path.rfind('/') {
@@ -507,7 +542,10 @@ impl HtaccessCache {
             seg_count.saturating_sub(1)
         };
         if dir_count >= MAX_CHAIN_DEPTH {
-            return (vec![(docroot.to_path_buf(), deny_all_sentinel())], now);
+            return (
+                HtaccessChain::new(vec![(docroot.to_path_buf(), deny_all_sentinel())]),
+                now,
+            );
         }
 
         // A directory that does not exist ends the walk: nothing beneath it can hold an
@@ -547,6 +585,7 @@ impl HtaccessCache {
                 }
             });
         }
+        let chain = HtaccessChain::new(chain);
         if use_chain_tls && now < deadline {
             let slot = tls_chain_slot(self.id, docroot, dir_prefix, access_file_name);
             HTACCESS_CHAIN_TLS_CACHE.with(|cell| {
@@ -690,8 +729,12 @@ impl HtaccessCache {
         // (Re)parse, with no map guard held during the read/parse.
         // Bytes, not read_to_string: a non-UTF-8 byte (any comment in a legacy
         // encoding) must not downgrade a protected directory to "no rules".
-        let read_result =
-            read_htaccess_capped(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        // Skip `open()` when `stat` already proved `.htaccess` does not exist.
+        let read_result = if cur_stamp.is_some() {
+            read_htaccess_capped(&file).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
         let read_failed = cur_stamp.is_some() && read_result.is_err();
         let dir_missing = cur_stamp.is_none() && !is_dir(dir);
         if cur_stamp.is_some() && read_result.is_ok() {
@@ -916,6 +959,43 @@ mod deadline_tests {
             b"Require all denied"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shared_chain_views_follow_the_same_directory_deadline_and_clear() {
+        let root = std::env::temp_dir().join(format!("hj-shared-chain-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join(".htaccess"), "Require all granted").unwrap();
+        let cache = HtaccessCache::new();
+        let load = |path, at| cache.load_shared_chain_at(&root, path, ".htaccess", at);
+        let now = Instant::now();
+        let (first, expiry) = load("/child/a", now);
+        let (second, other_expiry) = load("/child/b", now);
+        assert_eq!(expiry, other_expiry);
+        assert!(Arc::ptr_eq(&first.files, &second.files));
+        assert!(Arc::ptr_eq(&first.with_dirs, &second.with_dirs));
+        assert_eq!(first.files.len(), 1);
+        std::fs::write(root.join("child/.htaccess"), "Require all denied").unwrap();
+        // Age the backing entry too, without waiting for the wall clock.
+        cache
+            .inner
+            .get_mut(&root.join("child/.htaccess"))
+            .unwrap()
+            .checked_at -= REVALIDATE_TTL;
+        let (changed, _) = load("/child/b", expiry);
+        assert_eq!(changed.files.len(), 2);
+        assert_eq!(changed.with_dirs[0].0, root);
+        assert_eq!(changed.with_dirs[1].0, root.join("child"));
+        for ((_, rule), flat) in changed.with_dirs.iter().zip(changed.files.iter()) {
+            assert!(Arc::ptr_eq(rule, flat));
+        }
+        assert_eq!(first.files.len(), 1, "the earlier snapshot stays intact");
+        std::fs::remove_file(root.join(".htaccess")).unwrap();
+        cache.clear();
+        let (last, _) = load("/child/b", expiry);
+        assert_eq!(last.files.len(), 1);
+        assert_eq!(last.with_dirs[0].0, root.join("child"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

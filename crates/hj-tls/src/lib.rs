@@ -124,6 +124,25 @@ pub(crate) struct SniCertMap {
     stapling: Option<Arc<ocsp::Slots>>,
 }
 
+enum ManagedResolve {
+    /// SNI did not match any managed certificate (caller may fall through to file certs).
+    Miss,
+    /// SNI matched a managed certificate; `None` means OCSP rejected the cert and
+    /// the handshake MUST abort without falling through to the file/default cert.
+    Resolved(Option<Arc<CertifiedKey>>),
+}
+
+#[cfg(test)]
+impl ManagedResolve {
+    fn is_some(&self) -> bool {
+        matches!(self, ManagedResolve::Resolved(Some(_)))
+    }
+
+    fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+}
+
 impl SniCertMap {
     /// Managed wildcard certificates match exactly one leftmost DNS label.
     /// Keep legacy file-based SNI behavior separate and unchanged.
@@ -131,25 +150,35 @@ impl SniCertMap {
         &self,
         name: Option<&str>,
         schemes: &[rustls::SignatureScheme],
-    ) -> Option<Arc<CertifiedKey>> {
+    ) -> ManagedResolve {
         #[cfg(feature = "managed-certificates")]
         if let Some(binding) = &self.catalog {
             let generation = binding.catalog.0.load();
-            let map = &generation.listeners.get(&binding.listener)?.0;
-            let key = map.resolve_managed_name(name, schemes)?;
+            let Some(entry) = generation.listeners.get(&binding.listener) else {
+                return ManagedResolve::Miss;
+            };
+            let map = &entry.0;
+            let ManagedResolve::Resolved(Some(key)) = map.resolve_managed_name(name, schemes)
+            else {
+                return ManagedResolve::Miss;
+            };
             #[cfg(feature = "ocsp")]
             if let Some(slots) = &map.stapling {
-                return slots.resolve(key);
+                return ManagedResolve::Resolved(slots.resolve(key));
             }
-            return Some(key);
+            return ManagedResolve::Resolved(Some(key));
         }
         if self.by_name.is_empty() {
-            return None;
+            return ManagedResolve::Miss;
         }
-        self.resolve_name(name, schemes).or_else(|| {
+        let matched = self.resolve_name(name, schemes).or_else(|| {
             let (_, suffix) = name?.split_once('.')?;
             self.resolve_name(Some(&format!("*.{suffix}")), schemes)
-        })
+        });
+        match matched {
+            Some(key) => ManagedResolve::Resolved(Some(key)),
+            None => ManagedResolve::Miss,
+        }
     }
     /// Create an empty map.
     pub(crate) fn new() -> Self {
@@ -344,14 +373,30 @@ impl std::fmt::Debug for ReloadableResolver {
 impl ResolvesServerCert for ReloadableResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let managed = self.1.load();
-        if let Some(key) = managed
+        match managed
             .resolve_managed_name(client_hello.server_name(), client_hello.signature_schemes())
         {
-            #[cfg(feature = "ocsp")]
-            if let Some(slots) = &managed.stapling {
-                return slots.resolve(key);
+            ManagedResolve::Resolved(None) => return None,
+            ManagedResolve::Resolved(Some(key)) => {
+                #[cfg(feature = "ocsp")]
+                {
+                    let is_catalog = {
+                        #[cfg(feature = "managed-certificates")]
+                        {
+                            managed.catalog.is_some()
+                        }
+                        #[cfg(not(feature = "managed-certificates"))]
+                        {
+                            false
+                        }
+                    };
+                    if !is_catalog && let Some(slots) = &managed.stapling {
+                        return slots.resolve(key);
+                    }
+                }
+                return Some(key);
             }
-            return Some(key);
+            ManagedResolve::Miss => {}
         }
         let generation = self.0.load();
         let key = generation.resolve(client_hello)?;
@@ -502,11 +547,12 @@ impl CertReloadHandle {
                         && rustls::pki_types::DnsName::try_from(base.to_owned()).is_ok(),
                     "invalid managed certificate domain"
                 );
+                let lower = domain.to_ascii_lowercase();
                 anyhow::ensure!(
-                    !map.by_name.contains_key(domain),
+                    !map.by_name.contains_key(&lower),
                     "duplicate managed certificate domain"
                 );
-                map.add(domain, certificate.key.clone());
+                map.add(&lower, certificate.key.clone());
             }
         }
         #[cfg(feature = "ocsp")]
@@ -2791,18 +2837,14 @@ mod tests {
         };
         publish(true);
         for view in [&tcp, &quic] {
-            assert!(Arc::ptr_eq(
-                &view
-                    .resolve_managed_name(Some("a.example"), P256_SCHEMES)
-                    .unwrap(),
-                &a
-            ));
-            assert!(Arc::ptr_eq(
-                &view
-                    .resolve_managed_name(Some("b.example"), P256_SCHEMES)
-                    .unwrap(),
-                &b
-            ));
+            for (name, expected) in [("a.example", &a), ("b.example", &b)] {
+                let ManagedResolve::Resolved(Some(key)) =
+                    view.resolve_managed_name(Some(name), P256_SCHEMES)
+                else {
+                    panic!("expected a managed certificate for {name}");
+                };
+                assert!(Arc::ptr_eq(&key, expected));
+            }
         }
         // Preparing a removal cannot change the live generation.
         let candidate = catalog

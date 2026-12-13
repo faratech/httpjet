@@ -130,6 +130,24 @@ in-pump multishot UDP ACK draining), and `register_fixed_files` / `FixedFd`
 lifecycle with automatic buffer recycling on lease drop. Carry this module through every
 monoio refresh.
 
+### monoio: operations own the fixed-file slot and the data their SQE names (2026-12-10, #1402)
+
+An SQE is only queued when an operation is created and reaches the kernel at the next submit,
+which resolves a fixed-file index then. `FixedFd` was a slot number unregistered at once on drop,
+and httpjet's pool handed the slot to the next connection, so a write queued by a connection that
+was dropped in the same turn went to the next connection's socket (demonstrated by
+`queued_write_fixed_never_reaches_slot_successor`). Now `FixedFd` is a reference-counted handle:
+`write_fixed`, `RecvMultiStream::new_fixed` and `RecvMsgMultiStream::new_fixed` take `&FixedFd`
+and their operations hold a clone, which a dropped operation keeps in the slab until its
+completion. When the last holder goes, `FixedSlot::drop` only records the slot as retired (no
+syscall, no `CURRENT`, so it is safe after the runtime is gone); `UringInner` clears retired
+entries at the end of `tick()` and before each park, then calls the owner's release hook
+(`FixedFd::register_pooled`). `register` on a slot still held returns `ResourceBusy`. Likewise
+`MultiOp::drop` now hands its data to the lifecycle (`Lifecycle::MultiShot { parked }`), which
+keeps it until the terminal CQE as `Op` does: a dropped `RecvMsgMultiStream`'s `msghdr` stayed
+referenced by its queued SQE after being freed. Syscalls are unchanged (one table update at
+registration, one at release). Carry these hunks through every monoio refresh.
+
 ### monoio + monoio-rustls + rustls: synchronous borrowed-slice staging & decrypted plaintext drain (2026-12-07)
 
 `monoio/src/io/async_write_rent.rs`, `monoio/src/io/async_read_rent.rs`,

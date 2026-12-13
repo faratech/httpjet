@@ -40,7 +40,19 @@ use rustc_hash::FxBuildHasher;
 use std::hash::Hash;
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+
+/// Outcome of [`ShardedCache::try_read_hot_head`]: distinguishes a definite
+/// cache miss (which needs no write-lock fallback) from a non-head or
+/// uninitialized entry that requires the exclusive `with_shard` path.
+pub enum HotHeadLookup<R> {
+    /// Entry was present at the LRU head(s) and the read closure succeeded.
+    Hit(R),
+    /// Key is absent from the shard map (no write-lock fallback needed).
+    Miss,
+    /// Entry exists but needs LRU promotion, snapshot build, or eviction.
+    Fallback,
+}
 
 /// Number of shards. Power of two so `shard = key.shard_index(SHARDS)` can mask.
 pub const SHARDS: usize = 256;
@@ -217,6 +229,27 @@ impl<T> PaddedMutex<T> {
     #[inline]
     fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
         self.0.lock()
+    }
+}
+
+/// Cache-line-aligned rwlock wrapper for cache shards so concurrent read-only
+/// hits on hot head entries share the lock without exclusive bounce.
+#[repr(align(128))]
+struct PaddedRwLock<T>(RwLock<T>);
+
+impl<T> PaddedRwLock<T> {
+    fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    #[inline]
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, T> {
+        self.0.read()
+    }
+
+    #[inline]
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
+        self.0.write()
     }
 }
 
@@ -423,7 +456,7 @@ impl<K: ShardKey, V: CacheValue> Shard<K, V> {
 /// The generic sharded byte-weighted LRU. Construct one with [`ShardedCache::new`]
 /// and share it via `Arc`. All methods take `&self`.
 pub struct ShardedCache<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> {
-    shards: Box<[PaddedMutex<Shard<K, V>>]>,
+    shards: Box<[PaddedRwLock<Shard<K, V>>]>,
     on_evict: E,
     ram_budget_per_shard: u64,
     disk_budget_per_shard: u64,
@@ -505,7 +538,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         let ram_budget_per_shard = (config.max_ram_bytes / SHARDS as u64).max(1);
         let disk_budget_per_shard = (disk_total / SHARDS as u64).max(1);
         let shards = (0..SHARDS)
-            .map(|_| PaddedMutex::new(Shard::new()))
+            .map(|_| PaddedRwLock::new(Shard::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         ShardedCache {
@@ -529,8 +562,39 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     }
 
     #[inline]
-    fn shard_for(&self, id: &K) -> &PaddedMutex<Shard<K, V>> {
+    fn shard_for(&self, id: &K) -> &PaddedRwLock<Shard<K, V>> {
         &self.shards[id.shard_index(SHARDS)]
+    }
+
+    /// Read-lock fast path for hot entries already at the head of their shard's
+    /// LRU list(s) and definite misses. When `id` is absent, returns
+    /// [`HotHeadLookup::Miss`] directly under the shared read lock without
+    /// contending on the write lock. When `id` is present at `ram_head` (and
+    /// `disk_head` if disk-weighted), touching it is a no-op, so concurrent
+    /// workers serve it under the shared read lock with exact LRU semantics.
+    #[inline]
+    pub fn try_read_hot_head<R>(
+        &self,
+        id: &K,
+        f: impl FnOnce(&V) -> Option<R>,
+    ) -> HotHeadLookup<R> {
+        let s = self.shard_for(id).read();
+        let Some(&idx) = s.map.get(id) else {
+            return HotHeadLookup::Miss;
+        };
+        if s.ram_head != idx {
+            return HotHeadLookup::Fallback;
+        }
+        let Some(node) = s.node(idx) else {
+            return HotHeadLookup::Fallback;
+        };
+        if node.disk_weight > 0 && s.disk_head != idx {
+            return HotHeadLookup::Fallback;
+        }
+        match f(&node.value) {
+            Some(r) => HotHeadLookup::Hit(r),
+            None => HotHeadLookup::Fallback,
+        }
     }
 
     /// Run `f` with the owning shard of `id` locked, giving it a [`ShardAccess`]
@@ -540,7 +604,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     /// value to the caller.
     pub fn with_shard<R>(&self, id: &K, f: impl FnOnce(&mut ShardAccess<'_, K, V, E>) -> R) -> R {
         let (r, evicted) = {
-            let mut s = self.shard_for(id).lock();
+            let mut s = self.shard_for(id).write();
             let mut acc = ShardAccess {
                 shard: &mut s,
                 on_evict: &self.on_evict,
@@ -576,7 +640,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 end += 1;
             }
             let evicted = {
-                let mut s = self.shards[shard_idx].lock();
+                let mut s = self.shards[shard_idx].write();
                 let mut acc = ShardAccess {
                     shard: &mut s,
                     on_evict: &self.on_evict,
@@ -651,7 +715,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         let mut swept = 0u64;
         for sh in self.shards.iter() {
             let evicted = {
-                let mut s = sh.lock();
+                let mut s = sh.write();
                 let mut acc = ShardAccess {
                     shard: &mut s,
                     on_evict: &self.on_evict,
@@ -692,7 +756,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     pub fn stats(&self) -> ShardCacheStats {
         let mut st = ShardCacheStats::default();
         for sh in self.shards.iter() {
-            let s = sh.lock();
+            let s = sh.read();
             st.entries += s.map.len() as u64;
             st.ram_bytes += s.ram_used;
             st.disk_bytes += s.disk_used;
@@ -702,23 +766,23 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
 
     /// Exact live entry count.
     pub fn entry_count(&self) -> u64 {
-        self.shards.iter().map(|s| s.lock().map.len() as u64).sum()
+        self.shards.iter().map(|s| s.read().map.len() as u64).sum()
     }
 
     /// Σ shard `ram_used`.
     pub fn ram_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.lock().ram_used).sum()
+        self.shards.iter().map(|s| s.read().ram_used).sum()
     }
 
     /// Σ shard `disk_used`.
     pub fn disk_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.lock().disk_used).sum()
+        self.shards.iter().map(|s| s.read().disk_used).sum()
     }
 
     /// Visit every live `(key, value)` under each shard lock (loopback/debug; O(entries)).
     pub fn for_each(&self, mut f: impl FnMut(&K, &V)) {
         for sh in self.shards.iter() {
-            let s = sh.lock();
+            let s = sh.read();
             for n in s.slots.iter().flatten() {
                 f(&n.key, &n.value);
             }
@@ -735,7 +799,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     ) {
         for sh in self.shards.iter() {
             let batch = {
-                let s = sh.lock();
+                let s = sh.read();
                 let mut batch = Vec::with_capacity(s.map.len());
                 for node in s.slots.iter().flatten() {
                     if let Some(item) = snapshot(&node.key, &node.value) {
@@ -757,7 +821,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     pub fn purge_if(&self, mut predicate: impl FnMut(&K, &V) -> bool) {
         for sh in self.shards.iter() {
             let evicted = {
-                let mut s = sh.lock();
+                let mut s = sh.write();
                 let to_remove: Vec<u32> = s
                     .map
                     .values()
@@ -791,7 +855,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     pub fn clear(&self) {
         for sh in self.shards.iter() {
             let evicted = {
-                let mut s = sh.lock();
+                let mut s = sh.write();
                 // Drain the map/slots first so a node is gone from the index before its hook
                 // runs (the hook never re-enters this shard).
                 s.map.clear();
@@ -1024,6 +1088,41 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
         self.shard.ram_used += ram_w;
         self.shard.disk_used += disk_w;
         self.shard.push_deadline(id, deadline, g);
+        true
+    }
+
+    /// Replace the in-memory representation of an existing entry without
+    /// evicting another entry to make room. Used for optional derived bytes.
+    /// The caller retains the same backing file and expiry, so neither the
+    /// teardown hook nor the disk and deadline queues need an update.
+    pub fn try_update_ram(&mut self, id: &K, update: impl FnOnce(&V) -> Option<V>) -> bool {
+        let Some(&idx) = self.shard.map.get(id) else {
+            return false;
+        };
+        let used = self.shard.ram_used;
+        let Some(node) = self.shard.node_mut(idx) else {
+            return false;
+        };
+        let Some(next) = update(&node.value) else {
+            return false;
+        };
+        let ram = next.ram_weight();
+        let Some(total) = (used - node.ram_weight).checked_add(ram) else {
+            return false;
+        };
+        if next.disk_weight() != node.disk_weight
+            || next.deadline() != node.value.deadline()
+            || (total > self.ram_budget_per_shard && total > used)
+            || !self
+                .global_budget
+                .lock()
+                .try_replace(node.ram_weight, 0, ram, 0)
+        {
+            return false;
+        }
+        node.value = next;
+        node.ram_weight = ram;
+        self.shard.ram_used = total;
         true
     }
 

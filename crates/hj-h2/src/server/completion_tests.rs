@@ -23,6 +23,45 @@ use std::sync::{Arc, Mutex};
 type Events = Arc<Mutex<Vec<ResponseEnd>>>;
 
 #[test]
+fn a_stream_keeps_only_a_matching_shared_content_length() {
+    use http_body_util::BodyExt;
+    for declared in ["4", "5"] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, declared.parse().unwrap());
+        let body = http_body_util::Full::new(Bytes::from_static(b"body"))
+            .map_err(|never| match never {})
+            .boxed();
+        let mut response = Response::new(Body::Stream(body));
+        response
+            .extensions_mut()
+            .insert(hj_core::SharedHeaders(Arc::new(headers)));
+        let mut out = OutQueue::default();
+        send::begin_response(
+            1,
+            false,
+            response,
+            &mut Encoder::new(),
+            &mut out,
+            &mut FxHashMap::default(),
+            &mut SendSchedule::default(),
+            &mut FxHashMap::default(),
+            &mut 65535,
+            &PeerSettings::default(),
+            &mut Vec::new(),
+        );
+        let mut length = None;
+        Decoder::new(4096, 65536)
+            .decode(&out.inline[FrameHeader::LEN..], |name, value| {
+                if name == "content-length" {
+                    length = Some(value.to_owned());
+                }
+            })
+            .unwrap();
+        assert_eq!(length.as_deref(), (declared == "4").then_some("4"));
+    }
+}
+
+#[test]
 fn suppressed_early_hints_keep_final_link_headers() {
     let mut response = Response::new(Body::Empty);
     let link = "</critical.css>; rel=preload; as=style";

@@ -51,6 +51,9 @@ enum Lifecycle {
         done: bool,
         detached: bool,
         buf_ring: Option<std::rc::Rc<super::buf_ring::ProvidedBufRing>>,
+        /// httpjet patch: the dropped consumer's operation data (a `msghdr` the SQE
+        /// points at, a fixed-file handle), kept until the terminal CQE as `Op` does.
+        parked: Option<Box<dyn std::any::Any>>,
     },
 }
 
@@ -106,6 +109,7 @@ impl MaybeFdLifecycle {
                 done: false,
                 detached: false,
                 buf_ring: None,
+                parked: None,
             },
         }
     }
@@ -132,6 +136,7 @@ impl Ref<'_, MaybeFdLifecycle> {
             done,
             detached,
             buf_ring,
+            ..
         } = ref_mut
         {
             let result = unsafe { MaybeFd::new_result(result, is_fd) };
@@ -284,13 +289,14 @@ impl Ref<'_, MaybeFdLifecycle> {
 
     /// Return true if the terminal CQE has arrived. Otherwise the driver
     /// cancels the SQE and retains the slot until the terminal CQE arrives.
-    pub(crate) fn detach_multi(mut self) -> bool {
+    pub(crate) fn detach_multi<T: 'static>(mut self, data: &mut Option<T>) -> bool {
         let Lifecycle::MultiShot {
             results,
             waker,
             done,
             detached,
             buf_ring,
+            parked,
         } = &mut self.lifecycle
         else {
             unreachable!("multishot lifecycle state mismatch");
@@ -307,6 +313,9 @@ impl Ref<'_, MaybeFdLifecycle> {
         if *done {
             self.remove();
             return true;
+        }
+        if let Some(data) = data.take() {
+            *parked = Some(Box::new(data));
         }
         false
     }
@@ -654,7 +663,10 @@ mod admission_tests {
         assert_eq!(results.len(), MAX_QUEUED_OWNED_COMPLETIONS);
         assert_ne!(unsafe { libc::fcntl(one, libc::F_GETFD) }, -1);
         assert_eq!(unsafe { libc::fcntl(two, libc::F_GETFD) }, -1);
-        assert!(dropped_multishot_accepts() >= 1, "a closed connection is counted");
+        assert!(
+            dropped_multishot_accepts() >= 1,
+            "a closed connection is counted"
+        );
         drop(results);
         assert_ne!(peer_one.as_raw_fd(), peer_two.as_raw_fd());
     }
@@ -716,5 +728,47 @@ mod admission_tests {
         queue_multi_completion(&mut results, Ok(MaybeFd::new_non_fd(1)), 0, false);
         queue_multi_completion(&mut results, Ok(MaybeFd::new_non_fd(2)), 0, false);
         assert_eq!(results.len(), 2);
+    }
+
+    struct DropFlag(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    // The kernel may still read what a dropped multishot's SQE points at (a recvmsg
+    // header) until the terminal CQE, so the data must live exactly that long.
+    #[test]
+    fn detached_multishot_keeps_its_data_until_the_terminal_cqe() {
+        let mut slab = crate::utils::slab::Slab::new();
+        let key = slab.insert(MaybeFdLifecycle::new_multi(false));
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut data = Some(DropFlag(dropped.clone()));
+        assert!(!slab.get(key).unwrap().detach_multi(&mut data));
+        assert!(data.is_none());
+        assert!(!dropped.get(), "freed while the SQE could still be read");
+        unsafe { slab.get(key).unwrap().complete(Ok(5), IORING_CQE_F_MORE) };
+        assert!(!dropped.get());
+        unsafe {
+            slab.get(key)
+                .unwrap()
+                .complete(Err(io::Error::from_raw_os_error(libc::ECANCELED)), 0)
+        };
+        assert!(dropped.get(), "the terminal CQE must free the data");
+        assert!(slab.get(key).is_none());
+    }
+
+    #[test]
+    fn multishot_already_terminated_leaves_data_to_its_owner() {
+        let mut slab = crate::utils::slab::Slab::new();
+        let key = slab.insert(MaybeFdLifecycle::new_multi(false));
+        unsafe { slab.get(key).unwrap().complete(Ok(0), 0) };
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut data = Some(DropFlag(dropped.clone()));
+        assert!(slab.get(key).unwrap().detach_multi(&mut data));
+        assert!(data.is_some(), "nothing to wait for: the owner frees it");
+        assert!(slab.get(key).is_none());
     }
 }

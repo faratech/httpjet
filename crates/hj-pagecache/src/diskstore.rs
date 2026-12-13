@@ -1816,39 +1816,57 @@ pub fn key_hash(key: &PageCacheKey) -> u64 {
 
 /// Borrowed-key equivalent of [`key_hash`], guaranteed to produce identical output.
 pub fn key_hash_ref(key: &crate::key::PageCacheKeyRef<'_>) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01B3;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(PRIME);
-        }
-        // Field separator so ("ab","c") never hashes like ("a","bc").
-        h ^= 0xFF;
-        h = h.wrapping_mul(PRIME);
-    };
-    eat(&key.vhost_id.to_le_bytes());
-    eat(&[key.secure as u8]);
-    eat(key.host.as_bytes());
-    eat(key.path.as_bytes());
-    eat(key.normalized_query.as_bytes());
-    eat(key.vary_value.as_bytes());
-    if key.private_owner == 0 {
-        // A public key ends with eight zero owner bytes. Each multiplies the
-        // hash by PRIME, followed by the same field separator as a private key.
-        h = h.wrapping_mul(PRIME.wrapping_pow(8));
-        h = (h ^ 0xFF).wrapping_mul(PRIME);
-    } else {
-        eat(&key.private_owner.to_le_bytes());
+    key_hash_ref_with_prefix(key, key_hash_prefix(key.vhost_id, key.secure, key.host))
+}
+
+const KEY_FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+#[inline]
+fn hash_key_field(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(KEY_FNV_PRIME);
     }
+    // Delimit the fields so ("ab","c") hashes differently from ("a","bc").
+    (hash ^ 0xff).wrapping_mul(KEY_FNV_PRIME)
+}
+
+/// Intermediate FNV state for the namespace shared by page-cache keys.
+#[inline]
+pub fn key_hash_prefix(vhost_id: u32, secure: bool, host: &str) -> u64 {
+    key_hash_host_prefix(key_hash_vhost_prefix(vhost_id, secure), host)
+}
+
+/// Intermediate FNV state through the vhost ID and scheme.
+#[inline]
+pub fn key_hash_vhost_prefix(vhost_id: u32, secure: bool) -> u64 {
+    let hash = hash_key_field(0xcbf2_9ce4_8422_2325, &vhost_id.to_le_bytes());
+    hash_key_field(hash, &[u8::from(secure)])
+}
+
+/// Extend a prepared vhost and scheme state with the key's normalized host.
+#[inline]
+pub fn key_hash_host_prefix(vhost_prefix: u64, host: &str) -> u64 {
+    hash_key_field(vhost_prefix, host.as_bytes())
+}
+
+/// Complete the stored hash. The prefix must describe the key's exact vhost ID,
+/// scheme and host. Call [`key_hash_ref`] when those fields were not prepared.
+#[inline]
+pub fn key_hash_ref_with_prefix(key: &crate::key::PageCacheKeyRef<'_>, prefix: u64) -> u64 {
+    let h = hash_key_field(prefix, key.path.as_bytes());
+    let h = hash_key_field(h, key.normalized_query.as_bytes());
+    let h = hash_key_field(h, key.vary_value.as_bytes());
+    let h = if key.private_owner == 0 {
+        // Each zero byte multiplies by the prime. Finish with the field separator.
+        (h.wrapping_mul(KEY_FNV_PRIME.wrapping_pow(8)) ^ 0xff).wrapping_mul(KEY_FNV_PRIME)
+    } else {
+        hash_key_field(h, &key.private_owner.to_le_bytes())
+    };
     // NIL-sentinel guard: the store uses `CacheKeyId(u64::MAX)` as its intrusive-LRU list
     // terminator, so a real key must never hash to that bit pattern. Collapse the one
     // colliding value into bucket 0 (a one-in-2⁶⁴ reassignment; the identity guard makes any
     // resulting collision a clean miss, never wrong content).
-    if h == u64::MAX {
-        h = 0;
-    }
-    h
+    if h == u64::MAX { 0 } else { h }
 }
 
 pub fn static_key_hash(vhost_id: u32, path: &str) -> u64 {

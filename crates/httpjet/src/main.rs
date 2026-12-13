@@ -2104,6 +2104,18 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             Arc::get_mut(&mut state).ok_or_else(|| anyhow::anyhow!("boot state was shared before listener configuration"))?
                 .alt_svc_ports = alt_svc_ports;
         }
+        if state.page_cache.is_some() {
+            let admission = Arc::downgrade(&state.page_cache_admission);
+            let runtime = tokio::runtime::Handle::current();
+            state.page_cache_admission.set_aging_wakeup(move || {
+                let admission = admission.clone();
+                runtime.spawn_blocking(move || {
+                    if let Some(admission) = admission.upgrade() {
+                        admission.drain_aging();
+                    }
+                });
+            });
+        }
         // (persist) Rebuild the page-cache index from the tmpfs file tier in the
         // background — the server serves from request #1, with not-yet-scanned keys
         // simply missing during the ~seconds-long walk. Each kept key pre-warms the
@@ -2148,6 +2160,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             });
         }
         prewarm_access_files(&state).await;
+        memtrim::force_collect_logged("prewarm_access_files complete");
 
         // (OPS6) Hold the live config behind an ArcSwap so a SIGHUP reload can swap
         // it under the accept loops without disturbing in-flight connections. Keep
@@ -3369,13 +3382,33 @@ fn run_check(
     let (cfg, skipped) = match hj_config::load_report(root) {
         Ok(loaded) => loaded,
         Err(error) => {
+            let mut finding = migration::Diagnostic::error(
+                &config_source,
+                "configuration_rejected",
+                error.to_string(),
+            );
+            if let hj_config::ConfigError::InvalidValue {
+                path, directive, ..
+            } = &error
+            {
+                finding.file = path.clone();
+                finding.directive = (*directive).to_owned();
+                if matches!(*directive, "autoIndex" | "autoIndexURI") {
+                    finding.code = "xml_autoindex_rejected";
+                }
+            }
             if matches!(format, migration::CheckFormat::Json) {
                 println!(
                     "{}",
-                    serde_json::json!({"version": 1, "ok": false,
-                    "diagnostics": [{"severity": "error", "code": "configuration_rejected",
-                        "file": config_source, "line": 1,
-                        "directive": "", "action": "", "explanation": error.to_string()}]})
+                    serde_json::json!({"version": 1, "ok": false, "diagnostics": [finding]})
+                );
+            } else if finding.code == "xml_autoindex_rejected" {
+                println!(
+                    "  lint ERROR: {} [{}] {}: {}",
+                    finding.file.display(),
+                    finding.code,
+                    finding.directive,
+                    finding.explanation
                 );
             }
             return Err(error.into());
@@ -3748,6 +3781,18 @@ fn lint_native_middleware(cfg: &hj_config::ServerConfig) -> Vec<NativeMiddleware
                         ),
                     });
                 }
+            }
+        }
+        for jwt in &vh.jwt_auth {
+            if jwt.issuer.is_none() && jwt.audience.is_none() {
+                out.push(NativeMiddlewareFinding {
+                    severity: "warning",
+                    code: "jwt_auth_unscoped",
+                    message: format!(
+                        "vhost {name}: jwt_auth ({}) checks neither issuer nor audience — any token signed by its keys is accepted, including one a shared identity provider issued for another application; set audience (and issuer)",
+                        jwt.path_prefix
+                    ),
+                });
             }
         }
         for cors in &vh.cors {
@@ -5805,6 +5850,57 @@ mod tests {
                 nproc_hard: Some(1000),
             }
         );
+    }
+
+    /// #1409: a JWT rule without issuer or audience accepts tokens issued for any
+    /// application of a shared identity provider; `check` says so (a warning, so
+    /// `check --strict` before a packaged start still passes).
+    #[test]
+    fn lint_native_middleware_warns_on_unscoped_jwt() {
+        let rule = |issuer: Option<&str>, audience: Option<&str>| hj_config::JwtAuthConfig {
+            path_prefix: "/api/".into(),
+            exclude_prefixes: Vec::new(),
+            jwks_uri: Some("https://idp.example/jwks".into()),
+            jwks_refresh_secs: 300,
+            jwks_max_stale_secs: 3600,
+            require_exp: true,
+            static_keys: Vec::new(),
+            issuer: issuer.map(str::to_string),
+            audience: audience.map(str::to_string),
+            leeway_secs: 60,
+            header_name: None,
+            cookie_name: None,
+            claim_headers: Vec::new(),
+        };
+        for (jwt, expected) in [
+            (rule(None, None), true),
+            (rule(None, Some("app")), false),
+            (rule(Some("https://idp.example/"), None), false),
+        ] {
+            let vh = hj_config::VHostConfig {
+                jwt_auth: vec![jwt],
+                ..Default::default()
+            };
+            let mut cfg = hj_config::ServerConfig::default();
+            cfg.vhost_order.push("v".into());
+            cfg.vhosts.insert(
+                "v".into(),
+                hj_config::VHostDecl {
+                    name: "v".into(),
+                    vh_root: std::path::PathBuf::new(),
+                    config_file: std::path::PathBuf::new(),
+                    allow_symbol_link: None,
+                    restrained: false,
+                    enable_script: false,
+                    config: Some(Arc::new(vh)),
+                },
+            );
+            let findings = lint_native_middleware(&cfg);
+            let found = findings
+                .iter()
+                .any(|f| f.code == "jwt_auth_unscoped" && f.severity == "warning");
+            assert_eq!(found, expected);
+        }
     }
 
     #[test]

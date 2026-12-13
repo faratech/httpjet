@@ -326,6 +326,16 @@ impl Compress {
     /// a coding the transform would have produced. Client negotiation and the
     /// body-length gate are left to the caller.
     pub fn stored_encodable(&self, headers: &[(http::HeaderName, HeaderValue)]) -> bool {
+        self.stored_encodable_with_directory_filter(headers, false)
+    }
+
+    /// Check the cached response headers when a scoped DEFLATE filter can
+    /// allow a media type outside the global compression list.
+    pub fn stored_encodable_with_directory_filter(
+        &self,
+        headers: &[(http::HeaderName, HeaderValue)],
+        directory_deflate: bool,
+    ) -> bool {
         if !self.enabled {
             return false;
         }
@@ -342,7 +352,7 @@ impl Compress {
             }
         }
         !ct_base(content_type).eq_ignore_ascii_case("text/event-stream")
-            && self.compressible.matches(content_type)
+            && (directory_deflate || self.compressible.matches(content_type))
     }
 
     /// Decide whether `resp` should be gzip-compressed given the client's
@@ -384,7 +394,8 @@ impl Compress {
                 if self.bodyless_static_len(resp)? < self.min_size {
                     return None;
                 }
-                true
+                // This marker represents a buffered GET (Body::Full).
+                false
             }
             Body::Full(b) => {
                 if (b.len() as u64) < self.min_size {
@@ -641,11 +652,7 @@ impl Compress {
     /// worker: the same response, with the encode run in slices that yield between
     /// them (see `stream::encode_in_slices`).
     pub async fn transform_in_slices(&self, ctx: &ReqCtx, resp: &mut Response) {
-        let accept = if self.cf_send_zstd && ctx.trusted_proxy {
-            "zstd"
-        } else {
-            self.accept_encoding(ctx)
-        };
+        let accept = self.effective_accept_encoding(ctx);
         let identity = match resp.body() {
             Body::Full(bytes) => Some(bytes.clone()),
             Body::File(file) => file.cached.clone(),
@@ -667,6 +674,36 @@ impl Compress {
         }
         self.transform(ctx, resp).await;
     }
+    /// The coding of a buffered static GET, evaluated from the selected file's
+    /// metadata without reading the file or running an encoder.
+    pub fn buffered_static_encoding(
+        &self,
+        ctx: &ReqCtx,
+        resp: &Response,
+        len: u64,
+    ) -> Option<Encoding> {
+        if !self.enabled || len < self.min_size || resp.headers().contains_key(CONTENT_ENCODING) {
+            return None;
+        }
+        self.negotiable(resp, self.effective_accept_encoding(ctx))
+            .filter(|_| !no_gzip(ctx))
+    }
+
+    fn effective_accept_encoding<'a>(&self, ctx: &'a ReqCtx) -> &'a str {
+        if self.cf_send_zstd && ctx.trusted_proxy {
+            "zstd"
+        } else {
+            self.accept_encoding(ctx)
+        }
+    }
+
+    /// Select a coding under the same request and response policy used by the
+    /// final transform. A retained encoding is usable only after this check.
+    pub fn response_encoding(&self, ctx: &ReqCtx, resp: &Response) -> Option<Encoding> {
+        self.should_compress(resp, self.effective_accept_encoding(ctx))
+            .filter(|_| !no_gzip(ctx))
+    }
+
     /// Synchronous response compression entry point used directly by the
     /// response-transform pipeline to avoid `#[async_trait]` `Box::pin` overhead.
     pub fn transform_sync(&self, ctx: &ReqCtx, resp: &mut Response) {
@@ -681,11 +718,7 @@ impl Compress {
         // this holds; if a non-zstd trusted proxy is ever added to the trust list while this flag
         // is on, it too would receive zstd. Gate that case by NOT setting CF_SEND_ZSTD (or by
         // introducing a separate CF-range list) rather than relying on this transform.
-        let accept = if self.cf_send_zstd && ctx.trusted_proxy {
-            "zstd"
-        } else {
-            self.accept_encoding(ctx)
-        };
+        let accept = self.effective_accept_encoding(ctx);
         if resp.status() == StatusCode::NOT_MODIFIED {
             self.not_modified_vary(resp, accept, ctx);
             return;
@@ -720,7 +753,7 @@ impl ResponseTransform for Compress {
 
 /// Insert `Vary: Accept-Encoding`, merging with any existing `Vary` value
 /// rather than clobbering it (e.g. stacking on a vhost's `Vary: Cookie`).
-fn add_vary_accept_encoding(resp: &mut Response) {
+pub fn add_vary_accept_encoding(resp: &mut Response) {
     const SUFFIX: &[u8] = b", Accept-Encoding";
     let headers = resp.headers_mut();
     let mut count = 0usize;
@@ -782,13 +815,31 @@ fn add_vary_accept_encoding(resp: &mut Response) {
 /// Re-label `resp`'s ETag for an `enc`-encoded body (`"…;;;"` → `"…;<enc>"`; a foreign
 /// strong ETag is dropped). Also applied to precompressed page-cache hits.
 pub fn tag_etag_variant(resp: &mut Response, enc: Encoding) {
+    let Some(etag) = resp.headers().get(ETAG) else {
+        return;
+    };
+    match encoded_etag(etag, enc) {
+        Some(std::borrow::Cow::Owned(encoded)) => {
+            resp.headers_mut().insert(ETAG, encoded);
+        }
+        Some(std::borrow::Cow::Borrowed(_)) => {}
+        None => {
+            resp.headers_mut().remove(ETAG);
+        }
+    }
+}
+
+/// Validator for a response encoded with `enc`.
+pub fn encoded_etag(
+    etag: &HeaderValue,
+    enc: Encoding,
+) -> Option<std::borrow::Cow<'_, HeaderValue>> {
+    use std::borrow::Cow;
+
     let marker: &[u8] = match enc {
         Encoding::Gzip => b"gz",
         Encoding::Brotli => b"br",
         Encoding::Zstd => b"zs",
-    };
-    let Some(etag) = resp.headers().get(ETAG) else {
-        return;
     };
     let bytes = etag.as_bytes();
     let n = bytes.len();
@@ -800,10 +851,8 @@ pub fn tag_etag_variant(resp: &mut Response, enc: Encoding) {
         || bytes[n - 3] != b';'
         || bytes[n - 4] != b';'
     {
-        if !(n >= 2 && bytes[0].eq_ignore_ascii_case(&b'w') && bytes[1] == b'/') {
-            resp.headers_mut().remove(ETAG);
-        }
-        return;
+        return (n >= 2 && bytes[0].eq_ignore_ascii_case(&b'w') && bytes[1] == b'/')
+            .then_some(Cow::Borrowed(etag));
     }
     // `"<core>;;;"` -> `"<core>;<marker>"` (keeps the first slot, fills the rest).
     // Stack buffer for the common ETag length (20-40 bytes), avoiding a heap Vec.
@@ -838,9 +887,7 @@ pub fn tag_etag_variant(resp: &mut Response, enc: Encoding) {
         new.push(b'"');
         HeaderValue::from_bytes(&new).ok()
     };
-    if let Some(hv) = hv {
-        resp.headers_mut().insert(ETAG, hv);
-    }
+    Some(hv.map(Cow::Owned).unwrap_or(Cow::Borrowed(etag)))
 }
 
 /// The codec named by a LiteSpeed-shape strong ETag's variant slot

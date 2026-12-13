@@ -342,6 +342,7 @@ pub(crate) struct H1MemoHint {
     client_ip: IpAddr,
     date_sec: u64,
     date_override: Option<http::HeaderValue>,
+    expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
@@ -472,7 +473,18 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         let date_ok = if let Some(new_date) = changed {
             if hint.headers.contains_key(http::header::EXPIRES) {
-                false
+                if refresh_date_and_expires_in_place(
+                    &mut hint.headers,
+                    date_sec,
+                    new_date,
+                    hint.expires_delta_secs,
+                ) {
+                    hint.date_sec = date_sec;
+                    hint.date_override = None;
+                    true
+                } else {
+                    false
+                }
             } else {
                 hint.date_sec = date_sec;
                 hint.date_override = Some(new_date);
@@ -701,6 +713,21 @@ fn hash_raw_qpack(raw: &[u8]) -> u64 {
 /// metrics, telemetry, and access logs. Any miss, expiry, or guard mismatch
 /// returns `false` so the caller falls through to the full RFC 9114 path.
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn h3_raw_memo_slot(raw_hash: u64, peer_ip: IpAddr) -> usize {
+    let ip_mix = match peer_ip {
+        IpAddr::V4(v4) => u64::from(u32::from(v4)),
+        IpAddr::V6(v6) => {
+            let b = v6.octets();
+            u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
+        }
+    };
+    let mixed =
+        (raw_hash ^ ip_mix.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((mixed ^ (mixed >> 32)) as usize) & (H3_RAW_MEMO_SLOTS - 1)
+}
+
 pub(crate) fn probe_borrowed_h3_raw_memo(
     state: &ServerState,
     listener: &str,
@@ -724,7 +751,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         return false;
     }
     let raw_hash = hash_raw_qpack(raw_qpack);
-    let slot_idx = (raw_hash as usize) & (H3_RAW_MEMO_SLOTS - 1);
+    let slot_idx = h3_raw_memo_slot(raw_hash, peer_ip);
     let state_ptr = std::ptr::from_ref(state) as usize;
     let purge_epoch = state
         .page_cache
@@ -1024,6 +1051,7 @@ fn probe_borrowed_memo_inner(
         .map_or(0, |store| store.memo_epoch());
     let key = fast_memo::MemoKey {
         generation: state.generation,
+        allow_file_replay: fast_memo::allow_file_replay(proto, 0),
         allow_page_responses: state
             .page_cache
             .as_ref()
@@ -1033,7 +1061,7 @@ fn probe_borrowed_memo_inner(
         purge_epoch,
         listener,
         https,
-        h3: proto == Proto::Http3,
+        proto,
         trusted_proxy,
         vhost: vhost_name,
         host_src: fast_memo::HostSource::Header,
@@ -1165,6 +1193,7 @@ fn probe_borrowed_memo_inner(
             client_ip,
             date_sec,
             date_override: None,
+            expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
             expires: hit.expires,
             page,
             headers: Arc::clone(&hit.headers),
@@ -1248,7 +1277,7 @@ fn probe_borrowed_memo_inner(
                 access_chunk_slot_for(logger, req_start)
             });
             let raw_hash = hash_raw_qpack(raw);
-            let slot_idx = (raw_hash as usize) & (H3_RAW_MEMO_SLOTS - 1);
+            let slot_idx = h3_raw_memo_slot(raw_hash, peer_ip);
             let has_client_cert = tls.as_ref().is_some_and(|t| t.client_cert.is_some());
             H3_RAW_MEMO_HINTS.with(|cell| {
                 let mut table = cell.borrow_mut();

@@ -101,38 +101,32 @@ pub(super) fn fast_script_route_hash(
 /// PHP requests. A script request this path sent is sent once: whatever it
 /// does not finalize here leaves through `resume`, for the bridged dispatch
 /// to finish.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fast_serve_uring_local(
     state: &Arc<ServerState>,
     listener: &str,
-    peer_ip: IpAddr,
-    local_addr: std::net::SocketAddr,
-    peer_port: u16,
-    is_tls: bool,
-    client_auth_requested: bool,
-    peer_unix: bool,
-    proto: Proto,
-    tls: Option<&hj_core::TlsParams>,
+    conn: &crate::uring::bridge::BridgeCtx,
     req: &mut Request,
     skip_memo_probe: bool,
+    stream_peak: usize,
     resume: &mut Option<hj_lsapi::LsapiResume>,
 ) -> Option<Response> {
     let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
     if let Some(resp) = fast_serve_inner(
         state,
         listener,
-        peer_ip,
-        local_addr,
-        peer_port,
-        is_tls,
-        client_auth_requested,
-        peer_unix,
-        proto,
-        tls,
+        conn.peer.ip(),
+        conn.local,
+        conn.peer.port(),
+        conn.is_tls,
+        conn.client_auth_requested,
+        conn.peer_unix,
+        conn.proto,
+        conn.tls.as_ref(),
         req,
         !state.request_id_header,
         skip_memo_probe,
         Some(&mut lsapi_prep),
+        fast_serve::PageFiles::OnCore(conn, stream_peak),
     )
     .await
     {
@@ -141,6 +135,16 @@ pub(crate) async fn fast_serve_uring_local(
     let Some(prep) = lsapi_prep else {
         return None;
     };
+    if !admit_to_php(state, req, &prep) {
+        if req.method() == http::Method::POST
+            && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""))
+        {
+            ack_first::COUNTERS
+                .throttled
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return bridge(state, FastBridge::Throttle);
+    }
     let dispatched = if req.method() == http::Method::POST {
         // The transport buffered the body; it is taken out to be sent and put back,
         // so a request this path does not send still carries it into dispatch.
@@ -259,12 +263,16 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
         !state.request_id_header,
         true,
         Some(&mut lsapi_prep),
+        fast_serve::PageFiles::Forward,
     )
     .await
     {
         return Some(resp);
     }
     let mut prep = lsapi_prep?;
+    if !admit_to_php(state, req, &prep) {
+        return bridge(state, FastBridge::Throttle);
+    }
     let sent_at = std::time::Instant::now();
     // Move `req` into `handle_retaining_head` with `LsapiScript` attached;
     // reconstruct `req` from the retained `Parts` if we hand back to dispatch.
@@ -307,6 +315,36 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
             None
         }
     }
+}
+
+/// Whether a context body limit applies to an on-core POST. Dispatch enforces the
+/// limits of the requested path and of the rewritten one, so both are tested here: a
+/// cap declared only on the rewrite target must keep the request off this path.
+pub(super) fn post_body_capped(ctx: &ReqCtx, orig_path: &str, route_path: &str) -> bool {
+    matching_max_body_limit(ctx, orig_path, u64::MAX).is_some()
+        || (route_path != orig_path && matching_max_body_limit(ctx, route_path, u64::MAX).is_some())
+}
+
+/// Marks a request whose per-client throttle charge was taken before it was sent to
+/// PHP on the serving core, so the pipeline it may be handed to does not charge it again.
+#[derive(Clone, Copy)]
+pub(super) struct ThrottleCharged;
+
+/// Charge the per-client throttle before the script runs, not after: every request
+/// a client has in flight passes the uncounted precheck at once, and a charge taken
+/// when the response is back would let all of them run before any is refused.
+fn admit_to_php(state: &ServerState, req: &mut Request, prep: &PreparedFastLsapi) -> bool {
+    if state.client_throttle.is_disabled() {
+        return true;
+    }
+    if !state
+        .client_throttle
+        .allow_deferring_rejection(prep.ctx.client_ip)
+    {
+        return false;
+    }
+    req.extensions_mut().insert(ThrottleCharged);
+    true
 }
 
 /// What an on-core dispatch's result becomes: finalized here, or handed to the bridged
@@ -498,36 +536,6 @@ async fn ack_first_dispatch(
     if !sent {
         return match done_rx.await {
             Ok(done) => finished(done, req, resume),
-            Err(_) => lost(),
-        };
-    }
-    // Sent, but the client is over its rate: no acknowledgement; PHP's response goes
-    // to the pipeline, which answers the request as it would any other refused one.
-    if !state
-        .client_throttle
-        .allow_deferring_rejection(ctx.client_ip)
-    {
-        return match done_rx.await {
-            Ok(done) => {
-                ack_first::COUNTERS.throttled.fetch_add(1, Relaxed);
-                match done.0 {
-                    crate::uring::monoio_lsapi::InlineDispatch::Response(
-                        resp,
-                        sent_at,
-                        acquire,
-                        _ttfb,
-                    ) => {
-                        note_handback(req.method(), 7);
-                        *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
-                            response: resp,
-                            elapsed: sent_at.elapsed(),
-                            acquire,
-                        }));
-                        bridge(state, FastBridge::ScriptExecuted)
-                    }
-                    other => settle_inline_dispatch(state, done.1, req, other, resume),
-                }
-            }
             Err(_) => lost(),
         };
     }
@@ -803,7 +811,7 @@ pub(super) fn prepare_fast_lsapi(
     let body_ok = if is_post {
         // Sized here; `Lsapi::encode_preread_post_begin_request` judges the rest.
         !req.headers().contains_key(http::header::TRANSFER_ENCODING)
-            && matching_max_body_limit(&ctx, orig_path, u64::MAX).is_none()
+            && !post_body_capped(&ctx, orig_path, route_path)
     } else {
         hj_core::body::is_empty_incoming(req.body())
             && !req.headers().contains_key(http::header::CONTENT_LENGTH)
@@ -1335,13 +1343,6 @@ pub(super) fn finish_fast_lsapi(
             handback_reason(state, resp.status(), resp.headers()),
         );
         forget_script_memo(state, &prep, req, &resp);
-        return Err(resp);
-    }
-    if !state
-        .client_throttle
-        .allow_deferring_rejection(prep.ctx.client_ip)
-    {
-        note_handback(req.method(), 7);
         return Err(resp);
     }
     if lscache::has_control_header(resp.headers()) {

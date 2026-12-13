@@ -103,6 +103,10 @@ pub struct RuleSet {
     /// or discards the query string via `[QSD]`. When false, the rewrite outcome
     /// is provably independent of the query string and passes it through verbatim.
     pub uses_query_string: bool,
+    /// Every possible substitution is a fixed local path or a no-op,
+    /// with no query, redirect, proxy or environment effects. The outcome
+    /// cache can then carry the current query through a cached local route.
+    pub literal_routes: bool,
 }
 
 /// Monotonic id source for [`RuleSet::id`] (0 is reserved for `RuleSet::default()`,
@@ -1538,6 +1542,32 @@ mod lookahead_conjunction_tests {
                     fancy.as_str()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn query_independent_routes_require_literal_local_substitutions() {
+        let eligible = |src: &str| RuleSet::parse(src).unwrap().literal_routes;
+        assert!(eligible("RewriteRule ^a$ /b/index.php [L]"));
+        assert!(eligible(
+            "RewriteCond %{HTTP_USER_AGENT} bot\nRewriteRule ^a$ - [L]"
+        ));
+        for rule in [
+            "RewriteCond %{QUERY_STRING} x\nRewriteRule ^a$ /b [L]",
+            "RewriteCond %{THE_REQUEST} x\nRewriteRule ^a$ /b [L]",
+            "RewriteCond %{HTTP_COOKIE} x\nRewriteRule ^a$ /b [L]",
+            "RewriteRule ^a$ /b?fixed [L]",
+            "RewriteRule ^a$ /b [QSD,L]",
+            "RewriteRule ^a$ /b [QSA,L]",
+            "RewriteRule ^a$ /b [R=301,L]",
+            "RewriteRule ^a$ http://example.org/b [P]",
+            "RewriteRule ^a$ //example.org/b [L]",
+            "RewriteRule ^a$ /b [E=TEST:value]",
+            "RewriteRule ^(.*)$ /b/$1 [L]",
+            "RewriteCond %{HTTP:Origin} (.*)\nRewriteRule ^a$ /b/%1 [L]",
+            "RewriteRule ^a$ - [F]",
+        ] {
+            assert!(!eligible(rule), "{rule}");
         }
     }
 

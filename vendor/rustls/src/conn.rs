@@ -911,7 +911,7 @@ impl<Data> ConnectionCommon<Data> {
     /// Returns true when enough TLS ciphertext is queued to take a multi-record batch.
     #[inline]
     pub fn has_tls_write_batch(&self) -> bool {
-        self.sendable_tls.len() >= 16 * 1024
+        !self.sendable_tls.is_empty()
     }
 
     /// Reuse caller-owned storage to move a bounded batch of queued TLS records
@@ -920,7 +920,7 @@ impl<Data> ConnectionCommon<Data> {
         &mut self,
         out: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>,
     ) -> bool {
-        if self.sendable_tls.len() < 16 * 1024 {
+        if self.sendable_tls.is_empty() {
             return false;
         }
         out.clear();

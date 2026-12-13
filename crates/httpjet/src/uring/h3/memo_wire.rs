@@ -8,7 +8,7 @@ struct CachedH3CoalescedWire {
     wire: Bytes,
 }
 
-const H3_COALESCED_WIRE_SLOTS: usize = 32;
+const H3_COALESCED_WIRE_SLOTS: usize = 64;
 
 thread_local! {
     static H3_COALESCED_WIRE: std::cell::RefCell<[Option<CachedH3CoalescedWire>; H3_COALESCED_WIRE_SLOTS]> =
@@ -54,7 +54,7 @@ struct CachedH3FramedHead {
     framed_head: Bytes,
 }
 
-const H3_FRAMED_HEAD_SLOTS: usize = 32;
+const H3_FRAMED_HEAD_SLOTS: usize = 64;
 
 thread_local! {
     static H3_FRAMED_HEAD: std::cell::RefCell<[Option<CachedH3FramedHead>; H3_FRAMED_HEAD_SLOTS]> =

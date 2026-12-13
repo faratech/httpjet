@@ -346,7 +346,7 @@ impl<T> MultiOp<T> {
 impl<T> Drop for MultiOp<T> {
     fn drop(&mut self) {
         if self.index != usize::MAX {
-            self.driver.drop_multi_op(self.index);
+            self.driver.drop_multi_op(self.index, &mut self.data);
         }
     }
 }

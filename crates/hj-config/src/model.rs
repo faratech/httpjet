@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Top-level server configuration (from `httpd_config.xml`).
@@ -571,6 +571,38 @@ pub struct SkippedVhost {
     pub error: crate::ConfigError,
 }
 
+/// Derived page-cache namespace for a configured vhost's canonical name.
+#[derive(Debug, Clone)]
+pub struct CanonicalPageCacheNamespace {
+    pub vhost_name: String,
+    pub host: String,
+    pub vhost_id: u32,
+    /// Prepared FNV state after the vhost ID and scheme, without the host.
+    pub vhost_hash_prefix: [u64; 2],
+    /// Prepared FNV state including the canonical host.
+    pub canonical_hash_prefix: [u64; 2],
+}
+
+#[derive(Clone, Default)]
+pub struct PageCacheNamespaceMemo(OnceLock<CanonicalPageCacheNamespace>);
+
+impl PageCacheNamespaceMemo {
+    #[inline]
+    pub fn get_or_init(
+        &self,
+        init: impl FnOnce() -> CanonicalPageCacheNamespace,
+    ) -> &CanonicalPageCacheNamespace {
+        self.0.get_or_init(init)
+    }
+}
+
+impl std::fmt::Debug for PageCacheNamespaceMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Configuration fingerprints use Debug and omit this runtime state.
+        f.write_str("PageCacheNamespaceMemo")
+    }
+}
+
 /// The per-vhost configuration loaded from `conf/vhosts/<name>.xml`.
 #[derive(Debug, Clone, Default)]
 pub struct VHostConfig {
@@ -593,6 +625,8 @@ pub struct VHostConfig {
     pub expires: Option<ExpiresConfig>,
     /// Per-vhost `<cache>` policy (`None` = caching not enabled for this vhost).
     pub cache_policy: Option<VhostCachePolicy>,
+    /// Lazily prepared by cache lookup after its eligibility gates.
+    pub page_cache_namespace: PageCacheNamespaceMemo,
     pub extra_ext_processors: Vec<ExtProcessor>,
     /// Per-vhost suEXEC isolation (LiteSpeed `setUIDMode`/`chrootMode`/
     /// `chrootPath`). `None` = no per-vhost override: the worker uses the server
@@ -648,6 +682,8 @@ pub struct VHostConfig {
     pub error_pages: BTreeMap<u16, String>,
     /// Opt-in HTML directory listing when a directory has no index file (default `false`).
     pub autoindex: bool,
+    /// XML static contexts that explicitly disable inherited listings.
+    pub autoindex_off_contexts: Vec<String>,
     /// Pre-computed lowercase identity header names (including `_` spellings) from
     /// all `forward_auth.copy_headers` and `jwt_auth.claim_headers` on this vhost.
     /// Stripped unconditionally at the top of `forward_auth::enforce` before any rule matches.

@@ -438,8 +438,10 @@ fn render(state: &ServerState) -> String {
     );
     append_body_budget_metrics(&mut body, &state.body_budget);
     append_buffered_work_metrics(&mut body, &state.buffered_work);
+    append_static_variant_metrics(&mut body, &state.metrics);
     append_fast_bridge_metrics(&mut body, &state.metrics.fast_bridge);
     append_ack_first_metrics(&mut body);
+    append_esi_metrics(&mut body);
     append_pagecache_lookup_metrics(&mut body, &state.metrics.pagecache_lookup);
     append_early_bridge_metrics(
         &mut body,
@@ -1344,6 +1346,26 @@ fn append_proxy_peer_metrics(out: &mut String, peers: &[hj_proxy::PeerSnapshot])
     }
 }
 
+fn append_static_variant_metrics(out: &mut String, metrics: &crate::state::Metrics) {
+    use std::fmt::Write;
+    for (name, value) in [
+        ("hits", metrics.static_variant_hits.load(Ordering::Relaxed)),
+        (
+            "stores",
+            metrics.static_variant_stores.load(Ordering::Relaxed),
+        ),
+        (
+            "rejects",
+            metrics.static_variant_rejects.load(Ordering::Relaxed),
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "# TYPE httpjet_static_variant_{name}_total counter\nhttpjet_static_variant_{name}_total {value}"
+        );
+    }
+}
+
 fn append_buffered_work_metrics(out: &mut String, work: &crate::buffered_work::BufferedWork) {
     use std::fmt::Write;
     for (name, kind, value) in [
@@ -1569,6 +1591,13 @@ fn mimalloc_stats_text() -> String {
         libmimalloc_sys::mi_stats_print_out(Some(sink), (&mut buf as *mut String).cast());
     }
     buf
+}
+
+fn append_esi_metrics(out: &mut String) {
+    out.push_str(&format!(
+        "# HELP httpjet_esi_markup_ignored_total ESI-looking tags kept as text because they were not valid ESI markup (an application that prints user text unescaped).\n# TYPE httpjet_esi_markup_ignored_total counter\nhttpjet_esi_markup_ignored_total {}\n",
+        crate::pipeline::esi::MARKUP_IGNORED.load(std::sync::atomic::Ordering::Relaxed)
+    ));
 }
 
 fn append_ack_first_metrics(out: &mut String) {

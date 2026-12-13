@@ -154,6 +154,16 @@ impl BodyBufferLease {
         true
     }
 
+    /// Speculative work can use spare bytes only if no waiter is ahead of
+    /// it. Falling back to the usual queued path is not a rejected response.
+    pub fn reserve_spare(&mut self, n: u64) -> bool {
+        if self.budget.waiters.load(Ordering::SeqCst) != 0 || !self.budget.reserve(n) {
+            return false;
+        }
+        self.held += n;
+        true
+    }
+
     /// [`BodyBufferBudget::acquire_wait`] onto this lease; false (no change)
     /// only when `n` exceeds the whole budget.
     pub async fn reserve_wait(&mut self, n: u64) -> bool {
@@ -415,6 +425,9 @@ mod tests {
         let head = spawn_wait(&budget, 4, &order, 1);
         wait_for_waiters(&budget, 1).await;
         let mut newcomer = BodyBufferLease::new(budget.clone());
+        assert!(!newcomer.reserve_spare(1), "a waiter has priority");
+        assert_eq!(newcomer.held(), 0);
+        assert_eq!(budget.rejected(), 0);
         let queued = tokio::time::timeout(
             std::time::Duration::from_millis(20),
             newcomer.reserve_wait(1),
@@ -429,6 +442,9 @@ mod tests {
         budget.release(2);
         drop(hog);
         let head = head.await.unwrap();
+        assert!(newcomer.reserve_spare(6));
+        assert!(!newcomer.reserve_spare(1), "the budget is full");
+        assert_eq!(newcomer.held(), 6);
         drop((head, newcomer));
         assert_eq!(budget.in_flight(), 0);
         assert_eq!(budget.rejected(), 0);

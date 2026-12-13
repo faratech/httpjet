@@ -193,6 +193,31 @@ fn reconcile_weights_updates_interior_weight_change() {
 }
 
 #[test]
+fn optional_ram_update_rejects_pressure_without_evicting_or_altering_the_original() {
+    let (cache, hook) = cache(SHARDS as u64 * 256, 1 << 20);
+    let key = TestKey(7);
+    let neighbor = TestKey(key.0 + SHARDS as u64);
+    cache.insert(key, Arc::new(TestValue::disk(100, 50)));
+    cache.insert(neighbor, Arc::new(TestValue::ram(80)));
+    let replace = |value| {
+        cache.with_shard(&key, |acc| {
+            acc.try_update_ram(&key, |_| Some(Arc::new(value)))
+        })
+    };
+    assert!(replace(TestValue::disk(150, 50)));
+    assert_eq!(cache.ram_bytes(), 230);
+    assert!(!replace(TestValue::disk(180, 50)));
+    assert!(!replace(TestValue::disk(90, 51)));
+    assert_eq!(cache.get(&key).unwrap().ram, 150);
+    assert_eq!(cache.get(&neighbor).unwrap().ram, 80);
+    assert!(replace(TestValue::disk(90, 50)));
+    assert_eq!(cache.ram_bytes(), 170);
+    assert_eq!(cache.disk_bytes(), 50);
+    assert_eq!(hook.after_unlock.load(Ordering::Relaxed), 0);
+    assert_accounting(&cache);
+}
+
+#[test]
 fn mutate_reservation_failure_reports_false_and_evicts_the_mutated_value() {
     let (c, hook) = cache(100, 0);
     let key = TestKey(7);

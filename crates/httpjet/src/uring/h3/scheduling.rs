@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 #[cfg(test)]
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 static INLINE_READY: AtomicU64 = AtomicU64::new(0);
 static INLINE_DEFERRED: AtomicU64 = AtomicU64::new(0);
@@ -69,27 +70,35 @@ impl Default for InlineBudget {
     }
 }
 
+pub(super) enum Dispatch<F: Future<Output = ()> + 'static> {
+    Spawned(CancellationToken),
+    Inline(hj_core::Recycled<F>),
+}
+
+fn spawn_request<F>(work: F) -> CancellationToken
+where
+    F: Future<Output = ()> + 'static,
+{
+    let token = CancellationToken::new();
+    monoio::spawn(super::run_cancelable_request(token.clone(), work));
+    token
+}
+
 /// Spawn `future`, or return it boxed for one inline poll (`inline_recycled`).
 /// Deciding synchronously keeps the request future out of the connection loop's
 /// async state, so unoptimized builds do not copy it through extra stack frames.
-pub(super) fn dispatch_work<F>(
-    future: F,
-    eligible: bool,
-    budget: &mut InlineBudget,
-) -> Option<hj_core::Recycled<F>>
+pub(super) fn dispatch_work<F>(future: F, eligible: bool, budget: &mut InlineBudget) -> Dispatch<F>
 where
     F: Future<Output = ()> + 'static,
 {
     if !eligible {
-        monoio::spawn(future);
-        None
+        Dispatch::Spawned(spawn_request(future))
     } else if budget.0 == 0 {
         INLINE_SPILLED.fetch_add(1, Ordering::Relaxed);
-        monoio::spawn(future);
-        None
+        Dispatch::Spawned(spawn_request(future))
     } else {
         budget.0 -= 1;
-        Some(hj_core::Recycled::new(future))
+        Dispatch::Inline(hj_core::Recycled::new(future))
     }
 }
 
@@ -106,10 +115,12 @@ pub(super) async fn inline_or_spawn<F>(future: F)
 where
     F: Future<Output = ()> + 'static,
 {
-    inline_recycled(hj_core::Recycled::new(future)).await
+    let _ = inline_recycled(hj_core::Recycled::new(future)).await;
 }
 
-pub(super) async fn inline_recycled<F>(mut future: hj_core::Recycled<F>)
+pub(super) async fn inline_recycled<F>(
+    mut future: hj_core::Recycled<F>,
+) -> Option<CancellationToken>
 where
     F: Future<Output = ()> + 'static,
 {
@@ -123,10 +134,11 @@ where
     match first {
         Poll::Ready(()) => {
             INLINE_READY.fetch_add(1, Ordering::Relaxed);
+            None
         }
         Poll::Pending => {
             INLINE_DEFERRED.fetch_add(1, Ordering::Relaxed);
-            monoio::spawn(future);
+            Some(spawn_request(future))
         }
     }
 }
@@ -220,8 +232,6 @@ mod tests {
     fn cancellation_before_bridge_handoff_releases_guards_without_dispatch() {
         let starts = Rc::new(Cell::new(0));
         let inflight = Rc::new(Cell::new(1));
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let cancellation = cancel.clone();
         let started = starts.clone();
         let count = inflight.clone();
         let (dropped, released) = tokio::sync::oneshot::channel();
@@ -240,7 +250,9 @@ mod tests {
                 defer_bridge_from_inline().await;
                 started.set(started.get() + 1);
             };
-            inline_or_spawn(super::super::run_cancelable_request(cancellation, work)).await;
+            let cancel = inline_recycled(hj_core::Recycled::new(work))
+                .await
+                .expect("pending request must be cancellable");
             assert_eq!(starts.get(), 0);
             cancel.cancel();
             released.await.unwrap();
@@ -317,8 +329,6 @@ mod tests {
         }
         let dropped = Rc::new(Cell::new(0));
         let inflight = Rc::new(Cell::new(1));
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let copy = cancel.clone();
         let count = inflight.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let release = Release {
@@ -332,7 +342,9 @@ mod tests {
                 let _release = release;
                 std::future::pending::<()>().await;
             };
-            inline_or_spawn(super::super::run_cancelable_request(copy, work)).await;
+            let cancel = inline_recycled(hj_core::Recycled::new(work))
+                .await
+                .expect("pending request must be cancellable");
             assert_eq!(dropped.get(), 0);
             cancel.cancel();
             rx.await.unwrap();
@@ -356,7 +368,7 @@ mod tests {
                 let done = done_tx.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 release.push(tx);
-                if let Some(future) = dispatch_work(
+                if let Dispatch::Inline(future) = dispatch_work(
                     async move {
                         started.set(started.get() + 1);
                         if index % 2 == 1 {
@@ -368,7 +380,8 @@ mod tests {
                     true,
                     &mut budget,
                 ) {
-                    inline_recycled(future).await;
+                    let pending = inline_recycled(future).await;
+                    assert_eq!(pending.is_some(), index % 2 == 1);
                 }
             }
             assert_eq!(started.get(), MAX_INLINE_ATTEMPTS);

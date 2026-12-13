@@ -39,16 +39,17 @@
 //! The validator is a **strong** ETag laid out as:
 //!
 //! ```text
-//! "<size-hex>-<mtime-hex>-<inode-hex>;;;"
+//! "<size-hex>-<seconds-hex>.<nanoseconds-hex>-<inode-hex>;;;"
 //! ```
 //!
 //! Components are emitted in the fixed order Size, MTime, INode — each only if
 //! its bit is set — joined by `-`, each formatted with C `%lx` (lowercase hex,
 //! no leading zeros). A literal `;;;` is appended *inside* the quotes; those are
 //! three empty variant slots LiteSpeed reserves for compression/charset markers
-//! (e.g. `;gz`, `;br`). `<mtime>` is whole seconds since the Unix epoch and
-//! `<inode>` is the file's `st_ino`. An empty bitmask emits no `ETag` header.
-//! This byte-matches the deployed server's `"4a-69b4b394-4db094e9ecec531e;;;"`.
+//! (e.g. `;gz`, `;br`). MTime includes elapsed seconds and nanoseconds from
+//! the Unix epoch, prefixed by `n` for a time before it. The fractional field
+//! distinguishes the new format from previously issued whole-second validators.
+//! An empty bitmask emits no `ETag` header.
 //!
 //! # Conditional & range requests
 //!
@@ -124,7 +125,7 @@ const RESOLVE_TTL: Duration = Duration::from_secs(1);
 struct MetaKey {
     inode: u64,
     len: u64,
-    mtime_secs: u64,
+    mtime: SystemTime,
     file_etag: u32,
 }
 
@@ -265,6 +266,7 @@ struct ResolveEntry {
 /// on the vhost.
 #[derive(Clone, Default)]
 pub struct StaticFiles {
+    egress_conditions: bool,
     hdr: Arc<HdrCache>,
 }
 
@@ -272,6 +274,16 @@ impl StaticFiles {
     /// Create a new static-file handler.
     pub fn new() -> Self {
         StaticFiles::default()
+    }
+
+    /// The server selects dynamically encoded representations after file resolution.
+    /// Pass full-response conditionals to that stage; standalone users serve the
+    /// file representation selected here.
+    pub fn with_egress_conditions() -> Self {
+        Self {
+            egress_conditions: true,
+            ..Self::default()
+        }
     }
 
     /// Pre-built (ETag, Last-Modified, Content-Length) for a file version,
@@ -349,7 +361,20 @@ impl StaticFiles {
         index_files: &[String],
         allow_symlink: bool,
         want_resolved: bool,
+        allow_listing: bool,
     ) -> Result<Resolved, HandlerError> {
+        if !allow_symlink {
+            return resolve_file(
+                root,
+                doc_root,
+                rel,
+                wants_dir,
+                index_files,
+                allow_symlink,
+                want_resolved,
+                allow_listing,
+            );
+        }
         let mut h = rustc_hash::FxHasher::default();
         doc_root.hash(&mut h);
         rel.hash(&mut h);
@@ -388,6 +413,7 @@ impl StaticFiles {
             index_files,
             allow_symlink,
             want_resolved,
+            allow_listing,
         )?;
         if allow_symlink {
             if let Resolved::File(ref f) = resolved {
@@ -575,49 +601,42 @@ impl ResolvedFile {
         Some((std::fs::File::from(fd), resolved_path))
     }
 
-    /// Build the ETag string for a given LiteSpeed `fileETag` bitmask, byte-for-byte
-    /// matching OLS `StaticFileCacheData::buildFixedHeaders`.
-    ///
-    /// Components are emitted in the fixed order **Size, MTime, INode**, each only
-    /// when its bit is set, joined by `-`, each formatted as C `%lx` (lowercase
-    /// hex, no leading zeros). A literal `;;;` (three empty variant slots) is then
-    /// appended inside the quotes. Returns `None` when no component bit is set
-    /// (`fileETag` resolves to NONE), meaning no `ETag` header should be emitted.
-    ///
-    /// Example: `fileETag=28` (Size|MTime|INode) with size `0x4a`, mtime
-    /// `0x69b4b394`, inode `0x4db094e9ecec531e` yields
-    /// `"4a-69b4b394-4db094e9ecec531e;;;"`.
+    /// Build the ETag for the LiteSpeed `fileETag` bitmask using full mtime precision.
     fn etag(&self, file_etag: u32) -> Option<String> {
         let bits = file_etag & ETAG_ALL;
         if bits == 0 {
             return None;
         }
-        let secs = self
-            .mtime
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
+        use std::fmt::Write as _;
 
-        let mut s = String::with_capacity(40);
+        let mut s = String::with_capacity(64);
         s.push('"');
         let mut first = true;
-        let mut push_part = |val: u64, s: &mut String| {
+        let mut separate_part = |s: &mut String| {
             if first {
                 first = false;
             } else {
                 s.push('-');
             }
-            // C `%lx`: lowercase hex, no leading zeros, "0" for zero.
-            s.push_str(&format!("{:x}", val));
         };
         if bits & ETAG_SIZE != 0 {
-            push_part(self.len, &mut s);
+            separate_part(&mut s);
+            write!(s, "{:x}", self.len).unwrap();
         }
         if bits & ETAG_MTIME != 0 {
-            push_part(secs, &mut s);
+            separate_part(&mut s);
+            let elapsed = match self.mtime.duration_since(UNIX_EPOCH) {
+                Ok(elapsed) => elapsed,
+                Err(before_epoch) => {
+                    s.push('n');
+                    before_epoch.duration()
+                }
+            };
+            write!(s, "{:x}.{:x}", elapsed.as_secs(), elapsed.subsec_nanos()).unwrap();
         }
         if bits & ETAG_INODE != 0 {
-            push_part(self.inode, &mut s);
+            separate_part(&mut s);
+            write!(s, "{:x}", self.inode).unwrap();
         }
         // Trailing three empty variant markers (compression/charset slots).
         s.push_str(";;;");
@@ -691,6 +710,11 @@ pub enum FileEtagOverride {
 /// filter (sub_filter) must see the identity file, not encoded `.br`/`.gz` bytes.
 #[derive(Clone, Copy)]
 pub struct NoPrecompressedSibling;
+
+/// A HEAD on a filtered file can need its contents to calculate GET metadata.
+/// Keep the opened file version for that calculation, across pathname changes.
+#[derive(Clone)]
+pub struct HeadFilterFile(pub Arc<std::fs::File>);
 
 /// Response extension: the targets describe a precompressed `.br`/`.gz` sibling
 /// substituted for the requested file. A policy layer that refuses the sibling
@@ -871,6 +895,7 @@ impl StaticFiles {
             index_files,
             allow_symlink,
             want_resolved,
+            ctx.vhost.autoindex && !method_not_allowed,
         )? {
             Resolved::File(_) | Resolved::DirectorySlash(_) if method_not_allowed => {
                 let mut resp =
@@ -1042,16 +1067,11 @@ impl StaticFiles {
         let resolved_target = resolved.resolved_path.clone();
 
         // The selected validator mask is part of the metadata cache key.
-        let mtime_secs = resolved
-            .mtime
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
         let meta = self.meta_for(
             MetaKey {
                 inode: resolved.inode,
                 len: resolved.len,
-                mtime_secs,
+                mtime: resolved.mtime,
                 file_etag,
             },
             &resolved,
@@ -1070,117 +1090,63 @@ impl StaticFiles {
             meta.last_modified.as_ref()
         };
 
-        // ---- Conditional requests (RFC 7232) -----------------------------
-        let mut if_match_iter = req.headers().get_all(IF_MATCH).iter().peekable();
-        let precondition_failed = if if_match_iter.peek().is_some() {
-            !if_match_iter.any(|if_match| if_match_passes(if_match, etag_str))
-        } else if let Some(ius) = req.headers().get(IF_UNMODIFIED_SINCE) {
-            !if_unmodified_since_passes(ius, resolved.mtime)
-        } else {
-            false
-        };
-        if precondition_failed {
-            let mut resp = Response::new(Body::Empty);
-            *resp.status_mut() = StatusCode::PRECONDITION_FAILED;
-            resp.headers_mut()
-                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-            return Ok(with_file_targets(
-                resp,
-                resolved_target,
-                lexical_target,
-                content_encoding.is_some(),
-            ));
-        }
-
-        // If-None-Match takes precedence over If-Modified-Since. The wildcard tests
-        // representation existence, so it remains meaningful when ETags are disabled.
-        let mut inm_iter = req.headers().get_all(IF_NONE_MATCH).iter().peekable();
-        let not_modified = if inm_iter.peek().is_some() {
-            inm_iter.any(|inm| {
-                inm.to_str().is_ok_and(|s| s.trim() == "*")
-                    || etag_str.is_some_and(|e| if_none_match_matches(inm.as_bytes(), e))
-            })
-        } else if let Some(ims) = req.headers().get(IF_MODIFIED_SINCE) {
-            if_modified_since_not_modified(ims, resolved.mtime, now)
-        } else {
-            false
-        };
-
-        if not_modified {
-            let mut resp = Response::new(Body::Empty);
-            *resp.status_mut() = StatusCode::NOT_MODIFIED;
-            let h = resp.headers_mut();
-            // RFC 9110 requires a 304 to carry the Vary field the selected 200
-            // would have sent. Precompressed sibling selection depends on
-            // Accept-Encoding, and the compression transform intentionally
-            // skips bodyless 304 responses, so stamp it here with the sibling's
-            // validator metadata.
-            if let Some(enc) = content_encoding {
-                // A 304 describes the selected representation. Preserve its
-                // encoding metadata just as the corresponding 200 does so
-                // downstream caches revalidate the right variant and policy
-                // layers can classify the resolved precompressed target.
-                h.insert(CONTENT_ENCODING, HeaderValue::from_static(enc.token()));
-                h.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-            }
-            let mut encoded_variant = false;
-            if let Some(ref e) = meta.etag {
-                // Like OLS `testMod`, echo the variant the client holds
-                // (`"<core>;gz"`): the compressed 200 it revalidates carried
-                // that tag, not the identity one.
-                let echoed = etag_str
-                    .and_then(|base| {
-                        req.headers()
-                            .get_all(IF_NONE_MATCH)
-                            .iter()
-                            .filter_map(|inm| inm.to_str().ok())
-                            .find_map(|inm| hj_core::matched_etag_variant(inm, base))
-                    })
-                    .and_then(|tok| HeaderValue::from_str(tok).ok());
-                encoded_variant = echoed
-                    .as_ref()
-                    .is_some_and(|tag| hj_compress::etag_variant(tag.as_bytes()).is_some());
-                h.insert(ETAG, echoed.unwrap_or_else(|| e.clone()));
-            }
-            if let Some(lm) = last_modified {
-                h.insert(LAST_MODIFIED, lm.clone());
-            }
-            // A cache merges a 304's headers into the stored response it validates
-            // (RFC 9111 §4.3.4): an encoded one must not gain the byte-range support
-            // its 200 withheld (#887), or a resume splices identity bytes into it.
-            if content_encoding.is_none() && !encoded_variant {
-                h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            }
-            h.insert(CONTENT_TYPE, content_type.clone());
-            if content_encoding.is_none() {
-                resp.extensions_mut()
-                    .insert(hj_compress::StaticIdentityLength(resolved.len));
-            }
-            return Ok(with_file_targets(
-                resp,
-                resolved_target,
-                lexical_target,
-                content_encoding.is_some(),
-            ));
-        }
-
-        // ---- Range handling (RFC 7233) -----------------------------------
-        // If-Range: only honor Range if the validator still matches. A bare
-        // date If-Range can still match even without an ETag.
-        let honor_range = !overrides.ignore_range
-            && match req.headers().get(IF_RANGE) {
-                None => true,
-                Some(ir) => if_range_matches(ir, etag_str, resolved.mtime, now),
-            };
-
-        let range = if !is_head && honor_range {
-            req.headers().get(RANGE)
+        let range = if !is_head && !overrides.ignore_range {
+            req.headers()
+                .get(RANGE)
+                .filter(|_| {
+                    req.headers()
+                        .get(IF_RANGE)
+                        .is_none_or(|ir| if_range_matches(ir, etag_str, resolved.mtime, now))
+                })
+                .map(|value| parse_ranges(value.as_bytes(), resolved.len))
         } else {
             None
         };
 
-        if let Some(range_val) = range {
-            match parse_ranges(range_val.as_bytes(), resolved.len) {
+        let conditional = req.headers().contains_key(IF_MATCH)
+            || req.headers().contains_key(IF_NONE_MATCH)
+            || req.headers().contains_key(IF_MODIFIED_SINCE)
+            || req.headers().contains_key(IF_UNMODIFIED_SINCE);
+        let conditions = StaticPreconditions {
+            mtime: resolved.mtime,
+        };
+        let full_representation = matches!(range, None | Some(RangeOutcome::Ignore));
+        let defer = conditional && self.egress_conditions && full_representation;
+        if conditional
+            && !defer
+            && let Some(status) =
+                conditions.status(req.headers(), etag_str, last_modified.is_some(), now)
+        {
+            let mut resp = Response::new(Body::Empty);
+            *resp.status_mut() = status;
+            let h = resp.headers_mut();
+            if status == StatusCode::PRECONDITION_FAILED {
+                h.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            } else {
+                if let Some(enc) = content_encoding {
+                    h.insert(CONTENT_ENCODING, HeaderValue::from_static(enc.token()));
+                    h.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+                } else {
+                    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                }
+                if let Some(e) = &meta.etag {
+                    h.insert(ETAG, e.clone());
+                }
+                if let Some(lm) = last_modified {
+                    h.insert(LAST_MODIFIED, lm.clone());
+                }
+                h.insert(CONTENT_TYPE, content_type.clone());
+            }
+            return Ok(with_file_targets(
+                resp,
+                resolved_target,
+                lexical_target,
+                content_encoding.is_some(),
+            ));
+        }
+
+        if let Some(range) = range {
+            match range {
                 RangeOutcome::Single(start, end) => {
                     let body = if is_head {
                         Body::Empty
@@ -1317,7 +1283,16 @@ impl StaticFiles {
         if let Some(ref e) = meta.etag {
             h.insert(ETAG, e.clone());
         }
+        if conditional && self.egress_conditions {
+            // A multipart request can also fall back to a complete response.
+            resp.extensions_mut().insert(conditions);
+        }
         if is_head && content_encoding.is_none() {
+            if overrides.no_precompressed_sibling
+                && let Some(file) = resolved.file.take()
+            {
+                resp.extensions_mut().insert(HeadFilterFile(Arc::new(file)));
+            }
             resp.extensions_mut()
                 .insert(hj_compress::StaticIdentityLength(resolved.len));
         }
@@ -1447,6 +1422,7 @@ fn resolve_file(
     index_files: &[String],
     allow_symlink: bool,
     want_resolved: bool,
+    allow_listing: bool,
 ) -> Result<Resolved, HandlerError> {
     let root_fd = &root.fd;
     let rel_str = rel.to_string_lossy();
@@ -1521,8 +1497,20 @@ fn resolve_file(
                 }
             }
         }
-        // Directory with no usable index and no autoindex → 404 (OLS parity);
-        // distinguish via `DirWithoutIndex` so opt-in `autoindex` only fires here.
+        // Carry the selected inode only for vhosts that can use a listing.
+        // A later pathname lookup would bypass the resolver's confinement.
+        if allow_listing {
+            let lexical = doc_root.join(rel);
+            let resolved_path =
+                opened_path(root, &fd, &lexical, followed_symlink).map_err(map_open_err)?;
+            return Err(HandlerError::DirectoryListing(Box::new(
+                hj_core::DirectoryListingTarget {
+                    directory: std::fs::File::from(fd),
+                    lexical_path: (lexical != resolved_path).then_some(lexical),
+                    resolved_path,
+                },
+            )));
+        }
         return Err(HandlerError::DirWithoutIndex);
     }
 
@@ -1905,15 +1893,9 @@ fn open_beneath(
     if !meta.is_file() && !meta.is_dir() {
         return Err(io::Error::from(rustix::io::Errno::NXIO));
     }
-    // Real files must not carry NONBLOCK into serving (device/pipe semantics
-    // leaking into the async file path); regular-file reads ignore the flag,
-    // but clear it anyway so the fd behaves exactly as before. F_SETFL replaces
-    // only the status flags, of which this open set NONBLOCK alone, so `oflags`
-    // stands in for an F_GETFL. A directory fd is never served.
-    if meta.is_file() {
-        rustix::fs::fcntl_setfl(&file, oflags.difference(OFlags::NONBLOCK))
-            .map_err(io::Error::from)?;
-    }
+    // `O_NONBLOCK` was passed only to prevent opening a FIFO from blocking;
+    // regular files (`S_ISREG`) ignore `O_NONBLOCK` on Linux, so skip the
+    // extra `fcntl(F_SETFL)` syscall on every static file open.
     let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
     let info = MetaInfo {
         len: meta.len(),
@@ -2237,9 +2219,34 @@ fn parse_range(value: &[u8], len: u64) -> RangeOutcome {
     RangeOutcome::Single(start, end)
 }
 
+/// Whether a single range is bounded by `limit` bytes even before the file
+/// is opened. Use only for scheduling. Resolve against the actual length
+/// and validators when serving the request.
+pub fn single_range_fits(value: &[u8], limit: u64) -> bool {
+    matches!(parse_range(value, u64::MAX), RangeOutcome::Single(start, end) if end - start < limit)
+}
+
 #[cfg(test)]
 mod range_bounds_tests {
     use super::*;
+
+    #[test]
+    fn single_range_bound_includes_both_endpoints_and_suffixes() {
+        assert!(single_range_fits(b"bytes=10-13", 4));
+        assert!(single_range_fits(b"bytes=-4", 4));
+        assert!(!single_range_fits(b"bytes=1-1", 0));
+        for value in [
+            "bytes=10-14",
+            "bytes=10-",
+            "bytes=-5",
+            "bytes=0-0,2-2",
+            "bytes=5-4",
+            "bytes=0-18446744073709551615",
+            "bytes=0-18446744073709551616",
+        ] {
+            assert!(!single_range_fits(value.as_bytes(), 4), "{value}");
+        }
+    }
 
     #[test]
     fn parse_ranges_rejects_signed_numbers_and_caps_components_early() {
@@ -2273,6 +2280,50 @@ mod range_bounds_tests {
     }
 }
 
+/// File modification time retained while the host selects the representation.
+#[derive(Clone, Copy)]
+pub struct StaticPreconditions {
+    mtime: SystemTime,
+}
+
+impl StaticPreconditions {
+    /// RFC 9110 §13.2.2, for an existing file on GET or HEAD.
+    pub fn status(
+        &self,
+        headers: &http::HeaderMap,
+        etag: Option<&str>,
+        has_last_modified: bool,
+        now: SystemTime,
+    ) -> Option<StatusCode> {
+        let failed = if headers.contains_key(IF_MATCH) {
+            !headers
+                .get_all(IF_MATCH)
+                .iter()
+                .any(|v| if_match_passes(v, etag))
+        } else {
+            has_last_modified
+                && headers
+                    .get(IF_UNMODIFIED_SINCE)
+                    .is_some_and(|v| !if_unmodified_since_passes(v, self.mtime))
+        };
+        if failed {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+        let unchanged = if headers.contains_key(IF_NONE_MATCH) {
+            headers.get_all(IF_NONE_MATCH).iter().any(|v| {
+                v.to_str().is_ok_and(|s| s.trim() == "*")
+                    || etag.is_some_and(|e| if_none_match_matches(v.as_bytes(), e))
+            })
+        } else {
+            has_last_modified
+                && headers
+                    .get(IF_MODIFIED_SINCE)
+                    .is_some_and(|v| if_modified_since_not_modified(v, self.mtime, now))
+        };
+        unchanged.then_some(StatusCode::NOT_MODIFIED)
+    }
+}
+
 /// Evaluate an `If-None-Match` header value (raw header bytes) against the entity
 /// ETag. Returns `true` if the precondition means "not modified". Delegates the
 /// RFC 7232 weak comparison to the single-sourced [`hj_core::if_none_match_matches`].
@@ -2288,16 +2339,14 @@ fn if_match_passes(value: &HeaderValue, etag: Option<&str>) -> bool {
     let Ok(s) = value.to_str() else {
         return true; // malformed conditional headers are ignored
     };
-    for tok in s.split(',').map(str::trim) {
+    for tok in hj_core::entity_tags(s) {
         if tok == "*" {
             return true;
         }
         if tok.starts_with("W/") {
             continue;
         }
-        // The `;gz`/`;br`/`;zs` variant tag a compressed 200 carried is the same
-        // representation's strong validator (#844).
-        if etag.is_some_and(|e| e == tok || hj_core::matched_etag_variant(tok, e).is_some()) {
+        if etag == Some(tok) {
             return true;
         }
     }

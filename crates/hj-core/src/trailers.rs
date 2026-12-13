@@ -44,6 +44,11 @@ pub fn validate_trailers(headers: &HeaderMap, max_bytes: usize) -> Result<(), Tr
                 | "forwarded"
                 | "x-real-ip"
                 | "cf-connecting-ip"
+                | "cf-connecting-ipv6"
+                | "cf-visitor"
+                | "true-client-ip"
+                | "x-client-ip"
+                | "client-ip"
         ) || field.starts_with("x-forwarded-")
             || field.starts_with(':')
         {
@@ -87,6 +92,13 @@ mod tests {
             "set-cookie",
             "authorization",
             "x-forwarded-for",
+            // #1412: client-address fields an upstream that merges trailers into
+            // headers would trust as the client's address.
+            "true-client-ip",
+            "x-client-ip",
+            "client-ip",
+            "cf-connecting-ipv6",
+            "cf-visitor",
         ] {
             let mut invalid = headers.clone();
             invalid.insert(

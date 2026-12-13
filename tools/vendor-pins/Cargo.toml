@@ -1,0 +1,23 @@
+[package]
+name = "httpjet-vendor-pins"
+version = "0.0.0"
+edition = "2024"
+publish = false
+autotests = false
+
+# Not part of the httpjet workspace and never built. `cargo audit` and
+# `cargo update --dry-run` skip path dependencies, so the crates.io releases under
+# vendor/ are pinned here at the versions recorded in vendor/PATCHES.md.
+# scripts/deps-advisory.sh scans this lockfile and fails when a pin disagrees with
+# vendor/<crate>/Cargo.toml.
+
+[workspace]
+
+[dependencies]
+dashmap = "=7.0.0-rc2"
+monoio = "=0.2.4"
+monoio-rustls = "=0.4.0"
+openssl = "=0.10.82"
+pprof = "=0.15.0"
+quinn-udp = "=0.6.3"
+rustls = "=0.23.46"

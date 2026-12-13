@@ -18,6 +18,12 @@ pub(super) struct RawServer {
     pub(super) group: Option<String>,
     #[serde(rename = "indexFiles", default)]
     pub(super) index_files: Option<String>,
+    #[serde(rename = "autoIndex", default)]
+    pub(super) auto_index: Option<String>,
+    #[serde(rename = "autoIndexURI", default)]
+    pub(super) auto_index_uri: Option<String>,
+    #[serde(default)]
+    pub(super) index: Option<RawIndex>,
     #[serde(rename = "useIpInProxyHeader", default)]
     pub(super) use_ip_in_proxy_header: Option<String>,
     #[serde(default)]
@@ -495,6 +501,10 @@ pub(super) struct RawVHostConfig {
     pub(super) doc_root: Option<String>,
     #[serde(rename = "indexFiles", default)]
     pub(super) index_files: Option<String>,
+    #[serde(rename = "autoIndex", default)]
+    pub(super) auto_index: Option<String>,
+    #[serde(rename = "autoIndexURI", default)]
+    pub(super) auto_index_uri: Option<String>,
     /// Flat-form companion of `<indexFiles>` (OLS `indexFiles_useServer`).
     #[serde(rename = "indexFiles_useServer", default)]
     pub(super) index_files_use_server: Option<String>,
@@ -683,6 +693,10 @@ pub(super) struct RawContext {
     pub(super) enabled: Option<String>,
     #[serde(rename = "allowBrowse", default)]
     pub(super) allow_browse: Option<String>,
+    #[serde(rename = "autoIndex", default)]
+    pub(super) auto_index: Option<String>,
+    #[serde(rename = "autoIndexURI", default)]
+    pub(super) auto_index_uri: Option<String>,
     #[serde(rename = "extraHeaders", default)]
     pub(super) extra_headers: Option<String>,
     #[serde(rename = "addDefaultCharset", default)]
@@ -856,4 +870,6 @@ pub(super) struct RawIndex {
     pub(super) index_files: Option<String>,
     #[serde(rename = "autoIndex", default)]
     pub(super) auto_index: Option<String>,
+    #[serde(rename = "autoIndexURI", default)]
+    pub(super) auto_index_uri: Option<String>,
 }

@@ -666,6 +666,24 @@ impl RuleSet {
         // attach the verbatim pre-decode target to the rewrite input.
         set.uses_the_request = rules_reference_the_request(&set.rules);
         set.uses_query_string = set.uses_the_request || rules_reference_query_string(&set.rules);
+        // A backreference can expand to a query delimiter even if the rule
+        // text has no '?'. Restrict reuse to literal, root-relative targets.
+        set.literal_routes = set.path_cacheable
+            && !set.uses_query_string
+            && set.rules.iter().all(|r| {
+                !r.flags.qsa
+                    && !r.flags.proxy
+                    && !r.flags.gone
+                    && !r.flags.forbidden
+                    && r.flags.redirect.is_none()
+                    && r.flags.env_sets.is_empty()
+                    && (r.subst == "-"
+                        || (r.subst.starts_with('/')
+                            && !r.subst.starts_with("//")
+                            && r.subst
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))))
+            });
         set.assign_id();
         Ok(set)
     }

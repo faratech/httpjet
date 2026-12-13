@@ -86,6 +86,17 @@ pub fn apply_header_mutation(
                 .iter()
                 .map(HeaderValue::as_bytes)
                 .collect();
+            let existing_len: usize = fields
+                .iter()
+                .map(|f| f.len())
+                .sum::<usize>()
+                .saturating_add(fields.len().saturating_sub(1).saturating_mul(2));
+            let merged_len = existing_len
+                .saturating_add(if existing_len > 0 { 2 } else { 0 })
+                .saturating_add(value.len());
+            if merged_len > HEADER_MUTATION_MAX_BYTES {
+                return Err(HeaderMutationError::Limit);
+            }
             let mut merged = fields.join(&b", "[..]);
             if !merged.is_empty() {
                 merged.extend_from_slice(b", ");

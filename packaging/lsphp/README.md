@@ -1,4 +1,4 @@
-# lsphp hardening patch
+# lsphp patches
 
 `lsapilib-hardening.patch` applies to `sapi/litespeed/lsapilib.c` in the PHP source
 tree that builds prod lsphp (`/web/install_php.py`, `php-<version>/`):
@@ -30,3 +30,22 @@ and patched files and replays all three cases. Expected output:
     patched  T1 forged tail executed=False ...
     patched  T2 negative count: asan_error=False ...
     patched  T3 header split across writes: served=True ...
+
+## Performance patch
+
+`lsapilib-perf.patch` (poll(2) instead of select(2), a non-blocking receive of the
+next keep-alive request, no `LSAPI_No_Check_ppid()` side effect) applies on its own
+or in either order with the hardening patch. Its non-blocking receive completes the
+8-byte packet header itself before handing over to `readReq`, because a stock
+`readReq` re-reads a short header at offset 0 (#1407), so the patch adds no unsafe
+path of its own. It does not fix that stock `readReq` defect for other reads (T3):
+only the hardening patch does. Production builds apply both.
+
+`verify/run.sh` also builds `perf` (perf patch alone) and `both` (perf, then
+hardening) and runs a fourth case, a keep-alive request whose header arrives in two
+writes after the worker has paused; every variant but `orig` must serve it:
+
+    orig     T4 keep-alive header split: served=False ...
+    patched  T4 keep-alive header split: served=True ...
+    perf     T4 keep-alive header split: served=True ...
+    both     T4 keep-alive header split: served=True ...

@@ -585,6 +585,12 @@ pub struct Metrics {
     /// (#349) Memo-eligible static requests whose `.htaccess` chain refused the store
     /// (a `MemoClass` blocker) — "why is this vhost not memoizing" in one number.
     pub fast_memo_ineligible: Arc<AtomicU64>,
+    /// Static body encodings served after the current request's policy checks.
+    pub static_variant_hits: Arc<ShardedAtomic>,
+    /// Smaller encodings retained alongside a validated cached static file.
+    pub static_variant_stores: AtomicU64,
+    /// Optional publishes declined because of pressure or a changed entry.
+    pub static_variant_rejects: AtomicU64,
     /// (#343 Step 1) Fast-path GET/HEAD requests carrying NO Cookie header.
     pub fast_cookie_none: Arc<ShardedAtomic>,
     /// (#343 Step 1) Cookied GET/HEAD requests whose cookie names include the
@@ -959,7 +965,7 @@ fn build_config_derived(
     Ok(ConfigDerived {
         router,
         serve_config,
-        static_handler: StaticFiles::new(),
+        static_handler: StaticFiles::with_egress_conditions(),
         inline_rules,
         ext_by_name,
         php_suffixes,

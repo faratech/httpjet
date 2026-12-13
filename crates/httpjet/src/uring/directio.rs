@@ -81,19 +81,18 @@ pub(crate) fn clear_tcp_buf_ring() {
     TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().clear());
 }
 
-struct PooledFixedFd(FixedFd);
-
-impl Drop for PooledFixedFd {
-    fn drop(&mut self) {
-        let slot = self.0.slot();
-        let _ = TCP_FIXED_SLOTS.try_with(|cell| cell.borrow_mut().push(slot));
-    }
+/// Called by the driver once a retired slot's table entry is cleared, never earlier:
+/// a slot handed out again while an operation of its last connection could still
+/// reach the kernel would let that operation act on the next connection's socket.
+fn release_tcp_slot(slot: u32) {
+    let _ = TCP_FIXED_SLOTS.try_with(|cell| cell.borrow_mut().push(slot));
 }
 
-fn alloc_tcp_fixed_fd(fd: RawFd) -> Option<PooledFixedFd> {
+fn alloc_tcp_fixed_fd(fd: RawFd) -> Option<FixedFd> {
     let slot = TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().pop())?;
-    match FixedFd::register(slot, fd) {
-        Ok(fixed) => Some(PooledFixedFd(fixed)),
+    match FixedFd::register_pooled(slot, fd, release_tcp_slot) {
+        Ok(fixed) => Some(fixed),
+        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => None,
         Err(_) => {
             TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().push(slot));
             None
@@ -218,11 +217,12 @@ impl AsRawFd for DirectWriteSocket {
 /// per-worker `FixedFd` pooling, and ring-batched small ciphertext writes (#335).
 pub(crate) struct H1DirectWriteSocket {
     // Drop order is load-bearing: `pending_lease` and `recv_multi` MUST drop
-    // before `fixed_fd` unregisters the slot and before `inner: TcpStream`
-    // closes `fd`, so `MultiOp`'s `AsyncCancel` runs against a valid descriptor.
+    // before `inner: TcpStream` closes `fd`, so `MultiOp`'s `AsyncCancel` is
+    // queued while the descriptor is valid. The fixed slot itself stays registered
+    // until the driver has seen every operation that names it complete.
     pending_lease: Option<(BufRingLease, usize)>,
     recv_multi: Option<RecvMultiStream>,
-    fixed_fd: Option<PooledFixedFd>,
+    fixed_fd: Option<FixedFd>,
     recv_multi_disabled: bool,
     inner: TcpStream,
     fd: RawFd,
@@ -277,7 +277,7 @@ impl AsyncReadRent for H1DirectWriteSocket {
                 loop {
                     if self.recv_multi.is_none() {
                         let armed = match self.fixed_fd.as_ref() {
-                            Some(ff) => RecvMultiStream::new_fixed(ff.0.slot(), Rc::clone(&ring)),
+                            Some(ff) => RecvMultiStream::new_fixed(ff, Rc::clone(&ring)),
                             None => RecvMultiStream::new(self.fd, Rc::clone(&ring)),
                         };
                         match armed {
@@ -351,7 +351,8 @@ impl AsyncReadRent for H1DirectWriteSocket {
 /// egress keeps the direct syscall this module was built for (ring
 /// submit->reap is pure overhead when the copy dominates and the write
 /// never blocks).
-const RING_WRITE_MAX: usize = 16 * 1024;
+// +64 B covers a full 16,384 B TLS 1.3 record (+5 B header + 1 B type + 16 B GCM tag = 16,406 B).
+const RING_WRITE_MAX: usize = 16 * 1024 + 64;
 
 impl AsyncWriteRent for H1DirectWriteSocket {
     fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
@@ -362,7 +363,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
             }
             if len <= RING_WRITE_MAX {
                 if let Some(ref ff) = self.fixed_fd {
-                    return monoio::buf_ring::write_fixed(ff.0.slot(), buf).await;
+                    return monoio::buf_ring::write_fixed(ff, buf).await;
                 }
                 return self.inner.write(buf).await;
             }
@@ -376,6 +377,9 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 match e.kind() {
                     std::io::ErrorKind::Interrupted => continue,
                     std::io::ErrorKind::WouldBlock => {
+                        if let Some(ref ff) = self.fixed_fd {
+                            return monoio::buf_ring::write_fixed(ff, buf).await;
+                        }
                         return self.inner.write(buf).await;
                     }
                     _ => return (Err(e), buf),

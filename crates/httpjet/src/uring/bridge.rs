@@ -61,6 +61,25 @@ pub(crate) struct BridgeCtx {
 }
 
 impl BridgeCtx {
+    /// Reuse the forwarder's nonblocking read and its two memory leases.
+    /// Plaintext and kTLS H1 keep their direct file transfer.
+    pub(crate) fn try_resident_range(
+        &self,
+        file: &hj_core::FileBody,
+        global: &Arc<hj_core::budget::BodyBufferBudget>,
+    ) -> Option<Bytes> {
+        if self.direct_file_egress {
+            return None;
+        }
+        resident_range(
+            file,
+            &ResponseBudget {
+                global: global.clone(),
+                connection: self.response_budget.clone(),
+            },
+        )
+    }
+
     /// A unix-domain-socket context: peer/local are fabricated loopback, the
     /// filesystem mode is the real access boundary.
     pub(crate) fn unix(local: std::net::SocketAddr, proto: Proto) -> Self {
@@ -181,7 +200,7 @@ struct BridgeReq {
 /// incremental delivery. SSE and `Body::File` bypass this and stream immediately.
 const STREAM_THRESHOLD: usize = 256 * 1024;
 /// Disk read chunk for a streamed `Body::File`.
-const FILE_CHUNK: usize = 64 * 1024;
+pub(crate) const FILE_CHUNK: usize = 64 * 1024;
 /// Bounded backpressure between the tokio forwarder and the monoio drainer.
 const STREAM_CHANNEL_DEPTH: usize = 8;
 /// File chunks read ahead of the drainer. Each one holds up to a 1 MiB body-budget
@@ -231,9 +250,21 @@ pub(crate) fn capacity_for_connection_limit(max_connections: u32) -> usize {
 
 type LimitProvider = dyn Fn() -> usize + Send + Sync;
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct AdmissionGate {
-    active: AtomicUsize,
-    waiters: AtomicUsize,
+    active: CachePadded<AtomicUsize>,
+    waiters: CachePadded<AtomicUsize>,
     limit: Arc<LimitProvider>,
     generation: AtomicU64,
     changed: Notify,
@@ -242,8 +273,8 @@ struct AdmissionGate {
 impl AdmissionGate {
     fn new(limit: Arc<LimitProvider>) -> Arc<Self> {
         Arc::new(Self {
-            active: AtomicUsize::new(0),
-            waiters: AtomicUsize::new(0),
+            active: CachePadded(AtomicUsize::new(0)),
+            waiters: CachePadded(AtomicUsize::new(0)),
             limit,
             generation: AtomicU64::new(0),
             changed: Notify::new(),
@@ -257,13 +288,14 @@ impl AdmissionGate {
     fn try_acquire(self: &Arc<Self>) -> Option<AdmissionPermit> {
         loop {
             let limit = self.current_limit();
-            let active = self.active.load(Ordering::SeqCst);
+            let active = self.active.0.load(Ordering::SeqCst);
             if active >= limit {
                 return None;
             }
             let next = active + 1;
             if self
                 .active
+                .0
                 .compare_exchange_weak(active, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
@@ -275,7 +307,7 @@ impl AdmissionGate {
             if next <= self.current_limit() {
                 return Some(AdmissionPermit { gate: self.clone() });
             }
-            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.active.0.fetch_sub(1, Ordering::AcqRel);
             self.changed.notify_one();
         }
     }
@@ -295,8 +327,8 @@ impl AdmissionGate {
             let generation = self.generation.load(Ordering::Acquire);
             // SeqCst pairs with `AdmissionPermit::drop`'s SeqCst fetch_sub + waiters load
             // (Dekker's pattern) so a waiter on ARM64 can never miss `notify_one()`.
-            self.waiters.fetch_add(1, Ordering::SeqCst);
-            let _guard = WaiterGuard(&self.waiters);
+            self.waiters.0.fetch_add(1, Ordering::SeqCst);
+            let _guard = WaiterGuard(&self.waiters.0);
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -324,9 +356,9 @@ struct AdmissionPermit {
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
-        let previous = self.gate.active.fetch_sub(1, Ordering::SeqCst);
+        let previous = self.gate.active.0.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "bridge admission count underflow");
-        if self.gate.waiters.load(Ordering::SeqCst) > 0 {
+        if self.gate.waiters.0.load(Ordering::SeqCst) > 0 {
             self.gate.changed.notify_one();
         }
     }
@@ -373,10 +405,17 @@ impl Drop for AbortRequestOnDrop {
 
 type SpawnFn = dyn Fn(BridgeReq, &tokio::runtime::Handle) -> JoinHandle<()> + Send + Sync;
 
+#[derive(Clone)]
+struct WorkerPool {
+    tx: flume::Sender<BridgeReq>,
+    help_threshold: usize,
+    check_backlog: mpsc::Sender<Option<std::time::Instant>>,
+}
+
 /// Clonable handle the monoio cores use to dispatch a request to the side-runtime.
 #[derive(Clone)]
 pub(crate) struct Bridge {
-    worker_tx: Option<flume::Sender<BridgeReq>>,
+    workers: Option<WorkerPool>,
     spawn_req: Arc<SpawnFn>,
     admission: Arc<AdmissionGate>,
     timer: tokio::runtime::Handle,
@@ -462,9 +501,19 @@ impl Bridge {
             permit,
             body_budget: self.body_budget.clone(),
         };
-        let bridge_req = if let Some(tx) = self.worker_tx.as_ref() {
-            match tx.try_send(bridge_req) {
-                Ok(()) => return rrx.await.ok(),
+        let bridge_req = if let Some(pool) = &self.workers {
+            match pool.tx.try_send(bridge_req) {
+                Ok(()) => {
+                    // Check after enqueue so that concurrent senders cannot
+                    // miss saturation by acquiring their permits out of order.
+                    // A gate shared by multiple pools can overestimate demand.
+                    let active = self.admission.active.load(Ordering::Acquire);
+                    if active >= pool.help_threshold {
+                        let reached = (active == pool.help_threshold).then(std::time::Instant::now);
+                        let _ = pool.check_backlog.try_send(reached);
+                    }
+                    return rrx.await.ok();
+                }
                 Err(flume::TrySendError::Full(req) | flume::TrySendError::Disconnected(req)) => req,
             }
         } else {
@@ -825,7 +874,11 @@ pub(crate) fn is_event_stream(h: &http::HeaderMap) -> bool {
 /// bodies stay `Full` (byte-identical to the pre-streaming path, zero extra copy); large
 /// files and large/SSE streams are forwarded incrementally.
 #[cfg(test)]
-async fn forward_response(r: Response, resp: oneshot::Sender<BridgeResp>, direct_file: bool) {
+pub(crate) async fn forward_response(
+    r: Response,
+    resp: oneshot::Sender<BridgeResp>,
+    direct_file: bool,
+) {
     let budget = ResponseBudget {
         global: Arc::new(hj_core::budget::BodyBufferBudget::new(
             hj_core::budget::DEFAULT_BODY_BUFFER_MEM,
@@ -1071,6 +1124,32 @@ async fn send_leased(
     Ok(())
 }
 
+/// Try a small range directly against the kernel page cache. The caller has
+/// already checked the selected file and all range conditions. A partial read,
+/// cold page, unsupported filesystem or busy budget takes the usual file path.
+#[cfg(target_os = "linux")]
+fn resident_range(file: &hj_core::FileBody, budget: &ResponseBudget) -> Option<Bytes> {
+    let (start, end) = file.range?;
+    let len = end.checked_sub(start)?.checked_add(1)?;
+    if end >= file.len || start > i64::MAX as u64 || len > FILE_CHUNK as u64 {
+        return None;
+    }
+    let pinned = file.file.as_ref()?;
+    let mut lease = budget.lease();
+    if !lease.connection.reserve_spare(len) || !lease.global.reserve_spare(len) {
+        return None;
+    }
+    let mut buf = vec![0; len as usize];
+    let read = rustix::io::preadv2(
+        pinned,
+        &mut [std::io::IoSliceMut::new(&mut buf)],
+        start,
+        rustix::io::ReadWriteFlags::NOWAIT,
+    )
+    .ok()?;
+    (read == buf.len()).then(|| leased_bytes(Bytes::from(buf), lease))
+}
+
 /// Stream an uncached `Body::File` from disk (the fast path already buffered small/cached
 /// files, so one reaching the bridge is large or ranged). `Content-Length` is known, so H1
 /// emits it and writes raw (resumable downloads); a mid-read error aborts.
@@ -1082,6 +1161,27 @@ async fn forward_file(
     body_budget: &ResponseBudget,
 ) {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    // Plain page-cache hits carry an internal HJPC payload range under 200.
+    // Preserve their existing file streaming and accounting.
+    #[cfg(target_os = "linux")]
+    if parts.status == http::StatusCode::PARTIAL_CONTENT
+        && let Some(bytes) = resident_range(&f, body_budget)
+    {
+        if let Some(hint) = parts
+            .extensions
+            .get::<crate::pipeline::early_bridge::RangeHint>()
+        {
+            hint.remember();
+        }
+        // Only the streamed path supplies a length hint to H2 and H3.
+        parts.headers.remove(http::header::TRANSFER_ENCODING);
+        parts.headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from(bytes.len()),
+        );
+        let _ = resp.send(full_resp(parts, bytes, bw_rate));
+        return;
+    }
     let (start, len) = match f.range {
         Some((s, e)) => (s, e.saturating_sub(s) + 1),
         None => (0, f.len),
@@ -1568,7 +1668,7 @@ where
         .build()?;
     let (keepalive_tx, mut keepalive_rx) = mpsc::channel::<()>(1);
     let bridge = Bridge {
-        worker_tx: None,
+        workers: None,
         spawn_req: make_spawner(handler),
         admission: BridgeAdmission::fixed(max_in_flight).gate,
         timer: rt.handle().clone(),
@@ -1630,7 +1730,7 @@ where
     Fut: Future<Output = Response> + Send + 'static,
 {
     Bridge {
-        worker_tx: None,
+        workers: None,
         spawn_req: make_spawner(handler),
         admission: admission.gate,
         timer: tokio::runtime::Handle::current(),
@@ -1640,11 +1740,8 @@ where
     }
 }
 
-/// Spawn a [`Bridge`] backed by a persistent rendezvous (`flume::bounded(0)`)
-/// pool of Tokio worker tasks so bridged `php-h3` requests hand off directly to
-/// an already-parked worker task without per-request `tokio::spawn` allocation,
-/// falling back to `make_spawner` seamlessly whenever all persistent workers are
-/// active.
+/// Dispatch to persistent Tokio workers. Short bursts can queue briefly
+/// before any excess jobs need to run as separate tasks.
 pub(crate) fn spawn_pooled_on_current_with_budget<F, Fut>(
     admission: BridgeAdmission,
     body_budget: Arc<hj_core::budget::BodyBufferBudget>,
@@ -1659,7 +1756,9 @@ where
         .gate
         .current_limit()
         .clamp(1, PERSISTENT_BRIDGE_WORKERS);
-    let (tx, rx) = flume::bounded::<BridgeReq>(0);
+    // Small bounded queue (64) absorbs micro-bursts into persistent Tokio workers
+    // instead of immediately falling back to `tokio::spawn` when workers are mid-poll.
+    let (tx, rx) = flume::bounded::<BridgeReq>(64);
     let timer = tokio::runtime::Handle::current();
     for _ in 0..worker_count {
         let rx = rx.clone();
@@ -1698,7 +1797,7 @@ where
             let BridgeReq {
                 req,
                 ctx,
-                resp,
+                mut resp,
                 permit,
                 body_budget,
             } = req;
@@ -1707,13 +1806,66 @@ where
                 global: body_budget,
                 connection: ctx.response_budget.clone(),
             };
-            let response = handler(req, ctx).await;
+            // A queued job can be taken by the backlog check. In that case
+            // the caller only holds the reply receiver, not the task handle.
+            let response = tokio::select! {
+                biased;
+                () = resp.closed() => return,
+                response = handler(req, ctx) => response,
+            };
             forward_response_with_budget(response, resp, direct_file, &budget).await;
             drop(permit);
         }))
     });
+    // One wake per burst is enough. Keep up to two extra requests in
+    // progress so a quick response can reuse a connection even while its
+    // neighbor stalls. If both are slow, run the backlog in parallel.
+    // Dropping a JoinHandle detaches the active job. The reply receiver
+    // still cancels it. Each job keeps its admission and byte limits.
+    let (check_backlog, mut checks) = mpsc::channel::<Option<std::time::Instant>>(1);
+    let spill = spawn_req.clone();
+    timer.spawn(async move {
+        let rt = tokio::runtime::Handle::current();
+        let mut reached = None;
+        while let Some(signal) = checks.recv().await {
+            if signal.is_some() {
+                reached = signal;
+            }
+            if rx.is_empty() {
+                continue;
+            }
+            // If this burst itself left fewer than two workers free, let
+            // those workers reuse warm connections before competing for jobs.
+            // A pool that was already busy needs help immediately.
+            if let Some(at) = reached.take() {
+                let remaining = std::time::Duration::from_micros(250).saturating_sub(at.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+            }
+            let help = || async {
+                while let Ok(job) = rx.try_recv() {
+                    let _ = spill(job, &rt).await;
+                }
+            };
+            let pair = async { tokio::join!(help(), help()) };
+            if tokio::time::timeout(std::time::Duration::from_millis(1), pair)
+                .await
+                .is_err()
+            {
+                for job in rx.drain() {
+                    drop(spill(job, &rt));
+                }
+            }
+        }
+    });
     Bridge {
-        worker_tx: Some(tx),
+        workers: Some(WorkerPool {
+            tx,
+            // Leave two jobs able to make progress while older replies stall.
+            help_threshold: worker_count.saturating_sub(1).max(1),
+            check_backlog,
+        }),
         spawn_req,
         admission: admission.gate,
         timer,
@@ -3322,6 +3474,105 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resident_ranges_keep_framing_and_do_not_buffer_internal_page_payloads() {
+        let path = temp_file("nowait-framing", 0);
+        std::fs::write(&path, b"prefixDATAend").unwrap();
+        for status in [http::StatusCode::OK, http::StatusCode::PARTIAL_CONTENT] {
+            let file = hj_core::FileBody {
+                path: path.clone(),
+                file: Some(std::fs::File::open(&path).unwrap()),
+                len: 13,
+                range: Some((6, 9)),
+                cached: None,
+            };
+            let mut response = http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_LENGTH, "13")
+                .header(http::header::TRANSFER_ENCODING, "chunked")
+                .body(Body::File(file))
+                .unwrap();
+            if status == http::StatusCode::PARTIAL_CONTENT {
+                response.headers_mut().insert(
+                    http::header::CONTENT_RANGE,
+                    http::HeaderValue::from_static("bytes 6-9/13"),
+                );
+            }
+            let reply = run_forward(response).await;
+            assert_eq!(reply.status, status);
+            assert!(!reply.headers.contains_key(http::header::TRANSFER_ENCODING));
+            if status == http::StatusCode::PARTIAL_CONTENT {
+                assert_eq!(reply.headers[http::header::CONTENT_RANGE], "bytes 6-9/13");
+            }
+            match reply.body {
+                BridgeBody::Full(bytes) => {
+                    assert_eq!(status, http::StatusCode::PARTIAL_CONTENT);
+                    assert_eq!(reply.headers[http::header::CONTENT_LENGTH], "4");
+                    assert_eq!(bytes, "DATA");
+                }
+                BridgeBody::Stream { mut rx, len } => {
+                    assert!(!reply.headers.contains_key(http::header::CONTENT_LENGTH));
+                    assert_eq!(len, Some(4));
+                    assert_eq!(rx.recv().await.unwrap().unwrap(), "DATA");
+                    assert!(rx.recv().await.is_none());
+                }
+                _ => panic!("unexpected direct egress"),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_ranges_use_the_pinned_file_and_release_every_speculative_lease() {
+        let path = temp_file("nowait", 256);
+        let mut file = hj_core::FileBody {
+            path: path.clone(),
+            file: Some(std::fs::File::open(&path).unwrap()),
+            len: 256,
+            range: Some((5, 36)),
+            cached: None,
+        };
+        std::fs::remove_file(&path).unwrap();
+        let global = Arc::new(hj_core::budget::BodyBufferBudget::new(32));
+        let budget = connection_of(&global, 32);
+        let mut held = budget.lease();
+        assert!(held.global.reserve(1));
+        assert!(resident_range(&file, &budget).is_none());
+        assert_eq!(global.rejected(), 0);
+        assert_eq!(budget.connection.in_flight(), 0);
+        drop(held);
+
+        // Some filesystems (including many tmpfs mounts) cannot do NOWAIT.
+        // Exercise the fallback there, and verify lease lifetime on a hit.
+        if let Some(body) = resident_range(&file, &budget) {
+            assert_eq!(body.as_ref(), &[0x5a; 32]);
+            assert_eq!(global.in_flight(), 32);
+            let held = body.slice(1..);
+            drop(body);
+            assert_eq!(budget.connection.in_flight(), 32);
+            drop(held);
+        }
+        assert_eq!(global.in_flight(), 0);
+        assert_eq!(budget.connection.in_flight(), 0);
+        file.len = 1024;
+        file.range = Some((250, 260));
+        assert!(
+            resident_range(&file, &budget).is_none(),
+            "short reads must fall back"
+        );
+        assert_eq!(global.in_flight(), 0);
+        assert_eq!(budget.connection.in_flight(), 0);
+        file.range = Some((5, 4));
+        assert!(resident_range(&file, &budget).is_none());
+        file.range = Some((u64::MAX, u64::MAX));
+        assert!(resident_range(&file, &budget).is_none());
+        file.range = Some((0, 7));
+        file.file = None;
+        assert!(resident_range(&file, &budget).is_none());
+    }
+
     /// Forward a streamed response of `chunks` x 64 KiB that declares `declared` bytes,
     /// and collect what the transport would be given: (length, bytes received, aborted).
     async fn forward_declared(chunks: usize, declared: Option<u64>) -> (Option<u64>, u64, bool) {
@@ -3919,6 +4170,114 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn admitted_requests_can_finish_while_all_pooled_workers_are_busy() {
+        // Grow the admission limit after creating a single persistent worker.
+        // This also exercises the pool size differing from the current limit.
+        let limit = Arc::new(AtomicUsize::new(1));
+        let admission = BridgeAdmission::dynamic({
+            let limit = limit.clone();
+            move || limit.load(Ordering::Acquire)
+        });
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let bridge = spawn_pooled_on_current_with_budget(
+            admission.clone(),
+            Arc::new(hj_core::budget::BodyBufferBudget::new(4096)),
+            {
+                let entered = entered.clone();
+                let release = release.clone();
+                move |req: Request, _| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        if req.uri().path() == "/bridge-test/0" {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        hj_core::text_response(http::StatusCode::OK, "ok")
+                    }
+                }
+            },
+        );
+        let slow = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.dispatch(test_request(0), test_ctx()).await }
+        });
+        entered.notified().await;
+        assert!(bridge.admission.try_acquire().is_none());
+        limit.store(2, Ordering::Release);
+        admission.limit_changed();
+        let quick = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            bridge.dispatch(test_request(1), test_ctx()),
+        )
+        .await
+        .expect("short response waited for the occupied worker")
+        .unwrap();
+        assert_eq!(quick.status, http::StatusCode::OK);
+        assert!(!slow.is_finished());
+        wait_for_count(&bridge.admission.active, 1).await;
+        release.notify_one();
+        assert_eq!(slow.await.unwrap().unwrap().status, http::StatusCode::OK);
+        wait_for_count(&bridge.admission.active, 0).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_pool_releases_overflow_permits_on_cancellation_and_does_not_replay() {
+        let limit = Arc::new(AtomicUsize::new(1));
+        let admission = BridgeAdmission::dynamic({
+            let limit = limit.clone();
+            move || limit.load(Ordering::Acquire)
+        });
+        let started = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let bridge = spawn_pooled_on_current_with_budget(
+            admission.clone(),
+            Arc::new(hj_core::budget::BodyBufferBudget::new(4096)),
+            {
+                let started = started.clone();
+                let active = active.clone();
+                let release = release.clone();
+                move |_: Request, _| {
+                    let started = started.clone();
+                    let active = active.clone();
+                    let release = release.clone();
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        active.fetch_add(1, Ordering::SeqCst);
+                        let _guard = ActiveGuard(active);
+                        release.notified().await;
+                        hj_core::text_response(http::StatusCode::OK, "ok")
+                    }
+                }
+            },
+        );
+        let send = |id| {
+            let bridge = bridge.clone();
+            tokio::spawn(async move { bridge.dispatch(test_request(id), test_ctx()).await })
+        };
+        let first = send(0);
+        wait_for_count(&active, 1).await;
+        limit.store(9, Ordering::Release);
+        admission.limit_changed();
+        let burst: Vec<_> = (1..=8).map(send).collect();
+        wait_for_count(&active, 9).await;
+        assert!(bridge.admission.try_acquire().is_none());
+        for pending in burst {
+            pending.abort();
+            assert!(pending.await.is_err());
+        }
+        wait_for_count(&active, 1).await;
+        wait_for_count(&bridge.admission.active, 1).await;
+        assert!(!first.is_finished());
+        release.notify_one();
+        assert_eq!(first.await.unwrap().unwrap().status, http::StatusCode::OK);
+        wait_for_count(&bridge.admission.active, 0).await;
+        assert_eq!(started.load(Ordering::SeqCst), 9);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -227,10 +227,10 @@ impl Inner {
         }
     }
 
-    fn drop_multi_op(&self, index: usize) {
+    fn drop_multi_op<T: 'static>(&self, index: usize, data: &mut Option<T>) {
         match self {
             #[cfg(all(target_os = "linux", feature = "iouring"))]
-            Inner::Uring(this) => UringInner::drop_multi_op(this, index),
+            Inner::Uring(this) => UringInner::drop_multi_op(this, index, data),
             #[cfg(feature = "legacy")]
             Inner::Legacy(_) => {}
             #[cfg(all(

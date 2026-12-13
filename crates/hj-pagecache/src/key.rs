@@ -359,6 +359,83 @@ pub fn compute_vary_value_with_defaults<S: AsRef<str>>(
             }
         }
     }
+    format_vary_matches(vary_cookies, matched, defaults)
+}
+
+/// Single-pass guest cookie validator + vary extractor: scans `cookies` once,
+/// returning `None` if any pair matches `private_session`, `private_user`, or
+/// `private_cookies` (using PHP's `$_COOKIE` name mangling, fail-closed on
+/// trimmed names too), and otherwise returning `Some(vary_value)`.
+pub fn compute_guest_vary_value_with_defaults<S1: AsRef<str>, S2: AsRef<str>>(
+    cookies: &str,
+    private_session: &str,
+    private_user: &str,
+    private_cookies: &[S1],
+    vary_cookies: &[S2],
+    defaults: &[(String, String)],
+) -> Option<String> {
+    let sess = private_session.trim();
+    let user = private_user.trim();
+    let is_private_name = |name: &str| -> bool {
+        (!sess.is_empty() && name.eq_ignore_ascii_case(sess))
+            || (!user.is_empty() && name.eq_ignore_ascii_case(user))
+            || private_cookies.iter().any(|p| {
+                let p = p.as_ref().trim();
+                !p.is_empty() && name.eq_ignore_ascii_case(p)
+            })
+    };
+    let mut matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>> = Vec::new();
+    for pair in cookies.split(';') {
+        let pair_php = pair.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+        let (raw_name, value) = pair_php.split_once('=').unwrap_or((pair_php, ""));
+        // Fail-closed private/member check on trimmed name if trailing whitespace
+        // precedes `=` (matches `has_any_private_or_member_cookie`).
+        let trimmed_name = raw_name.trim();
+        if trimmed_name.len() != raw_name.len()
+            && php_cookie_name(trimmed_name).is_some_and(|p| is_private_name(p.name()))
+        {
+            return None;
+        }
+        let Some(parsed) = php_cookie_name(raw_name) else {
+            continue;
+        };
+        let parsed_name = parsed.name();
+        if is_private_name(parsed_name) {
+            return None;
+        }
+        if vary_cookies.is_empty() {
+            continue;
+        }
+        let is_array = matches!(parsed, PhpCookieName::Array(_));
+        for (idx, configured) in vary_cookies.iter().enumerate() {
+            if configured.as_ref() != parsed_name {
+                continue;
+            }
+            if matched.is_empty() {
+                matched.resize_with(vary_cookies.len(), || None);
+            }
+            if let Some(slot) = matched.get_mut(idx) {
+                match slot {
+                    Some((PhpCookieName::Array(_), _, _)) => {}
+                    Some((PhpCookieName::Scalar(_), _, _)) if is_array => {
+                        *slot = Some((parsed.clone(), raw_name, value));
+                    }
+                    Some((PhpCookieName::Scalar(_), _, _)) => {}
+                    None => {
+                        *slot = Some((parsed.clone(), raw_name, value));
+                    }
+                }
+            }
+        }
+    }
+    Some(format_vary_matches(vary_cookies, matched, defaults))
+}
+
+fn format_vary_matches<S: AsRef<str>>(
+    vary_cookies: &[S],
+    matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>>,
+    defaults: &[(String, String)],
+) -> String {
     if matched.is_empty() {
         return String::new();
     }

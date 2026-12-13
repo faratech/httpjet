@@ -145,6 +145,107 @@ mod integration_tests {
     }
 
     #[test]
+    fn relative_xml_root_and_autoindex_on_reload() {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hj-xml-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("conf")).unwrap();
+        let relative: PathBuf = std::iter::repeat_n(
+            "..",
+            std::env::current_dir().unwrap().components().count() - 1,
+        )
+        .collect::<PathBuf>()
+        .join(root.strip_prefix("/").unwrap());
+        let expected_root = std::path::absolute(&relative).unwrap();
+        let server_xml = "<httpServerConfig>
+            <index><indexFiles>home.html</indexFiles><autoIndex>YES</autoIndex></index>
+            <virtualHostList><virtualHost>
+              <name>example.test</name><vhRoot>$SERVER_ROOT/site</vhRoot>
+              <configFile>$VH_ROOT/../conf/site.xml</configFile>
+            </virtualHost></virtualHostList>
+          </httpServerConfig>";
+        fs::create_dir(root.join("site")).unwrap();
+        fs::write(root.join("conf/httpd_config.xml"), server_xml).unwrap();
+        let vhost = root.join("conf/site.xml");
+        let write_vhost = |settings: &str| {
+            fs::write(&vhost, format!("<virtualHostConfig><docRoot>$VH_ROOT/html</docRoot>{settings}</virtualHostConfig>")).unwrap();
+        };
+        write_vhost("<index><autoIndex>-1</autoIndex></index>");
+        let (server, skipped) = load_report(&relative).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(server.server_root, expected_root);
+        assert_eq!(server.index_files, ["home.html"]);
+        let declaration = &server.vhosts["example.test"];
+        assert_eq!(
+            declaration.config_file,
+            expected_root.join("site/../conf/site.xml")
+        );
+        let config = declaration.config.as_ref().unwrap();
+        assert_eq!(config.doc_root, expected_root.join("site/html"));
+        assert!(config.autoindex);
+
+        write_vhost(
+            "<index><autoIndex>OFF</autoIndex><autoIndexURI>/ignored.php</autoIndexURI></index>",
+        );
+        assert!(
+            !load(&relative).unwrap().vhosts["example.test"]
+                .config
+                .as_ref()
+                .unwrap()
+                .autoindex
+        );
+        write_vhost(
+            "<index><autoIndex>1</autoIndex><autoIndexURI>/custom.php</autoIndexURI></index>",
+        );
+        assert!(matches!(
+            load(&relative).unwrap_err(),
+            ConfigError::InvalidValue {
+                directive: "autoIndexURI",
+                ..
+            }
+        ));
+        write_vhost("<autoIndex>maybe</autoIndex>");
+        assert!(matches!(
+            load(&relative).unwrap_err(),
+            ConfigError::InvalidValue {
+                directive: "autoIndex",
+                ..
+            }
+        ));
+        write_vhost(
+            "<index><autoIndex>1</autoIndex><autoIndexURI>/_autoindex/default.php</autoIndexURI></index>",
+        );
+        assert!(
+            load(&relative).unwrap().vhosts["example.test"]
+                .config
+                .as_ref()
+                .unwrap()
+                .autoindex
+        );
+        assert!(
+            parse_bundle(
+                Path::new("/srv"),
+                server_xml,
+                &std::collections::BTreeMap::from([(
+                    "example.test".to_owned(),
+                    fs::read_to_string(vhost).unwrap()
+                ),]),
+                ""
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn loads_vhost_files_with_subst() {
         if !live_config_available() {
             eprintln!("skipping: live LSWS config not present");

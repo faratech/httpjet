@@ -1888,6 +1888,12 @@ async fn exact_aliases_get_their_own_page_cache_entries() {
         assert_eq!(body, canonical(host));
     }
     assert_eq!(renders.load(Ordering::SeqCst), 4);
+    // Even though the routed authority is normalized, the raw Host guard
+    // bypasses the cache when the backend can render a different spelling.
+    let (status, body) = fetch("WWW.ALIAS.TEST").await;
+    assert_eq!(status, None);
+    assert_eq!(body, canonical("WWW.ALIAS.TEST"));
+    assert_eq!(renders.load(Ordering::SeqCst), 5);
     upstream.abort();
 }
 
@@ -3309,6 +3315,401 @@ async fn a_page_enters_the_response_memo_on_its_second_hit() {
     std::fs::remove_dir_all(doc_root).unwrap();
 }
 
+async fn serve_file_page(state: &Arc<ServerState>, path: &str) -> Option<Response> {
+    serve_file_page_as(state, path, Proto::Http1).await
+}
+
+async fn serve_file_page_as(
+    state: &Arc<ServerState>,
+    path: &str,
+    proto: Proto,
+) -> Option<Response> {
+    serve_page_with_validator(state, path, proto, None).await
+}
+
+async fn serve_page_with_validator(
+    state: &Arc<ServerState>,
+    path: &str,
+    proto: Proto,
+    tag: Option<&str>,
+) -> Option<Response> {
+    let req = get(CANON_HOST, path, tag);
+    super::fast_serve_uring(
+        state,
+        LISTENER,
+        &crate::uring::bridge::BridgeCtx::plain(
+            SocketAddr::from(([127, 0, 0, 1], 40000)),
+            SocketAddr::from(([127, 0, 0, 1], 80)),
+            proto,
+        ),
+        &req,
+        false,
+    )
+    .await
+}
+
+#[test]
+fn promoted_file_pages_revalidate_against_the_entry_and_keep_full_get_replay() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _region = tokio.enter();
+    crate::uring::build_core_runtime().unwrap().block_on(async {
+        for files in [true, false] {
+            let root = temp_root("revalidate-page-memo");
+            let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+                response_memo: true,
+                standard_cc_vhosts: vec![VHOST.into()],
+                store_path: files.then(|| root.join("disk")),
+                hot_mem_bytes: 1 << 20,
+                ..Default::default()
+            }));
+            if files {
+                store.load_from_disk(|_| {});
+            }
+            let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+            let hits = || state.metrics.fast_memo_hits.load(Relaxed);
+            for proto in [Proto::Http1, Proto::Http2, Proto::Http3] {
+                // Keep each case independent of the worker’s recently seen URL hints.
+                let path = format!("/page-{proto:?}-disk-{files}.html");
+                let tag = "\"current;;;\"";
+                seed_public_entry_for_headers(
+                    &state,
+                    &store,
+                    &path,
+                    b"stored body",
+                    &Default::default(),
+                    Some(tag),
+                )
+                .await;
+                let before = hits();
+                let memoized = !(files && cfg!(target_arch = "aarch64") && proto == Proto::Http2);
+                for _ in 0..3 {
+                    let r = serve_file_page_as(&state, &path, proto).await.unwrap();
+                    let (body, truncated) = crate::uring::bridge::buffer_body(r.into_body()).await;
+                    assert!(!truncated);
+                    assert_eq!(body, b"stored body"[..]);
+                }
+                assert_eq!(
+                    hits() - before,
+                    u64::from(memoized),
+                    "{proto:?}, file={files}"
+                );
+                let warmed = hits();
+                let r = serve_page_with_validator(&state, &path, proto, Some(tag))
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), http::StatusCode::NOT_MODIFIED);
+                let headers = r
+                    .extensions()
+                    .get::<hj_core::SharedHeaders>()
+                    .map_or_else(|| r.headers(), |shared| shared.0.as_ref());
+                assert_eq!(headers[header::ETAG], tag);
+                assert!(!headers.contains_key(header::CONTENT_LENGTH));
+                assert!(matches!(r.body(), Body::Empty));
+                assert_eq!(
+                    hits() - warmed,
+                    u64::from(!files),
+                    "{proto:?}, file={files}"
+                );
+                let r = serve_page_with_validator(&state, &path, proto, Some("\"old\""))
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), http::StatusCode::OK);
+                let (body, truncated) = crate::uring::bridge::buffer_body(r.into_body()).await;
+                assert!(!truncated);
+                assert_eq!(body, b"stored body"[..]);
+                let old = hits();
+                let r = serve_file_page_as(&state, &path, proto).await.unwrap();
+                assert_eq!(r.status(), http::StatusCode::OK);
+                assert_eq!(hits() - old, u64::from(memoized));
+                store.purge_all();
+                assert!(!is_cache_hit(
+                    serve_page_with_validator(&state, &path, proto, Some(tag))
+                        .await
+                        .as_ref()
+                ));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    });
+}
+
+#[test]
+fn h1_warmup_preserves_h2_file_scheduling_and_buffered_replay() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _region = tokio.enter();
+    crate::uring::build_core_runtime().unwrap().block_on(async {
+        for files in [true, false] {
+            let root = temp_root("h1-warm-h2");
+            let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+                response_memo: true,
+                standard_cc_vhosts: vec![VHOST.into()],
+                store_path: files.then(|| root.join("disk")),
+                hot_mem_bytes: 1 << 20,
+                ..Default::default()
+            }));
+            if files {
+                store.load_from_disk(|_| {});
+            }
+            let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+            let hits = || state.metrics.fast_memo_hits.load(Relaxed);
+            for payload in [&[b's'; 16384][..], &[b'l'; 65536][..]] {
+                let path = format!("/mixed-{files}-{}.html", payload.len());
+                seed_public_entry(&state, &store, &path, payload).await;
+                let before = hits();
+                for _ in 0..3 {
+                    let r = serve_file_page(&state, &path).await.unwrap();
+                    assert!(matches!(r.body(), Body::Full(b) if b.as_ref() == payload));
+                }
+                assert_eq!(hits() - before, 1);
+                let scheduled = files && cfg!(target_arch = "aarch64");
+                for _ in 0..2 {
+                    let start = hits();
+                    let r = serve_file_page_as(&state, &path, Proto::Http2)
+                        .await
+                        .unwrap();
+                    assert_eq!(hits() - start, u64::from(!scheduled), "{path}");
+                    if scheduled && payload.len() <= 16384 {
+                        assert!(matches!(r.body(), Body::Stream(_)));
+                    } else if scheduled {
+                        assert!(matches!(r.body(), Body::File(_)));
+                    }
+                    let (body, truncated) = crate::uring::bridge::buffer_body(r.into_body()).await;
+                    assert!(!truncated);
+                    assert_eq!(body.as_ref(), payload);
+                }
+                // Declining the H2 lookup must leave the H1 response in place.
+                let before = hits();
+                let r = serve_file_page(&state, &path).await.unwrap();
+                assert!(matches!(r.body(), Body::Full(b) if b.as_ref() == payload));
+                assert_eq!(hits() - before, 1);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    });
+}
+
+#[test]
+fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering::Relaxed;
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _region = tokio.enter();
+    crate::uring::build_core_runtime().unwrap().block_on(async {
+        let cases: [(&str, &'static [u8]); 5] = [
+            ("single-frame", &[b'a'; 16384]),
+            ("over-frame", &[b'b'; 16385]),
+            ("two-frames", &[b'd'; 32768]),
+            ("over-two-frames", &[b'e'; 32769]),
+            ("multi-frame", &[b'c'; 65536]),
+        ];
+        for (name, payload) in cases {
+            let root = temp_root(name);
+            let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+                response_memo: true,
+                standard_cc_vhosts: vec![VHOST.into()],
+                store_path: Some(root.join("disk")),
+                hot_mem_bytes: 1 << 20,
+                ..Default::default()
+            }));
+            store.load_from_disk(|_| {});
+            let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+            let path = format!("/disk-{name}.html");
+            seed_public_entry(&state, &store, &path, payload).await;
+            for hit in 0..3 {
+                let response = serve_file_page_as(&state, &path, Proto::Http2)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), http::StatusCode::OK);
+                let headers = response
+                    .extensions()
+                    .get::<hj_core::SharedHeaders>()
+                    .map_or_else(|| response.headers(), |shared| shared.0.as_ref());
+                assert_eq!(headers[header::CONTENT_LENGTH], payload.len().to_string());
+                let bytes = match response.into_body() {
+                    Body::Stream(body)
+                        if cfg!(target_arch = "aarch64") && hit > 0 && payload.len() <= 16384 =>
+                    {
+                        assert_eq!(
+                            http_body::Body::size_hint(&body).exact(),
+                            Some(payload.len() as u64)
+                        );
+                        body.collect().await.unwrap().to_bytes()
+                    }
+                    Body::File(file) if cfg!(target_arch = "aarch64") && payload.len() > 16384 => {
+                        let (bytes, truncated) =
+                            crate::uring::bridge::buffer_body(Body::File(file)).await;
+                        assert!(!truncated);
+                        bytes
+                    }
+                    Body::Full(bytes)
+                        if !cfg!(target_arch = "aarch64")
+                            || (hit == 0 && payload.len() <= 16384) =>
+                    {
+                        bytes
+                    }
+                    _ => panic!("unexpected HTTP/2 file delivery for {name}"),
+                };
+                assert_eq!(bytes.as_ref(), payload);
+            }
+            let memo = !cfg!(target_arch = "aarch64");
+            assert_eq!(
+                state.metrics.fast_memo_stores.load(Relaxed),
+                u64::from(memo)
+            );
+            assert_eq!(state.metrics.fast_memo_hits.load(Relaxed), u64::from(memo));
+            assert_eq!(store.stats().hot_bytes > 0, memo || payload.len() <= 16384);
+            if cfg!(target_arch = "aarch64") && payload.len() > 16384 {
+                let conn = crate::uring::bridge::BridgeCtx::plain(
+                    "127.0.0.1:40000".parse().unwrap(),
+                    "127.0.0.1:80".parse().unwrap(),
+                    Proto::Http2,
+                );
+                // Prime a serial connection, then exercise the same entry
+                // on a multiplexed connection sharing the worker.
+                for peak in [1, 1, 1, 2, 4, 5, 8, 9, 32] {
+                    let mut req = get(CANON_HOST, &path, None);
+                    let mut resume = None;
+                    let resp = super::fast_serve_uring_local(
+                        &state,
+                        LISTENER,
+                        &conn,
+                        &mut req,
+                        false,
+                        peak,
+                        &mut resume,
+                    )
+                    .await
+                    .unwrap();
+                    let body = resp.into_body();
+                    match peak {
+                        1 => assert!(matches!(body, Body::Full(_))),
+                        2 | 4 => assert!(matches!(body, Body::Stream(_))),
+                        5 | 8 if payload.len() <= 32768 => {
+                            assert!(matches!(body, Body::Stream(_)));
+                        }
+                        _ => assert!(matches!(body, Body::File(_))),
+                    }
+                    let (bytes, truncated) = crate::uring::bridge::buffer_body(body).await;
+                    assert!(!truncated);
+                    assert_eq!(bytes.as_ref(), payload);
+                }
+                assert_eq!(state.metrics.fast_memo_stores.load(Relaxed), 1);
+                assert_eq!(state.metrics.fast_memo_hits.load(Relaxed), 1);
+            }
+            assert_eq!(state.body_budget.in_flight(), 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    });
+}
+
+#[test]
+fn repeated_plain_file_hits_use_the_memo_only_while_the_public_snapshot_is_current() {
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _region = tokio.enter();
+    crate::uring::build_core_runtime().unwrap().block_on(async {
+        use std::sync::atomic::Ordering;
+        let root = temp_root("memo-file-page");
+        let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+            response_memo: true,
+            standard_cc_vhosts: vec![VHOST.into()],
+            store_path: Some(root.join("disk")),
+            hot_mem_bytes: 1 << 20,
+            ..Default::default()
+        }));
+        store.load_from_disk(|_| {});
+        let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+        let hits = || state.metrics.fast_memo_hits.load(Ordering::Relaxed);
+        let stored = || state.metrics.fast_memo_stores.load(Ordering::Relaxed);
+        let path = "/disk-memo-page.html";
+        let payload = &[b'p'; 65536];
+        seed_public_entry(&state, &store, path, payload).await;
+        let first = serve_file_page(&state, path).await.unwrap();
+        assert_eq!(body_bytes(first.into_body()), payload[..]);
+        assert!(store.stats().hot_bytes >= payload.len() as u64);
+        assert_eq!((stored(), hits()), (0, 0));
+        let second = serve_file_page(&state, path).await.unwrap();
+        assert_eq!(body_bytes(second.into_body()), payload[..]);
+        assert_eq!((stored(), hits()), (1, 0));
+        let third = serve_file_page(&state, path).await.unwrap();
+        assert_eq!(
+            third
+                .extensions()
+                .get::<hj_core::SharedHeaders>()
+                .unwrap()
+                .0[header::CONTENT_LENGTH],
+            "65536"
+        );
+        assert_eq!(body_bytes(third.into_body()), payload[..]);
+        assert_eq!((stored(), hits()), (1, 1));
+        assert_eq!(state.body_budget.in_flight(), 0);
+        store.purge_all();
+        assert_eq!(store.stats().hot_bytes, 0);
+        let gone = serve_file_page(&state, path).await;
+        assert!(!is_cache_hit(gone.as_ref()));
+        assert_eq!(hits(), 1);
+        seed_public_entry(&state, &store, path, b"new-version").await;
+        let replacement = serve_file_page(&state, path).await.unwrap();
+        let (bytes, truncated) = crate::uring::bridge::buffer_body(replacement.into_body()).await;
+        assert!(!truncated);
+        assert_eq!(bytes, b"new-version"[..]);
+        assert_eq!(hits(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    });
+}
+
+#[test]
+fn file_memo_keeps_large_and_opted_out_pages_on_the_normal_file_path() {
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _region = tokio.enter();
+    crate::uring::build_core_runtime().unwrap().block_on(async {
+        use std::sync::atomic::Ordering;
+        static LARGE: &[u8] = &[b'x'; 65537];
+        for (name, response_memo, hot_mem_bytes, body) in [
+            ("over-limit", true, 1 << 20, LARGE),
+            ("no-budget", true, 0, &b"file"[..]),
+            ("disabled", false, 1 << 20, &b"page"[..]),
+        ] {
+            let root = temp_root(name);
+            let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+                response_memo,
+                hot_mem_bytes,
+                standard_cc_vhosts: vec![VHOST.into()],
+                store_path: Some(root.join("disk")),
+                ..Default::default()
+            }));
+            store.load_from_disk(|_| {});
+            let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+            let path = format!("/disk-memo-{name}.html");
+            seed_public_entry(&state, &store, &path, body).await;
+            for _ in 0..3 {
+                let response = serve_file_page(&state, &path).await.unwrap();
+                assert!(matches!(response.body(), Body::File(_)));
+            }
+            assert_eq!(state.metrics.fast_memo_stores.load(Ordering::Relaxed), 0);
+            assert_eq!(store.stats().hot_bytes, 0);
+            assert_eq!(state.body_budget.in_flight(), 0);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    });
+}
+
 /// (--fast-early-bridge) With the private tier on, a request whose cookies name no member
 /// session bridges before the prefix like a cookieless one; a member's request, and a path
 /// that may be resident, keep the prefix.
@@ -3449,6 +3850,48 @@ async fn harmless_cookies_bridge_before_the_prefix_like_no_cookies() {
     );
     assert_eq!(early(&state), 1);
     std::fs::remove_dir_all(doc_root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_static_miss_keeps_error_documents_and_rechecks_changed_files_and_pages() {
+    use super::early_bridge::Mode;
+    let root = temp_root("recent-missing-asset");
+    std::fs::write(root.join("oops.html"), b"custom missing").unwrap();
+    std::fs::write(root.join(".htaccess"), "ErrorDocument 404 /oops.html\n").unwrap();
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        standard_cc_vhosts: vec![VHOST.into()],
+        path_presence: true,
+        ..Default::default()
+    }));
+    let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+    let reasons = || -> std::collections::HashMap<&'static str, u64> {
+        state.metrics.fast_bridge.snapshot().collect()
+    };
+    let path = "/new.txt";
+    state.early_bridge.set_mode(Mode::On);
+    assert!(fast_serve_get(&state, path).await.is_none());
+    assert_eq!(reasons()["static_status"], 1);
+    assert!(fast_serve_get(&state, "/new.txt?other").await.is_none());
+    assert_eq!(reasons()["early_cache_absent"], 1);
+    let miss = run(&state, get(CANON_HOST, path, None)).await;
+    assert_eq!(miss.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(body_bytes(miss.into_body()), b"custom missing"[..]);
+    for mode in [Mode::Off, Mode::Scripts, Mode::Shadow] {
+        state.early_bridge.set_mode(mode);
+        assert!(fast_serve_get(&state, path).await.is_none());
+    }
+    assert_eq!(reasons()["static_status"], 4);
+    assert_eq!(state.early_bridge.predicted_snapshot()[1].1, 1);
+    state.early_bridge.set_mode(Mode::On);
+    std::fs::write(root.join("new.txt"), b"present now").unwrap();
+    let file = run(&state, get(CANON_HOST, path, None)).await;
+    assert_eq!(file.status(), http::StatusCode::OK);
+    assert_eq!(body_bytes(file.into_body()), b"present now"[..]);
+    seed_public_entry(&state, &store, path, b"page here").await;
+    let page = fast_serve_get(&state, path).await.unwrap();
+    assert!(is_cache_hit(Some(&page)));
+    assert_eq!(body_bytes(page.into_body()), b"page here"[..]);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// (--fast-early-bridge) A cookieless front-controller URL the page cache holds nothing for
@@ -3597,13 +4040,150 @@ async fn scripts_mode_bridges_a_cold_php_path_and_serves_its_resident_page() {
     };
     assert!(fast_serve_get(&state, "/index.php").await.is_none());
     assert_eq!(early_misses(), 1);
+    // H1/H2 supply an inline LSAPI slot, but a cold, unlearned GET on a
+    // standards-mode vhost still needs the dispatcher's full cache handling.
+    let mut script_slot = None;
+    let request = get(CANON_HOST, "/index.php", None);
+    assert!(
+        super::fast_serve_inner(
+            &state,
+            LISTENER,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::from(([127, 0, 0, 1], 80)),
+            40000,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http2,
+            None,
+            &request,
+            false,
+            false,
+            Some(&mut script_slot),
+            super::fast_serve::PageFiles::Forward,
+        )
+        .await
+        .is_none()
+    );
+    assert!(script_slot.is_none());
+    assert_eq!(early_misses(), 2);
     seed_public_entry(&state, &store, "/index.php", b"rendered page").await;
     let hit = fast_serve_get(&state, "/index.php").await.unwrap();
     assert_eq!(hit.status(), 200);
     assert_eq!(hit.headers()["x-litespeed-cache"], "hit");
     assert_eq!(&body_bytes(hit.into_body())[..], b"rendered page");
-    assert_eq!(early_misses(), 1);
+    assert_eq!(early_misses(), 2);
     std::fs::remove_dir_all(doc_root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asset_presence_skips_only_a_definite_public_page_miss() {
+    for (filter, response_memo) in [(false, true), (true, false), (true, true)] {
+        let root = temp_root(if filter {
+            "presence-on"
+        } else {
+            "presence-off"
+        });
+        for name in ["cold.txt", "present.txt", "guest.txt"] {
+            std::fs::write(root.join(name), b"static file").unwrap();
+        }
+        std::fs::write(root.join(".htaccess"), "CacheLookup public on\n").unwrap();
+        let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+            standard_cc_vhosts: vec![VHOST.into()],
+            path_presence: filter,
+            response_memo,
+            private_enabled: true,
+            private_session_cookie: "xf_session".into(),
+            private_user_cookie: "xf_user".into(),
+            private_cookies: vec!["private".into()],
+            ..Default::default()
+        }));
+        let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+        state.early_bridge.set_mode(super::early_bridge::Mode::On);
+        let probes = || {
+            state
+                .metrics
+                .pagecache_lookup
+                .snapshot()
+                .filter(|(caller, _, _)| *caller == "on_core")
+                .map(|(_, _, n)| n)
+                .sum::<u64>()
+        };
+        let cold = fast_serve_get(&state, "/cold.txt?rev=17").await.unwrap();
+        assert_eq!(body_bytes(cold.into_body()), b"static file"[..]);
+        assert_eq!(probes(), u64::from(!filter));
+        let before = probes();
+        let guest = fast_serve_cookied(&state, "/guest.txt").await.unwrap();
+        assert_eq!(body_bytes(guest.into_body()), b"static file"[..]);
+        assert_eq!(probes(), before + u64::from(!filter || !response_memo));
+        for extra in ["xf_session=member", "xf.user=7", "private=1"] {
+            let mut request = get(CANON_HOST, "/guest.txt", None);
+            request
+                .headers_mut()
+                .append(header::COOKIE, "a=1".parse().unwrap());
+            request
+                .headers_mut()
+                .append(header::COOKIE, extra.parse().unwrap());
+            let before = probes();
+            let file = fast_serve_req(&state, &request).await.unwrap();
+            assert_eq!(body_bytes(file.into_body()), b"static file"[..]);
+            assert_eq!(probes(), before + 1);
+        }
+        seed_public_entry(&state, &store, "/guest.txt", b"new page").await;
+        let guest = fast_serve_cookied(&state, "/guest.txt").await.unwrap();
+        assert_eq!(guest.headers()["x-litespeed-cache"], "hit");
+        assert_eq!(body_bytes(guest.into_body()), b"new page"[..]);
+        seed_public_entry(&state, &store, "/present.txt", b"public response").await;
+        let hit = fast_serve_get(&state, "/present.txt").await.unwrap();
+        assert_eq!(hit.headers()["x-litespeed-cache"], "hit");
+        assert_eq!(body_bytes(hit.into_body()), b"public response"[..]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standards_rewrites_require_a_resident_file_and_preserve_response_opt_ins() {
+    let root = temp_root("standards-rewritten-file");
+    std::fs::write(root.join("target.txt"), b"rewritten bytes").unwrap();
+    std::fs::write(root.join(".htaccess"),
+        "CacheLookup public on\nRewriteEngine On\nRewriteRule ^(view|optin)$ target.txt [L]\nSetEnvIf Request_URI ^/optin$ WANTS_CACHE\nHeader set Cache-Control \"public,max-age=600\" env=WANTS_CACHE\n"
+    ).unwrap();
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        standard_cc_vhosts: vec![VHOST.into()],
+        path_presence: true,
+        ..Default::default()
+    }));
+    let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
+    state.early_bridge.set_mode(super::early_bridge::Mode::On);
+    assert!(fast_serve_get(&state, "/view").await.is_none());
+    let full = run(&state, get(CANON_HOST, "/view", None)).await;
+    assert_eq!(body_bytes(full.into_body()), b"rewritten bytes"[..]);
+    let warm = fast_serve_get(&state, "/view")
+        .await
+        .expect("resident alias");
+    assert_eq!(body_bytes(warm.into_body()), b"rewritten bytes"[..]);
+    state
+        .early_bridge
+        .set_mode(super::early_bridge::Mode::Scripts);
+    let warm = fast_serve_get(&state, "/view").await.expect("scripts mode");
+    assert_eq!(body_bytes(warm.into_body()), b"rewritten bytes"[..]);
+    state.early_bridge.set_mode(super::early_bridge::Mode::On);
+    // Even a stale hint cannot override the current response policy.
+    state
+        .early_bridge
+        .remember_static_alias(state.generation, VHOST, "/optin");
+    assert!(fast_serve_get(&state, "/optin").await.is_none());
+    let explicit = run(&state, get(CANON_HOST, "/optin", None)).await;
+    assert_eq!(
+        explicit.headers()[header::CACHE_CONTROL],
+        "public,max-age=600"
+    );
+    assert!(fast_serve_cookied(&state, "/view").await.is_none());
+    let replacement = root.join("new.txt");
+    std::fs::write(&replacement, b"new target data").unwrap();
+    std::fs::rename(replacement, root.join("target.txt")).unwrap();
+    assert!(fast_serve_get(&state, "/view").await.is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cookied request for a script path can never serve on-core (no page-cache branch for
@@ -4356,7 +4936,7 @@ async fn seed_public_entry(
     path: &str,
     body: &'static [u8],
 ) {
-    seed_public_entry_for_headers(state, store, path, body, &http::HeaderMap::new()).await;
+    seed_public_entry_for_headers(state, store, path, body, &http::HeaderMap::new(), None).await;
 }
 
 async fn seed_public_entry_for_headers(
@@ -4365,6 +4945,7 @@ async fn seed_public_entry_for_headers(
     path: &str,
     body: &'static [u8],
     headers: &http::HeaderMap,
+    etag: Option<&str>,
 ) {
     let method = http::Method::GET;
     let identity = seeded_identity(path);
@@ -4420,13 +5001,115 @@ async fn seed_public_entry_for_headers(
     state
         .page_cache_admission
         .record(crate::lscache::hash_key(&key));
-    let resp = http::Response::builder()
+    let mut response = http::Response::builder()
         .status(200)
         .header(header::CONTENT_TYPE, "text/html")
-        .header(header::CACHE_CONTROL, "public,max-age=600")
+        .header(header::CACHE_CONTROL, "public,max-age=600");
+    if let Some(tag) = etag {
+        response = response.header(header::ETAG, tag);
+    }
+    let resp = response
         .body(Body::Full(bytes::Bytes::from_static(body)))
         .unwrap();
     crate::lscache::cache_store(state, &rctx, &cc, resp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn page_cache_precondition_validates_the_selected_coding() {
+    let root = temp_root("page-cache-coding-validator");
+    std::fs::write(root.join("index.php"), b"<?php").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^ index.php [L]\n         AddOutputFilterByType DEFLATE text/html\n",
+    )
+    .unwrap();
+    let mut config = hj_pagecache::StoreConfig::default();
+    config.path_presence = true;
+    config.standard_cc_vhosts.push(VHOST.into());
+    let store = Arc::new(hj_pagecache::PageStore::new(config));
+    let state = build_state_inner(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |server| server.tuning.compressible_types = vec!["text/css".into()],
+    );
+    let path = "/tagged/";
+    let identity_tag = "\"test;;;\"";
+    let gzip_tag = "\"test;gz\"";
+    seed_public_entry_for_headers(
+        &state,
+        &store,
+        path,
+        &[b'x'; 4096],
+        &Default::default(),
+        Some(identity_tag),
+    )
+    .await;
+
+    for (coding, request_tag, status, response_tag) in [
+        ("gzip", gzip_tag, 304, gzip_tag),
+        ("gzip", identity_tag, 200, gzip_tag),
+        ("identity", gzip_tag, 200, identity_tag),
+        ("identity", identity_tag, 304, identity_tag),
+    ] {
+        let req = || {
+            get_with(
+                CANON_HOST,
+                path,
+                &[("accept-encoding", coding), ("if-none-match", request_tag)],
+            )
+        };
+        let bridged = run(&state, req()).await;
+        let on_core = fast_serve_req(&state, &req()).await.unwrap();
+        for response in [bridged, on_core] {
+            assert!(
+                is_cache_hit(Some(&response)),
+                "{coding} {request_tag}: {} {:?}",
+                response.status(),
+                response.headers()
+            );
+            assert_eq!(response.status(), status, "{coding} {request_tag}");
+            assert_eq!(response.headers()[header::ETAG], response_tag);
+        }
+    }
+    let repeated = || {
+        let mut request = get_with(
+            CANON_HOST,
+            path,
+            &[("accept-encoding", "gzip"), ("if-none-match", "\"old\"")],
+        );
+        request.headers_mut().append(
+            header::IF_NONE_MATCH,
+            header::HeaderValue::from_static(gzip_tag),
+        );
+        request
+    };
+    for response in [
+        run(&state, repeated()).await,
+        fast_serve_req(&state, &repeated()).await.unwrap(),
+    ] {
+        assert!(is_cache_hit(Some(&response)));
+        assert_eq!(response.status(), 304);
+        assert_eq!(response.headers()[header::ETAG], gzip_tag);
+    }
+
+    let file = "/conditional.txt";
+    std::fs::write(root.join("conditional.txt"), "origin body").unwrap();
+    seed_public_entry(&state, &store, file, b"cached body").await;
+    let conflict = get_with(
+        CANON_HOST,
+        file,
+        &[("if-none-match", "*"), ("if-match", "\"nope\"")],
+    );
+    assert!(fast_serve_req(&state, &conflict).await.is_none());
+    let response = run(&state, conflict).await;
+    assert_eq!(response.status(), 412);
+    assert!(!is_cache_hit(Some(&response)));
+
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn is_cache_hit(resp: Option<&Response>) -> bool {
@@ -4470,6 +5153,7 @@ async fn fast_serve_runs_rewrite_before_serving_a_cache_hit() {
         "/pages/index.html",
         b"<h1>page</h1>\n",
         get_with_ua("/pages/index.html", "Mozilla/5.0").headers(),
+        None,
     )
     .await;
 
@@ -5755,6 +6439,35 @@ async fn client_throttle_uses_resolved_forwarded_identity() {
     );
 }
 
+/// #1405: an on-core script request is charged before PHP runs. When it is then
+/// handed to the pipeline (a response dispatch must finish), the pipeline must not
+/// charge it again, or a client at its rate would get a 429 for a script that ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_charged_on_core_is_not_charged_again_by_the_pipeline() {
+    let doc_root = temp_root("client-throttle-oncore");
+    std::fs::write(doc_root.join("page.html"), b"<html>ok</html>").unwrap();
+    let state = build_state_inner(doc_root, Vec::new(), Vec::new(), false, None, None, |cfg| {
+        cfg.tuning.per_ip_rate = 1;
+        cfg.tuning.per_ip_rate_window = std::time::Duration::from_secs(60);
+    });
+    let peer: IpAddr = "127.0.0.1".parse().unwrap();
+    assert!(state.client_throttle.allow_deferring_rejection(peer));
+    let mut charged = get(CANON_HOST, "/page.html", None);
+    charged
+        .extensions_mut()
+        .insert(super::oncore_lsapi::ThrottleCharged);
+    assert_eq!(
+        run_tls(&state, charged).await.status(),
+        http::StatusCode::OK,
+        "the on-core charge is this request's only one"
+    );
+    let next = get(CANON_HOST, "/page.html", None);
+    assert_eq!(
+        run_tls(&state, next).await.status(),
+        http::StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 pub(crate) fn forwarded_deny_state(tag: &str) -> (PathBuf, Arc<ServerState>) {
     let doc_root = temp_root(tag);
     std::fs::write(doc_root.join("page.html"), b"<html>ok</html>").unwrap();
@@ -6026,6 +6739,12 @@ async fn sub_filter_rewrites_matching_type_and_recomputes_headers() {
         "Last-Modified defaults off (nginx sub_filter_last_modified)"
     );
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "34");
+
+    let conditional = run(&state, get(CANON_HOST, "/page.html", Some("*"))).await;
+    assert_eq!(conditional.status(), 304);
+    assert!(!conditional.headers().contains_key(header::ETAG));
+    assert!(!conditional.headers().contains_key(header::LAST_MODIFIED));
+    assert!(!conditional.headers().contains_key(header::ACCEPT_RANGES));
 
     // Non-matching Content-Type is untouched.
     let resp = run(&state, get(CANON_HOST, "/data.txt", None)).await;
@@ -6684,6 +7403,188 @@ async fn fast_serve_bridges_nonempty_and_unknown_request_bodies_before_memo_or_s
     std::fs::remove_dir_all(doc_root).ok();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_range_rechecks_each_request_and_keeps_both_body_leases() {
+    use crate::uring::bridge::{BridgeBody, BridgeCtx, forward_response};
+    let root = temp_root("resident-range");
+    let state = build_state(root.clone());
+    let size = state.static_cache.config().max_static_obj_bytes + 1;
+    let write_file = |name: &str, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+    };
+    write_file("movie.bin", b"0123456789");
+    let request = |value: &str| get_with(CANON_HOST, "/movie.bin", &[("range", value)]);
+    let conn = BridgeCtx::plain(
+        "127.0.0.1:40000".parse().unwrap(),
+        "127.0.0.1:80".parse().unwrap(),
+        Proto::Http2,
+    );
+    let serve =
+        async |req: &Request| super::fast_serve_uring(&state, LISTENER, &conn, req, false).await;
+    let range = request("bytes=2-5");
+    assert!(serve(&range).await.is_none());
+    let first = run(&state, request("bytes=0-3")).await;
+    assert_eq!(first.status(), 206);
+    let etag = first.headers()[header::ETAG].clone();
+    assert!(serve(&range).await.is_none(), "no successful read yet");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    forward_response(first, tx, false).await;
+    let first = rx.await.unwrap();
+    if !matches!(first.body, BridgeBody::Full(_)) {
+        // A filesystem without RWF_NOWAIT must leave dispatch unchanged.
+        assert!(serve(&range).await.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let response = serve(&range).await.unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.headers()[header::ETAG], etag);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+    assert_eq!(
+        response.headers()[header::CONTENT_RANGE],
+        format!("bytes 2-5/{size}")
+    );
+    let Body::Full(bytes) = response.into_body() else {
+        panic!("expected just the requested slice");
+    };
+    assert_eq!(bytes.as_ref(), b"2345");
+    let held = bytes.slice(1..);
+    drop(bytes);
+    assert_eq!(conn.response_budget.in_flight(), 4);
+    assert_eq!(state.body_budget.in_flight(), 4);
+    drop(held);
+    assert_eq!(conn.response_budget.in_flight(), 0);
+    assert_eq!(state.body_budget.in_flight(), 0);
+    let mut direct = conn.clone();
+    direct.direct_file_egress = true;
+    direct.proto = Proto::Http1;
+    assert!(
+        super::fast_serve_uring(&state, LISTENER, &direct, &range, false)
+            .await
+            .is_none()
+    );
+    let mut busy = conn.clone();
+    busy.response_budget = Arc::new(hj_core::budget::BodyBufferBudget::new(3));
+    assert!(
+        super::fast_serve_uring(&state, LISTENER, &busy, &range, false)
+            .await
+            .is_none()
+    );
+    assert_eq!(busy.response_budget.rejected(), 0);
+    assert_eq!(state.body_budget.in_flight(), 0);
+    for value in ["bytes=0-65536", "bytes=0-1,4-6", "bytes=1-0"] {
+        assert!(serve(&request(value)).await.is_none());
+    }
+    write_file("new.bin", b"abcdefghijk");
+    std::fs::rename(root.join("new.bin"), root.join("movie.bin")).unwrap();
+    let mut old = request("bytes=2-5");
+    old.headers_mut().insert(header::IF_RANGE, etag);
+    assert!(serve(&old).await.is_none());
+    assert_eq!(
+        body_bytes(serve(&range).await.unwrap().into_body()),
+        b"cdef"[..]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_range_uses_only_a_fresh_identity_after_policy_checks() {
+    use http::{HeaderValue, StatusCode};
+    let root = temp_root("inline-static-range");
+    let path = root.join("video.txt");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let state = build_state(root.clone());
+    let range = |value: &str| {
+        get_with(
+            CANON_HOST,
+            "/video.txt",
+            &[("range", value), ("accept-encoding", "gzip")],
+        )
+    };
+    assert!(fast_serve_req(&state, &range("bytes=2-5")).await.is_none());
+    let full = fast_serve_get(&state, "/video.txt").await.unwrap();
+    let etag = full.headers()[header::ETAG].clone();
+    assert_eq!(body_bytes(full.into_body()), b"0123456789"[..]);
+    for (value, expected) in [
+        ("bytes=2-5", "2345"),
+        ("bytes=-2", "89"),
+        ("bytes=3-", "3456789"),
+    ] {
+        let response = fast_serve_req(&state, &range(value))
+            .await
+            .expect("warm single range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        let Body::File(file) = response.into_body() else {
+            panic!("range remains a file")
+        };
+        assert_eq!(file.cached_ranged().unwrap(), expected.as_bytes());
+    }
+    for value in ["bytes=1-2,4-6", "bytes=99-100", "bad-range"] {
+        assert!(fast_serve_req(&state, &range(value)).await.is_none());
+    }
+    let mut revalidate = range("bytes=1-3");
+    revalidate
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, etag.clone());
+    let not_modified = fast_serve_req(&state, &revalidate).await.unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()[header::ETAG], etag);
+    assert!(!not_modified.headers().contains_key(header::CONTENT_RANGE));
+    assert!(
+        !not_modified
+            .headers()
+            .contains_key(header::CONTENT_ENCODING)
+    );
+    assert!(matches!(not_modified.body(), Body::Empty));
+    revalidate
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"old\""));
+    let changed = fast_serve_req(&state, &revalidate).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::PARTIAL_CONTENT);
+    let Body::File(file) = changed.into_body() else {
+        panic!("conditional range remains a file")
+    };
+    assert_eq!(file.cached_ranged().unwrap(), b"123"[..]);
+    revalidate
+        .headers_mut()
+        .insert(header::IF_MATCH, HeaderValue::from_static("\"old\""));
+    assert!(fast_serve_req(&state, &revalidate).await.is_none());
+    let mut resume = range("bytes=3-");
+    resume.headers_mut().insert(header::IF_RANGE, etag);
+    let resumed = fast_serve_req(&state, &resume).await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resumed.headers()[header::CONTENT_RANGE], "bytes 3-9/10");
+    let mut guarded = range("bytes=1-3");
+    guarded
+        .headers_mut()
+        .insert(header::IF_RANGE, HeaderValue::from_static("\"old\""));
+    assert!(fast_serve_req(&state, &guarded).await.is_none());
+    let replacement = root.join("new.txt");
+    std::fs::write(&replacement, b"abcdefghij").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    assert!(fast_serve_req(&state, &range("bytes=2-5")).await.is_none());
+    let direct = run(&state, range("bytes=2-5")).await;
+    assert_eq!(direct.status(), StatusCode::PARTIAL_CONTENT);
+    let Body::File(f) = direct.into_body() else {
+        panic!("ranged file")
+    };
+    assert_eq!(f.cached_ranged().unwrap(), b"cdef"[..]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_cache_promotion_reads_the_selected_descriptor_for_full_range_and_fast_paths() {
     fn file_response(
@@ -6754,8 +7655,9 @@ async fn static_cache_promotion_reads_the_selected_descriptor_for_full_range_and
     std::fs::write(&fast_replacement, b"NEW-FAST").unwrap();
     std::fs::rename(fast_replacement, &fast_path).unwrap();
     let fast = file_response(fast_path, fast_fd, 8, None);
-    let fast = super::buffer_static_file(&state, 8, fast, super::StaticReadMode::Direct)
-        .expect("small file buffers in fast path");
+    let fast =
+        super::buffer_static_file(&state, 8, fast, super::StaticReadMode::Direct, false, None)
+            .expect("small file buffers in fast path");
     assert_eq!(
         body_bytes(fast.into_body()),
         bytes::Bytes::from_static(b"OLD-FAST"),
@@ -7985,6 +8887,44 @@ async fn compressed_static_304_echoes_variant_etag_and_vary() {
     assert_eq!(plain.status(), 304);
     assert_eq!(plain.headers()[header::ETAG], base.as_str());
     assert!(plain.headers().get(header::VARY).is_none());
+    // A tag for another coding must not validate these bytes, including when
+    // a previous unconditional request has populated the finalized memo.
+    for (ae_value, validator, expected_match, expected_none) in [
+        ("identity", tag.as_str(), 412, 200),
+        ("gzip", base.as_str(), 412, 200),
+        ("gzip", tag.as_str(), 200, 304),
+        ("identity", base.as_str(), 200, 304),
+    ] {
+        for (name, expected) in [
+            ("if-match", expected_match),
+            ("if-none-match", expected_none),
+        ] {
+            let headers = [("accept-encoding", ae_value), (name, validator)];
+            for method in [http::Method::GET, http::Method::HEAD] {
+                let mut req = get_with(CANON_HOST, "/a.txt", &headers);
+                *req.method_mut() = method.clone();
+                if let Some(fast) = fast_serve_req(&state, &req).await {
+                    assert_eq!(
+                        fast.status().as_u16(),
+                        expected,
+                        "fast {method} {headers:?}"
+                    );
+                }
+                let served = run(&state, req).await;
+                assert_eq!(served.status().as_u16(), expected, "{method} {headers:?}");
+            }
+        }
+    }
+    for (validator, status) in [(tag.as_str(), 412), (base.as_str(), 206)] {
+        let headers = [ae, ("if-match", validator), ("range", "bytes=1-3")];
+        assert_eq!(
+            run(&state, get_with(CANON_HOST, "/a.txt", &headers))
+                .await
+                .status()
+                .as_u16(),
+            status
+        );
+    }
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -8706,7 +9646,7 @@ async fn directory_deflate_keeps_proxy_cache_misses_and_hits_equivalent() {
     let gzip = [("accept-encoding", "gzip")];
     let mut saw_hit = false;
     for _ in 0..5 {
-        let response = run(&state, get_with(CANON_HOST, "/page", &gzip)).await;
+        let response = run(&state, get_with(CANON_HOST, "/tagged", &gzip)).await;
         assert_eq!(response.status(), 200);
         saw_hit |= header_str(&response, "x-litespeed-cache") == Some("hit");
         assert_eq!(header_str(&response, "content-encoding"), Some("gzip"));
@@ -8721,6 +9661,31 @@ async fn directory_deflate_keeps_proxy_cache_misses_and_hits_equivalent() {
         }
     }
     assert!(saw_hit);
+    let encoded_tag = "\"1-2-3;gz\"";
+    let revalidated = run(
+        &state,
+        get_with(
+            CANON_HOST,
+            "/tagged",
+            &[gzip[0], ("if-none-match", encoded_tag)],
+        ),
+    )
+    .await;
+    assert_eq!(revalidated.status(), 304);
+    assert_eq!(revalidated.headers()[header::ETAG], encoded_tag);
+    assert_eq!(revalidated.headers()[header::VARY], "Accept-Encoding");
+
+    let mismatched = run(
+        &state,
+        get_with(
+            CANON_HOST,
+            "/tagged",
+            &[gzip[0], ("if-none-match", "\"1-2-3;;;\"")],
+        ),
+    )
+    .await;
+    assert_eq!(mismatched.status(), 200);
+    assert_eq!(mismatched.headers()[header::ETAG], encoded_tag);
     upstream.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -9147,6 +10112,26 @@ async fn page_cache_304_carries_vary_and_variant_etag() {
     assert_eq!(cond.status(), 304);
     assert_eq!(cond.headers()[header::ETAG], "\"1-2-3;br\"");
     assert_eq!(cond.headers()[header::VARY], "Accept-Encoding");
+
+    // A matching opaque tag from another coding cannot revalidate this response.
+    for (ae, old_tag, current_tag) in [
+        ("gzip", "\"1-2-3;;;\"", "\"1-2-3;gz\""),
+        ("gzip", "\"1-2-3;br\"", "\"1-2-3;gz\""),
+        ("identity", "\"1-2-3;gz\"", "\"1-2-3;;;\""),
+    ] {
+        let response = run(
+            &state,
+            get_with(
+                CANON_HOST,
+                "/tagged",
+                &[("accept-encoding", ae), ("if-none-match", old_tag)],
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{ae} {old_tag}");
+        assert_eq!(response.headers()["x-litespeed-cache"], "hit");
+        assert_eq!(response.headers()[header::ETAG], current_tag);
+    }
 
     // Synthesized weak validator: same tag, Vary present for an encoding client.
     let page = get_until_variant_hit(&state, "/page", &[gz]).await;
@@ -9733,6 +10718,119 @@ async fn remove_handler_undoes_an_inherited_php_mapping() {
         assert_routed_to_php(&state, "/uploads/x.php", SOURCE).await;
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xml_autoindex_respects_directory_policy() {
+    let root = write_stub_vhost_root(
+        "xml-autoindex",
+        r#"
+        <virtualHostConfig>
+            <docRoot>$VH_ROOT/html</docRoot>
+            <index><autoIndex>1</autoIndex></index>
+            <allowSymbolLink>1</allowSymbolLink>
+            <htAccess><allowOverride>31</allowOverride></htAccess>
+            <contextList>
+                <context><type>static</type><uri>/context-off/</uri><autoIndex>0</autoIndex></context>
+                <context><type>static</type><uri>/context-denied/</uri><allowBrowse>0</allowBrowse></context>
+                <context><type>static</type><uri>/mapped/</uri><location>$VH_ROOT/elsewhere/</location></context>
+            </contextList>
+        </virtualHostConfig>
+    "#,
+    );
+    for name in [
+        "public",
+        "context-off",
+        "context-denied",
+        "options-off",
+        "acl-denied",
+        "mapped",
+        "with-index",
+    ] {
+        let directory = root.join("html").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("entry.txt"), "entry").unwrap();
+    }
+    std::fs::create_dir(root.join("elsewhere")).unwrap();
+    std::fs::write(root.join("html/with-index/index.html"), "index page").unwrap();
+    std::fs::write(
+        root.join("html/options-off/.htaccess"),
+        "Options -Indexes
+",
+    )
+    .unwrap();
+    std::fs::write(root.join("html/public/hidden.txt"), "hidden file").unwrap();
+
+    std::fs::write(
+        root.join("html/public/.htaccess"),
+        "ErrorDocument 404 /missing-fallback.html\nHeader always set Cache-Control private,no-store\nHeader set X-Listing-Status ready \"expr=%{REQUEST_STATUS} == 200\"\n",
+    ).unwrap();
+    std::fs::write(root.join("html/missing-fallback.html"), "missing fallback").unwrap();
+
+    let protected = root.join("html/protected");
+    std::fs::create_dir_all(protected.join("nested")).unwrap();
+    std::fs::write(protected.join(".htaccess"), "Require all denied\n").unwrap();
+    std::fs::write(protected.join("nested/private.txt"), "protected").unwrap();
+    std::os::unix::fs::symlink(protected.join("nested"), root.join("html/alias")).unwrap();
+
+    std::fs::create_dir(root.join("outside")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), root.join("html/outside")).unwrap();
+
+    let mut cfg = hj_config::load(&root).unwrap();
+    cfg.security.access_deny_dir = vec![
+        root.join("html/acl-denied/*").display().to_string(),
+        root.join("html/public/hidden.txt").display().to_string(),
+    ];
+    let state = ServerState::new(
+        Arc::new(cfg),
+        None,
+        None,
+        None,
+        Arc::new(hj_compress::PageDictRegistry::empty()),
+        1,
+        crate::state::XfCapsuleConfig::disabled(),
+        None,
+        false,
+        None,
+        false,
+        crate::state::RewriteTuning::default(),
+    )
+    .unwrap();
+    let response = run(&state, get("stub.test", "/public/", None)).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private,no-store"
+    );
+    assert_eq!(response.headers()["x-listing-status"], "ready");
+    let body = body_bytes(response.into_body());
+    let listing = std::str::from_utf8(&body).unwrap();
+    assert!(listing.contains("entry.txt"), "{listing}");
+    assert!(!listing.contains("hidden.txt"), "{listing}");
+
+    let missing = run(&state, get("stub.test", "/public/absent/", None)).await;
+    assert_eq!(missing.status(), 404);
+    assert_eq!(&body_bytes(missing.into_body())[..], b"missing fallback");
+
+    let indexed = run(&state, get("stub.test", "/with-index/", None)).await;
+    assert_eq!(indexed.status(), http::StatusCode::OK);
+    assert_eq!(&body_bytes(indexed.into_body())[..], b"index page");
+
+    for (path, status) in [
+        ("/context-off/", http::StatusCode::NOT_FOUND),
+        ("/options-off/", http::StatusCode::NOT_FOUND),
+        ("/mapped/", http::StatusCode::NOT_FOUND),
+        ("/missing/", http::StatusCode::NOT_FOUND),
+        ("/context-denied/", http::StatusCode::FORBIDDEN),
+        ("/acl-denied/", http::StatusCode::FORBIDDEN),
+        ("/alias/", http::StatusCode::FORBIDDEN),
+        ("/outside/", http::StatusCode::FORBIDDEN),
+        ("/acl-denied/entry.txt", http::StatusCode::FORBIDDEN),
+    ] {
+        let response = run(&state, get("stub.test", path, None)).await;
+        assert_eq!(response.status(), status, "{path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

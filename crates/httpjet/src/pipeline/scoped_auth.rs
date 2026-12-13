@@ -503,6 +503,29 @@ pub(super) async fn enforce_target(
         .await
 }
 
+pub(super) async fn enforce_listing_target(
+    state: &ServerState,
+    ctx: &mut ReqCtx,
+    request: ResourceRequest<'_>,
+    target: &Path,
+    request_path: &str,
+    authenticated: &mut Vec<AuthRealm>,
+    htaccess_enabled: bool,
+) -> Result<(), Response> {
+    let relative =
+        relative_to_doc_root(ctx, target).ok_or_else(|| error_page(StatusCode::FORBIDDEN))?;
+    if !htaccess_enabled {
+        return Ok(());
+    }
+    let relative = relative.to_string_lossy();
+    let resource = if relative.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{relative}/")
+    };
+    enforce_resource(state, ctx, request, &resource, request_path, authenticated).await
+}
+
 fn static_candidates(
     state: &ServerState,
     ctx: &ReqCtx,
@@ -792,7 +815,11 @@ pub(super) fn served_target(response: &Response) -> Option<PathBuf> {
     // hj-static resolves its target after precompressed selection, from the
     // opened descriptor whenever a symlink was followed: no readlink needed.
     if let Some(resolved) = response.extensions().get::<hj_static::ResolvedTargetPath>()
-        && matches!(response.body(), Body::File(_))
+        && (matches!(response.body(), Body::File(_))
+            || response
+                .extensions()
+                .get::<hj_core::AutoindexCandidate>()
+                .is_some())
     {
         return Some(resolved.0.clone());
     }

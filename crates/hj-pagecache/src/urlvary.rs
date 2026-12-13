@@ -675,13 +675,12 @@ impl UrlVarySpecs {
     /// Drop every spec (purge-all). Each removal is uncharged inside its own shard lock, so a
     /// store racing the purge keeps `len`/`bytes` exact.
     pub(crate) fn clear(&self) {
-        {
-            // A spec marked before the zeroing is removed by the retain below; one marked
-            // after it keeps its bits.
-            let _gate = self.gate.write();
-            self.bases.clear();
-            self.paths.clear();
-        }
+        // Hold `gate.write()` across both bit-filter zeroing and `map.retain`
+        // so a concurrent post-purge `prepare()` cannot insert a fresh spec and
+        // immediately have it deleted by `retain`. Lock order: gate -> map shard.
+        let _gate = self.gate.write();
+        self.bases.clear();
+        self.paths.clear();
         self.map.retain(|_, spec| {
             self.uncharge(spec);
             false

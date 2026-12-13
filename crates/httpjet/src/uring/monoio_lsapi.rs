@@ -805,11 +805,22 @@ async fn run_once(
                 *pos = 0;
             }
         } else {
-            acc.copy_within(*head_from.., 0);
-            acc.truncate(acc.len() - *head_from);
-            *pos -= *head_from;
-            *head_end -= *head_from;
+            // Preserve only the response header slice `head_from..head_end` at
+            // `0..head_len` and compact unparsed tail bytes `*pos..` immediately
+            // after it, dropping already-consumed `RespStream` packets in
+            // `head_end..pos` so multi-chunk responses stay bounded and poolable.
+            let head_len = (*head_end).saturating_sub(*head_from);
+            if *head_from > 0 && head_len > 0 {
+                acc.copy_within(*head_from..*head_end, 0);
+            }
+            let tail_len = acc.len().saturating_sub(*pos);
+            if tail_len > 0 && *pos != head_len {
+                acc.copy_within(*pos.., head_len);
+            }
+            acc.truncate(head_len + tail_len);
             *head_from = 0;
+            *head_end = head_len;
+            *pos = head_len;
         }
         if acc.capacity().saturating_sub(acc.len()) < 4096 {
             acc.reserve(READ_BUF_SIZE);
@@ -1686,17 +1697,22 @@ mod tests {
         runtime.block_on(async {
             let path = tmp_sock("stalled-write");
             let listener = UnixListener::bind(&path).expect("bind");
-            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let seen = accepted.clone();
-            // Accepts and never reads, so the request cannot leave the socket buffer.
-            std::thread::spawn(move || {
-                let mut held = Vec::new();
-                while let Ok((stream, _)) = listener.accept() {
-                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    held.push(stream);
-                }
-            });
+            // Force backpressure with a small socket buffer. An oversized
+            // BEGIN_REQUEST is rejected by the encoder before any write.
+            let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            client.set_nonblocking(true).unwrap();
+            let socket = socket2::SockRef::from(&client);
+            socket.set_send_buffer_size(4096).unwrap();
+            let capacity = socket.send_buffer_size().unwrap();
             let target = target(&path);
+            target.pool.push_monoio_idle_sharded(
+                worker_lsapi_shard(),
+                client,
+                target.pool.generation(),
+                Instant::now(),
+            );
             let script = LsapiScript {
                 script: PathBuf::from("/web/test/index.php"),
                 script_name: Some("/index.php".into()),
@@ -1707,12 +1723,17 @@ mod tests {
                 .method("GET")
                 .uri("/index.php")
                 .header("Host", "test");
-            let filler = "x".repeat(30_000);
-            for n in 0..24 {
-                request = request.header(format!("X-Fill-{n}"), filler.as_str());
-            }
+            let filler = "x".repeat(24 * 1024);
+            request = request.header("X-Fill", filler.as_str());
             let request = request.body(hj_core::empty_incoming()).expect("request");
-            let result = dispatch_bodyless(&target, &request, &ctx(), &script).await;
+            let context = ctx();
+            let mut packet = BytesMut::new();
+            target
+                .handler
+                .encode_bodyless_begin_request(&request, &context, &script, &mut packet)
+                .expect("fixture must reach the write path");
+            assert!(packet.len() > capacity);
+            let result = dispatch_bodyless(&target, &request, &context, &script).await;
             let InlineDispatch::Executed(resume) = &result else {
                 panic!(
                     "a request that may have reached the backend is not handed back, got {}",
@@ -1726,10 +1747,21 @@ mod tests {
                 }) => {}
                 _ => panic!("a stalled request write is a 504"),
             }
+            peer.set_nonblocking(true).unwrap();
+            let mut prefix = vec![0; packet.len()];
+            let written = std::io::Read::read(&mut peer, &mut prefix).unwrap();
+            assert!(
+                written > 0 && written < packet.len(),
+                "expected a stalled partial write"
+            );
+            assert!(
+                packet.starts_with(&prefix[..written]),
+                "wrong BEGIN_REQUEST prefix"
+            );
             assert_eq!(
-                accepted.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "one connection: the request was not sent again"
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "the timed out write must not be retried"
             );
             let _ = std::fs::remove_file(&path);
         });

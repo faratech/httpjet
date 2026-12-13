@@ -1,3 +1,43 @@
+httpjet (0.3.5-1) stable; urgency=medium
+
+  * Improve delivery of static files, cached pages and PHP responses.
+    - Reuse validated gzip, Brotli and zstd representations. Check conditional
+      requests against the selected encoding and detect subsecond changes
+      to static files in ETags.
+    - Reuse query-independent local rewrite decisions while preserving the
+      current query for the application and the response cache.
+    - Reduce repeated work on byte ranges, cache lookups and ESI templates.
+  * Improve multiplexed responses and cache replay.
+    - Share HTTP/2 connection credit across large responses, preserve the
+      length of streamed responses and adapt file replay to concurrency
+      on ARM64.
+    - Send the first batch of a large HTTP/3 response earlier on connections
+      serving one request at a time.
+  * Resolve relative server roots consistently and honor inherited XML
+    directory listing settings.
+  * Security review of 0.3.4-2:
+    - io_uring: a queued fixed-file write or multishot receive now keeps its
+      slot registered until the kernel is done with it, so it can no longer
+      reach the next connection given that slot; a detached multishot keeps
+      the data its submission names until its final completion.
+    - Page cache: shared hit headers are tied to their entry, not its address.
+    - On-core PHP: the per-client throttle is charged before PHP runs, once;
+      a POST's body limit is also checked on the rewritten path.
+    - lsphp: lsapilib-perf.patch is safe on its own when a keep-alive request
+      header arrives split.
+    - ESI: a malformed or unknown tag stays literal text (counted in
+      httpjet_esi_markup_ignored_total) and a stored template can never gain
+      an include.
+    - JWT: `check` warns when a rule sets neither issuer nor audience; JWKS
+      fetch failures back off for 15 s.
+    - Basic Auth: a request without credentials is not charged as an attempt;
+      the dummy verify uses the realm's bcrypt cost.
+    - Request trailers may not carry client-address headers.
+    - Deploy: every httpjet unit gets LimitCORE=0; the advisory scan fails
+      when the vendored-crate lockfile is missing; serde 1.0.230.
+
+ -- httpjet <mjfara@gmail.com>  Sun, 13 Dec 2026 04:52:00 +0000
+
 httpjet (0.3.4-2) stable; urgency=medium
 
   * Connection acceptance:

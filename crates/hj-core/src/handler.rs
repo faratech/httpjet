@@ -13,6 +13,14 @@ pub type Request = http::Request<IncomingBody>;
 /// A response a handler produces.
 pub type Response = http::Response<Body>;
 
+/// The opened directory selected for an optional directory listing.
+#[derive(Debug)]
+pub struct DirectoryListingTarget {
+    pub directory: std::fs::File,
+    pub resolved_path: std::path::PathBuf,
+    pub lexical_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HandlerError {
     #[error("bad request")]
@@ -21,6 +29,8 @@ pub enum HandlerError {
     NotFound,
     #[error("directory has no index file")]
     DirWithoutIndex,
+    #[error("directory has no index file")]
+    DirectoryListing(Box<DirectoryListingTarget>),
     #[error("forbidden")]
     Forbidden,
     #[error("bad gateway: {0}")]
@@ -45,7 +55,9 @@ impl HandlerError {
         use http::StatusCode as S;
         match self {
             HandlerError::BadRequest => S::BAD_REQUEST,
-            HandlerError::NotFound | HandlerError::DirWithoutIndex => S::NOT_FOUND,
+            HandlerError::NotFound
+            | HandlerError::DirWithoutIndex
+            | HandlerError::DirectoryListing(_) => S::NOT_FOUND,
             HandlerError::Forbidden => S::FORBIDDEN,
             HandlerError::BadGateway(_) => S::BAD_GATEWAY,
             HandlerError::ServiceUnavailable => S::SERVICE_UNAVAILABLE,

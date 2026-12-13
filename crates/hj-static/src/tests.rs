@@ -665,9 +665,9 @@ fn if_range_etag_and_date() {
 }
 
 #[test]
-fn etag_format_litespeed_28() {
+fn etag_format_with_all_components() {
     // fileETag=28 = Size|MTime|INode (all three), order Size-MTime-INode, then
-    // ";;;" inside the quotes — byte-matching OLS buildFixedHeaders.
+    // ";;;" inside the quotes. Whole-second mtimes also carry a fraction.
     let rf = ResolvedFile {
         path: PathBuf::from("/tmp/x"),
         len: 0x4a,
@@ -677,8 +677,10 @@ fn etag_format_litespeed_28() {
         resolved_path: PathBuf::from("/tmp/x"),
         file: None,
     };
-    // Mirrors the deployed server's observed `"4a-69b4b394-4db094e9ecec531e;;;"`.
-    assert_eq!(rf.etag(28).unwrap(), "\"4a-69b4b394-4db094e9ecec531e;;;\"");
+    assert_eq!(
+        rf.etag(28).unwrap(),
+        "\"4a-69b4b394.0-4db094e9ecec531e;;;\""
+    );
 }
 
 #[test]
@@ -695,21 +697,28 @@ fn etag_format_bitmask_variants() {
     // Size only (16).
     assert_eq!(rf.etag(16).unwrap(), "\"ff;;;\"");
     // MTime only (8).
-    assert_eq!(rf.etag(8).unwrap(), "\"1234;;;\"");
+    assert_eq!(rf.etag(8).unwrap(), "\"1234.0;;;\"");
     // INode only (4).
     assert_eq!(rf.etag(4).unwrap(), "\"abcd;;;\"");
     // Size|MTime (24): no inode component, but order is still Size then MTime.
-    assert_eq!(rf.etag(24).unwrap(), "\"ff-1234;;;\"");
+    assert_eq!(rf.etag(24).unwrap(), "\"ff-1234.0;;;\"");
     // MTime|INode (12).
-    assert_eq!(rf.etag(12).unwrap(), "\"1234-abcd;;;\"");
+    assert_eq!(rf.etag(12).unwrap(), "\"1234.0-abcd;;;\"");
     // All three via ETAG_ALL constant value 28.
-    assert_eq!(rf.etag(28).unwrap(), "\"ff-1234-abcd;;;\"");
+    assert_eq!(rf.etag(28).unwrap(), "\"ff-1234.0-abcd;;;\"");
     // NONE (0): no ETag at all.
     assert!(rf.etag(0).is_none());
     // Mod bits (>=32) without any base bit also produce no ETag.
     assert!(rf.etag(32 | 64 | 128).is_none());
     // Mod bits combined with base bits: only base bits count.
-    assert_eq!(rf.etag(28 | 32 | 64 | 128).unwrap(), "\"ff-1234-abcd;;;\"");
+    assert_eq!(
+        rf.etag(28 | 32 | 64 | 128).unwrap(),
+        "\"ff-1234.0-abcd;;;\""
+    );
+
+    let mut before_epoch = rf;
+    before_epoch.mtime = UNIX_EPOCH - Duration::from_nanos(1);
+    assert_eq!(before_epoch.etag(8).unwrap(), "\"n0.1;;;\"");
 }
 
 #[test]
@@ -968,9 +977,9 @@ async fn tiny_verified_range_does_not_buffer_oversized_sparse_entity() {
 }
 
 #[tokio::test]
-async fn served_etag_matches_litespeed_layout() {
-    // Serve a real file and verify the emitted ETag byte-matches OLS
-    // buildFixedHeaders for fileETag=28: "<size>-<mtime>-<inode>;;;".
+async fn same_second_static_edit_changes_the_cached_etag() {
+    // Keep size and inode stable, and edit the file within the same mtime second.
+    // Reuse the handler so this exercises both the resolution and header caches.
     use std::os::unix::fs::MetadataExt;
     let root = temp_root("etaglive");
     let file = root.join("e.txt");
@@ -980,18 +989,50 @@ async fn served_etag_matches_litespeed_layout() {
 
     let meta = fs::metadata(&file).unwrap();
     let inode = meta.ino();
-    let expected = format!("\"{:x}-{:x}-{:x};;;\"", 11u64, 0x69b4b394u64, inode);
+    let old_format = format!("\"b-69b4b394-{inode:x};;;\"");
+    let expected = format!("\"b-69b4b394.0-{inode:x};;;\"");
 
     let vhost = Arc::new(VHostConfig {
         doc_root: root.clone(),
         ..Default::default()
     });
     let mut ctx = make_ctx(Arc::new(make_server()), vhost);
-    let resp = serve(&mut ctx, req(Method::GET, "/e.txt")).await.unwrap();
+    let handler = StaticFiles::new();
+    let resp = handler
+        .handle(&mut ctx, req(Method::GET, "/e.txt"))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[ETAG].to_str().unwrap(), expected);
     // No charset suffix by default (addDefaultCharset off in production).
     assert_eq!(resp.headers()[CONTENT_TYPE], "text/plain");
+    let last_modified = resp.headers()[LAST_MODIFIED].clone();
+    drop(resp);
+
+    fs::write(&file, b"hello edits").unwrap();
+    let updated_mtime = mtime + Duration::from_millis(500);
+    File::open(&file)
+        .unwrap()
+        .set_modified(updated_mtime)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().modified().unwrap(),
+        updated_mtime
+    );
+    for prior_tag in [expected, old_format] {
+        let mut request = req(Method::GET, "/e.txt");
+        request
+            .headers_mut()
+            .insert(IF_NONE_MATCH, prior_tag.parse().unwrap());
+        let resp = handler.handle(&mut ctx, request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[ETAG],
+            format!("\"b-69b4b394.1dcd6500-{inode:x};;;\"")
+        );
+        assert_eq!(resp.headers()[LAST_MODIFIED], last_modified);
+        assert_eq!(read_file_body(resp.body()), b"hello edits");
+    }
     fs::remove_dir_all(&root).ok();
 }
 
@@ -2661,10 +2702,9 @@ async fn precompressed_sibling_does_not_advertise_ranges() {
     fs::remove_dir_all(&root).ok();
 }
 
-/// (#992) An identity file revalidated with the compress transform's encoded
-/// variant tag describes that encoded 200, which carried no `Accept-Ranges`.
+/// The standalone handler serves identity bytes and must compare their own tag.
 #[tokio::test]
-async fn encoded_variant_revalidation_does_not_advertise_ranges() {
+async fn identity_does_not_validate_another_coding() {
     let root = temp_root("variant-ranges");
     fs::write(root.join("page.txt"), b"identity bytes").unwrap();
     let vhost = Arc::new(VHostConfig {
@@ -2675,17 +2715,20 @@ async fn encoded_variant_revalidation_does_not_advertise_ranges() {
     let first = serve(&mut ctx, req(Method::GET, "/page.txt"))
         .await
         .unwrap();
-    let identity = first.headers()[ETAG].to_str().unwrap().to_owned();
-    let gz = identity.replace(";;;\"", ";gz\"");
-    for (tag, ranges) in [(identity.as_str(), true), (gz.as_str(), false)] {
-        let resp = serve(&mut ctx, get_with_header("/page.txt", IF_NONE_MATCH, tag))
+    let identity = first.headers()[ETAG].to_str().unwrap();
+    let gzip = identity.replace(";;;\"", ";gz\"");
+    for (name, tag, expected) in [
+        (IF_MATCH, identity, StatusCode::OK),
+        (IF_MATCH, gzip.as_str(), StatusCode::PRECONDITION_FAILED),
+        (IF_NONE_MATCH, identity, StatusCode::NOT_MODIFIED),
+        (IF_NONE_MATCH, gzip.as_str(), StatusCode::OK),
+    ] {
+        let response = serve(&mut ctx, get_with_header("/page.txt", name, tag))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "{tag}");
-        assert_eq!(resp.headers()[ETAG], tag);
-        assert_eq!(resp.headers().contains_key(ACCEPT_RANGES), ranges, "{tag}");
+        assert_eq!(response.status(), expected);
     }
-    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(root).ok();
 }
 
 fn target_paths(resp: &Response<Body>) -> (std::ffi::OsString, Option<std::ffi::OsString>) {
@@ -2898,7 +2941,7 @@ fn full_header_caches_clear_and_keep_admitting() {
     let key = |inode| MetaKey {
         inode,
         len: 1,
-        mtime_secs: 0,
+        mtime: UNIX_EPOCH,
         file_etag: ETAG_ALL,
     };
     for inode in 0..META_CACHE_CAP as u64 {
@@ -3038,14 +3081,14 @@ async fn future_mtime_last_modified_is_clamped_to_request_time() {
     assert_eq!(resp.status(), StatusCode::OK);
     let lm = resp.headers()[LAST_MODIFIED].to_str().unwrap().to_owned();
     assert_eq!(lm, httpdate::fmt_http_date(now));
-    // The ETag still encodes the real mtime (LiteSpeed layout unchanged).
-    let secs = future.duration_since(UNIX_EPOCH).unwrap().as_secs();
-    assert!(
-        resp.headers()[ETAG]
-            .to_str()
-            .unwrap()
-            .contains(&format!("-{secs:x}-"))
-    );
+    // The ETag encodes the real mtime at filesystem precision.
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let since_epoch = modified.duration_since(UNIX_EPOCH).unwrap();
+    assert!(resp.headers()[ETAG].to_str().unwrap().contains(&format!(
+        "-{:x}.{:x}-",
+        since_epoch.as_secs(),
+        since_epoch.subsec_nanos()
+    )));
 
     // Revalidating with the clamped Last-Modified is NOT a 304 (mtime is later).
     let mut ctx = make_ctx(server.clone(), vhost.clone());

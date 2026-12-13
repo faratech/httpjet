@@ -5,26 +5,32 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{AGE, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, VARY};
+use http::header::{
+    AGE, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY,
+};
 use http::{HeaderMap, HeaderValue, StatusCode};
 
 use hj_compress::{
     AcceptEncoding, Compress, Encoding, Levels, MAX_DECODE, PageDict, decode_bytes_bounded,
-    decode_bytes_transient, encode_bytes, encode_compact_zstd_short_search, etag_variant,
+    decode_bytes_transient, encode_bytes, encode_compact_zstd_short_search, encoded_etag,
 };
 use hj_core::{Body, FileBody, Response};
 use hj_pagecache::CachedResponse;
 
 use crate::state::ServerState;
 
-use super::HDR_CACHE_STATUS;
+use super::{CachePrecondition, HDR_CACHE_STATUS};
 
 /// Marker attached by `build_hit_response` for status-200 GET page-cache hits so
 /// `fast_serve_inner` can promote the finalized `HeaderMap` into a thread-local
 /// `hj_core::SharedHeaders` cache, enabling `hj-h2` HPACK + 103 Early Hints wire replay.
-#[derive(Clone, Copy)]
+///
+/// `entry` is set by the caller that holds the entry's `Arc`; without it the headers
+/// are not shared. The thread-local cache keeps the `Weak`, which keeps the
+/// allocation, so no other entry can be allocated at an address it is keyed on.
+#[derive(Clone)]
 pub(crate) struct PageHitSharedKey {
-    pub(crate) entry_ptr: usize,
+    pub(crate) entry: Option<std::sync::Weak<CachedResponse>>,
     pub(crate) age_sec: u64,
 }
 
@@ -41,7 +47,7 @@ fn pick_variant<'e>(
     accept_encoding: AcceptEncoding,
     compress: &Compress,
     encodable: bool,
-) -> Option<(&'e str, Bytes)> {
+) -> Option<(Encoding, &'e Bytes)> {
     if entry.variants.is_empty() || !encodable {
         return None;
     }
@@ -51,7 +57,7 @@ fn pick_variant<'e>(
             .variants
             .iter()
             .find(|(tok, _)| tok == enc.token())
-            .map(|(tok, b)| (tok.as_str(), b.clone()))
+            .map(|(_, body)| (enc, body))
     })
 }
 
@@ -130,7 +136,7 @@ pub(super) fn build_hit_response(
             .find(|enc| accept_encoding.accepts(*enc))
             == Some(Encoding::Zstd);
     let (body, encoding) = match picked {
-        Some((tok, b)) => (HitBody::Bytes(b), Some(tok)),
+        Some((encoding, body)) => (HitBody::Bytes(body.clone()), Some(encoding.token())),
         None if at_rest_zstd => (HitBody::Bytes(stored()?), Some(Encoding::Zstd.token())),
         None => {
             // The compress transform skips a ranged File body, so a request it could
@@ -178,55 +184,78 @@ pub(super) fn build_hit_response(
         resp.extensions_mut()
             .insert(hj_compress::StaticIdentityLength(content_len as u64));
     }
-    let h = resp.headers_mut();
-    if let Some(prebuilt) = &entry.prebuilt_headers {
-        *h = prebuilt.map.clone();
-    } else {
-        // entry.headers + CONTENT_LENGTH/HDR_CACHE_STATUS/AGE (+ optional CONTENT_ENCODING/VARY).
-        h.reserve(entry.headers.len() + 5);
-        for (k, v) in &entry.headers {
-            h.append(k.clone(), v.clone());
-        }
-    }
     let age_sec = entry.age_secs(now);
-    h.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
-    h.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
-    h.insert(AGE, HeaderValue::from(age_sec));
-    // For a precompressed hit, label the encoding and Vary so the downstream
-    // compress transform skips it (it no-ops when Content-Encoding is set) and
-    // CF/clients key their own cache per encoding. MERGE into any backend `Vary`
-    // (e.g. `Vary: Cookie`) rather than replacing it.
-    if let Some(tok) = encoding {
-        // The stored tokens are the fixed negotiation set, so the common case needs no
-        // per-hit allocation or revalidation.
-        let v = match tok {
-            "zstd" => Some(HeaderValue::from_static("zstd")),
-            "br" => Some(HeaderValue::from_static("br")),
-            "gzip" => Some(HeaderValue::from_static("gzip")),
-            other => HeaderValue::from_str(other).ok(),
-        };
-        if let Some(v) = v {
-            h.insert(CONTENT_ENCODING, v);
+    let enc_slot = encoding.and_then(|tok| match tok {
+        "zstd" => Some((0usize, HeaderValue::from_static("zstd"), Encoding::Zstd)),
+        "br" => Some((1usize, HeaderValue::from_static("br"), Encoding::Brotli)),
+        "gzip" => Some((2usize, HeaderValue::from_static("gzip"), Encoding::Gzip)),
+        _ => None,
+    });
+    if let (Some(prebuilt), Some((slot, tok_val, enc))) = (&entry.prebuilt_headers, enc_slot) {
+        let cached = prebuilt.encoded_map_or(slot, |base| {
+            let mut m = base.clone();
+            m.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
+            m.insert(CONTENT_ENCODING, tok_val);
+            merge_vary_accept_encoding(&mut m);
+            let mut tmp = Response::new(Body::Empty);
+            *tmp.headers_mut() = m;
+            hj_compress::tag_etag_variant(&mut tmp, enc);
+            tmp.into_parts().0.headers
+        });
+        let h = resp.headers_mut();
+        *h = cached.clone();
+        h.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
+        h.insert(AGE, HeaderValue::from(age_sec));
+    } else {
+        let h = resp.headers_mut();
+        if let Some(prebuilt) = &entry.prebuilt_headers {
+            *h = prebuilt.map.clone();
+        } else {
+            // entry.headers + CONTENT_LENGTH/HDR_CACHE_STATUS/AGE (+ optional CONTENT_ENCODING/VARY).
+            h.reserve(entry.headers.len() + 5);
+            for (k, v) in &entry.headers {
+                h.append(k.clone(), v.clone());
+            }
         }
-        merge_vary_accept_encoding(h);
-        // The stored ETag validates the identity body; the encoded representation needs
-        // its own, exactly as the miss path's compress transform labels it (#659).
-        let enc = match tok {
-            "zstd" => Some(Encoding::Zstd),
-            "br" => Some(Encoding::Brotli),
-            "gzip" => Some(Encoding::Gzip),
-            _ => None,
-        };
-        match enc {
-            Some(enc) => hj_compress::tag_etag_variant(&mut resp, enc),
-            None => {
-                resp.headers_mut().remove(ETAG);
+        h.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
+        h.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
+        h.insert(AGE, HeaderValue::from(age_sec));
+        // For a precompressed hit, label the encoding and Vary so the downstream
+        // compress transform skips it (it no-ops when Content-Encoding is set) and
+        // CF/clients key their own cache per encoding. MERGE into any backend `Vary`
+        // (e.g. `Vary: Cookie`) rather than replacing it.
+        if let Some(tok) = encoding {
+            // The stored tokens are the fixed negotiation set, so the common case needs no
+            // per-hit allocation or revalidation.
+            let v = match tok {
+                "zstd" => Some(HeaderValue::from_static("zstd")),
+                "br" => Some(HeaderValue::from_static("br")),
+                "gzip" => Some(HeaderValue::from_static("gzip")),
+                other => HeaderValue::from_str(other).ok(),
+            };
+            if let Some(v) = v {
+                h.insert(CONTENT_ENCODING, v);
+            }
+            merge_vary_accept_encoding(h);
+            // The stored ETag validates the identity body; the encoded representation needs
+            // its own, exactly as the miss path's compress transform labels it (#659).
+            let enc = match tok {
+                "zstd" => Some(Encoding::Zstd),
+                "br" => Some(Encoding::Brotli),
+                "gzip" => Some(Encoding::Gzip),
+                _ => None,
+            };
+            match enc {
+                Some(enc) => hj_compress::tag_etag_variant(&mut resp, enc),
+                None => {
+                    resp.headers_mut().remove(ETAG);
+                }
             }
         }
     }
     if status == StatusCode::OK && !is_head {
         resp.extensions_mut().insert(PageHitSharedKey {
-            entry_ptr: std::ptr::from_ref(entry) as usize,
+            entry: None,
             age_sec,
         });
     }
@@ -390,102 +419,169 @@ fn merge_vary_accept_encoding(headers: &mut HeaderMap) {
     headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
 }
 
-/// The stored validator (ETag) for a cached entry, if any.
-pub(super) fn entry_etag(entry: &CachedResponse) -> Option<&str> {
-    if let Some(prebuilt) = &entry.prebuilt_headers {
-        return prebuilt.get(ETAG).and_then(|v| v.to_str().ok());
+/// Read a zstd frame header without decompressing the cache object.
+fn frame_identity_len(
+    entry: &CachedResponse,
+    store: Option<&hj_pagecache::PageStore>,
+) -> Option<u64> {
+    let len = |frame: &[u8]| {
+        zstd::zstd_safe::get_frame_content_size(frame)
+            .ok()
+            .flatten()
+    };
+    if let Some(frame) = entry.body.in_mem() {
+        return len(&frame);
     }
-    entry
-        .headers
-        .iter()
-        .find(|(k, _)| k == ETAG)
-        .and_then(|(_, v)| v.to_str().ok())
+    // Zstandard's complete frame header fits in 18 bytes. Read it from the
+    // same immutable, validated file the hit would use without loading the body.
+    use std::os::unix::fs::FileExt;
+    let stored = store?.body_file(entry)?;
+    let mut header = [0; 18];
+    let bytes = &mut header[..(stored.body_len as usize).min(18)];
+    stored.file.read_exact_at(bytes, stored.body_start).ok()?;
+    len(bytes)
 }
 
-/// RFC 7232 §3.2 `If-None-Match` (`*`, or a weak-compared entity-tag list). Our
-/// page ETags are weak anyway (one page is served in several encodings —
-/// semantically-equivalent representations). Delegates to the single-sourced
-/// [`hj_core::if_none_match_matches`] so the cache and the static handler agree.
-pub(super) fn if_none_match_matches(if_none_match: &str, etag: &str) -> bool {
-    hj_core::if_none_match_matches(if_none_match, etag)
-}
-
-/// Whether the `200` hit for this request would carry a content-coding: a stored
-/// variant it accepts, or the identity body the compress transform encodes.
-fn hit_would_encode(
+fn selected_coding(
     entry: &CachedResponse,
     accept_encoding: AcceptEncoding,
     compress: &Compress,
-) -> bool {
+    store: Option<&hj_pagecache::PageStore>,
+    directory_deflate: impl FnOnce() -> bool,
+) -> Option<Option<Encoding>> {
+    let wanted = accept_encoding.negotiate(compress.priority());
+    let Some(wanted) = wanted else {
+        return Some(None);
+    };
     let encodable = match &entry.prebuilt_headers {
         Some(pb) => pb.stored_encodable_or(|| compress.stored_encodable(&entry.headers)),
         None => compress.stored_encodable(&entry.headers),
     };
-    if !encodable {
-        return false;
-    }
-    if pick_variant(entry, accept_encoding, compress, true).is_some() {
-        return true;
-    }
-    // A dict-compressed or variant-primary body's stored length is not its
-    // identity length; such bodies are full pages, well above the minimum.
-    let identity_len = if entry.dict_gen != 0 || entry.is_derived() {
-        u64::MAX
+    if encodable {
+        if let Some((encoding, _)) = pick_variant(entry, accept_encoding, compress, true) {
+            return Some(Some(encoding));
+        }
+        if entry.dict_gen == hj_compress::PLAIN_GENERATION && wanted == Encoding::Zstd {
+            return Some(Some(Encoding::Zstd));
+        }
     } else {
+        if !directory_deflate()
+            || !compress.stored_encodable_with_directory_filter(&entry.headers, true)
+        {
+            return Some(None);
+        }
+        // A plain file-tier body prefers the uncompressed ranged file if it
+        // opens, but may fall back to buffered bytes. The conditional lookup
+        // cannot determine the actual egress coding without resolving it.
+        if entry.dict_gen == 0 && matches!(entry.body, hj_pagecache::PageBody::File { .. }) {
+            return None;
+        }
+    }
+    if matches!(entry.status, 204 | 206) {
+        return Some(None);
+    }
+    let identity_len = if entry.dict_gen == 0 || entry.is_derived() {
         entry.body.len() as u64
+    } else if let Some(head) = &entry.prebuilt_headers {
+        head.frame_content_len_or(|| frame_identity_len(entry, store))?
+    } else {
+        frame_identity_len(entry, store)?
     };
-    identity_len >= compress.min_size() && accept_encoding.negotiate(compress.priority()).is_some()
+    Some((identity_len >= compress.min_size()).then_some(wanted))
 }
 
-/// Build a `304 Not Modified` from a cache hit: the validators + caching directives so CF
-/// refreshes its freshness window, an `Age`, and NO body. Deliberately carries only
-/// cache-relevant headers (RFC 7232 §4.1) — not entity headers like Content-Type/Length.
-/// Like the static handler's 304 it carries the `Vary` its encoded `200` would, and echoes
-/// the `If-None-Match` token that matched through an encoded ETag variant slot.
+/// Evaluate the precondition against the same validator as the selected 2xx
+/// hit. An encoded response to a foreign strong ETag has no validator, but
+/// the wildcard still matches an existing representation.
 pub(super) fn not_modified(
     entry: &CachedResponse,
-    etag: &str,
     now: Instant,
-    if_none_match: &str,
+    condition: CachePrecondition<'_>,
+    request_path: &str,
     accept_encoding: AcceptEncoding,
     compress: &Compress,
-) -> Response {
-    let mut builder = http::Response::builder().status(StatusCode::NOT_MODIFIED);
-    if let Some(h) = builder.headers_mut() {
-        for (k, v) in &entry.headers {
-            if k == CACHE_CONTROL
-                || k == VARY
-                || k == ETAG
-                || matches!(
-                    k.as_str(),
-                    "cloudflare-cdn-cache-control"
-                        | "cdn-cache-control"
-                        | "cache-tag"
-                        | "last-modified"
-                        | "expires"
-                )
-            {
-                h.append(k.clone(), v.clone());
-            }
-        }
-        let echoed = hj_core::matched_etag_variant(if_none_match, etag);
-        if let Some(v) = echoed
-            .or_else(|| (!h.contains_key(ETAG)).then_some(etag))
-            .and_then(|e| HeaderValue::from_str(e).ok())
-        {
-            h.insert(ETAG, v);
-        }
-        if echoed.is_some_and(|t| etag_variant(t.as_bytes()).is_some())
-            || hit_would_encode(entry, accept_encoding, compress)
-        {
-            merge_vary_accept_encoding(h);
-        }
-        h.insert(AGE, HeaderValue::from(entry.age_secs(now)));
-        h.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
+    store: Option<&hj_pagecache::PageStore>,
+) -> Option<Response> {
+    if !(200..300).contains(&entry.status) || (entry.body.is_empty() && body_required(entry.status))
+    {
+        return None;
     }
-    builder
-        .body(Body::Empty)
-        .unwrap_or_else(|_| Response::new(Body::Empty))
+    let coding = selected_coding(entry, accept_encoding, compress, store, || {
+        let chain = condition.response_chain;
+        if !chain.iter().any(|file| file.has_deflate_filters()) {
+            return false;
+        }
+        let rel = condition.response_rel;
+        let basename = rel.rsplit('/').next().unwrap_or("");
+        entry
+            .headers
+            .iter()
+            .find_map(|(name, value)| {
+                (name == CONTENT_TYPE)
+                    .then_some(value)
+                    .and_then(|value| value.to_str().ok())
+            })
+            .is_some_and(|ty| {
+                hj_rewrite::Htaccess::deflate_filter_matches(
+                    chain.iter().map(std::sync::Arc::as_ref),
+                    rel,
+                    request_path,
+                    basename,
+                    ty,
+                )
+            })
+    })?;
+    let etag = entry
+        .headers
+        .iter()
+        .find_map(|(name, value)| (name == ETAG).then_some(value));
+    let tag = match (etag, coding) {
+        (Some(tag), Some(coding)) => encoded_etag(tag, coding),
+        (Some(tag), None) => Some(std::borrow::Cow::Borrowed(tag)),
+        _ => None,
+    };
+    let selected_tag = tag.as_deref().and_then(|tag| tag.to_str().ok());
+    if !condition
+        .headers
+        .get_all(http::header::IF_NONE_MATCH)
+        .iter()
+        .any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.trim() == "*"
+                    || selected_tag.is_some_and(|tag| hj_core::if_none_match_matches(value, tag))
+            })
+        })
+    {
+        return None;
+    }
+
+    let mut response = Response::new(Body::Empty);
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    let headers = response.headers_mut();
+    for (k, v) in &entry.headers {
+        if k == CACHE_CONTROL
+            || k == VARY
+            || matches!(
+                k.as_str(),
+                "cloudflare-cdn-cache-control"
+                    | "cdn-cache-control"
+                    | "cache-tag"
+                    | "last-modified"
+                    | "expires"
+            )
+        {
+            headers.append(k.clone(), v.clone());
+        }
+    }
+    if let Some(tag) = tag {
+        headers.insert(ETAG, tag.into_owned());
+    }
+    if coding.is_some() {
+        merge_vary_accept_encoding(headers);
+    }
+    headers.insert(AGE, HeaderValue::from(entry.age_secs(now)));
+    headers.insert(HDR_CACHE_STATUS, HeaderValue::from_static("hit"));
+    Some(response)
 }
 
 /// A WEAK ETag derived from the identity body (FNV-1a 64). Weak (`W/`) because the same
@@ -953,7 +1049,8 @@ mod tests {
                 true
             )
             .unwrap()
-            .0,
+            .0
+            .token(),
             "br"
         ); // brotli preferred
         assert_eq!(
@@ -964,7 +1061,8 @@ mod tests {
                 true
             )
             .unwrap()
-            .0,
+            .0
+            .token(),
             "gzip"
         ); // only gzip accepted
         assert!(pick_variant(&e, AcceptEncoding::parse(""), &Compress::default(), true).is_none()); // identity request
@@ -1187,7 +1285,8 @@ mod tests {
                 true
             )
             .unwrap()
-            .0,
+            .0
+            .token(),
             "gzip"
         );
     }
@@ -1652,16 +1751,6 @@ mod tests {
     }
 
     #[test]
-    fn if_none_match_weak_compare_and_list_and_star() {
-        let tag = "W/\"pcdeadbeef\"";
-        assert!(if_none_match_matches(tag, tag)); // exact
-        assert!(if_none_match_matches("\"pcdeadbeef\"", tag)); // weak vs strong-form compare
-        assert!(if_none_match_matches(" W/\"a\" , W/\"pcdeadbeef\" ", tag)); // list member
-        assert!(if_none_match_matches("*", tag)); // star matches any
-        assert!(!if_none_match_matches("W/\"other\"", tag)); // non-match
-    }
-
-    #[test]
     fn not_modified_carries_validators_not_body() {
         let mut e = entry_with_variants(b"<html>...</html>", &[]);
         e.headers = vec![
@@ -1684,14 +1773,25 @@ mod tests {
                 HeaderValue::from_static("Sun, 29 Nov 2026 10:00:00 GMT"),
             ),
         ];
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"pcabc\""),
+        );
         let r = not_modified(
             &e,
-            "W/\"pcabc\"",
             Instant::now(),
-            "W/\"pcabc\"",
+            CachePrecondition {
+                headers: &headers,
+                response_chain: &[],
+                response_rel: "",
+            },
+            "/",
             AcceptEncoding::parse(""),
             &Compress::default(),
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
         assert!(matches!(r.body(), Body::Empty)); // 304 has no body
         assert_eq!(r.headers().get(ETAG).unwrap(), "W/\"pcabc\"");
@@ -1720,7 +1820,10 @@ mod tests {
         let e = entry_with_variants(b"identity-body", &[("br", b"BR"), ("gzip", b"GZ")]);
         let no_br = compress_without(false, true, true);
         let ae = AcceptEncoding::parse("br, gzip");
-        assert_eq!(pick_variant(&e, ae, &no_br, true).unwrap().0, "gzip");
+        assert_eq!(
+            pick_variant(&e, ae, &no_br, true).unwrap().0.token(),
+            "gzip"
+        );
         let only_br = entry_with_variants(b"identity-body", &[("br", b"BR")]);
         let r = build_hit_response(
             &only_br,
@@ -1814,7 +1917,10 @@ mod tests {
         )
         .unwrap();
         assert!(r.headers().get(CONTENT_ENCODING).is_none());
-        assert!(!hit_would_encode(&e, AcceptEncoding::parse("br"), &c));
+        assert_eq!(
+            selected_coding(&e, AcceptEncoding::parse("br"), &c, None, || false),
+            Some(None)
+        );
     }
 
     // #797: an identity HEAD hit carries the marker the bodyless compress path keys on;
@@ -1853,52 +1959,72 @@ mod tests {
     }
 
     #[test]
-    fn not_modified_echoes_variant_tag_and_varies_when_encoded() {
+    fn not_modified_uses_the_zstd_frame_identity_length() {
+        let c = Compress::default();
+        for size in [15, 4096] {
+            let mut entry = entry_with_variants(&[], &[]);
+            entry.dict_gen = hj_compress::PLAIN_GENERATION;
+            let encoded = zstd::bulk::compress(&vec![b'x'; size], 1).unwrap();
+            entry.body = hj_pagecache::PageBody::InMem(Bytes::from(encoded));
+            let selected =
+                selected_coding(&entry, AcceptEncoding::parse("gzip"), &c, None, || false);
+            assert_eq!(selected, Some((size == 4096).then_some(Encoding::Gzip)));
+            assert_eq!(
+                selected_coding(&entry, AcceptEncoding::parse("zstd"), &c, None, || false),
+                Some(Some(Encoding::Zstd)),
+            );
+        }
+    }
+
+    #[test]
+    fn not_modified_matches_the_selected_representation_only() {
         let mut e = entry_with_variants(&[b'x'; 4096], &[("gzip", b"GZ")]);
         e.headers
             .push((ETAG, HeaderValue::from_static("\"1-2-3;;;\"")));
         let c = Compress::default();
-        let r = not_modified(
+        let check = |entry: &CachedResponse, ae, inm: &'static str, compress: &Compress| {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static(inm));
+            not_modified(
+                entry,
+                Instant::now(),
+                CachePrecondition {
+                    headers: &headers,
+                    response_chain: &[],
+                    response_rel: "",
+                },
+                "/",
+                AcceptEncoding::parse(ae),
+                compress,
+                None,
+            )
+        };
+        for (ae, tag) in [
+            ("gzip", "\"1-2-3;gz\""),
+            ("br", "\"1-2-3;br\""),
+            ("br, gzip", "\"1-2-3;gz\""), // the stored coding wins
+        ] {
+            let r = check(&e, ae, tag, &c).unwrap();
+            assert_eq!(r.headers()[ETAG], tag);
+            assert_eq!(r.headers()[VARY], "Accept-Encoding");
+            assert!(check(&e, ae, "\"1-2-3;;;\"", &c).is_none());
+            assert!(check(&e, "identity", tag, &c).is_none());
+        }
+        let r = check(
             &e,
+            "gzip",
             "\"1-2-3;;;\"",
-            Instant::now(),
-            "\"1-2-3;gz\"",
-            AcceptEncoding::parse("gzip"),
-            &c,
-        );
-        assert_eq!(r.headers()[ETAG], "\"1-2-3;gz\"");
-        assert_eq!(r.headers()[VARY], "Accept-Encoding");
-        // Per-serve encoding (no br variant) still varies.
-        let r = not_modified(
-            &e,
-            "\"1-2-3;;;\"",
-            Instant::now(),
-            "\"1-2-3;;;\"",
-            AcceptEncoding::parse("br"),
-            &c,
-        );
-        assert_eq!(r.headers()[ETAG], "\"1-2-3;;;\"");
-        assert_eq!(r.headers()[VARY], "Accept-Encoding");
-        // A variant tag held by an identity client still varies; base tag alone doesn't.
-        let r = not_modified(
-            &e,
-            "\"1-2-3;;;\"",
-            Instant::now(),
-            "\"1-2-3;br\"",
-            AcceptEncoding::parse(""),
-            &c,
-        );
-        assert_eq!(r.headers()[ETAG], "\"1-2-3;br\"");
-        assert!(r.headers().contains_key(VARY));
-        // Compression disabled: the 200 is identity, so no Vary.
-        let r = not_modified(
-            &e,
-            "\"1-2-3;;;\"",
-            Instant::now(),
-            "\"1-2-3;;;\"",
-            AcceptEncoding::parse("gzip"),
             &compress_without(false, false, false),
-        );
+        )
+        .unwrap();
         assert!(!r.headers().contains_key(VARY));
+        let (_, tag) = e.headers.iter_mut().find(|(k, _)| k == ETAG).unwrap();
+        *tag = HeaderValue::from_static("\"foreign-strong\"");
+        assert!(check(&e, "gzip", "\"foreign-strong\"", &c).is_none());
+        let r = check(&e, "gzip", "*", &c).unwrap();
+        assert!(!r.headers().contains_key(ETAG));
+        assert_eq!(r.headers()[VARY], "Accept-Encoding");
+        let r = check(&e, "identity", "\"foreign-strong\"", &c).unwrap();
+        assert_eq!(r.headers()[ETAG], "\"foreign-strong\"");
     }
 }

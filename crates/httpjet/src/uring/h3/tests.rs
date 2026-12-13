@@ -485,7 +485,9 @@ mod h3_codec_tests {
                 qpack_decoder_stream: Some(decoder),
                 ..Default::default()
             };
-            state.request_cancellations.insert(request, token.clone());
+            state
+                .request_cancellations
+                .insert(request, Some(token.clone()));
 
             let error = reject_stopped_local_critical_stream(&mut state, stopped)
                 .expect("every local control/QPACK stream is critical");
@@ -1339,44 +1341,38 @@ mod h3_codec_tests {
     fn rx_packet_arena_reclaims_dropped_packets_and_isolates_retained_slices() {
         let mut arena = RxPacketArena::default();
         let ack = [0x40u8; 64];
-        let (first, b) = arena.stage(&ack);
-        assert_eq!(b, 1);
+        let first = arena.stage(&ack);
         let first_ptr = first.as_ptr();
         drop(first);
-        arena.reclaim(b);
+        arena.reclaim_dirty();
 
         // 1,000 consecutive dropped ACK packets reuse the exact same backing address.
         for _ in 0..1000 {
-            let (pkt, bucket) = arena.stage(&ack);
-            assert_eq!(bucket, 1);
+            let pkt = arena.stage(&ack);
             assert_eq!(pkt.as_ptr(), first_ptr);
             assert_eq!(&pkt[..], &ack[..]);
             drop(pkt);
-            arena.reclaim(bucket);
+            arena.reclaim_dirty();
         }
 
-        // Zero-gap mid-size buckets (`257..=512` -> bucket 3, `513..=1024` -> bucket 4)
+        // Zero-gap mid-size buckets (`257..=512` -> b512, `513..=1024` -> b1024)
         // cover H3 request packets carrying User-Agent/Cookie/coalesced streams.
-        for (len, expected_bucket, cap_bound) in
-            [(300usize, 3u8, 512usize), (420, 3, 512), (600, 4, 1024)]
-        {
+        for (len, cap_bound) in [(300usize, 512usize), (420, 512), (600, 1024)] {
             let mid = numbered(len);
-            let (p1, b1) = arena.stage(&mid);
-            assert_eq!(b1, expected_bucket);
+            let p1 = arena.stage(&mid);
             let ptr1 = p1.as_ptr();
             drop(p1);
-            arena.reclaim(b1);
+            arena.reclaim_dirty();
 
-            let (p2, b2) = arena.stage(&mid);
-            assert_eq!(b2, expected_bucket);
+            let p2 = arena.stage(&mid);
             assert_eq!(p2.as_ptr(), ptr1);
             let retained_mid = p2.freeze();
-            arena.reclaim(b2);
+            arena.reclaim_dirty();
 
-            let (p3, b3) = arena.stage(&mid);
+            let p3 = arena.stage(&mid);
             assert_ne!(p3.as_ptr(), retained_mid.as_ptr());
             drop(p3);
-            arena.reclaim(b3);
+            arena.reclaim_dirty();
 
             let owned_mid = retained_mid
                 .try_into_mut()
@@ -1385,18 +1381,17 @@ mod h3_codec_tests {
             assert!(owned_mid.capacity() <= cap_bound);
         }
 
-        // Retaining a frozen slice forces reclaim() to release sole ownership
+        // Retaining a frozen slice forces reclaim_dirty() to release sole ownership
         // (<= 1536 B, never shared with the next packet).
         let payload = numbered(1200);
-        let (pkt, bucket) = arena.stage(&payload);
-        assert_eq!(bucket, 5);
+        let pkt = arena.stage(&payload);
         let retained = pkt.freeze();
-        arena.reclaim(bucket);
+        arena.reclaim_dirty();
 
-        let (next, next_bucket) = arena.stage(&payload);
+        let next = arena.stage(&payload);
         assert_ne!(next.as_ptr(), retained.as_ptr());
         drop(next);
-        arena.reclaim(next_bucket);
+        arena.reclaim_dirty();
 
         let owned = retained
             .try_into_mut()
@@ -2153,7 +2148,7 @@ mod h3_codec_tests {
         let token = CancellationToken::new();
         let mut st = H3State::default();
         st.send_stall_timeout = Some(timeout);
-        st.request_cancellations.insert(id, token.clone());
+        st.request_cancellations.insert(id, Some(token.clone()));
         for (stream, stall) in [
             (
                 id,
@@ -2208,7 +2203,7 @@ mod h3_codec_tests {
         let token = CancellationToken::new();
         let (ack_tx, ack_rx) = flume::bounded(1);
         let mut state = H3State::default();
-        state.request_cancellations.insert(id, token.clone());
+        state.request_cancellations.insert(id, Some(token.clone()));
         state.pending.insert(
             id,
             PendingSend {
@@ -2239,6 +2234,23 @@ mod h3_codec_tests {
             ack_rx.try_recv(),
             Err(flume::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn queued_inline_requests_are_tracked_until_completion_or_cancellation() {
+        let id = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 4);
+        let task = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 5);
+        let token = CancellationToken::new();
+        let mut st = H3State::default();
+        st.request_cancellations.insert(id, None);
+        st.request_cancellations.insert(task, Some(token.clone()));
+        assert!(st.request_cancellations.contains_key(&id));
+        cancel_dispatched_request(&mut st, id);
+        assert!(!st.request_cancellations.contains_key(&id));
+        assert!(!token.is_cancelled());
+        st.request_cancellations.insert(id, None);
+        drop(st);
+        assert!(token.is_cancelled());
     }
 
     #[tokio::test]
@@ -2292,6 +2304,7 @@ mod h3_codec_tests {
                 ))),
                 lease: None,
                 fin_seen: false,
+                raw_memo_probed: false,
             },
         );
         // A second, still-open stream must be untouched.
@@ -2310,6 +2323,7 @@ mod h3_codec_tests {
                 ))),
                 lease: None,
                 fin_seen: false,
+                raw_memo_probed: false,
             },
         );
         st.total_req_bytes
@@ -2607,7 +2621,7 @@ mod h3_codec_tests {
         let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
         let mut context = Context::from_waker(&waker);
-        let mut empty = Box::pin(pending_work_wait(false));
+        let mut empty = Box::pin(pending_work_wait(false, true));
         assert_eq!(empty.as_mut().poll(&mut context), Poll::Pending);
         assert_eq!(empty.as_mut().poll(&mut context), Poll::Pending);
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
@@ -2626,7 +2640,7 @@ mod h3_codec_tests {
                 })
                 .await;
                 assert_eq!(resumed.get(), turn);
-                pending_work_wait(true).await;
+                pending_work_wait(true, true).await;
                 assert_eq!(resumed.get(), turn + 1);
             }
         });
@@ -3806,6 +3820,7 @@ mod admission_tests {
         let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
             panic!("this regression expires handshakes, not application requests")
         });
+        let bridge = std::rc::Rc::new(bridge);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let local = socket.local_addr().unwrap();
@@ -3822,7 +3837,7 @@ mod admission_tests {
         let mut epoch = 1;
         let inflight = std::rc::Rc::new(std::cell::Cell::new(1));
         let resumed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = local_comp_channel(1);
         let mut work = FxConnSet::default();
         let mut runtime = crate::uring::build_core_runtime().unwrap();
         runtime.block_on(async {
@@ -3894,7 +3909,7 @@ mod admission_tests {
                     assert!(!resumed.get(), "old control unexpectedly yielded");
                     assert_eq!(inflight.get(), 1);
                 } else {
-                    complete_overdue_pump(pump).await;
+                    complete_overdue_pump(pump, true).await;
                     assert!(
                         resumed.get(),
                         "deferred request missed the scheduler boundary"
@@ -3972,6 +3987,7 @@ mod admission_tests {
         let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
             panic!("this regression has no application requests")
         });
+        let bridge = std::rc::Rc::new(bridge);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let local = socket.local_addr().unwrap();
@@ -3983,7 +3999,7 @@ mod admission_tests {
         let mut deadlines = ConnectionDeadlineIndex::default();
         let mut epoch = 1;
         let inflight = std::rc::Rc::new(std::cell::Cell::new(0));
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = local_comp_channel(1);
         let mut work = FxConnSet::from_iter([e.hd]);
         let mut runtime = crate::uring::build_core_runtime().unwrap();
         runtime.block_on(async {
@@ -4018,7 +4034,7 @@ mod admission_tests {
             .await;
             assert_eq!(work, FxConnSet::from_iter([e.hd]));
             assert!(deadlines.next().is_none_or(|deadline| deadline > near));
-            pending_work_wait(!work.is_empty()).await;
+            pending_work_wait(!work.is_empty(), true).await;
             pump::<1>(
                 &udp,
                 None,
@@ -4122,6 +4138,122 @@ mod admission_tests {
     }
 
     #[test]
+    fn first_response_flush_requires_a_new_isolated_request() {
+        let mut h = Harness::new(65_000);
+        let now = Instant::now();
+        let peer = spoofed(91);
+        let mut e = h.establish(peer, now);
+        let mut coalesce = 0;
+        for expected in [FlushMode::FirstResponse, FlushMode::Coalesce] {
+            let id = e.client.streams().open(Dir::Bi).unwrap();
+            let mut stream = e.client.send_stream(id);
+            stream.write(b"request").unwrap();
+            stream.finish().unwrap();
+            h.to_server(&mut e.conns, &mut e.client, peer, now);
+            let conn = e.conns.get_mut(&e.hd).unwrap();
+            assert_eq!(conn.streams().accept(Dir::Bi), Some(id));
+            assert_eq!(FlushMode::for_requests(true, conn, &mut coalesce), expected);
+            assert_eq!(
+                FlushMode::for_requests(false, conn, &mut coalesce),
+                FlushMode::Coalesce
+            );
+            if expected == FlushMode::FirstResponse {
+                // Use the isolated connection to simulate the tail of a burst.
+                coalesce = 8;
+                for remaining in (0..8).rev() {
+                    assert_eq!(
+                        FlushMode::for_requests(false, conn, &mut coalesce),
+                        FlushMode::Coalesce
+                    );
+                    assert_eq!(
+                        FlushMode::for_requests(true, conn, &mut coalesce),
+                        FlushMode::Coalesce
+                    );
+                    assert_eq!(coalesce, remaining);
+                }
+                assert_eq!(
+                    FlushMode::for_requests(true, conn, &mut coalesce),
+                    FlushMode::FirstResponse
+                );
+            }
+        }
+        assert_eq!(coalesce, 8);
+    }
+
+    #[test]
+    fn first_response_keeps_the_unsent_batch_on_backpressure() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let state = UdpSocketState::new(UdpSockRef::from(&socket)).unwrap();
+        let mut h = Harness::new(65_000);
+        let now = Instant::now();
+        let mut e = h.establish(sink.local_addr().unwrap(), now);
+        let conn = e.conns.get_mut(&e.hd).unwrap();
+        let id = conn.streams().open(Dir::Uni).unwrap();
+        let body = vec![0x5a; 96 * 1024];
+        assert_eq!(conn.send_stream(id).write(&body).unwrap(), body.len());
+        let before = conn.stats().udp_tx.datagrams;
+        let mut rt = crate::uring::build_core_runtime().unwrap();
+        rt.block_on(async {
+            let udp = IoUringDatagram::from_parts_with_limit(
+                UdpSocket::from_std(socket).unwrap(),
+                state,
+                GsoSegments::ThirtyTwo,
+                SendBatch::Four,
+            );
+            assert_eq!(FlushMode::Coalesce.first_batch(&udp), MAX_TX_DATAGRAMS);
+            assert_eq!(FlushMode::Standalone.first_batch(&udp), MAX_TX_DATAGRAMS);
+            if udp.transmit_segment_cap(MAX_TX_DATAGRAMS) <= MAX_TX_DATAGRAMS / 2 {
+                assert_eq!(FlushMode::FirstResponse.first_batch(&udp), MAX_TX_DATAGRAMS);
+                return;
+            }
+            let limit = FlushMode::FirstResponse.first_batch(&udp);
+            assert_eq!(limit, MAX_TX_DATAGRAMS / 2);
+            udp.defer_next_batch_for_test();
+            let mut scratch = Vec::with_capacity(MAX_DATAGRAM);
+            assert!(flush_conn_batched(
+                &udp,
+                &mut e.conns,
+                e.hd,
+                now,
+                &mut scratch,
+                FlushMode::FirstResponse,
+            ));
+            assert!(udp.send_blocked());
+            assert!(udp.pending_send_count() > 0);
+            assert_eq!(FlushMode::FirstResponse.first_batch(&udp), MAX_TX_DATAGRAMS);
+            let produced = e.conns[&e.hd].stats().udp_tx.datagrams - before;
+            assert_eq!(produced, limit as u64);
+            monoio::time::timeout(Duration::from_secs(1), udp.writable())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(udp.flush_pending());
+            assert_eq!(udp.pending_send_count(), 0);
+            // Test the whole turn with fresh congestion credit. The first
+            // connection has no peer ACKing the previous 24 datagrams.
+            let mut e = h.establish(sink.local_addr().unwrap(), now);
+            let conn = e.conns.get_mut(&e.hd).unwrap();
+            let id = conn.streams().open(Dir::Uni).unwrap();
+            assert_eq!(conn.send_stream(id).write(&body).unwrap(), body.len());
+            let before = e.conns[&e.hd].stats().udp_tx.datagrams;
+            assert!(flush_conn_batched(
+                &udp,
+                &mut e.conns,
+                e.hd,
+                now,
+                &mut scratch,
+                FlushMode::FirstResponse,
+            ));
+            let produced = e.conns[&e.hd].stats().udp_tx.datagrams - before;
+            assert_eq!(produced, MAX_TX_DATAGRAMS as u64);
+            assert!(udp.has_pending_sends());
+            assert!(udp.flush_pending());
+        });
+    }
+
+    #[test]
     fn flush_conn_follows_quinn_udp_disabling_segmentation_offload() {
         for (requested, batch) in [GsoSegments::Ten, GsoSegments::Twenty]
             .into_iter()
@@ -4196,6 +4328,7 @@ mod admission_tests {
                     batch,
                 );
                 assert_eq!(udp.transmit_segment_cap(MAX_TX_DATAGRAMS), 1);
+                assert_eq!(FlushMode::FirstResponse.first_batch(&udp), MAX_TX_DATAGRAMS);
                 flush_conn(&udp, &mut e.conns, e.hd, now, &mut tbuf).await;
             });
             // A successful send need not be immediately visible to a nonblocking
@@ -4625,7 +4758,7 @@ mod admission_tests {
         e.h3.get_mut(&e.hd)
             .unwrap()
             .request_cancellations
-            .insert(id, CancellationToken::new());
+            .insert(id, Some(CancellationToken::new()));
         let wire = encode_h3_response(
             http::StatusCode::OK,
             &http::HeaderMap::new(),
@@ -4857,7 +4990,7 @@ mod admission_tests {
             for stream in dispatched {
                 drop(take_request_for_dispatch(st, stream));
                 let token = CancellationToken::new();
-                st.request_cancellations.insert(stream, token.clone());
+                st.request_cancellations.insert(stream, Some(token.clone()));
                 tokens.push(token);
             }
             if let Some(completed) = completed {
@@ -5674,7 +5807,7 @@ mod admission_tests {
         e.h3.get_mut(&e.hd)
             .unwrap()
             .request_cancellations
-            .insert(s1, CancellationToken::new());
+            .insert(s1, Some(CancellationToken::new()));
         write_completion(
             &mut e.conns,
             &mut e.h3,
@@ -5708,7 +5841,7 @@ mod admission_tests {
         e.h3.get_mut(&e.hd)
             .unwrap()
             .request_cancellations
-            .insert(s2, CancellationToken::new());
+            .insert(s2, Some(CancellationToken::new()));
         write_completion(
             &mut e.conns,
             &mut e.h3,

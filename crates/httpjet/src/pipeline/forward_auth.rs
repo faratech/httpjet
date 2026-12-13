@@ -633,6 +633,21 @@ fn jwks_cache() -> &'static DashMap<String, CachedJwks> {
     CACHE.get_or_init(DashMap::new)
 }
 
+/// Last failed fetch per JWKS URL, kept whether or not keys are cached: without it,
+/// a provider down at a cold start (or past `jwks_max_stale_secs`) had every waiter
+/// on the single-flight lock make its own 5 s fetch in turn. Bounded by the
+/// configured URLs.
+fn jwks_failures() -> &'static DashMap<String, Instant> {
+    static FAILURES: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    FAILURES.get_or_init(DashMap::new)
+}
+
+fn jwks_failed_recently(url: &str) -> bool {
+    jwks_failures()
+        .get(url)
+        .is_some_and(|failed| failed.elapsed() < JWKS_ERROR_BACKOFF)
+}
+
 fn jwks_inflight() -> &'static DashMap<String, Arc<tokio::sync::Mutex<()>>> {
     static LOCKS: OnceLock<DashMap<String, Arc<tokio::sync::Mutex<()>>>> = OnceLock::new();
     LOCKS.get_or_init(DashMap::new)
@@ -678,6 +693,9 @@ async fn fetch_jwks(
     if let Some(keys) = try_cached_jwks(url, ttl, max_stale, force) {
         return Ok(keys);
     }
+    if jwks_failed_recently(url) {
+        return Err("jwks endpoint failed recently; not retried yet".to_string());
+    }
 
     // Single-flight coalescing per JWKS URL so concurrent TTL expirations
     // issue only one upstream fetch instead of a thundering herd.
@@ -690,6 +708,9 @@ async fn fetch_jwks(
     // Re-check cache after acquiring the single-flight lock.
     if let Some(keys) = try_cached_jwks(url, ttl, max_stale, force) {
         return Ok(keys);
+    }
+    if jwks_failed_recently(url) {
+        return Err("jwks endpoint failed recently; not retried yet".to_string());
     }
 
     let fetch_res: Result<Vec<JwkKey>, String> = async {
@@ -730,6 +751,7 @@ async fn fetch_jwks(
     let now = Instant::now();
     match fetch_res {
         Ok(keys) => {
+            jwks_failures().remove(url);
             jwks_cache().insert(
                 url.to_string(),
                 CachedJwks {
@@ -742,6 +764,7 @@ async fn fetch_jwks(
             Ok(keys)
         }
         Err(err) => {
+            jwks_failures().insert(url.to_string(), now);
             // Stale-while-error fallback: preserve last-known-good keys during
             // transient IdP outages up to `max_stale`, then fail closed.
             if let Some(mut entry) = jwks_cache().get_mut(url) {
@@ -2240,6 +2263,45 @@ mod tests {
         let backed_off = fetch_jwks(&url, 10, 3600, false).await.unwrap();
         assert_eq!(backed_off.len(), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1410: with no usable cached keys, a failed fetch must hold off the requests
+    /// queued behind it instead of each making its own fetch in turn.
+    #[tokio::test]
+    async fn jwks_failure_without_cached_keys_is_not_refetched_by_every_waiter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/cold-jwks.json");
+        let (r1, r2, r3, r4) = tokio::join!(
+            fetch_jwks(&url, 10, 3600, false),
+            fetch_jwks(&url, 10, 3600, false),
+            fetch_jwks(&url, 10, 3600, true),
+            fetch_jwks(&url, 10, 3600, false),
+        );
+        assert!(r1.is_err() && r2.is_err() && r3.is_err() && r4.is_err());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "one fetch for the whole queue"
+        );
+        assert!(fetch_jwks(&url, 10, 3600, false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "still inside the backoff");
     }
 
     #[tokio::test]

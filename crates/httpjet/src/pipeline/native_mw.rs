@@ -186,7 +186,7 @@ pub(crate) fn strip_prefix_if_configured(
 }
 
 // ---------------------------------------------------------------------------
-// F1 + F2 + F4: Post-dispatch middleware (autoindex, spa_fallback, error_pages, CORS)
+// F1 + F2: Post-dispatch middleware (spa_fallback, error_pages, CORS)
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn post_dispatch(
@@ -198,27 +198,6 @@ pub(crate) async fn post_dispatch(
 ) -> Response {
     let vh = &ctx.vhost;
     let is_get_or_head = *method == Method::GET || *method == Method::HEAD;
-
-    // F4: Opt-in autoindex directory listing ONLY when the static handler reported
-    // a directory without an index file (and `.htaccess` did not forbid via Options -Indexes).
-    let autoindex_candidate = resp
-        .extensions_mut()
-        .remove::<hj_core::AutoindexCandidate>()
-        .is_some();
-    if resp.status() == StatusCode::NOT_FOUND
-        && vh.autoindex
-        && is_get_or_head
-        && autoindex_candidate
-        && let Some(listing) = try_render_autoindex(
-            &vh.doc_root,
-            req_path,
-            vh.allow_symbol_link,
-            *method == Method::HEAD,
-        )
-        .await
-    {
-        resp = listing;
-    }
 
     // F1: SPA fallback on 404 — only for client-side routes (not proxy/app routes
     // and not missing static assets with a file extension like `.js`/`.css`/`.png`).
@@ -503,22 +482,6 @@ async fn check_basic_auth(
     req: &Request,
     rule: &BasicAuthConfig,
 ) -> Result<(), Response> {
-    let Some(mut attempt) =
-        super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ctx.client_ip)
-    else {
-        state
-            .metrics
-            .native_auth
-            .basic_auth_deny
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Err(http::Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header(header::RETRY_AFTER, "1")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::Full(Bytes::from_static(b"Too Many Requests\n")))
-            .unwrap_or_else(|_| empty_status_resp(StatusCode::TOO_MANY_REQUESTS)));
-    };
-
     let creds = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -538,9 +501,26 @@ async fn check_basic_auth(
         .and_then(|b64| B64_STD.decode(b64).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok());
 
+    // A request without credentials (every browser's first request) is answered with
+    // the challenge and not charged: only a credential that is checked is an attempt.
     if let Some(decoded) = creds
         && let Some((user, pass)) = decoded.split_once(':')
     {
+        let Some(mut attempt) =
+            super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ctx.client_ip)
+        else {
+            state
+                .metrics
+                .native_auth
+                .basic_auth_deny
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(http::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "1")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::Full(Bytes::from_static(b"Too Many Requests\n")))
+                .unwrap_or_else(|_| empty_status_resp(StatusCode::TOO_MANY_REQUESTS)));
+        };
         let _slot = match attempt.client_slot().await {
             Ok(s) => s,
             Err(resp) => {
@@ -557,12 +537,10 @@ async fn check_basic_auth(
         let users = rule.users.clone();
         let htpasswd_file = rule.htpasswd_file.clone();
         let ok = tokio::task::spawn_blocking(move || {
-            // Fixed valid bcrypt hash used when the username is unknown so
-            // response latency cannot distinguish known from unknown users.
-            const DUMMY_BCRYPT_HASH: &str =
-                "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
             let mut matched_user = false;
+            let mut cost = None;
             for (u, hash) in &users {
+                cost = cost.max(bcrypt_cost(hash));
                 if *u == user {
                     matched_user = true;
                     if verify_bcrypt_hash(&pass, hash) {
@@ -574,6 +552,7 @@ async fn check_basic_auth(
                 && let Some(entries) = load_htpasswd_cached(&file_path)
             {
                 for (u, hash) in entries.iter() {
+                    cost = cost.max(bcrypt_cost(hash));
                     if *u == user {
                         matched_user = true;
                         if verify_bcrypt_hash(&pass, hash) {
@@ -582,8 +561,10 @@ async fn check_basic_auth(
                     }
                 }
             }
-            if !matched_user {
-                let _ = verify_bcrypt_hash(&pass, DUMMY_BCRYPT_HASH);
+            // An unknown user is verified against a hash of the realm's own cost, so
+            // the response time does not tell known from unknown users.
+            if !matched_user && let Some(dummy) = dummy_bcrypt_hash(cost.unwrap_or(10)) {
+                let _ = verify_bcrypt_hash(&pass, &dummy);
             }
             false
         })
@@ -617,6 +598,49 @@ async fn check_basic_auth(
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::Full(Bytes::from_static(b"Unauthorized\n")))
         .unwrap_or_else(|_| empty_status_resp(StatusCode::UNAUTHORIZED)))
+}
+
+/// The highest cost the unknown-user dummy verify is run at: one typo'd or hostile
+/// htpasswd line must not make every unknown-user attempt a multi-second hash.
+const MAX_DUMMY_BCRYPT_COST: u32 = 14;
+
+/// The cost of a well-formed (60-byte) `$2a$`/`$2b$`/`$2y$` bcrypt hash, at most
+/// [`MAX_DUMMY_BCRYPT_COST`].
+fn bcrypt_cost(hash: &str) -> Option<u32> {
+    if hash.len() != 60 {
+        return None;
+    }
+    let rest = hash
+        .strip_prefix("$2a$")
+        .or_else(|| hash.strip_prefix("$2b$"))
+        .or_else(|| hash.strip_prefix("$2y$"))?;
+    rest.get(..2)?
+        .parse::<u32>()
+        .ok()
+        .filter(|cost| (4..=31).contains(cost))
+        .map(|cost| cost.min(MAX_DUMMY_BCRYPT_COST))
+}
+
+/// One bcrypt hash per cost, made once on first use; a first use at one cost does
+/// not hold up verifications at another.
+fn dummy_bcrypt_hash(cost: u32) -> Option<Arc<str>> {
+    type Slot = Arc<OnceLock<Option<Arc<str>>>>;
+    static DUMMIES: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Slot>>> =
+        OnceLock::new();
+    let slot = Arc::clone(
+        DUMMIES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(cost)
+            .or_default(),
+    );
+    slot.get_or_init(|| {
+        bcrypt::hash("httpjet-unknown-user", cost)
+            .ok()
+            .map(Arc::from)
+    })
+    .clone()
 }
 
 fn verify_bcrypt_hash(password: &str, hash: &str) -> bool {
@@ -781,18 +805,18 @@ fn href_encode_segment(s: &str) -> String {
     out
 }
 
-async fn try_render_autoindex(
-    doc_root: &Path,
+pub(super) async fn try_render_autoindex(
+    directory: hj_core::AutoindexCandidate,
+    dir: &Path,
     req_path: &str,
-    allow_symlink: bool,
     head_only: bool,
+    acl: &std::sync::Arc<hj_acl::AccessControl>,
 ) -> Option<Response> {
-    let doc_root = doc_root.to_path_buf();
+    let dir = dir.to_path_buf();
     let req_path = req_path.to_string();
+    let acl = std::sync::Arc::clone(acl);
     tokio::task::spawn_blocking(move || {
-        let dir = safe_confined_path(&doc_root, &req_path, allow_symlink)?;
-        let meta = std::fs::metadata(&dir).ok()?;
-        if !meta.is_dir() {
+        if acl.deny_dir_match(&dir) {
             return None;
         }
         // Redirect `/sub` -> `/sub/` so browser relative `<a href="...">` links resolve
@@ -804,20 +828,22 @@ async fn try_render_autoindex(
 
         let mut dirs = Vec::new();
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+        use std::os::unix::ffi::OsStrExt;
+        use rustix::fs::{AtFlags, Dir, FileType, statat};
+        for entry in Dir::read_from(&*directory.0).ok()?.flatten() {
+            let entry_name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+            let name = entry_name.to_string_lossy();
+            if name.starts_with('.') || acl.deny_dir_match(&dir.join(entry_name)) {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_symlink() && !allow_symlink {
+            let Ok(stat) = statat(&*directory.0, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) else {
                 continue;
-            }
+            };
+            let ft = FileType::from_raw_mode(stat.st_mode);
             if ft.is_dir() {
-                dirs.push(name);
+                dirs.push(name.into_owned());
             } else if ft.is_file() {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                files.push((name, size));
+                files.push((name.into_owned(), stat.st_size));
             }
         }
         dirs.sort();
@@ -862,6 +888,11 @@ async fn try_render_autoindex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_acl() -> std::sync::Arc<hj_acl::AccessControl> {
+        std::sync::Arc::new(hj_acl::AccessControl::from_security(&Default::default()).unwrap())
+    }
+
     use hj_core::config::Context;
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
@@ -961,14 +992,20 @@ mod tests {
         assert!(safe_confined_path(&dir, "/escape.txt", false).is_none());
 
         // S5: Directory without trailing slash returns 301 to /sub/.
-        let redir = try_render_autoindex(&dir, "/sub", false, false)
+        let acl = default_acl();
+        let sub = dir.join("sub");
+        let pinned = hj_core::AutoindexCandidate(Arc::new(std::fs::File::open(&sub).unwrap()));
+        let redir = try_render_autoindex(pinned.clone(), &sub, "/sub", false, &acl)
             .await
             .unwrap();
         assert_eq!(redir.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(redir.headers().get(header::LOCATION).unwrap(), "/sub/");
 
-        // S1: Autoindex hides dotfiles, percent-encodes href, and HTML-escapes text.
-        let listing = try_render_autoindex(&dir, "/sub/", false, false)
+        // Replacing the pathname after resolution cannot change which directory is listed.
+        std::fs::rename(&sub, dir.join("original-sub")).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("replacement.txt"), b"replacement").unwrap();
+        let listing = try_render_autoindex(pinned, &sub, "/sub/", false, &acl)
             .await
             .unwrap();
         assert_eq!(listing.status(), StatusCode::OK);
@@ -977,6 +1014,7 @@ mod tests {
         };
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!html.contains(".secret"));
+        assert!(!html.contains("replacement.txt"));
         assert!(html.contains("href=\"a%23b%3Fc%3C1%3E.txt\""));
         assert!(html.contains(">a#b?c&lt;1&gt;.txt</a>"));
 
@@ -1235,5 +1273,65 @@ mod tests {
             extract_redirect_host(Some("evil.example"), "canonical.example")
         };
         assert_eq!(host, "canonical.example");
+    }
+
+    /// #1411: every browser's first request to a protected page carries no
+    /// credentials. Charging it as an attempt let clients sharing an address lock
+    /// each other out with 429s.
+    #[tokio::test]
+    async fn basic_auth_requests_without_credentials_are_not_charged() {
+        let dir = std::env::temp_dir().join(format!("hj-ba-charge-{}", hj_core::reqid::next()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::pipeline::e2e::build_state(dir.clone());
+        let rule = BasicAuthConfig {
+            path_prefix: "/admin/".into(),
+            exclude_prefixes: vec![],
+            realm: "r".into(),
+            users: vec![("alice".into(), bcrypt::hash("pw", 4).unwrap())],
+            htpasswd_file: None,
+        };
+        let ctx = ctx_with_vhost(VHostConfig::default());
+        let request = |authorization: Option<&str>| {
+            let mut builder = http::Request::builder().uri("/admin/");
+            if let Some(value) = authorization {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            builder.body(hj_core::body::empty_incoming()).unwrap()
+        };
+        for _ in 0..64 {
+            let denied = check_basic_auth(&state, &ctx, &request(None), &rule)
+                .await
+                .unwrap_err();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+        let valid = format!("Basic {}", B64_STD.encode("alice:pw"));
+        assert!(
+            check_basic_auth(&state, &ctx, &request(Some(&valid)), &rule)
+                .await
+                .is_ok(),
+            "credential-less challenges must not use up the attempt budget"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dummy_verify_uses_the_realms_bcrypt_cost() {
+        let well_formed = |prefix: &str| format!("{prefix}{}", "a".repeat(53));
+        assert_eq!(bcrypt_cost(&well_formed("$2y$12$")), Some(12));
+        assert_eq!(bcrypt_cost(&well_formed("$2b$04$")), Some(4));
+        assert_eq!(
+            bcrypt_cost(&well_formed("$2b$31$")),
+            Some(MAX_DUMMY_BCRYPT_COST)
+        );
+        assert_eq!(
+            bcrypt_cost("$2y$31$garbage"),
+            None,
+            "a malformed line sets no cost"
+        );
+        assert_eq!(bcrypt_cost("{SHA}abc"), None);
+        assert_eq!(bcrypt_cost(&well_formed("$2b$99$")), None);
+        let dummy = dummy_bcrypt_hash(5).unwrap();
+        assert_eq!(bcrypt_cost(&dummy), Some(5));
+        assert!(Arc::ptr_eq(&dummy, &dummy_bcrypt_hash(5).unwrap()));
     }
 }

@@ -359,7 +359,7 @@ impl IoUringDatagram {
         let name_len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
         if let Some(ref fixed) = self.fixed_fd
             && let Ok(stream) = monoio::buf_ring::RecvMsgMultiStream::new_fixed(
-                fixed.slot(),
+                fixed,
                 Rc::clone(ring),
                 name_len,
                 128,

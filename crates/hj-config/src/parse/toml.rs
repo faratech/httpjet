@@ -1238,6 +1238,7 @@ pub(crate) fn parse_toml_config(
             basic_auth,
             error_pages,
             autoindex: vh.autoindex,
+            autoindex_off_contexts: Vec::new(),
             ..Default::default()
         };
 

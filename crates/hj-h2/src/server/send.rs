@@ -190,7 +190,7 @@ pub(super) const DIRECT_EMIT_MAX_BYTES: usize = 45_056;
 /// Emit `1..=N` `mf`-sized DATA frames for an already-registered `backing`
 /// slice directly into `out`, marking the final frame `END_STREAM`.
 #[inline]
-fn emit_direct_backing_frames(
+pub(super) fn emit_direct_backing_frames(
     out: &mut OutQueue,
     stream_id: u32,
     backing: usize,
@@ -440,7 +440,11 @@ pub(super) fn begin_ready_response(
         Body::Stream(s) => {
             use http_body::Body as _;
             s.size_hint().exact().is_none_or(|n| {
-                head.headers
+                // A shared response normally has an empty ordinary map.
+                // Check the header block selected for transmission.
+                shared_headers
+                    .as_ref()
+                    .map_or(&head.headers, |shared| shared.0.as_ref())
                     .get(http::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok())
@@ -1021,6 +1025,10 @@ fn note_send_blocked(st: &mut OutStream, conn_starved: bool) -> bool {
 pub(super) struct SendSchedule {
     pub(super) ready: VecDeque<u32>,
     connection_wait: VecDeque<u32>,
+    /// True once any stream in `outstreams` has acquired a send-stall timer.
+    /// Cleared when `reset_stalled_streams` observes no remaining stalled streams,
+    /// avoiding an O(active_streams) scan on every healthy `pump_streams_merged` pass.
+    pub(super) has_stalled: bool,
 }
 
 impl SendSchedule {
@@ -1064,11 +1072,19 @@ pub(super) fn pump_streams(
         if !st.done {
             let window_before = st.window;
             pump_one_frame(sid, st, out, send_conn, max_frame);
-            // When no other stream is queued for round-robin fairness, drain
-            // additional frames from this already-fetched stream without
-            // repeated `SendSchedule` queue + `outstreams` hash lookups.
+            // Small responses can finish in one turn. A larger response
+            // must rotate if its tail could exhaust shared credit. Reserve
+            // a frame per other ready stream before allowing three extras.
+            // ARM receivers also benefit from rotation with ample credit.
+            let finish_quantum = st.eof
+                && (st.pending.len() <= 64 * 1024
+                    || (!cfg!(target_arch = "aarch64")
+                        && st.pending_len() <= 64 * 1024
+                        && (*send_conn).max(0) as usize
+                            >= (send_schedule.ready.len() + 3).saturating_mul(max_frame)));
+            let mut extra_frames = 0usize;
             while !st.done
-                && send_schedule.ready.is_empty()
+                && (send_schedule.ready.is_empty() || (finish_quantum && extra_frames < 3))
                 && out.remaining_data() > 0
                 && !st.pending_is_empty()
                 && st.window > 0
@@ -1077,6 +1093,7 @@ pub(super) fn pump_streams(
                 if !pump_one_frame(sid, st, out, send_conn, max_frame) {
                     break;
                 }
+                extra_frames += 1;
             }
             if !st.done && st.pending_is_empty() && !st.eof && !st.pulling {
                 if let Some(body) = st.body.take() {
@@ -1100,6 +1117,9 @@ pub(super) fn pump_streams(
                 // per healthy 64 KiB response that completes inside one `pump_streams` pass.
                 if st.stall.is_some() || (has_pending && !still_runnable) {
                     st.stall = advance_stall(st.stall, sent, has_pending);
+                    if st.stall.is_some() {
+                        send_schedule.has_stalled = true;
+                    }
                 }
                 if has_pending && st.window > 0 {
                     // A stream that spent the last credit goes behind
@@ -1692,6 +1712,67 @@ mod tests {
             [3],
             "new connection credit must go to the stream skipped in the prior round"
         );
+    }
+
+    #[test]
+    fn large_responses_share_limited_credit_even_when_the_tail_fits_in_four_frames() {
+        const FRAME: usize = 16 * 1024;
+        for (len, frames) in [
+            (4 * FRAME, 4),
+            (4 * FRAME + 1, 4),
+            (6 * FRAME, 4),
+            (4 * FRAME + 1, 5),
+        ] {
+            let mut streams = FxHashMap::default();
+            for sid in [1, 3] {
+                streams.insert(
+                    sid,
+                    OutStream {
+                        completion: None,
+                        pending: Bytes::from(vec![0; len]),
+                        pending_off: 0,
+                        out_backing: None,
+                        body: None,
+                        pulling: false,
+                        eof: true,
+                        done: false,
+                        window: len as i64,
+                        cancel: None,
+                        stall: None,
+                        send_blocked: false,
+                        send_queued: true,
+                    },
+                );
+            }
+            let mut schedule = SendSchedule {
+                ready: VecDeque::from([1, 3]),
+                ..Default::default()
+            };
+            let mut out = OutQueue::default();
+            let mut credit = (frames * FRAME) as i64;
+            let mut pulls = Pulls::new();
+            pump_streams(
+                &mut streams,
+                &mut schedule,
+                &mut out,
+                &mut credit,
+                &mut pulls,
+                &PeerSettings::default(),
+            );
+            assert_eq!(credit, 0);
+            if len == 4 * FRAME {
+                assert!(!streams.contains_key(&1));
+                assert_eq!(streams[&3].pending_off, 0);
+            } else if frames == 5 {
+                let first = if cfg!(target_arch = "aarch64") { 3 } else { 4 };
+                assert_eq!(streams[&1].pending_off, first * FRAME);
+                assert_eq!(streams[&3].pending_off, (frames - first) * FRAME);
+            } else {
+                for sid in [1, 3] {
+                    assert_eq!(streams[&sid].pending_off, 2 * FRAME, "len={len} sid={sid}");
+                }
+            }
+        }
     }
 
     #[test]

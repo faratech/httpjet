@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use hj_core::{Body, Request, Response};
+use hj_core::{Body, Proto, Request, Response};
 use hj_rewrite::{Htaccess, RuleSet};
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -96,14 +96,15 @@ pub(super) enum HostSource {
 pub(super) struct MemoKey<'a> {
     pub generation: u64,
     pub allow_page_responses: bool,
+    /// Replay permission for a promoted file, independent of its cache identity.
+    pub allow_file_replay: bool,
     pub response_epoch: Option<&'a str>,
     pub purge_epoch: u64,
     pub listener: &'a str,
     pub https: bool,
-    /// The request arrived over HTTP/3. The response transforms run before the store
-    /// and `Alt-Svc` is added for every TLS protocol except HTTP/3, so the two
-    /// classes finish with different headers.
-    pub h3: bool,
+    /// H1 and H2 can share headers, but a promoted file can require different
+    /// body scheduling on the two transports.
+    pub proto: Proto,
     pub trusted_proxy: bool,
     pub vhost: &'a str,
     pub host_src: HostSource,
@@ -199,7 +200,9 @@ impl VaryItem {
     ) -> bool {
         match self {
             VaryItem::Header { name, value } => {
-                if name == &http::header::COOKIE
+                let first = headers.get(name);
+                if first.is_some()
+                    && name == &http::header::COOKIE
                     && headers
                         .get_all(http::header::COOKIE)
                         .iter()
@@ -208,7 +211,7 @@ impl VaryItem {
                 {
                     return false;
                 }
-                headers.get(name).map(|v| v.as_bytes()) == value.as_deref()
+                first.map(|v| v.as_bytes()) == value.as_deref()
             }
             VaryItem::UaClass {
                 rules,
@@ -270,6 +273,13 @@ fn vary_same(a: &[VaryItem], b: &[VaryItem]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
 }
 
+#[derive(Default)]
+pub(super) struct ReplayOptions {
+    pub inm_synthesizable: bool,
+    pub precompressed_sibling: bool,
+    pub promoted_file: bool,
+}
+
 struct MemoEntry {
     generation: u64,
     page: Option<crate::lscache::PublicResponseMemo>,
@@ -300,8 +310,7 @@ struct MemoEntry {
     /// refresh `Age` in place on each second tick instead of expiring the memo every 1 s.
     stamp_age: bool,
     stamped_age_sec: u64,
-    inm_synthesizable: bool,
-    precompressed_sibling: bool,
+    replay: ReplayOptions,
     not_modified_headers: Option<Arc<http::HeaderMap>>,
     body: Bytes,
     expires: Instant,
@@ -402,6 +411,171 @@ thread_local! {
     static MEMO: RefCell<Memo> = RefCell::new(Memo::default());
 }
 
+const MAX_FILE_PAGE: u64 = 64 * 1024;
+
+/// A public plain file hit names the payload inside an immutable HJPC
+/// container. Never put the container header or a client range in the memo.
+fn file_page_range(resp: &Response) -> Option<(&std::fs::File, u64, usize)> {
+    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING};
+    let Body::File(file) = resp.body() else {
+        return None;
+    };
+    let (start, end) = file.range?;
+    let len = end.checked_sub(start)?.checked_add(1)?;
+    let mut lengths = resp.headers().get_all(CONTENT_LENGTH).iter();
+    if start == 0
+        || end >= file.len
+        || len > MAX_FILE_PAGE
+        || file.cached.is_some()
+        || resp.status() != http::StatusCode::OK
+        || resp.headers().contains_key(CONTENT_ENCODING)
+        || resp.headers().contains_key(CONTENT_RANGE)
+        || resp.headers().contains_key(TRANSFER_ENCODING)
+        || lengths.next()?.to_str().ok()?.parse::<u64>().ok()? != len
+        || lengths.next().is_some()
+    {
+        return None;
+    }
+    Some((file.file.as_ref()?, start, len as usize))
+}
+
+// Only the normal H2 service call has the stream count. A borrowed
+// header probe cannot assume a serial connection, even if H1 primed it.
+pub(super) fn allow_file_replay(proto: Proto, stream_peak: usize) -> bool {
+    !cfg!(target_arch = "aarch64") || proto != Proto::Http2 || stream_peak == 1
+}
+
+pub(super) fn file_page_limit(proto: Proto, stream_peak: usize) -> u64 {
+    if allow_file_replay(proto, stream_peak) {
+        return MAX_FILE_PAGE;
+    }
+    // Multi-frame bursts above 256 KiB slowed small-window ARM receivers.
+    // Use the connection peak so the limit stays put while a burst drains.
+    // Busy connections and callers without a measurement keep one frame.
+    match stream_peak {
+        1..=4 => MAX_FILE_PAGE,
+        5..=8 => 32 * 1024,
+        _ => 16 * 1024,
+    }
+}
+
+pub(crate) fn page_body_eligible(
+    entry: &hj_pagecache::CachedResponse,
+    resp: &Response,
+    hot_bytes: u64,
+) -> bool {
+    match resp.body() {
+        Body::Full(bytes) => bytes.len() <= MAX_BODY,
+        Body::File(file) if entry.dict_gen == 0 => {
+            let hj_pagecache::PageBody::File { ref path, len, .. } = entry.body else {
+                return false;
+            };
+            u64::from(len) <= hot_bytes
+                && file.path == path.as_ref()
+                && file_page_range(resp).is_some_and(|(_, _, n)| n == len as usize)
+        }
+        _ => false,
+    }
+}
+
+/// Reuse the ordinary file-tier reader's hot slots. This runs only
+/// on an io_uring worker, after response transformations. A ranged
+/// File and a Full body can negotiate different encodings.
+pub(super) async fn serve_plain_page(
+    state: &crate::state::ServerState,
+    allow_file_replay: bool,
+    resp: &mut Response,
+) {
+    let Some(store) = state.page_cache.as_ref() else {
+        return;
+    };
+    let Some(page) = resp
+        .extensions()
+        .get::<crate::lscache::PublicResponseMemo>()
+    else {
+        return;
+    };
+    let Some(entry) = resp
+        .extensions()
+        .get::<crate::lscache::PageHitSharedKey>()
+        .and_then(|key| key.entry.as_ref()?.upgrade())
+    else {
+        return;
+    };
+    if !page_body_eligible(&entry, resp, store.config().hot_mem_bytes)
+        || !page.lease.is_current()
+        || Instant::now() >= page.fresh_until
+    {
+        return;
+    }
+    if let Some(bytes) = store.hot_plain_body(&entry) {
+        *resp.body_mut() = if !allow_file_replay {
+            // Share the resident bytes through the HTTP/2 stream scheduler
+            // with an exact length, without another copy.
+            use http_body_util::BodyExt;
+            Body::Stream(
+                http_body_util::Full::new(bytes)
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        } else {
+            Body::Full(bytes)
+        };
+        return;
+    }
+    // A complete read can serve this request and warm the shared tier.
+    // Keep the selected file and transfer path on any decline.
+    if let Some(read) = prepare_file_page(resp, &state.body_budget).await
+        && Instant::now() < page.fresh_until
+        && let Some(bytes) = store.retain_plain_body(page.key_hash, &entry, read.bytes)
+    {
+        // This read has already yielded to the ring. Scheduling the same
+        // bytes again as a stream delays the first hit on each new page.
+        *resp.body_mut() = Body::Full(bytes);
+    }
+}
+
+struct PreparedFilePage {
+    bytes: Bytes,
+    _lease: hj_core::budget::BodyBufferLease,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// Called only on an io_uring worker. Use the one positional read for
+/// both the current response and the hot tier. The fallback still owns its
+/// original descriptor, including on short reads and submission errors.
+async fn prepare_file_page(
+    resp: &Response,
+    budget: &Arc<hj_core::budget::BodyBufferBudget>,
+) -> Option<PreparedFilePage> {
+    use monoio::buf::IoBufMut;
+    // Bound pending copies to 1 MiB and defer to existing budget waiters.
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let (file, offset, len) = file_page_range(resp)?;
+    let permit = READS.try_acquire().ok()?;
+    let mut lease = hj_core::budget::BodyBufferLease::new(budget.clone());
+    if !lease.reserve_spare(len as u64) {
+        return None;
+    }
+    // The read owns the permit and reservation through completion,
+    // including when the original stream is cancelled.
+    let file = file.try_clone().ok()?;
+    monoio::spawn(async move {
+        let pinned = monoio::fs::File::from_std(file).ok()?;
+        let buf = Vec::<u8>::with_capacity(len).slice_mut(0..len);
+        let (result, buf) = pinned.read_at(buf, offset).await;
+        if result.ok()? != len {
+            return None;
+        }
+        Some(PreparedFilePage {
+            bytes: Bytes::from(buf.into_inner()),
+            _lease: lease,
+            _permit: permit,
+        })
+    })
+    .await
+}
+
 /// Slots of the per-thread record of recent page-hit keys (direct-mapped).
 const SIGHTING_SLOTS: usize = 512;
 /// A page hit is worth a memo entry only when the same key was hit on this thread
@@ -447,7 +621,8 @@ fn key_hash(k: &MemoKey) -> u64 {
     }
     k.listener.hash(&mut h);
     k.https.hash(&mut h);
-    k.h3.hash(&mut h);
+    // Alt-Svc depends on HTTP/3. Keep the shared TCP bucket for H1 and H2.
+    (k.proto == Proto::Http3).hash(&mut h);
     k.trusted_proxy.hash(&mut h);
     k.vhost.hash(&mut h);
     k.host_src.hash(&mut h);
@@ -478,7 +653,10 @@ fn matches(e: &MemoEntry, k: &MemoKey) -> bool {
     }
     e.generation == k.generation
         && e.https == k.https
-        && e.h3 == k.h3
+        && e.h3 == (k.proto == Proto::Http3)
+        // A preceding H1 GET can have populated this worker's memo. ARM H2
+        // still needs its stream scheduler or file forwarder for that page.
+        && (k.allow_file_replay || !e.replay.promoted_file)
         && e.trusted_proxy == k.trusted_proxy
         && e.host_src == k.host_src
         && e.listener == k.listener
@@ -685,22 +863,12 @@ pub(super) fn probe_shared_serve_with_inm<E>(
                                 .all(|v| v.matches_headers_cookieless(headers, ua_cache))
                     })
                     .and_then(|e| {
-                        if let Some(inm_val) = inm {
-                            if e.status != http::StatusCode::OK || !e.inm_synthesizable {
+                        if inm.is_some() {
+                            if e.status != http::StatusCode::OK || !e.replay.inm_synthesizable {
                                 return None;
                             }
-                            let etag_ok = e
-                                .headers
-                                .get(http::header::ETAG)
-                                .and_then(|v| v.to_str().ok())
-                                .is_some_and(|etag_str| {
-                                    if hj_core::if_none_match_matches(inm_val, etag_str) {
-                                        hj_core::matched_etag_variant(inm_val, etag_str).is_none()
-                                    } else {
-                                        hj_compress::etag_variant(etag_str.as_bytes()).is_none()
-                                    }
-                                });
-                            if !etag_ok {
+                            // Memo entries carry the final headers of the selected coding.
+                            if !e.headers.contains_key(http::header::ETAG) {
                                 return None;
                             }
                         }
@@ -773,7 +941,7 @@ pub(super) fn probe_shared_serve_with_inm<E>(
                                         nm.remove(http::header::CONTENT_ENCODING);
                                         nm.remove(http::header::ACCEPT_RANGES);
                                         nm.remove(http::header::LINK);
-                                    } else if !e.precompressed_sibling {
+                                    } else if !e.replay.precompressed_sibling {
                                         nm.remove(http::header::CONTENT_ENCODING);
                                     }
                                     let arc = Arc::new(nm);
@@ -877,18 +1045,23 @@ pub(super) fn store_until(
     now: Instant,
     policy_deadline: Instant,
 ) -> bool {
-    store_until_opts(k, vary, resp, now, policy_deadline, false, false)
+    store_until_opts(
+        k,
+        vary,
+        resp,
+        now,
+        policy_deadline,
+        ReplayOptions::default(),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn store_until_opts(
     k: &MemoKey,
     vary: Vec<VaryItem>,
     resp: &Response,
     now: Instant,
     policy_deadline: Instant,
-    inm_synthesizable: bool,
-    precompressed_sibling: bool,
+    replay: ReplayOptions,
 ) -> bool {
     let page = resp
         .extensions()
@@ -1002,7 +1175,7 @@ pub(super) fn store_until_opts(
         purge_epoch: k.purge_epoch,
         listener: k.listener.to_owned(),
         https: k.https,
-        h3: k.h3,
+        h3: k.proto == Proto::Http3,
         trusted_proxy: k.trusted_proxy,
         vhost: k.vhost.to_owned(),
         host_src: k.host_src,
@@ -1024,12 +1197,11 @@ pub(super) fn store_until_opts(
         stamped_date_sec,
         stamp_age,
         stamped_age_sec,
-        inm_synthesizable,
-        precompressed_sibling,
+        replay,
         not_modified_headers: None,
         // Held for the memo's TTL. A pooled egress buffer (marked `FreshBody` by its producer)
-        // is copied out, or the entry would pin it whole while the byte budget counted only
-        // its length; any other body (static cache or shrink_to_fit page-cache variants) is shared.
+        // or a page-cache body (which may slice a larger backing allocation) is copied out so
+        // the memo entry cannot pin a multi-MiB parent buffer beyond its accounted length.
         body: if is_page
             || resp
                 .extensions()
@@ -1082,15 +1254,96 @@ pub(super) fn store_until_opts(
 mod tests {
     use super::*;
 
+    fn file_page_response() -> Response {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!(
+            "hj-file-memo-{}-{}",
+            std::process::id(),
+            hj_core::reqid::next().as_u64()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.write_all_at(b"hdrpagesuffix", 0).unwrap();
+        http::Response::builder()
+            .status(200)
+            .header("content-length", "4")
+            .body(Body::File(hj_core::FileBody {
+                path,
+                file: Some(file),
+                len: 13,
+                range: Some((3, 6)),
+                cached: None,
+            }))
+            .unwrap()
+    }
+
+    #[test]
+    fn file_memo_rejects_a_non_payload_range() {
+        let mut response = file_page_response();
+        for range in [None, Some((0, 3)), Some((4, 1)), Some((10, 13))] {
+            let Body::File(file) = response.body_mut() else {
+                unreachable!()
+            };
+            file.range = range;
+            assert!(file_page_range(&response).is_none());
+        }
+    }
+
+    #[test]
+    fn file_memo_reads_only_a_complete_pinned_payload_with_spare_budget() {
+        crate::uring::build_core_runtime().unwrap().block_on(async {
+            use hj_core::budget::{BodyBufferBudget, BodyBufferLease};
+            let mut response = file_page_response();
+            let budget = Arc::new(BodyBufferBudget::new(4));
+            let mut held = BodyBufferLease::new(budget.clone());
+            assert!(held.reserve(4));
+            assert!(prepare_file_page(&response, &budget).await.is_none());
+            assert_eq!(budget.rejected(), 0);
+            drop(held);
+            let prepared = prepare_file_page(&response, &budget).await.unwrap();
+            assert_eq!(prepared.bytes, b"page"[..]);
+            assert_eq!(budget.in_flight(), 4);
+            drop(prepared);
+            assert_eq!(budget.in_flight(), 0);
+            for (header, value) in [
+                ("content-length", "99"),
+                ("content-encoding", "gzip"),
+                ("content-range", "bytes 3-6/13"),
+            ] {
+                response
+                    .headers_mut()
+                    .append(header, http::HeaderValue::from_static(value));
+                assert!(prepare_file_page(&response, &budget).await.is_none());
+                response.headers_mut().remove(header);
+                response
+                    .headers_mut()
+                    .insert("content-length", http::HeaderValue::from_static("4"));
+            }
+            let Body::File(file) = response.body_mut() else {
+                panic!("a rejected promotion replaced the original file")
+            };
+            file.file.as_ref().unwrap().set_len(5).unwrap();
+            assert!(prepare_file_page(&response, &budget).await.is_none());
+            assert_eq!(budget.in_flight(), 0);
+            assert_eq!(budget.rejected(), 0);
+        });
+    }
+
     fn key<'a>(path: &'a str, ae: &'a [u8]) -> MemoKey<'a> {
         MemoKey {
             generation: 1,
             allow_page_responses: false,
+            allow_file_replay: true,
             response_epoch: None,
             purge_epoch: 0,
             listener: "l1",
             https: true,
-            h3: false,
+            proto: Proto::Http1,
             trusted_proxy: false,
             vhost: "v",
             host_src: HostSource::Header,
@@ -1611,7 +1864,7 @@ mod tests {
         let cache = ua_cache();
         let h2 = key("/alt-svc", b"");
         let mut h3 = key("/alt-svc", b"");
-        h3.h3 = true;
+        h3.proto = Proto::Http3;
 
         let mut advertised = resp(b"page");
         advertised.headers_mut().insert(
@@ -2038,8 +2291,10 @@ mod tests {
             &r200,
             t0,
             t0 + TTL,
-            true,
-            false
+            ReplayOptions {
+                inm_synthesizable: true,
+                ..Default::default()
+            }
         ));
 
         let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
@@ -2080,15 +2335,7 @@ mod tests {
 
         // When status-guarded headers disqualify synthesis, INM probe declines so full pipeline runs.
         let k_guarded = key("/inm-guarded.js", b"");
-        assert!(store_until_opts(
-            &k_guarded,
-            Vec::new(),
-            &r200,
-            t0,
-            t0 + TTL,
-            false,
-            false
-        ));
+        assert!(store_until(&k_guarded, Vec::new(), &r200, t0, t0 + TTL));
         assert!(
             probe_serve_with_inm(
                 &k_guarded,
@@ -2115,15 +2362,7 @@ mod tests {
             http::header::LOCATION,
             http::HeaderValue::from_static("https://canon.test/new-route"),
         );
-        assert!(store_until_opts(
-            &k,
-            Vec::new(),
-            &r301,
-            t0,
-            t0 + TTL,
-            false,
-            false
-        ));
+        assert!(store_until(&k, Vec::new(), &r301, t0, t0 + TTL));
         let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let (hit, _, _, _) = probe_serve(
             &k,

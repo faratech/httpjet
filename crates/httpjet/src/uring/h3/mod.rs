@@ -876,7 +876,7 @@ pub(crate) fn self_signed_config() -> io::Result<Arc<rustls::ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
-static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+static ACK_ELICITING_THRESHOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
 static MAX_ACK_DELAY_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
 /// Startup-configured QUIC congestion controller (`0 = cubic`, `1 = bbr`).
 static H3_CC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -987,6 +987,9 @@ struct InflightRequest {
     /// True when the single-shot accept fast path already observed stream FIN
     /// and buffered the complete request bytes before falling back to dispatch.
     fin_seen: bool,
+    /// True when the single-shot accept fast path already probed
+    /// `H3_RAW_MEMO_HINTS` and missed, so `drive_one_conn` skips re-probing.
+    raw_memo_probed: bool,
 }
 
 /// Per-connection HTTP/3 state.
@@ -1013,6 +1016,8 @@ struct H3State {
     goaway_off: usize,
     draining: bool,
     next_request_stream_index: u64,
+    /// Keep batching through brief gaps between multiplexed requests.
+    coalesce_requests: u8,
     client_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
     /// The connection's TLS parameters, built once at `Connected` (as the TCP paths do) and
     /// shared by every request.
@@ -1345,11 +1350,13 @@ fn connection_deadline(
     }
 }
 
+/// A slot always identifies a dispatched request until the driver
+/// takes its completion. An inline response needs no task to cancel.
 #[derive(Default)]
-struct RequestCancellations(rustc_hash::FxHashMap<StreamId, CancellationToken>);
+struct RequestCancellations(rustc_hash::FxHashMap<StreamId, Option<CancellationToken>>);
 
 impl std::ops::Deref for RequestCancellations {
-    type Target = rustc_hash::FxHashMap<StreamId, CancellationToken>;
+    type Target = rustc_hash::FxHashMap<StreamId, Option<CancellationToken>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1364,7 +1371,7 @@ impl std::ops::DerefMut for RequestCancellations {
 
 impl Drop for RequestCancellations {
     fn drop(&mut self) {
-        for token in self.values() {
+        for token in self.values().flatten() {
             token.cancel();
         }
     }
@@ -1711,7 +1718,7 @@ fn charge_request_cancel(st: &mut H3State, now: Instant) -> Option<H3ConnectionE
 }
 
 fn cancel_dispatched_request(st: &mut H3State, id: StreamId) {
-    if let Some(token) = st.request_cancellations.remove(&id) {
+    if let Some(Some(token)) = st.request_cancellations.remove(&id) {
         token.cancel();
     }
     st.pending.remove(&id);
@@ -1719,7 +1726,7 @@ fn cancel_dispatched_request(st: &mut H3State, id: StreamId) {
 }
 
 fn cancel_all_dispatched_requests(st: &mut H3State) {
-    for (_, token) in st.request_cancellations.drain() {
+    for token in st.request_cancellations.drain().filter_map(|(_, t)| t) {
         token.cancel();
     }
     st.pending.clear();
@@ -2281,6 +2288,7 @@ struct TakenRequest {
     frames: H3FrameCounter,
     lease: Option<hj_core::budget::BodyBufferLease>,
     snapshot: Option<H3RequestSnapshot>,
+    raw_memo_probed: bool,
 }
 
 fn take_request_for_dispatch(st: &mut H3State, id: StreamId) -> TakenRequest {
@@ -2290,6 +2298,7 @@ fn take_request_for_dispatch(st: &mut H3State, id: StreamId) -> TakenRequest {
             frames: H3FrameCounter::default(),
             lease: None,
             snapshot: None,
+            raw_memo_probed: false,
         };
     };
     if let Some(deadline) = req.snapshot.as_ref().and_then(|snapshot| snapshot.deadline) {
@@ -2300,6 +2309,7 @@ fn take_request_for_dispatch(st: &mut H3State, id: StreamId) -> TakenRequest {
         frames: req.frames,
         lease: req.lease,
         snapshot: req.snapshot,
+        raw_memo_probed: req.raw_memo_probed,
     }
 }
 
@@ -2808,14 +2818,7 @@ fn service_conn(
     let mut accepted_at = None;
     let mut request_snapshot = None;
     let mut accepted_this_drive = 0u32;
-    let inline_listener = if accepting_requests {
-        st.request_engine
-            .as_ref()
-            .filter(|e| e.allows_inline())
-            .map(H3RequestEngine::listener_name_arc)
-    } else {
-        None
-    };
+    let mut inline_listener: Option<Option<Arc<str>>> = None;
     let peer_ip = handshake_peer.ip();
     let has_client_cert = st.client_leaf.is_some();
     let mtls_inline_ok = !(st.client_auth.required()
@@ -2837,13 +2840,22 @@ fn service_conn(
             if request_snapshot.is_none() {
                 request_snapshot = Some(st.request_snapshot(fallback_request_config));
             }
+            let inline_listener_ref = inline_listener
+                .get_or_insert_with(|| {
+                    st.request_engine
+                        .as_ref()
+                        .filter(|e| e.allows_inline())
+                        .map(H3RequestEngine::listener_name_arc)
+                })
+                .as_deref();
             // F1 zero-map single-shot fast path: when a newly accepted bidi
             // stream delivers a complete bodiless HEADERS frame in its very
             // first QUIC chunk and matches `H3_RAW_MEMO_HINTS`, write the
             // response directly into QUIC without touching `inflight_requests`,
             // `request_deadlines`, `Vec<u8>` buffers, or `Arc<ServerState>` clones.
             let mut pre_read: Option<(Bytes, Option<Bytes>, bool)> = None;
-            if let Some(listener_name) = inline_listener.as_deref()
+            let mut raw_memo_probed = false;
+            if let Some(listener_name) = inline_listener_ref
                 && mtls_inline_ok
                 && !stopped.contains(&id)
                 && let Some(snap_ref) = request_snapshot.as_ref()
@@ -2917,6 +2929,7 @@ fn service_conn(
                             request_engine::record_on_core_response();
                             continue;
                         }
+                        raw_memo_probed = true;
                     }
                     pre_read = Some((c1, None, true));
                 } else {
@@ -2968,8 +2981,15 @@ fn service_conn(
                         break;
                     }
                     refuse_request_stream(conn, st, id, error);
-                } else if fin && let Some(req) = st.inflight_requests.get_mut(&id) {
-                    req.fin_seen = true;
+                } else if (fin || raw_memo_probed)
+                    && let Some(req) = st.inflight_requests.get_mut(&id)
+                {
+                    if fin {
+                        req.fin_seen = true;
+                    }
+                    if raw_memo_probed {
+                        req.raw_memo_probed = true;
+                    }
                 }
             }
         } else {
@@ -3133,7 +3153,51 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
-const MAX_TX_DATAGRAMS: usize = 32;
+const MAX_TX_DATAGRAMS: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushMode {
+    Standalone,
+    Coalesce,
+    FirstResponse,
+}
+
+impl FlushMode {
+    fn for_requests(
+        accepted: bool,
+        conn: &mut quinn_proto::Connection,
+        coalesce_requests: &mut u8,
+    ) -> Self {
+        // A busy connection may momentarily have just one stream left.
+        // Splitting sends in these gaps cost throughput on ARM. Count
+        // consecutive lone requests, ignoring ACKs and pump iterations.
+        if !accepted {
+            return Self::Coalesce;
+        }
+        if conn.streams().remote_open_streams(Dir::Bi) != 1 {
+            *coalesce_requests = 8;
+            return Self::Coalesce;
+        }
+        if *coalesce_requests > 0 {
+            *coalesce_requests -= 1;
+            return Self::Coalesce;
+        }
+        Self::FirstResponse
+    }
+
+    // Let a lone receiver start decrypting while we prepare the rest of
+    // the first flight. Keep the full budget on subsequent pump rounds.
+    fn first_batch(self, udp: &IoUringDatagram) -> usize {
+        if self == Self::FirstResponse
+            && !udp.has_pending_sends()
+            && udp.transmit_segment_cap(MAX_TX_DATAGRAMS) > MAX_TX_DATAGRAMS / 2
+        {
+            MAX_TX_DATAGRAMS / 2
+        } else {
+            MAX_TX_DATAGRAMS
+        }
+    }
+}
 
 async fn flush_conn(
     udp: &IoUringDatagram,
@@ -3142,19 +3206,19 @@ async fn flush_conn(
     now: Instant,
     tbuf: &mut Vec<u8>,
 ) -> bool {
-    flush_conn_with_tail(udp, conns, hd, now, tbuf, true).await
+    flush_conn_with_mode(udp, conns, hd, now, tbuf, FlushMode::Standalone).await
 }
 
-async fn flush_conn_with_tail(
+async fn flush_conn_with_mode(
     udp: &IoUringDatagram,
     conns: &mut FxConnMap<quinn_proto::Connection>,
     hd: ConnectionHandle,
     now: Instant,
     tbuf: &mut Vec<u8>,
-    flush_tail: bool,
+    mode: FlushMode,
 ) -> bool {
     if udp.batch_enabled() {
-        return flush_conn_batched(udp, conns, hd, now, tbuf, flush_tail);
+        return flush_conn_batched(udp, conns, hd, now, tbuf, mode);
     }
     let Some(conn) = conns.get_mut(&hd) else {
         tbuf.clear();
@@ -3200,8 +3264,9 @@ fn flush_conn_batched(
     hd: ConnectionHandle,
     now: Instant,
     tbuf: &mut Vec<u8>,
-    flush_tail: bool,
+    mode: FlushMode,
 ) -> bool {
+    let flush_tail = mode == FlushMode::Standalone;
     if udp.send_blocked() || (flush_tail && udp.has_pending_sends()) {
         // Completing a previously-blocked flush consumes this turn's send budget.
         udp.flush_pending();
@@ -3209,9 +3274,10 @@ fn flush_conn_batched(
     }
     let mut datagrams = 0;
     let mut conn = conns.get_mut(&hd);
+    let mut batch_end = mode.first_batch(udp);
     loop {
         tbuf.clear();
-        let cap = udp.transmit_segment_cap(MAX_TX_DATAGRAMS - datagrams);
+        let cap = udp.transmit_segment_cap(batch_end - datagrams);
         let transmit = conn.as_deref_mut().and_then(|conn| {
             // Each pooled wire buffer is bounded at 64 KiB, even if a path
             // discovers a jumbo MTU. Quinn's MTU probes remain single datagrams.
@@ -3230,10 +3296,16 @@ fn flush_conn_batched(
             .segment_size
             .map_or(1, |size| transmit.size.div_ceil(size));
         udp.queue_transmit(transmit, tbuf);
-        if !udp.batch_has_room() || datagrams >= MAX_TX_DATAGRAMS {
+        if !udp.batch_has_room() || (batch_end < MAX_TX_DATAGRAMS && datagrams >= batch_end) {
             if !udp.flush_pending() || datagrams >= MAX_TX_DATAGRAMS {
                 return true;
             }
+            batch_end = MAX_TX_DATAGRAMS;
+        } else if datagrams >= MAX_TX_DATAGRAMS {
+            if flush_tail {
+                let _ = udp.flush_pending();
+            }
+            return true;
         }
     }
 }
@@ -3821,6 +3893,118 @@ fn refuse_request_stream(
     let _ = c.send_stream(id).reset(code);
 }
 
+/// Single-threaded completion queue shared between monoio request tasks and the
+/// H3 endpoint actor on the same core. Eliminates `flume`'s cross-thread
+/// spinlock and atomic RMWs on every non-F1 request and UDP wakeup.
+struct LocalCompInner {
+    queue: std::collections::VecDeque<Completion>,
+    rx_waker: Option<std::task::Waker>,
+    tx_wakers: std::collections::VecDeque<std::task::Waker>,
+    capacity: usize,
+    rx_closed: bool,
+}
+
+#[derive(Clone)]
+struct LocalCompTx(std::rc::Rc<std::cell::RefCell<LocalCompInner>>);
+
+struct LocalCompRx(std::rc::Rc<std::cell::RefCell<LocalCompInner>>);
+
+fn local_comp_channel(capacity: usize) -> (LocalCompTx, LocalCompRx) {
+    let inner = std::rc::Rc::new(std::cell::RefCell::new(LocalCompInner {
+        queue: std::collections::VecDeque::with_capacity(capacity.min(256)),
+        rx_waker: None,
+        tx_wakers: std::collections::VecDeque::new(),
+        capacity,
+        rx_closed: false,
+    }));
+    (LocalCompTx(std::rc::Rc::clone(&inner)), LocalCompRx(inner))
+}
+
+impl LocalCompTx {
+    fn send_async(
+        &self,
+        item: Completion,
+    ) -> impl std::future::Future<Output = Result<(), ()>> + '_ {
+        let mut item = Some(item);
+        std::future::poll_fn(move |cx| {
+            let wake_rx = {
+                let mut inner = self.0.borrow_mut();
+                if inner.rx_closed {
+                    return std::task::Poll::Ready(Err(()));
+                }
+                if inner.queue.len() < inner.capacity {
+                    if let Some(val) = item.take() {
+                        inner.queue.push_back(val);
+                    }
+                    inner.rx_waker.take()
+                } else {
+                    if !inner.tx_wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                        inner.tx_wakers.push_back(cx.waker().clone());
+                    }
+                    return std::task::Poll::Pending;
+                }
+            };
+            if let Some(w) = wake_rx {
+                w.wake();
+            }
+            std::task::Poll::Ready(Ok(()))
+        })
+    }
+}
+
+impl LocalCompRx {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.borrow().queue.is_empty()
+    }
+
+    #[inline]
+    fn try_recv(&self) -> Result<Completion, ()> {
+        let (item, wake_tx) = {
+            let mut inner = self.0.borrow_mut();
+            match inner.queue.pop_front() {
+                Some(c) => (Some(c), inner.tx_wakers.pop_front()),
+                None => (None, None),
+            }
+        };
+        if let Some(w) = wake_tx {
+            w.wake();
+        }
+        item.ok_or(())
+    }
+
+    fn recv_async(&self) -> impl std::future::Future<Output = Result<Completion, ()>> + '_ {
+        std::future::poll_fn(move |cx| {
+            let (item, wake_tx) = {
+                let mut inner = self.0.borrow_mut();
+                if let Some(c) = inner.queue.pop_front() {
+                    (Some(c), inner.tx_wakers.pop_front())
+                } else {
+                    inner.rx_waker = Some(cx.waker().clone());
+                    return std::task::Poll::Pending;
+                }
+            };
+            if let Some(w) = wake_tx {
+                w.wake();
+            }
+            std::task::Poll::Ready(Ok(item.expect("popped above")))
+        })
+    }
+}
+
+impl Drop for LocalCompRx {
+    fn drop(&mut self) {
+        let wakers: Vec<std::task::Waker> = {
+            let mut inner = self.0.borrow_mut();
+            inner.rx_closed = true;
+            inner.tx_wakers.drain(..).collect()
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+}
+
 /// Drive ONE connection: service its I/O, spawn a task per finished request (QPACK decode +
 /// bridge dispatch to PHP/pipeline + response encode → handed back over `comp_tx`, so a slow
 /// request never head-of-line-blocks other streams/connections), then flush. Backpressure: at
@@ -3836,10 +4020,10 @@ async fn drive_one_conn(
     hd: ConnectionHandle,
     now: Instant,
     local: SocketAddr,
-    bridge: &Bridge,
+    bridge: &std::rc::Rc<Bridge>,
     inflight: &std::rc::Rc<std::cell::Cell<usize>>,
-    comp_tx: &flume::Sender<Completion>,
-    comp_rx: &flume::Receiver<Completion>,
+    comp_tx: &LocalCompTx,
+    comp_rx: &LocalCompRx,
     other_work: &mut FxConnSet,
     fallback_request_config: H3RequestConfig,
     accepting_requests: bool,
@@ -3849,6 +4033,7 @@ async fn drive_one_conn(
         return false;
     };
     let st = h3.entry(hd).or_default();
+    let previous_index = st.next_request_stream_index;
     service_conn(
         endpoint,
         conn,
@@ -3865,6 +4050,11 @@ async fn drive_one_conn(
     }
     let epoch = st.epoch;
     let client_auth = st.client_auth;
+    let flush_mode = FlushMode::for_requests(
+        st.next_request_stream_index != previous_index,
+        conn,
+        &mut st.coalesce_requests,
+    );
 
     // A live connection can receive traffic on other streams forever, so QUIC's
     // connection-wide idle timer cannot bound an unfinished request. Expire these
@@ -3898,6 +4088,7 @@ async fn drive_one_conn(
             frames: req_frames,
             lease: body_lease,
             snapshot: request_snapshot,
+            raw_memo_probed,
         } = take_request_for_dispatch(st, id);
         let req_charge = req_frames.charged;
         let Some(request_snapshot) = request_snapshot else {
@@ -3927,7 +4118,8 @@ async fn drive_one_conn(
         // core, write the response directly into QUIC without QPACK decoding,
         // `http::Request`/`HeaderMap` allocation, `Recycled<F>` boxing, or
         // `flume` completion-channel hops.
-        if let Some(raw_field) = req_frames.raw_bodiless_field(req_body.is_empty())
+        if !raw_memo_probed
+            && let Some(raw_field) = req_frames.raw_bodiless_field(req_body.is_empty())
             && let Some(listener_name) = st
                 .request_engine
                 .as_ref()
@@ -3979,12 +4171,10 @@ async fn drive_one_conn(
             total: st.total_req_bytes.clone(),
             bytes: req_charge,
         };
-        let cancel = CancellationToken::new();
-        st.request_cancellations.insert(id, cancel.clone());
         let egress_budget = st.egress_budget.clone();
         let shutdown = st.shutdown.clone();
         let peer_max_field_section = st.peer_max_field_section_size.clone();
-        let bridge = bridge.clone();
+        let bridge = std::rc::Rc::clone(bridge);
         let tx = comp_tx.clone();
         let request_limits = request_snapshot.config.limits;
         let request_generation = request_snapshot.generation;
@@ -4212,13 +4402,14 @@ async fn drive_one_conn(
             }
             .await;
         };
-        if let Some(future) = dispatch_work(
-            run_cancelable_request(cancel, work),
-            inline,
-            &mut inline_budget,
-        ) {
-            scheduling::inline_recycled(future).await;
-        }
+        // The inline attempt polls once and returns without yielding the
+        // driver. Register the slot before processing any queued completions
+        // or peer events, even when all work has finished during that poll.
+        let token = match dispatch_work(work, inline, &mut inline_budget) {
+            scheduling::Dispatch::Spawned(cancel) => Some(cancel),
+            scheduling::Dispatch::Inline(future) => scheduling::inline_recycled(future).await,
+        };
+        st.request_cancellations.insert(id, token);
     }
     // Requests that finished inline above already sit in the completion channel.
     // Writing them now lets their responses leave in this flush rather than an
@@ -4234,7 +4425,7 @@ async fn drive_one_conn(
             other_work.insert(owner);
         }
     }
-    flush_conn_with_tail(udp, conns, hd, now, tx_scratch, false).await
+    flush_conn_with_mode(udp, conns, hd, now, tx_scratch, flush_mode).await
 }
 
 /// recvmmsg slots: fixed, initialized storage the kernel writes into on every pass.
@@ -4280,48 +4471,55 @@ struct RxPacketArena {
     b512: BytesMut,
     b1024: BytesMut,
     b1536: BytesMut,
+    /// Bitmask of buckets staged since the last `reclaim_dirty()` pass.
+    dirty_mask: u8,
 }
 
 impl RxPacketArena {
     #[inline]
-    fn stage(&mut self, seg: &[u8]) -> (BytesMut, u8) {
+    fn stage(&mut self, seg: &[u8]) -> BytesMut {
         let len = seg.len();
-        let (slot, cap, bucket) = if len == 0 {
-            return (BytesMut::new(), 0);
+        let (slot, cap, bit) = if len == 0 {
+            return BytesMut::new();
         } else if len <= 128 {
-            (&mut self.b128, 128usize, 1u8)
+            (&mut self.b128, 128usize, 1u8 << 0)
         } else if len <= 256 {
-            (&mut self.b256, 256usize, 2u8)
+            (&mut self.b256, 256usize, 1u8 << 1)
         } else if len <= 512 {
-            (&mut self.b512, 512usize, 3u8)
+            (&mut self.b512, 512usize, 1u8 << 2)
         } else if len <= 1024 {
-            (&mut self.b1024, 1024usize, 4u8)
+            (&mut self.b1024, 1024usize, 1u8 << 3)
         } else if len <= 1536 {
-            (&mut self.b1536, 1536usize, 5u8)
+            (&mut self.b1536, 1536usize, 1u8 << 4)
         } else {
-            return (BytesMut::from(seg), 0);
+            return BytesMut::from(seg);
         };
-        if slot.capacity() < len {
+        if slot.capacity() < len && !slot.try_reclaim(cap) {
             *slot = BytesMut::with_capacity(cap);
         }
+        self.dirty_mask |= bit;
         slot.clear();
         slot.extend_from_slice(seg);
-        (slot.split_to(len), bucket)
+        slot.split_to(len)
     }
 
     #[inline]
-    fn reclaim(&mut self, bucket: u8) {
-        let (slot, cap) = match bucket {
-            1 => (&mut self.b128, 128usize),
-            2 => (&mut self.b256, 256usize),
-            3 => (&mut self.b512, 512usize),
-            4 => (&mut self.b1024, 1024usize),
-            5 => (&mut self.b1536, 1536usize),
-            _ => return,
-        };
-        if !slot.try_reclaim(cap) {
-            *slot = BytesMut::new();
+    fn reclaim_dirty(&mut self) {
+        let mask = self.dirty_mask;
+        if mask == 0 {
+            return;
         }
+        self.dirty_mask = 0;
+        let check = |bit: u8, slot: &mut BytesMut, cap: usize| {
+            if mask & bit != 0 && !slot.try_reclaim(cap) {
+                *slot = BytesMut::new();
+            }
+        };
+        check(1 << 0, &mut self.b128, 128);
+        check(1 << 1, &mut self.b256, 256);
+        check(1 << 2, &mut self.b512, 512);
+        check(1 << 3, &mut self.b1024, 1024);
+        check(1 << 4, &mut self.b1536, 1536);
     }
 }
 
@@ -4331,15 +4529,13 @@ thread_local! {
 }
 
 #[inline]
-fn stage_rx_segment(seg: &[u8]) -> (BytesMut, u8) {
+fn stage_rx_segment(seg: &[u8]) -> BytesMut {
     RX_PACKET_ARENA.with(|arena| arena.borrow_mut().stage(seg))
 }
 
 #[inline]
-fn reclaim_rx_segment(bucket: u8) {
-    if bucket != 0 {
-        RX_PACKET_ARENA.with(|arena| arena.borrow_mut().reclaim(bucket));
-    }
+fn reclaim_rx_arena() {
+    RX_PACKET_ARENA.with(|arena| arena.borrow_mut().reclaim_dirty());
 }
 
 /// Process one received UDP datagram (potentially GRO-coalesced into multiple
@@ -4366,7 +4562,7 @@ async fn handle_received_datagram(
 ) {
     let stride = if stride == 0 { message.len() } else { stride };
     for raw_seg in message.chunks(stride.max(1)) {
-        let (seg, rx_bucket) = stage_rx_segment(raw_seg);
+        let seg = stage_rx_segment(raw_seg);
         scratch.clear();
         if let Some(ev) = endpoint.handle(now, addr, dst_ip, pecn, seg, scratch) {
             match ev {
@@ -4391,7 +4587,6 @@ async fn handle_received_datagram(
                                 // The application and TLS policy stores have not both
                                 // reached this worker. Let the client retransmit its Initial.
                                 endpoint.ignore(incoming);
-                                reclaim_rx_segment(rx_bucket);
                                 continue;
                             };
                             endpoint.set_server_config(Some(latest.config.clone()));
@@ -4442,7 +4637,6 @@ async fn handle_received_datagram(
                 }
             }
         }
-        reclaim_rx_segment(rx_bucket);
     }
 }
 
@@ -4542,6 +4736,7 @@ async fn drain_rx(
 ) {
     if recv_multi.is_some() {
         let mut rearm_needed = false;
+        let mut recycled_any = false;
         for _ in 0..max_multi {
             let Some(next) = recv_multi.as_mut().and_then(|s| s.try_next_msg()) else {
                 break;
@@ -4573,13 +4768,17 @@ async fn drain_rx(
                         )
                         .await;
                     }
-                    drop(lease);
+                    lease.recycle_deferred();
+                    recycled_any = true;
                 }
                 Ok(None) | Err(_) => {
                     rearm_needed = true;
                     break;
                 }
             }
+        }
+        if recycled_any && let Some(ring) = pbuf_ring {
+            ring.publish_tail();
         }
         if rearm_needed {
             *recv_multi = pbuf_ring.and_then(|ring| udp.rearm_recvmsg_multi(ring));
@@ -4649,10 +4848,10 @@ async fn pump<const ROUND_LIMIT: usize>(
     epoch_ctr: &mut u64,
     handshakes: &Arc<AtomicU64>,
     inflight: &std::rc::Rc<std::cell::Cell<usize>>,
-    bridge: &Bridge,
+    bridge: &std::rc::Rc<Bridge>,
     local: SocketAddr,
-    comp_tx: &flume::Sender<Completion>,
-    comp_rx: &flume::Receiver<Completion>,
+    comp_tx: &LocalCompTx,
+    comp_rx: &LocalCompRx,
     runtime: &H3RuntimeConfig,
     policy: &QuicServerPolicy,
     accepting: bool,
@@ -4684,37 +4883,43 @@ async fn pump<const ROUND_LIMIT: usize>(
     let pump_started = (bound_pump_time && !to_drive.is_empty()).then(Instant::now);
     let mut rounds = 0;
     let batch_enabled = udp.batch_enabled();
+    let req_cfg = runtime.request_config();
     while !to_drive.is_empty() && rounds < ROUND_LIMIT {
         rounds += 1;
         next.clear();
         let round_now = batch_enabled.then(Instant::now);
-        for hd in to_drive.drain() {
+        let mut budget_exceeded = false;
+        let mut driven_in_round = 0usize;
+        let mut drain = to_drive.drain();
+        for hd in &mut drain {
             touched.push(hd);
             // Batched sends enqueue synchronously without awaiting UDP writability,
             // so one timestamp per round suffices; scalar sends refresh per handle.
             let now = round_now.unwrap_or_else(Instant::now);
             let more_to_send = drive_one_conn(
-                udp,
-                endpoint,
-                conns,
-                h3,
-                hd,
-                now,
-                local,
-                bridge,
-                inflight,
-                comp_tx,
-                comp_rx,
-                &mut next,
-                runtime.request_config(),
-                accepting,
-                tx_scratch,
+                udp, endpoint, conns, h3, hd, now, local, bridge, inflight, comp_tx, comp_rx,
+                &mut next, req_cfg, accepting, tx_scratch,
             )
             .await;
             deadlines.sync(hd, connection_deadline(conns, h3, hd));
             if more_to_send {
                 next.insert(hd); // hit the per-flush datagram cap → more to send
             }
+            driven_in_round += 1;
+            // Enforce MAX_PUMP_TIME *inside* the round (every 8 handles) so a
+            // 50–96 connection burst cannot starve RX ProvidedBufRing reaping
+            // or comp_rx completions for 1.5–3 ms.
+            if driven_in_round & 7 == 0
+                && pump_started.is_some_and(|start| start.elapsed() >= MAX_PUMP_TIME)
+            {
+                budget_exceeded = true;
+                break;
+            }
+        }
+        if budget_exceeded {
+            next.extend(drain);
+        } else {
+            drop(drain);
         }
         // Flush any coalesced cross-connection sendmmsg tail once per pump round
         // before draining incoming ACKs.
@@ -4769,7 +4974,8 @@ async fn pump<const ROUND_LIMIT: usize>(
         // ACKs. Yield between rounds when there is more work so completion
         // events and other tasks get a chance to run.
         if !to_drive.is_empty()
-            && pump_started.is_some_and(|start| start.elapsed() >= MAX_PUMP_TIME)
+            && (budget_exceeded
+                || pump_started.is_some_and(|start| start.elapsed() >= MAX_PUMP_TIME))
         {
             break;
         }
@@ -4784,6 +4990,7 @@ async fn pump<const ROUND_LIMIT: usize>(
     for hd in to_drive.iter() {
         deadlines.sync(*hd, connection_deadline(conns, h3, *hd));
     }
+    reclaim_rx_arena();
     touched.extend(to_drive.iter().copied());
     let mut touched = reap_connections(endpoint, conns, h3, deadlines, to_drive, touched);
     touched.clear();
@@ -4881,11 +5088,17 @@ fn reap_connections(
 /// tasks can run and the select's higher-priority input/completion arms can win.
 /// An empty queue never self-wakes: flow-control-blocked connections wait for
 /// genuine credit or timer events instead of spinning.
-async fn pending_work_wait(has_pending: bool) {
+async fn pending_work_wait(has_pending: bool, has_inflight: bool) {
     if !has_pending {
         return std::future::pending().await;
     }
-    yield_to_queued_tasks().await;
+    if has_inflight {
+        yield_to_queued_tasks().await;
+    } else {
+        // Ensure newly queued SQEs (e.g. rearm_recvmsg_multi after ENOBUFS or
+        // timeout cancellations) are submitted even when skipping the task yield.
+        monoio::buf_ring::submit_if_pending();
+    }
 }
 
 async fn yield_to_queued_tasks() {
@@ -4897,9 +5110,11 @@ async fn yield_to_queued_tasks() {
 /// An overdue pump can complete synchronously and leave another deadline due. Yield
 /// before taking that continuation so spawned request tasks get their first poll even
 /// when the endpoint never reaches the select's socket wait or pending-work branch.
-async fn complete_overdue_pump(pump: impl std::future::Future<Output = ()>) {
+async fn complete_overdue_pump(pump: impl std::future::Future<Output = ()>, has_inflight: bool) {
     pump.await;
-    yield_to_queued_tasks().await;
+    if has_inflight {
+        yield_to_queued_tasks().await;
+    }
 }
 
 /// How often [`pump`] also checks every connection for a drained one (see its end).
@@ -4960,13 +5175,17 @@ async fn endpoint_loop_concurrent(
     ready: super::WorkerReadyTx,
     activation: super::worker_group::ActivationGate,
 ) -> io::Result<()> {
+    // The bridge crosses cores at startup. Every request future spawned
+    // below stays on this monoio worker, so cloning the queue, runtime,
+    // admission and budget handles per stream would only add atomic traffic.
+    let bridge = std::rc::Rc::new(bridge);
     let mut runtime = runtime.with_shutdown(shutdown.clone());
     runtime.policy_reload = Some(policy_handle.clone());
     let mut conns: FxConnMap<quinn_proto::Connection> = FxConnMap::default();
     let mut h3: FxConnMap<H3State> = FxConnMap::default();
     let mut scratch: Vec<u8> = Vec::with_capacity(MAX_DATAGRAM);
     let mut tx_scratch: Vec<u8> = Vec::with_capacity(MAX_DATAGRAM);
-    let (comp_tx, comp_rx) = flume::bounded::<Completion>(MAX_INFLIGHT_PER_CORE * 2);
+    let (comp_tx, comp_rx) = local_comp_channel(MAX_INFLIGHT_PER_CORE * 2);
     let inflight = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let mut epoch_ctr: u64 = 0;
     let handshakes = Arc::new(AtomicU64::new(0));
@@ -4996,7 +5215,12 @@ async fn endpoint_loop_concurrent(
     let mut pending_work = FxConnSet::default();
     let mut draining = false;
     let mut drain_deadline: Option<Instant> = None;
-    let mut timeout_sleep: Option<(Instant, std::pin::Pin<Box<monoio::time::Sleep>>)> = None;
+    enum H3Timer {
+        Wheel(std::pin::Pin<Box<monoio::time::Sleep>>),
+        Precise(std::pin::Pin<Box<monoio::buf_ring::PreciseSleep>>),
+    }
+    const PRECISE_TIMEOUT_MAX: Duration = Duration::from_millis(2);
+    let mut timeout_sleep: Option<(Instant, H3Timer)> = None;
     // Socket capability probing and driver allocations belong to preparation,
     // not the published serving lifetime. No packet is consumed before release.
     if ready.send(Ok(())).is_err() || !activation.wait().await {
@@ -5029,30 +5253,33 @@ async fn endpoint_loop_concurrent(
         // connections cannot starve a QUIC timer or absolute deadline indefinitely.
         if deadlines.next().is_some_and(|deadline| deadline <= now) {
             deadlines.extend_due(&mut pending_work, now);
-            complete_overdue_pump(pump::<MAX_PUMP_ROUNDS>(
-                &udp,
-                pbuf_ring.as_ref(),
-                &mut recv_multi,
-                &mut recv_bufs,
-                &mut recv_metas,
-                &mut scratch,
-                &mut tx_scratch,
-                &mut endpoint,
-                &mut conns,
-                &mut h3,
-                &mut deadlines,
-                &mut epoch_ctr,
-                &handshakes,
-                &inflight,
-                &bridge,
-                local,
-                &comp_tx,
-                &comp_rx,
-                &runtime,
-                &policy,
-                !draining,
-                &mut pending_work,
-            ))
+            complete_overdue_pump(
+                pump::<MAX_PUMP_ROUNDS>(
+                    &udp,
+                    pbuf_ring.as_ref(),
+                    &mut recv_multi,
+                    &mut recv_bufs,
+                    &mut recv_metas,
+                    &mut scratch,
+                    &mut tx_scratch,
+                    &mut endpoint,
+                    &mut conns,
+                    &mut h3,
+                    &mut deadlines,
+                    &mut epoch_ctr,
+                    &handshakes,
+                    &inflight,
+                    &bridge,
+                    local,
+                    &comp_tx,
+                    &comp_rx,
+                    &runtime,
+                    &policy,
+                    !draining,
+                    &mut pending_work,
+                ),
+                inflight.get() > 0,
+            )
             .await;
             continue;
         }
@@ -5064,13 +5291,23 @@ async fn endpoint_loop_concurrent(
             };
             if needs_rearm {
                 let wait = target_dl.saturating_duration_since(now);
-                match timeout_sleep.as_mut() {
-                    Some((armed_dl, sleep)) => {
-                        *armed_dl = target_dl;
-                        sleep.as_mut().set(monoio::time::sleep(wait));
-                    }
-                    None => {
-                        timeout_sleep = Some((target_dl, Box::pin(monoio::time::sleep(wait))));
+                if wait < PRECISE_TIMEOUT_MAX {
+                    timeout_sleep = Some((
+                        target_dl,
+                        H3Timer::Precise(Box::pin(monoio::buf_ring::PreciseSleep::new(wait))),
+                    ));
+                } else {
+                    match timeout_sleep.as_mut() {
+                        Some((armed_dl, H3Timer::Wheel(sleep))) => {
+                            *armed_dl = target_dl;
+                            sleep.as_mut().set(monoio::time::sleep(wait));
+                        }
+                        _ => {
+                            timeout_sleep = Some((
+                                target_dl,
+                                H3Timer::Wheel(Box::pin(monoio::time::sleep(wait))),
+                            ));
+                        }
                     }
                 }
             }
@@ -5192,7 +5429,8 @@ async fn endpoint_loop_concurrent(
             // deadline moved later, avoiding per-packet monoio timer-wheel churn.
             _ = async {
                 match timeout_sleep.as_mut() {
-                    Some((_, sleep)) => sleep.as_mut().await,
+                    Some((_, H3Timer::Wheel(sleep))) => sleep.as_mut().await,
+                    Some((_, H3Timer::Precise(fut))) => fut.as_mut().await,
                     None => std::future::pending::<()>().await,
                 }
             }, if next_timeout.is_some() => {
@@ -5200,9 +5438,20 @@ async fn endpoint_loop_concurrent(
                 if let Some(target_dl) = next_timeout
                     && now < target_dl
                 {
-                    if let Some((armed_dl, sleep)) = timeout_sleep.as_mut() {
+                    let wait = target_dl - now;
+                    if wait < PRECISE_TIMEOUT_MAX {
+                        timeout_sleep = Some((
+                            target_dl,
+                            H3Timer::Precise(Box::pin(monoio::buf_ring::PreciseSleep::new(wait))),
+                        ));
+                    } else if let Some((armed_dl, H3Timer::Wheel(sleep))) = timeout_sleep.as_mut() {
                         *armed_dl = target_dl;
-                        sleep.as_mut().set(monoio::time::sleep(target_dl - now));
+                        sleep.as_mut().set(monoio::time::sleep(wait));
+                    } else {
+                        timeout_sleep = Some((
+                            target_dl,
+                            H3Timer::Wheel(Box::pin(monoio::time::sleep(wait))),
+                        ));
                     }
                 } else {
                     timeout_sleep = None;
@@ -5212,7 +5461,7 @@ async fn endpoint_loop_concurrent(
             }
             // (4) Locally runnable work left by the cooperative round cap. It
             // does not depend on a fresh packet or an unrelated QUIC timeout.
-            _ = pending_work_wait(has_pending_work) => {
+            _ = pending_work_wait(has_pending_work, inflight.get() > 0) => {
                 pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
         }

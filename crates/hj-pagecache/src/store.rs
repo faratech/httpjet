@@ -253,14 +253,73 @@ impl CacheValue for StaticNode {
     }
 }
 
-/// Unified cache entry: either a page response or a static file.
-#[allow(private_interfaces)]
-pub enum CacheEntry {
-    Page(Node),
-    Static(StaticNode),
+/// One already-negotiated static representation. The encoder settings can
+/// change at reload, and the sliced encoder can produce different wire bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticCoding {
+    pub codec: &'static str,
+    pub generation: u64,
+    pub sliced: bool,
 }
 
-impl CacheValue for CacheEntry {
+/// Immutable snapshot belonging to one installation of a static file. The
+/// Arc itself is the version token, even before the first encoding is added.
+/// Encodings are RAM-only and go away with the base entry.
+#[derive(Clone)]
+pub struct StaticEncodings {
+    key: CacheKeyId,
+    values: Arc<[(StaticCoding, Bytes)]>,
+}
+
+impl StaticEncodings {
+    fn empty(key: CacheKeyId) -> Self {
+        Self {
+            key,
+            values: Arc::new([]),
+        }
+    }
+
+    fn ram_weight(&self) -> u64 {
+        (size_of::<Self>() + 2 * size_of::<usize>() + size_of_val(&*self.values)) as u64
+            + self
+                .values
+                .iter()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum::<u64>()
+    }
+
+    pub fn get(&self, coding: StaticCoding) -> Option<Bytes> {
+        self.values
+            .iter()
+            .find(|(key, _)| *key == coding)
+            .map(|(_, bytes)| bytes.clone())
+    }
+}
+
+/// The public single-file payload stays `StaticNode`. Only the store's
+/// private index carries the extra per-version representations.
+struct ResidentStatic(StaticNode, StaticEncodings);
+
+impl CacheValue for ResidentStatic {
+    fn ram_weight(&self) -> u64 {
+        self.0.ram_weight() + self.1.ram_weight()
+    }
+
+    fn disk_weight(&self) -> u64 {
+        self.0.disk_weight()
+    }
+}
+
+type StoredEntry = CacheEntry<ResidentStatic>;
+
+/// Unified cache entry: either a page response or a static file.
+#[allow(private_interfaces)]
+pub enum CacheEntry<S = StaticNode> {
+    Page(Node),
+    Static(S),
+}
+
+impl<S: CacheValue> CacheValue for CacheEntry<S> {
     fn ram_weight(&self) -> u64 {
         match self {
             CacheEntry::Page(n) => n.ram_weight(),
@@ -278,19 +337,23 @@ impl CacheValue for CacheEntry {
     fn deadline(&self) -> Option<Instant> {
         match self {
             CacheEntry::Page(n) => n.deadline(),
-            CacheEntry::Static(_s) => None, // Static entries don't TTL-expire
+            CacheEntry::Static(s) => s.deadline(),
         }
     }
 
     fn is_fresh(&self, now: Instant) -> bool {
         match self {
             CacheEntry::Page(n) => n.is_fresh(now),
-            CacheEntry::Static(_s) => true, // Static entries always report fresh
+            CacheEntry::Static(s) => s.is_fresh(now),
         }
     }
 }
 
-impl CacheEntry {
+impl CacheEntry<ResidentStatic> {
+    fn resident(node: StaticNode, key: CacheKeyId) -> Self {
+        Self::Static(ResidentStatic(node, StaticEncodings::empty(key)))
+    }
+
     /// Helper: get page variant if present.
     fn as_page(&self) -> Option<&Node> {
         match self {
@@ -301,7 +364,7 @@ impl CacheEntry {
 
     fn as_static(&self) -> Option<&StaticNode> {
         match self {
-            CacheEntry::Static(n) => Some(n),
+            CacheEntry::Static(ResidentStatic(n, _)) => Some(n),
             _ => None,
         }
     }
@@ -362,12 +425,16 @@ impl PageBody {
     }
 }
 
-/// Pre-built `HeaderMap` + cached `stored_encodable` verdict shared across every hit of a
-/// [`CachedResponse`] snapshot (0 header hashing and 0 linear header/type scans after hit #1).
+/// Pre-built `HeaderMap` + cached `stored_encodable` verdict + lazily-cached
+/// per-encoding (`zstd`/`br`/`gzip`) hit `HeaderMap`s shared across every hit of a
+/// [`CachedResponse`] snapshot (0 header hashing, 0 `Vary` scans, and 0 `ETag`
+/// variant re-synthesis after hit #1 per encoding).
 #[derive(Debug)]
 pub struct PrebuiltHeaders {
     pub map: HeaderMap,
     encodable: std::sync::atomic::AtomicU8,
+    frame_content_len: std::sync::atomic::AtomicU32,
+    encoded_maps: [OnceLock<HeaderMap>; 3],
 }
 
 impl PrebuiltHeaders {
@@ -375,7 +442,34 @@ impl PrebuiltHeaders {
         Self {
             map,
             encodable: std::sync::atomic::AtomicU8::new(0),
+            frame_content_len: std::sync::atomic::AtomicU32::new(u32::MAX),
+            encoded_maps: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
         }
+    }
+
+    /// Return the lazily-cached hit `HeaderMap` for a standard encoding slot
+    /// (`0 = zstd`, `1 = br`, `2 = gzip`), building it once from `self.map`.
+    #[inline]
+    pub fn encoded_map_or(
+        &self,
+        slot: usize,
+        build: impl FnOnce(&HeaderMap) -> HeaderMap,
+    ) -> &HeaderMap {
+        self.encoded_maps[slot].get_or_init(|| build(&self.map))
+    }
+
+    /// The zstd frame of an immutable serve snapshot has one identity length.
+    /// Memoize successful reads so a conditional hit does not reopen its file.
+    pub fn frame_content_len_or(&self, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let known = self.frame_content_len.load(Ordering::Relaxed);
+        if known != u32::MAX {
+            return Some(u64::from(known));
+        }
+        let len = read()?;
+        if let Ok(short) = u32::try_from(len) {
+            self.frame_content_len.store(short, Ordering::Relaxed);
+        }
+        Some(len)
     }
 
     /// Return the cached `stored_encodable` verdict, computing it once on first hit.
@@ -889,7 +983,7 @@ struct PaddedHot<T>(T);
 /// teardown coupling to files — so it is the simplest possible thing. `time_to_idle`
 /// is enforced lazily on the maintenance tick (`evict_idle`).
 struct HotTier {
-    shards: Box<[PaddedHot<Mutex<HotShard>>]>,
+    shards: Box<[PaddedHot<parking_lot::RwLock<HotShard>>]>,
     max_bytes: u64,
     used_bytes: PaddedHot<AtomicU64>,
     tti: Duration,
@@ -921,7 +1015,7 @@ impl HotTier {
     fn new(max_bytes: u64, tti: Duration) -> Self {
         let shards = (0..SHARDS)
             .map(|_| {
-                PaddedHot(Mutex::new(HotShard {
+                PaddedHot(parking_lot::RwLock::new(HotShard {
                     map: HashMap::default(),
                     slots: Vec::new(),
                     free: Vec::new(),
@@ -955,7 +1049,17 @@ impl HotTier {
     }
 
     fn get(&self, body_id: u64, now: Instant) -> Option<Bytes> {
-        let mut s = self.shards[Self::shard_idx(body_id)].0.lock();
+        let shard = &self.shards[Self::shard_idx(body_id)].0;
+        {
+            let s = shard.read();
+            let idx = *s.map.get(&body_id)?;
+            let n = s.node(idx)?;
+            let stale_touch = now.saturating_duration_since(n.last) >= Duration::from_secs(1);
+            if !stale_touch {
+                return Some(n.body.clone());
+            }
+        }
+        let mut s = shard.write();
         let idx = *s.map.get(&body_id)?;
         let (body, stale_touch) = {
             let n = s.node(idx)?;
@@ -972,7 +1076,7 @@ impl HotTier {
 
     fn insert(&self, body_id: u64, body: Bytes, now: Instant) {
         let budget = self.budget_per_shard();
-        let mut s = self.shards[Self::shard_idx(body_id)].0.lock();
+        let mut s = self.shards[Self::shard_idx(body_id)].0.write();
         let old_weight = s
             .map
             .get(&body_id)
@@ -1004,14 +1108,14 @@ impl HotTier {
     }
 
     fn invalidate(&self, body_id: u64) {
-        let mut s = self.shards[Self::shard_idx(body_id)].0.lock();
+        let mut s = self.shards[Self::shard_idx(body_id)].0.write();
         let removed = s.remove(body_id);
         self.release_weight(removed);
     }
 
     fn evict_idle(&self, now: Instant) {
         for sh in self.shards.iter() {
-            let mut s = sh.0.lock();
+            let mut s = sh.0.write();
             let stale: Vec<u32> = s
                 .map
                 .values()
@@ -1750,8 +1854,8 @@ impl StoreEvict {
     }
 }
 
-impl OnEvict<CacheKeyId, CacheEntry> for StoreEvict {
-    fn on_evict(&self, id: &CacheKeyId, entry: &CacheEntry, cause: EvictCause) {
+impl OnEvict<CacheKeyId, StoredEntry> for StoreEvict {
+    fn on_evict(&self, id: &CacheKeyId, entry: &StoredEntry, cause: EvictCause) {
         match entry {
             CacheEntry::Page(node) => {
                 if let Some(lease) = node.snapshot_lease.get() {
@@ -1767,7 +1871,7 @@ impl OnEvict<CacheKeyId, CacheEntry> for StoreEvict {
                     self.tag_index.remove_membership(tag, id);
                 }
             }
-            CacheEntry::Static(node) => self.unlink_body(&node.body, cause),
+            CacheEntry::Static(ResidentStatic(node, _)) => self.unlink_body(&node.body, cause),
         }
         self.evictions.fetch_add(1, Ordering::Relaxed);
     }
@@ -1808,7 +1912,7 @@ pub struct BodyReadFailures(std::cell::RefCell<Vec<(BodyReadOp, Arc<Path>, ReadE
 /// Unified page-response and static-file body store.
 pub struct PageStore {
     /// The shared sharded byte-weighted LRU index (`hj_cache::sharded`) for page and static entries.
-    inner: ShardedCache<CacheKeyId, CacheEntry, StoreEvict>,
+    inner: ShardedCache<CacheKeyId, StoredEntry, StoreEvict>,
     config: StoreConfig,
     /// The tmpfs file tier (`store_path`); `None` ⇒ in-RAM-only, all file paths inert.
     /// `Arc`-shared with [`StoreEvict`] (the teardown unlink path).
@@ -2457,6 +2561,51 @@ impl PageStore {
             }
         }
     }
+
+    /// Find a file-backed plain payload without reading or decoding it.
+    /// This shares the stored-body slots with `body_bytes`.
+    pub fn hot_plain_body(&self, entry: &CachedResponse) -> Option<Bytes> {
+        let PageBody::File { body_id, len, .. } = entry.body else {
+            return None;
+        };
+        if entry.dict_gen != 0 {
+            return None;
+        }
+        self.hot
+            .as_ref()?
+            .get(body_id, Instant::now())
+            .filter(|b| b.len() == len as usize)
+    }
+
+    /// Publish a complete positional read of this exact immutable payload.
+    /// The caller supplies only the bytes of the selected file range.
+    /// A purge or an in-place replacement can withdraw a read in flight.
+    pub fn retain_plain_body(
+        &self,
+        key_hash: u64,
+        entry: &Arc<CachedResponse>,
+        bytes: Bytes,
+    ) -> Option<Bytes> {
+        let PageBody::File { body_id, len, .. } = entry.body else {
+            return None;
+        };
+        let hot = self.hot.as_ref()?;
+        if entry.dict_gen != 0
+            || bytes.len() != len as usize
+            || HotTier::weight(body_id, &bytes) > self.config.hot_mem_bytes
+        {
+            return None;
+        }
+        let lease = self.lease_snapshot_hashed(key_hash, entry)?;
+        let now = Instant::now();
+        hot.insert(body_id, bytes, now);
+        if !lease.is_current() {
+            hot.invalidate(body_id);
+            return None;
+        }
+        hot.get(body_id, now)
+    }
+
     /// (#311) DECODED-IDENTITY hot-tier namespace: bit 63 tags ids whose cached
     /// Bytes are the IDENTITY form of a dict-compressed body (real `body_id`s come
     /// from a monotonic counter and can never reach bit 63). Lets an AE-mismatch
@@ -2508,6 +2657,25 @@ impl PageStore {
         id: CacheKeyId,
         expected: &Arc<CachedResponse>,
     ) -> Option<SnapshotLease> {
+        // Shared read-lock fast path: `get_entry_inner` just promoted `id` to
+        // the LRU head, and after the first hit `snapshot_lease` is already set.
+        match self.inner.try_read_hot_head(&id, |entry| {
+            let node = entry.as_page()?;
+            if !node
+                .resp_snapshot
+                .get()
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+            {
+                return None;
+            }
+            Some(node.snapshot_lease.get()?.0.clone())
+        }) {
+            hj_cache::sharded::HotHeadLookup::Hit(lease) => {
+                return Some(lease).filter(SnapshotLease::is_current);
+            }
+            hj_cache::sharded::HotHeadLookup::Miss => return None,
+            hj_cache::sharded::HotHeadLookup::Fallback => {}
+        }
         let mut result = None;
         self.inner.with_shard(&id, |access| {
             let Some(node) = access.get(&id).and_then(CacheEntry::as_page) else {
@@ -2773,8 +2941,27 @@ impl PageStore {
         // replaces the former rebuild+clone of the whole CachedResponse under this lock
         // (headers/identity/tags/vary strings); a first-hit or post-mutation hit pays the
         // rebuild once and re-shares it.
-        let outcome: Option<(Freshness, Arc<CachedResponse>)> =
-            self.inner.with_shard(&id, |acc| {
+        // Shared read-lock fast path: definite misses and hot LRU-head entries
+        // with built snapshots complete without acquiring an exclusive write lock.
+        let outcome: Option<(Freshness, Arc<CachedResponse>)> = match self.inner.try_read_hot_head(
+            &id,
+            |entry| {
+                let node = entry.as_page()?;
+                let fresh = node.freshness(now);
+                if fresh == Freshness::Gone {
+                    return None;
+                }
+                let snap = node.resp_snapshot.get()?;
+                let dk = node.decoded_key.get()?;
+                if !dk.eq_ref(key) || snap.identity != identity {
+                    return None;
+                }
+                Some((fresh, Arc::clone(snap)))
+            },
+        ) {
+            hj_cache::sharded::HotHeadLookup::Hit(res) => Some(res),
+            hj_cache::sharded::HotHeadLookup::Miss => None,
+            hj_cache::sharded::HotHeadLookup::Fallback => self.inner.with_shard(&id, |acc| {
                 let node = acc.get(&id)?.as_page()?;
                 let fresh = node.freshness(now);
                 if fresh == Freshness::Gone {
@@ -2837,7 +3024,8 @@ impl PageStore {
                     body_is_file && matches!(fresh, Freshness::Fresh | Freshness::Stale),
                 );
                 Some((fresh, snap))
-            });
+            }),
+        };
         match outcome {
             None => {
                 if count {
@@ -3277,7 +3465,7 @@ impl PageStore {
             // with `id` protected. (A fill can flip File↔Derived/InMem; the trait weights track it.)
             acc.mutate(&id, |entry| match entry {
                 CacheEntry::Page(node) => mutate(node),
-                CacheEntry::Static(_) => false,
+                CacheEntry::Static(..) => false,
             })
         })
     }
@@ -3540,7 +3728,7 @@ impl PageStore {
         // identity file. The primitive's `mutate` reconciles BOTH budgets (a File→File recompress
         // shrinks the disk weight; ram_weight is stable today but reconciling exactly is harmless),
         // the disk-LRU membership, and a fresh deadline-heap entry with `id` protected.
-        let swapped = self.inner.with_shard(&id, |acc| {
+        let (swapped, stale_old_path) = self.inner.with_shard(&id, |acc| {
             let (still_match, old_file) = match acc.get(&id) {
                 Some(CacheEntry::Page(node)) => match &node.body {
                     PageBody::File { path, body_id, .. }
@@ -3554,10 +3742,10 @@ impl PageStore {
                     }
                     _ => (false, None),
                 },
-                Some(CacheEntry::Static(_)) | None => (false, None),
+                Some(CacheEntry::Static(..)) | None => (false, None),
             };
             if !still_match {
-                return false;
+                return (false, None);
             }
             let (new_path, new_disk_total) = match disk.publish_entry(
                 prepared
@@ -3571,7 +3759,7 @@ impl PageStore {
                         self.disk_full_errors.fetch_add(1, Ordering::Relaxed);
                     }
                     tracing::warn!(error = %e, "jetcache: recompress publish failed — identity file kept");
-                    return false;
+                    return (false, None);
                 }
             };
             published_path = Some(new_path.clone());
@@ -3590,20 +3778,25 @@ impl PageStore {
                 n.dict_gen = dict_gen;
                 true
             });
-            // Unlink the predecessor identity file SYNCHRONOUSLY (distinct path) + drop its hot copy.
-            // A failed budget reservation tears down the already-mutated node (and therefore its
-            // new file) through StoreEvict; in that case the predecessor is no longer referenced
-            // either and must be removed here as well.
-            if committed || !acc.contains(&id) {
+            // Drop hot-tier copy under lock, but defer `disk.remove` until after
+            // releasing the shard lock (filenames are unique per version).
+            let remove_old = if committed || !acc.contains(&id) {
                 if let Some((old_path, old_body_id)) = old_file {
-                    disk.remove(&old_path);
                     if let Some(hot) = &self.hot {
                         hot.invalidate(old_body_id);
                     }
+                    Some(old_path)
+                } else {
+                    None
                 }
-            }
-            committed
+            } else {
+                None
+            };
+            (committed, remove_old)
         });
+        if let Some(old_path) = stale_old_path {
+            disk.remove(&old_path);
+        }
         if !swapped {
             if let Some(new_path) = published_path {
                 disk.remove(&new_path);
@@ -3938,7 +4131,7 @@ impl PageStore {
                     return false;
                 }
             }
-            if !acc.insert_replacing(&key, CacheEntry::Static(entry)) {
+            if !acc.insert_replacing(&key, StoredEntry::resident(entry, key)) {
                 return false;
             }
             acc.enforce_budgets(&key);
@@ -4077,7 +4270,7 @@ impl PageStore {
         tag: &Arc<str>,
         id: CacheKeyId,
         purge_epoch: u64,
-        acc: &mut ShardAccess<'_, CacheKeyId, CacheEntry, StoreEvict>,
+        acc: &mut ShardAccess<'_, CacheKeyId, StoredEntry, StoreEvict>,
     ) -> Option<Option<(PageCacheKey, u64)>> {
         enum Action {
             None,
@@ -4420,6 +4613,19 @@ impl PageStore {
     /// Back-compat test helper name (no-op — see [`Self::settle_pending`]).
     pub fn run_pending(&self) {}
 
+    /// Cheap negative hint for a direct single-range request. A hit only
+    /// warrants running the normal static resolver and file identity checks.
+    pub fn may_hold_static(&self, vhost_id: u32, path: &Path) -> bool {
+        let Some(path) = path.to_str() else {
+            return false;
+        };
+        let key = CacheKeyId::for_static(vhost_id, path);
+        !matches!(
+            self.inner.try_read_hot_head(&key, |_| Some(())),
+            hj_cache::sharded::HotHeadLookup::Miss
+        )
+    }
+
     pub fn get_static(
         &self,
         vhost_id: u32,
@@ -4427,7 +4633,7 @@ impl PageStore {
         fresh_id: &FileId,
         _now: Instant,
     ) -> Option<StaticNode> {
-        self.with_fresh_static(vhost_id, path, fresh_id, StaticNode::clone)
+        self.with_fresh_static(vhost_id, path, fresh_id, |node, _| node.clone())
     }
 
     /// The body of the fresh static entry for `path` ([`Self::get_static`] then
@@ -4438,8 +4644,64 @@ impl PageStore {
         path: &std::path::Path,
         fresh_id: &FileId,
     ) -> Option<Bytes> {
-        let body = self.with_fresh_static(vhost_id, path, fresh_id, |entry| entry.body.clone())?;
+        let body =
+            self.with_fresh_static(vhost_id, path, fresh_id, |entry, _| entry.body.clone())?;
         self.body_bytes_inner(&body, true, None)
+    }
+
+    /// Return only a validated file body and its immutable encoding snapshot.
+    /// The response pipeline still decides which representation it can serve.
+    pub fn get_static_with_encodings(
+        &self,
+        vhost_id: u32,
+        path: &Path,
+        fresh_id: &FileId,
+    ) -> Option<(Bytes, StaticEncodings)> {
+        let (body, encodings) =
+            self.with_fresh_static(vhost_id, path, fresh_id, |entry, encodings| {
+                (entry.body.clone(), encodings.clone())
+            })?;
+        Some((self.body_bytes_inner(&body, true, None)?, encodings))
+    }
+
+    /// Publish at most one compact result per codec. The original static hit
+    /// guards the pathname and FileId. Do not publish after replacement, purge,
+    /// or a concurrent fill, even when the replacement has identical metadata.
+    pub fn remember_static_encoding(
+        &self,
+        snapshot: &StaticEncodings,
+        coding: StaticCoding,
+        encoded: &Bytes,
+    ) -> bool {
+        if !matches!(coding.codec, "br" | "gzip" | "zstd") || encoded.is_empty() {
+            return false;
+        }
+        // Transient encoder buffers can retain their full uncompressed capacity.
+        // Compact outside the shard lock and charge exactly the retained bytes.
+        let mut values: Vec<_> = snapshot
+            .values
+            .iter()
+            .filter(|(key, _)| key.codec != coding.codec && key.generation == coding.generation)
+            .cloned()
+            .collect();
+        values.push((coding, Bytes::copy_from_slice(encoded)));
+        let next = StaticEncodings {
+            key: snapshot.key,
+            values: values.into(),
+        };
+        self.inner.with_shard(&snapshot.key, |acc| {
+            acc.try_update_ram(&snapshot.key, |current| {
+                let CacheEntry::Static(ResidentStatic(node, installed)) = current else {
+                    return None;
+                };
+                if !Arc::ptr_eq(&installed.values, &snapshot.values)
+                    || encoded.len() as u64 >= node.file_id.size
+                {
+                    return None;
+                }
+                Some(CacheEntry::Static(ResidentStatic(node.clone(), next)))
+            })
+        })
     }
 
     /// `read` of the static entry for `path` if it is still `fresh_id`; a stale entry is torn down.
@@ -4448,7 +4710,7 @@ impl PageStore {
         vhost_id: u32,
         path: &std::path::Path,
         fresh_id: &FileId,
-        read: impl FnOnce(&StaticNode) -> R,
+        read: impl Fn(&StaticNode, &StaticEncodings) -> R,
     ) -> Option<R> {
         // A UTF-8 path keys by its text as `display()` would render it, without the String.
         let path_str = path.to_str().map_or_else(
@@ -4457,8 +4719,21 @@ impl PageStore {
         );
         let key = CacheKeyId::for_static(vhost_id, &path_str);
 
+        // A hit at both LRU heads requires no recency update. Stale entries
+        // still go through the exclusive teardown path below.
+        match self.inner.try_read_hot_head(&key, |entry| {
+            let CacheEntry::Static(ResidentStatic(node, encodings)) = entry else {
+                return None;
+            };
+            (node.file_id == *fresh_id && node.source_path == path).then(|| read(node, encodings))
+        }) {
+            hj_cache::sharded::HotHeadLookup::Hit(value) => return Some(value),
+            hj_cache::sharded::HotHeadLookup::Miss => return None,
+            hj_cache::sharded::HotHeadLookup::Fallback => {}
+        }
+
         self.inner.with_shard(&key, |acc| {
-            let Some(entry) = acc.get(&key).and_then(CacheEntry::as_static) else {
+            let Some(CacheEntry::Static(ResidentStatic(entry, encodings))) = acc.get(&key) else {
                 return None;
             };
             if entry.source_path != path {
@@ -4473,7 +4748,7 @@ impl PageStore {
                 return None;
             }
             let on_disk = matches!(entry.body, PageBody::File { .. });
-            let out = read(entry);
+            let out = read(entry, encodings);
             acc.touch_ram(&key);
             if on_disk {
                 acc.touch_disk(&key);
@@ -4551,7 +4826,7 @@ impl PageStore {
                     return false;
                 }
             }
-            if !acc.insert_replacing(&key, CacheEntry::Static(entry)) {
+            if !acc.insert_replacing(&key, StoredEntry::resident(entry, key)) {
                 return false;
             }
             acc.enforce_budgets(&key);
@@ -5048,6 +5323,101 @@ mod tests {
     }
 
     #[test]
+    fn static_encodings_follow_the_exact_resident_version_and_ram_budget() {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let body = Bytes::from(vec![b'a'; 8192]);
+        std::fs::write(source.path(), &body).unwrap();
+        let file_id = FileId::stat(source.path()).unwrap();
+        let coding = StaticCoding {
+            codec: "gzip",
+            generation: 2,
+            sliced: false,
+        };
+        let br = StaticCoding {
+            codec: "br",
+            ..coding
+        };
+        let compressed = Bytes::from_static(b"compressed");
+        for disk in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PageStore::new(if disk {
+                disk_cfg(dir.path(), 1 << 20)
+            } else {
+                StoreConfig {
+                    max_mem_bytes: 1 << 25,
+                    ..cfg()
+                }
+            });
+            let install = || {
+                assert!(store.store_static(
+                    7,
+                    source.path(),
+                    file_id,
+                    body.clone(),
+                    "text/css".into(),
+                    String::new(),
+                    String::new()
+                ))
+            };
+            let snapshot = || {
+                store
+                    .get_static_with_encodings(7, source.path(), &file_id)
+                    .unwrap()
+                    .1
+            };
+            install();
+            // Callers can still construct and destructure a plain file entry.
+            let file = store
+                .get_static(7, source.path(), &file_id, Instant::now())
+                .unwrap();
+            let ram = file.ram_weight();
+            let public: CacheEntry = CacheEntry::Static(file);
+            assert_eq!(public.ram_weight(), ram);
+            let CacheEntry::Static(file) = public else {
+                unreachable!()
+            };
+            assert_eq!(file.file_id, file_id);
+            let first = snapshot();
+            let size = store.inner.ram_bytes();
+            let disk_size = store.inner.disk_bytes();
+            assert!(store.remember_static_encoding(&first, coding, &compressed));
+            assert!(store.inner.ram_bytes() >= size + compressed.len() as u64);
+            assert_eq!(store.inner.disk_bytes(), disk_size);
+            assert!(!store.remember_static_encoding(&first, br, &compressed));
+            let current = snapshot();
+            assert_eq!(current.get(coding).unwrap(), compressed);
+            assert!(
+                current
+                    .get(StaticCoding {
+                        sliced: true,
+                        ..coding
+                    })
+                    .is_none()
+            );
+            assert!(
+                current
+                    .get(StaticCoding {
+                        generation: 3,
+                        ..coding
+                    })
+                    .is_none()
+            );
+            assert!(store.remember_static_encoding(&current, br, &compressed));
+            let old = snapshot();
+            assert_eq!(old.get(br).unwrap(), compressed);
+            assert_eq!(old.get(coding).unwrap(), compressed);
+            install();
+            assert!(snapshot().get(coding).is_none());
+            assert!(!store.remember_static_encoding(&old, br, &compressed));
+            let replaced = snapshot();
+            store.invalidate_static(7, source.path());
+            assert!(!store.remember_static_encoding(&replaced, coding, &compressed));
+            assert_eq!(store.inner.ram_bytes(), 0);
+            assert_eq!(store.inner.disk_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn static_store_lookup_and_fileid_invalidation() {
         let source = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(source.path(), b"static-one").unwrap();
@@ -5400,6 +5770,46 @@ mod tests {
     }
 
     #[test]
+    fn retain_plain_body_checks_length_version_and_recompression() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        let key = PageCacheKey::public(1, true, "h", "/plain", "");
+        let hash = crate::key_hash(&key);
+        let id = "h\n/plain";
+        let bytes = Bytes::from(vec![b'x'; 4096]);
+        let page = entry_id(&bytes, &[], Duration::from_secs(60), id);
+        let stored = page.stored_at;
+        assert!(s.store(key.clone(), page));
+        let entry = s.lookup(&key, id, Instant::now()).unwrap();
+        assert!(s.hot_plain_body(&entry).is_none());
+        assert!(
+            s.retain_plain_body(hash, &entry, Bytes::from_static(b"short"))
+                .is_none()
+        );
+        assert!(
+            s.retain_plain_body(hash ^ 1, &entry, bytes.clone())
+                .is_none()
+        );
+        assert_eq!(s.stats().hot_bytes, 0);
+        assert_eq!(
+            s.retain_plain_body(hash, &entry, bytes.clone()).unwrap(),
+            bytes
+        );
+        let held = s.hot_plain_body(&entry).unwrap();
+        assert_eq!(held.as_ptr(), s.body_bytes(&entry).unwrap().as_ptr());
+        assert!(s.fill_recompress_disk(&key, id, stored, Bytes::from(vec![b'z'; 200]), 9));
+        assert_eq!(s.stats().hot_bytes, 0);
+        assert!(s.retain_plain_body(hash, &entry, bytes.clone()).is_none());
+        let compressed = s.lookup(&key, id, Instant::now()).unwrap();
+        assert!(
+            s.retain_plain_body(hash, &compressed, Bytes::from(vec![b'z'; 200]))
+                .is_none()
+        );
+        assert!(s.hot_plain_body(&compressed).is_none());
+        assert_eq!(held, bytes);
+    }
+
+    #[test]
     fn hot_tier_hard_cap_rejects_empty_shard_and_rotates_same_shard() {
         let hot = HotTier::new(4 * 1024, Duration::from_secs(60));
         let now = Instant::now();
@@ -5414,7 +5824,7 @@ mod tests {
         assert_eq!(
             hot.shards
                 .iter()
-                .map(|s| s.0.lock().map.len())
+                .map(|s| s.0.read().map.len())
                 .sum::<usize>(),
             4
         );

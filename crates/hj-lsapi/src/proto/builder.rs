@@ -224,6 +224,10 @@ where
         out.clear();
         return Err(err);
     }
+    if out.len() > 256 * 1024 {
+        out.clear();
+        return Err(FieldTooLong("BEGIN_REQUEST exceeds 256 KiB"));
+    }
     let total = (out.len() as u32).to_le_bytes();
     if let Some(hdr) = out.get_mut(..PACKET_HEADER_LEN) {
         hdr.copy_from_slice(&[
@@ -308,6 +312,10 @@ where
     ) {
         out.clear();
         return Err(err);
+    }
+    if out.len() > 256 * 1024 {
+        out.clear();
+        return Err(FieldTooLong("BEGIN_REQUEST exceeds 256 KiB"));
     }
     let total = (out.len() as u32).to_le_bytes();
     if let Some(hdr) = out.get_mut(..PACKET_HEADER_LEN) {

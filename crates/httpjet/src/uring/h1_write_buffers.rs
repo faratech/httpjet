@@ -62,6 +62,7 @@ impl ResponseBuffers {
     /// Return `self` to this monoio core's thread-local freelist, clearing
     /// connection-specific pointers while retaining warm `head`/`wire`/`iovecs` backing.
     pub(super) fn return_to_pool(mut self) {
+        self.send_slot.disarm();
         self.shared_head = None;
         self.shared_wire = None;
         self.date_offset = None;

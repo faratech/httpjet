@@ -17,6 +17,7 @@ int main(int argc, char **argv)
     while (LSAPI_Prefork_Accept_r(&g_req) >= 0) {
         const char *sf = LSAPI_GetScriptFileName();
         const char *qs = LSAPI_GetQueryString();
+        int pause_after = sf && strcmp(sf, "/first") == 0;
         long want = qs ? atol(qs) : 0;
         char buf[65536];
         long got = 0;
@@ -31,6 +32,9 @@ int main(int argc, char **argv)
         LSAPI_AppendRespHeader(hdr, (int)strlen(hdr));
         LSAPI_Write(sf ? sf : "", sf ? strlen(sf) : 0);
         LSAPI_Finish_r(&g_req);
+        /* T4: let the next request's first bytes arrive before the keep-alive accept,
+         * so the perf patch's non-blocking receive takes a partial header. */
+        if (pause_after) usleep(300000);
     }
     return 0;
 }

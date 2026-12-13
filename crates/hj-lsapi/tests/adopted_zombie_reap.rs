@@ -1,5 +1,5 @@
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use hj_core::config::PhpConfig;
@@ -51,14 +51,10 @@ fn reap_helper() {
 
     // The process shapes PHP's background exec()s leave behind: the shell exits
     // first, its background job is adopted by the subreaper, and exits later.
-    let adopted: Vec<u32> = [
-        "curl --version >/dev/null 2>&1 & echo $!",
-        "sleep 0 >/dev/null 2>&1 & echo $!",
-        "(true; true) >/dev/null 2>&1 & echo $!",
-    ]
-    .into_iter()
-    .map(spawn_detached_in_worker_session)
-    .collect();
+    let adopted: Vec<u32> = ["exec curl --version", "exec sleep 0", "true; true"]
+        .into_iter()
+        .map(spawn_detached_in_worker_session)
+        .collect();
     for &pid in &adopted {
         wait_for_zombie(pid);
     }
@@ -122,7 +118,16 @@ fn registered_child_helper() {
 /// and returns the pid of the background job it leaves behind.
 fn spawn_detached_in_worker_session(script: &str) -> u32 {
     let mut command = Command::new("/bin/sh");
-    command.args(["-c", script]);
+    // The shell can reap a quick job before it exits. Hold the job
+    // on a pipe until the shell has exited and we have adopted it.
+    // Save stdin on fd 3 because a background job gets /dev/null on fd 0.
+    let worker =
+        format!("exec 3<&0; (read -r gate <&3; exec 3<&-; {script}) >/dev/null 2>&1 & echo $!");
+    command
+        .args(["-c", &worker])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // SAFETY: setsid is async-signal-safe and touches no parent state.
     unsafe {
         command.pre_exec(|| {
@@ -130,13 +135,26 @@ fn spawn_detached_in_worker_session(script: &str) -> u32 {
             Ok(())
         });
     }
-    let output = command.output().expect("spawn detached request helper");
+    let mut shell = command.spawn().expect("spawn detached request helper");
+    let gate = shell.stdin.take().expect("job release pipe");
+    let output = shell.wait_with_output().expect("wait for worker shell");
     assert!(output.status.success());
-    String::from_utf8(output.stdout)
+    let pid = String::from_utf8(output.stdout)
         .expect("pid output is utf8")
         .trim()
         .parse()
-        .expect("pid output is numeric")
+        .expect("pid output is numeric");
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("live adopted job");
+    let parent = stat
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().nth(1)?.parse::<u32>().ok());
+    assert_eq!(
+        parent,
+        Some(std::process::id()),
+        "expected the test subreaper to adopt the job"
+    );
+    drop(gate);
+    pid
 }
 
 fn wait_for_zombie(pid: u32) {

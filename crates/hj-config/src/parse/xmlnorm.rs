@@ -39,6 +39,7 @@ const KNOWN: &[&str] = &[
     "auth",
     "authorizer",
     "autoIndex",
+    "autoIndexURI",
     "autoLoadHtaccess",
     "autoStart",
     "backlog",

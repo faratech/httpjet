@@ -2,7 +2,7 @@ use super::*;
 use hj_core::config::{AffinityKey, LoadBalanceConfig, LoadBalancePolicy};
 use sha1::{Digest, Sha1};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GroupKey {
     peers: Vec<PoolKey>,
     config: LoadBalanceConfig,
@@ -27,6 +27,64 @@ impl GroupKey {
     }
     pub(super) fn authenticated(&self) -> bool {
         self.peers.iter().any(PoolKey::has_configured_tls_files)
+    }
+}
+// A lookup key borrows the request target: constructing the owned key clones
+// every peer and its full failover list. Keep equality exact after hashing.
+struct GroupKeyRef<'a> {
+    target: &'a ProxyTarget,
+    max: u32,
+    keep: Duration,
+    connect: Duration,
+}
+impl GroupKeyRef<'_> {
+    fn for_each_peer(&self, mut f: impl FnMut(PoolKeyRef<'_>)) {
+        let t = self.target;
+        let max = t.max_conns.unwrap_or(self.max);
+        let keep = t.keep_alive.unwrap_or(self.keep);
+        let connect = t.connect_timeout.unwrap_or(self.connect);
+        f(PoolKeyRef::from_target(t, max, keep, connect));
+        for transport in &t.failover {
+            let mut peer = PoolKeyRef::from_target(t, max, keep, connect);
+            peer.transport = transport;
+            peer.authority = match transport {
+                TargetTransport::Tcp(addr) => addr,
+                TargetTransport::Uds(_) => "localhost",
+            };
+            f(peer);
+        }
+    }
+}
+impl std::hash::Hash for GroupKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.peers.len().hash(state);
+        for peer in &self.peers {
+            peer.hash64().hash(state);
+        }
+        self.config.hash(state);
+    }
+}
+impl std::hash::Hash for GroupKeyRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (1 + self.target.failover.len()).hash(state);
+        self.for_each_peer(|peer| peer.hash64().hash(state));
+        self.target.load_balance.hash(state);
+    }
+}
+impl hashbrown::Equivalent<GroupKey> for GroupKeyRef<'_> {
+    fn equivalent(&self, key: &GroupKey) -> bool {
+        if key.config != self.target.load_balance
+            || key.peers.len() != 1 + self.target.failover.len()
+        {
+            return false;
+        }
+        let mut i = 0;
+        let mut matches = true;
+        self.for_each_peer(|peer| {
+            matches &= key.peers[i].eq_ref(&peer);
+            i += 1;
+        });
+        matches
     }
 }
 pub(super) struct Peer {
@@ -243,9 +301,18 @@ impl UpstreamPool {
         keep: Duration,
         connect: Duration,
     ) -> Arc<Group> {
+        let key_ref = GroupKeyRef {
+            target,
+            max,
+            keep,
+            connect,
+        };
+        let mut groups = self.groups.lock();
+        if let Some(group) = groups.get(&key_ref) {
+            return group.clone();
+        }
         let key = GroupKey::new(target, max, keep, connect);
-        self.groups
-            .lock()
+        groups
             .entry(key)
             .or_insert_with(|| {
                 let peers: Vec<_> = target
@@ -327,6 +394,55 @@ mod tests {
         pool.select(t, 10, Duration::from_secs(5), Duration::from_secs(1), None)
             .unwrap()
     }
+    #[test]
+    fn borrowed_group_lookup_reuses_only_exact_pool_identity() {
+        let pool = UpstreamPool::new();
+        let t = target(LoadBalancePolicy::WeightedRoundRobin);
+        let group =
+            |t: &ProxyTarget| pool.group(t, 10, Duration::from_secs(5), Duration::from_secs(1));
+        let original = group(&t);
+        assert!(Arc::ptr_eq(&original, &group(&t.clone())));
+        let mut path_only = t.clone();
+        path_only.path_and_query = "/another".into();
+        assert!(Arc::ptr_eq(&original, &group(&path_only)));
+        let mut variants = Vec::new();
+        let mut v = t.clone();
+        v.scope = Some("other".into());
+        variants.push(v);
+        let mut v = t.clone();
+        v.authority = "other:443".into();
+        variants.push(v);
+        let mut v = t.clone();
+        v.failover
+            .push(TargetTransport::Uds("/tmp/another.sock".into()));
+        variants.push(v);
+        let mut v = t.clone();
+        v.client_cert_file = Some("/tmp/cert".into());
+        variants.push(v);
+        let mut v = t.clone();
+        v.client_key_file = Some("/tmp/key".into());
+        variants.push(v);
+        let mut v = t.clone();
+        v.upstream_ca_file = Some("/tmp/ca".into());
+        variants.push(v);
+        let mut v = t.clone();
+        v.max_conns = Some(99);
+        variants.push(v);
+        let mut v = t.clone();
+        v.load_balance.weights = vec![1, 2];
+        variants.push(v);
+        let key = GroupKey::new(&t, 10, Duration::from_secs(5), Duration::from_secs(1));
+        for v in variants {
+            let borrowed = GroupKeyRef {
+                target: &v,
+                max: 10,
+                keep: Duration::from_secs(5),
+                connect: Duration::from_secs(1),
+            };
+            assert!(!hashbrown::Equivalent::equivalent(&borrowed, &key));
+        }
+    }
+
     #[test]
     fn weighted_round_robin_and_drop_accounting() {
         let p = UpstreamPool::new();

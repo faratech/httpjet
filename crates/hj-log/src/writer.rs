@@ -487,7 +487,7 @@ fn run_with_archiver(
     coalesce_access: bool,
 ) {
     let depth = &state.depth;
-    let mut writer = match Writer::open_with_archiver(cfg.clone(), archiver) {
+    let mut writer = match Writer::open_with_archiver(cfg.clone(), archiver.clone()) {
         Ok(w) => Some(w),
         Err(e) => {
             tracing::error!(target: "hj_log", path = %cfg.path.display(), error = %e, "failed to open log file");
@@ -554,7 +554,8 @@ fn run_with_archiver(
                         if let Err(e) = w.reopen() {
                             tracing::error!(target: "hj_log", error = %e, "log reopen failed");
                         }
-                    } else if let Ok(w) = Writer::open(cfg.clone()) {
+                    } else if let Ok(w) = Writer::open_with_archiver(cfg.clone(), archiver.clone())
+                    {
                         writer = Some(w);
                     }
                     None

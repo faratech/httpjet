@@ -1295,21 +1295,27 @@ impl HttpBody for InactivityBody {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
             std::task::Poll::Ready(opt) => {
-                // Progress (or terminal end / error): reset the inactivity deadline.
-                this.sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + this.timeout);
-                // (#69) On terminal end (None) or error, signal the forward path that the
-                // upload is done so it can bound the remaining wait for response headers.
-                // A sized body may report its end via is_end_stream() alone; the
-                // writer then never polls for the terminal `None`.
+                // Only count non-empty DATA frames, trailers, or terminal end/error
+                // as upload progress so periodic 0-byte H2/H3 DATA frames cannot
+                // defeat BODY_INACTIVITY_TIMEOUT and pin an upstream permit forever.
+                let is_empty_data = matches!(
+                    &opt,
+                    Some(Ok(frame)) if frame.data_ref().is_some_and(|d| d.is_empty())
+                );
                 let done = matches!(opt, None | Some(Err(_))) || this.inner.is_end_stream();
+                if !is_empty_data || done {
+                    this.sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.timeout);
+                }
                 if done {
                     if let Some(tx) = this.eof_tx.take() {
                         let _ = tx.send(());
                     }
                 }
-                if let Some(progress) = &this.progress {
+                if (!is_empty_data || done)
+                    && let Some(progress) = &this.progress
+                {
                     progress.record(done);
                 }
                 std::task::Poll::Ready(opt)

@@ -198,7 +198,19 @@ impl CertReloadHandle {
         let mut managed = (**self.1.load()).clone();
         file.stapling =
             Some(manager.register(file.sni.keys().chain(file.default.iter().cloned()))?);
-        managed.stapling = Some(manager.register(managed.keys())?);
+        let is_catalog = {
+            #[cfg(feature = "managed-certificates")]
+            {
+                managed.catalog.is_some()
+            }
+            #[cfg(not(feature = "managed-certificates"))]
+            {
+                false
+            }
+        };
+        if !is_catalog {
+            managed.stapling = Some(manager.register(managed.keys())?);
+        }
         self.2.store(Some(manager));
         self.0.store(Arc::new(file));
         self.1.store(Arc::new(managed));

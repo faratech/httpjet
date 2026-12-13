@@ -200,7 +200,7 @@ pub(super) fn load_vhost_sources(
             vh_root: vh_root.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        match parse_vhost_config(&text, &vctx) {
+        match parse_vhost(&text, &vctx, &config_file, &inherit.autoindex, strict) {
             Ok(mut vc) => {
                 // OLS: the declaration gates the file's <enabled>, and the
                 // suspended list overrides both (#1000).
@@ -565,9 +565,25 @@ fn reject_unimplemented_blocks(
     Ok(())
 }
 
-/// Parse a per-vhost XML file body into [`VHostConfig`].
+#[cfg(test)]
 pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConfig> {
-    let config_path = PathBuf::from(format!("<vhost {}>", ctx.vh_name));
+    parse_vhost(
+        text,
+        ctx,
+        &PathBuf::from(format!("<vhost {}>", ctx.vh_name)),
+        &super::XmlAutoindex::default(),
+        false,
+    )
+}
+
+fn parse_vhost(
+    text: &str,
+    ctx: &SubstCtx,
+    path: &std::path::Path,
+    server_autoindex: &super::XmlAutoindex,
+    bundle: bool,
+) -> Result<VHostConfig> {
+    let config_path = path.to_path_buf();
     let text = super::xmlnorm::normalize(text, &config_path);
     let raw: RawVHostConfig = quick_xml::de::from_str(&text).map_err(|e| ConfigError::Xml {
         path: config_path.clone(),
@@ -612,6 +628,33 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
         })
         .unwrap_or_default();
 
+    let autoindex = super::autoindex_enabled(
+        path,
+        raw.index
+            .as_ref()
+            .and_then(|i| i.auto_index.as_deref())
+            .or(raw.auto_index.as_deref()),
+    )?
+    .unwrap_or(server_autoindex.enabled);
+    if autoindex {
+        if bundle {
+            return Err(unenforced(
+                path,
+                "autoIndex",
+                "1".into(),
+                "configuration submission",
+            ));
+        }
+        let local_uri = nonempty(raw.index.as_ref().and_then(|i| i.auto_index_uri.clone()))
+            .or_else(|| nonempty(raw.auto_index_uri));
+        if let Some(uri) = local_uri.as_deref() {
+            super::reject_custom_autoindex_uri(path, Some(uri))?;
+        } else if let Some((server_path, uri)) = &server_autoindex.uri {
+            super::reject_custom_autoindex_uri(server_path, Some(uri))?;
+        }
+    }
+
+    let mut autoindex_off_contexts = Vec::new();
     let contexts =
         raw.context_list
             .map(|cl| {
@@ -667,6 +710,24 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
                                     "context {uri:?}: only static (null) and proxy contexts are implemented"
                                 ),
                             });
+                        }
+                        let enabled = c.enabled.as_ref().map(|_| truthy(&c.enabled)).unwrap_or(true);
+                        if enabled && kind == ContextKind::Static {
+                            match super::autoindex_enabled(path, c.auto_index.as_deref())? {
+                                Some(true) => {
+                                    return Err(ConfigError::InvalidValue {
+                                        path: path.to_path_buf(),
+                                        directive: "autoIndex",
+                                        value: c.auto_index.unwrap_or_default(),
+                                        reason: format!("{scope}: enabling directory listings in a static context is unsupported"),
+                                    });
+                                }
+                                Some(false) if autoindex => autoindex_off_contexts.push(uri.clone()),
+                                _ if autoindex => {
+                                    super::reject_custom_autoindex_uri(path, nonempty(c.auto_index_uri).as_deref())?;
+                                }
+                                _ => {}
+                            }
                         }
                         // OLS forces allowBrowse on for handler contexts (type >= cgi).
                         let allow_browse = match c.allow_browse.as_deref().map(str::trim) {
@@ -763,11 +824,7 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
                                 }
                             }),
                             handler: nonempty(c.handler),
-                            enabled: c
-                                .enabled
-                                .as_ref()
-                                .map(|_| truthy(&c.enabled))
-                                .unwrap_or(true),
+                            enabled,
                             allow_browse,
                             extra_headers,
                             inherit_extra_headers: !extra_headers_none,
@@ -1017,21 +1074,10 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
     // flat `<indexFiles>`; a flat list with no `indexFiles_useServer` keeps its
     // historical meaning, the vhost's own list.
     let (index_list, index_use_server) = match raw.index.as_ref() {
-        Some(index) => {
-            if index
-                .auto_index
-                .as_deref()
-                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "On"))
-            {
-                tracing::warn!(
-                    "<index><autoIndex> is not implemented; directory listings stay off"
-                );
-            }
-            (
-                index.index_files.clone(),
-                Some(u32_of(&index.use_server, 1).min(2) as u8),
-            )
-        }
+        Some(index) => (
+            index.index_files.clone(),
+            Some(u32_of(&index.use_server, 1).min(2) as u8),
+        ),
         None => (
             raw.index_files.clone(),
             raw.index_files_use_server
@@ -1052,6 +1098,7 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
         vhssl,
         expires: raw.expires.map(|e| convert_expires(Some(e))),
         cache_policy: convert_vhost_cache(raw.cache),
+        page_cache_namespace: Default::default(),
         extra_ext_processors: convert_ext_list(raw.ext_processor_list, ctx, &config_path)?,
         isolation,
         allow_override,
@@ -1071,7 +1118,8 @@ pub(crate) fn parse_vhost_config(text: &str, ctx: &SubstCtx) -> Result<VHostConf
         cors: Vec::new(),
         basic_auth: Vec::new(),
         error_pages: std::collections::BTreeMap::new(),
-        autoindex: false,
+        autoindex,
+        autoindex_off_contexts,
         identity_headers: Vec::new(),
     })
 }

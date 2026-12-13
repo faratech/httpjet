@@ -83,7 +83,7 @@ use suffix_routing::split_script_path;
 /// shared prefix — a parity gap and a latent mis-route. The longest matching mount
 /// still wins (callers keep their `max_by_key(uri.len())`); this only tightens the
 /// per-candidate test.
-pub(super) fn context_uri_matches(path: &str, uri: &str) -> bool {
+pub(crate) fn context_uri_matches(path: &str, uri: &str) -> bool {
     if uri == "/" {
         return true; // the root context matches every path
     }
@@ -682,7 +682,7 @@ pub(crate) fn h3_should_early_bridge_script(
             return false;
         }
     }
-    if let Some(why) = early_cache_decline(state, vhost_name, path, false) {
+    if let Some(why) = early_cache_decline(state, vhost_name, path) {
         state.metrics.fast_bridge.bump(why);
         return true;
     }
@@ -1140,6 +1140,8 @@ struct PageHitSharedCacheKey {
 struct PageHitSharedCacheEntry {
     key: PageHitSharedCacheKey,
     headers: Arc<http::HeaderMap>,
+    /// Keeps the entry's allocation, so `key.entry_ptr` can name no other entry.
+    _entry: std::sync::Weak<hj_pagecache::CachedResponse>,
 }
 
 thread_local! {
@@ -1148,9 +1150,14 @@ thread_local! {
 }
 
 fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
-    let Some(meta) = resp.extensions_mut().remove::<lscache::PageHitSharedKey>() else {
+    let Some(lscache::PageHitSharedKey {
+        entry: Some(entry),
+        age_sec,
+    }) = resp.extensions_mut().remove::<lscache::PageHitSharedKey>()
+    else {
         return;
     };
+    let entry_ptr = entry.as_ptr() as usize;
     if resp.headers().contains_key(http::header::SET_COOKIE) {
         return;
     }
@@ -1182,14 +1189,14 @@ fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
     };
     let key = PageHitSharedCacheKey {
         generation,
-        entry_ptr: meta.entry_ptr,
-        age_sec: meta.age_sec,
+        entry_ptr,
+        age_sec,
         date_bytes,
         ce_tag,
         body_len,
         headers_len: resp.headers().len(),
     };
-    let slot_idx = ((meta.entry_ptr >> 6) ^ (ce_tag as usize)) & 15;
+    let slot_idx = ((entry_ptr >> 6) ^ (ce_tag as usize)) & 15;
     let shared = PAGE_HIT_SHARED_HEADERS.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(Some(hit)) = cache.get(slot_idx)
@@ -1205,6 +1212,7 @@ fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
             *slot = Some(PageHitSharedCacheEntry {
                 key,
                 headers: Arc::clone(&arc),
+                _entry: entry,
             });
         }
         arc
@@ -1462,16 +1470,43 @@ fn record_unrouted(
     resp
 }
 
-/// Turn a static `Body::File` response into an in-memory `Body::Full` on the calling
-/// (monoio) core. Files too large for the static cache, ranged `File` bodies, a cache
-/// size-mismatch, or any `Stream` return `None` so the caller bridges them.
-/// `Full`/`Empty` pass through.
+/// An already cached single range keeps its inclusive file offsets and the
+/// complete identity body. Other eligible files become buffered responses.
+/// A short range on a larger file may also use the connection's budget
+/// for a nonblocking read. Everything else stays on full dispatch.
 fn buffer_static_file(
     state: &Arc<ServerState>,
     vhost_id: u32,
     mut resp: Response,
     read_mode: StaticReadMode,
+    track_encodings: bool,
+    connection: Option<&crate::uring::bridge::BridgeCtx>,
 ) -> Option<Response> {
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let Body::File(file) = resp.body() else {
+            return None;
+        };
+        file.range?;
+        if file.len > state.static_cache.config().max_static_obj_bytes {
+            // Keep the descriptor selected by the static resolver. A partial
+            // slice must never become a whole-file static cache entry.
+            let bytes = connection?.try_resident_range(file, &state.body_budget)?;
+            *resp.body_mut() = Body::Full(bytes);
+            return Some(resp);
+        }
+        let buffered = static_cached_bytes(
+            &state.static_cache,
+            vhost_id,
+            file,
+            resp.headers(),
+            StaticReadMode::CacheOnly,
+            false,
+        )?;
+        if let Body::File(file) = resp.body_mut() {
+            file.cached = Some(buffered.bytes);
+        }
+        return Some(resp);
+    }
     let (len, cached) = match resp.body() {
         Body::Full(_) | Body::Empty => return Some(resp),
         Body::File(f) if f.range.is_none() => (f.len, f.cached.clone()),
@@ -1497,9 +1532,10 @@ fn buffer_static_file(
         selected,
         resp.headers(),
         read_mode,
+        track_encodings,
     ) {
-        Some(bytes) => {
-            *resp.body_mut() = Body::Full(bytes);
+        Some(buffered) => {
+            buffered.promote(&mut resp);
             Some(resp)
         }
         None => None,
@@ -1527,6 +1563,144 @@ fn strip_empty_query(uri: &http::Uri) -> Option<http::Uri> {
     parts.path_and_query = Some(http::uri::PathAndQuery::try_from(path.as_str()).ok()?);
     http::Uri::from_parts(parts).ok()
 }
+
+/// Compare file preconditions with the representation a successful GET would
+/// select. Use its bodyless metadata so a 304 needs neither file bytes nor an
+/// encode. Run this before status-sensitive Header rules and ErrorDocument.
+#[allow(clippy::too_many_arguments)]
+fn settle_static_preconditions(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    headers: &http::HeaderMap,
+    chain: &[Arc<Htaccess>],
+    rel_path: &str,
+    index: Option<&str>,
+    request_path: &str,
+    resp: &mut Response,
+) {
+    let Some(conditions) = resp
+        .extensions_mut()
+        .remove::<hj_static::StaticPreconditions>()
+    else {
+        return;
+    };
+    let length = resp
+        .extensions()
+        .get::<hj_compress::StaticIdentityLength>()
+        .map(|l| l.0)
+        .or_else(|| resp.body().content_length())
+        .unwrap_or(0);
+    let filter = resolve_sub_filter(ctx, request_path);
+    let mut scoped = None;
+    if filter.is_some()
+        || chain
+            .iter()
+            .any(|h| h.has_resp_op || h.has_deflate_filters() || h.has_default_charset())
+    {
+        let mut head = Response::new(Body::Empty);
+        *head.headers_mut() = resp.headers().clone();
+        htaccess_apply::apply_response_headers_for_target(
+            ctx,
+            chain,
+            rel_path,
+            index,
+            request_path,
+            Some(headers),
+            &mut head,
+        );
+        if let Some(plan) =
+            filter.filter(|p| length <= p.max_body && SubFilterTransform::eligible(p, &head))
+        {
+            let bytes = match resp.body() {
+                Body::File(file) => selected_file_bytes(file).ok(),
+                _ => resp
+                    .extensions()
+                    .get::<hj_static::HeadFilterFile>()
+                    .and_then(|pinned| read_pinned_file(&pinned.0, length).ok()),
+            };
+            if let Some(filtered) = bytes.and_then(|bytes| apply_sub_filter(plan, bytes)) {
+                finalize_filtered(&mut head, plan, filtered.len());
+            }
+        }
+        scoped = Some(head);
+    }
+    let selected = scoped.as_ref().unwrap_or(resp);
+    let selected_len = if filter.is_some() {
+        selected
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(length)
+    } else {
+        length
+    };
+    let buffered = length <= state.static_cache.config().max_static_obj_bytes
+        || filter
+            .is_some_and(|p| length <= p.max_body && SubFilterTransform::eligible(p, selected));
+    let coding = buffered
+        .then(|| {
+            state
+                .compress
+                .buffered_static_encoding(ctx, selected, selected_len)
+        })
+        .flatten();
+    let tag = selected.headers().get(ETAG);
+    let encoded_tag;
+    let tag = if let Some(enc) = coding {
+        encoded_tag = tag.and_then(|tag| hj_compress::encoded_etag(tag, enc));
+        encoded_tag.as_deref()
+    } else {
+        tag
+    };
+    let Some(status) = conditions.status(
+        headers,
+        tag.and_then(|v| v.to_str().ok()),
+        selected.headers().contains_key(LAST_MODIFIED),
+        ctx.request_time,
+    ) else {
+        return;
+    };
+    let tag = tag.cloned();
+    let encoded = coding.is_some() || selected.headers().contains_key(CONTENT_ENCODING);
+    let supports_ranges = selected.headers().contains_key(http::header::ACCEPT_RANGES) && !encoded;
+    *resp.status_mut() = status;
+    *resp.body_mut() = Body::Empty;
+    resp.extensions_mut()
+        .remove::<hj_compress::StaticIdentityLength>();
+    if status == StatusCode::PRECONDITION_FAILED {
+        resp.headers_mut().clear();
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        return;
+    }
+    resp.headers_mut().remove(CONTENT_LENGTH);
+    if let Some(value) = &tag {
+        resp.headers_mut().insert(ETAG, value.clone());
+    } else {
+        resp.headers_mut().remove(ETAG);
+    }
+    if scoped.is_some() {
+        // Finalization will run the status-specific Header operations for the 304.
+        // Retain the tag of the selected 200 even if those rules re-emit its base tag.
+        resp.extensions_mut().insert(RevalidatedEtag(tag));
+    }
+    if !supports_ranges {
+        resp.headers_mut().remove(http::header::ACCEPT_RANGES);
+    }
+    if let Some(head) = scoped {
+        if let Some(value) = head.headers().get(LAST_MODIFIED) {
+            resp.headers_mut().insert(LAST_MODIFIED, value.clone());
+        } else {
+            resp.headers_mut().remove(LAST_MODIFIED);
+        }
+    }
+    if coding.is_some() {
+        hj_compress::add_vary_accept_encoding(resp);
+    }
+}
+
+#[derive(Clone)]
+struct RevalidatedEtag(Option<HeaderValue>);
 
 /// Apply compile-time response extensions before the host-owned transforms.
 ///
@@ -1584,31 +1758,77 @@ async fn apply_response_transforms(
     } else {
         0
     };
-    if threshold > 0 {
-        let bytes = match resp.body() {
-            Body::Full(bytes) => bytes.len() as u64,
-            Body::File(file) => file.cached.as_ref().map_or(0, |bytes| bytes.len() as u64),
-            _ => 0,
+    let size = match resp.body() {
+        Body::Full(bytes) => bytes.len() as u64,
+        Body::File(file) => file.cached.as_ref().map_or(0, |bytes| bytes.len() as u64),
+        _ => 0,
+    };
+    let sliced = threshold > 0 && size >= threshold;
+    let mut publish = None;
+    let mut reused = false;
+    if let Some(source) = resp.extensions_mut().remove::<StaticEncodingSource>()
+        && resp.status() == StatusCode::OK
+        && let Body::Full(bytes) = resp.body()
+        && source.identity.as_ptr() == bytes.as_ptr()
+        && source.identity.len() == bytes.len()
+        && resp.extensions().get::<hj_compress::PreEncoded>().is_none()
+        && let Some(enc) = state.compress.response_encoding(ctx, resp)
+    {
+        let coding = hj_pagecache::store::StaticCoding {
+            codec: enc.token(),
+            generation: state.generation,
+            sliced,
         };
-        if bytes >= threshold && !hj_compress::no_gzip(ctx) {
-            let accept = if state.compress.cf_send_zstd() && ctx.trusted_proxy {
-                "zstd"
-            } else {
-                ctx.get_env(hj_compress::ACCEPT_ENCODING_ENV)
-                    .or_else(|| ctx.get_env("accept-encoding"))
-                    .unwrap_or("")
-            };
-            if state.compress.should_compress(resp, accept).is_some() {
-                state.buffered_work.record_encode(bytes);
-                state.compress.transform_in_slices(ctx, resp).await;
-            } else {
-                state.compress.transform_sync(ctx, resp);
-            }
+        if let Some(encoded) = source.encodings.get(coding) {
+            resp.extensions_mut().insert(hj_compress::PreEncoded::new(
+                enc,
+                source.identity,
+                encoded,
+            ));
+            reused = true;
         } else {
-            state.compress.transform_sync(ctx, resp);
+            publish = Some((source.encodings, coding));
         }
+    }
+    if sliced && !reused && state.compress.response_encoding(ctx, resp).is_some() {
+        state.buffered_work.record_encode(size);
+        state.compress.transform_in_slices(ctx, resp).await;
     } else {
         state.compress.transform_sync(ctx, resp);
+    }
+    if reused {
+        // Shared variant bytes are charged to the static entry.
+        resp.extensions_mut().remove::<hj_core::FreshBody>();
+        state
+            .metrics
+            .static_variant_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if let Some((encodings, coding)) = publish
+        && let Body::Full(encoded) = resp.body()
+        && (encoded.len() as u64) < size
+        && resp
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .is_some_and(|value| value.as_bytes() == coding.codec.as_bytes())
+    {
+        let stored = state
+            .static_cache
+            .remember_static_encoding(&encodings, coding, encoded);
+        let counter = if stored {
+            &state.metrics.static_variant_stores
+        } else {
+            &state.metrics.static_variant_rejects
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if resp.status() == StatusCode::NOT_MODIFIED
+        && let Some(RevalidatedEtag(tag)) = resp.extensions_mut().remove::<RevalidatedEtag>()
+    {
+        if let Some(tag) = tag {
+            resp.headers_mut().insert(ETAG, tag);
+        } else {
+            resp.headers_mut().remove(ETAG);
+        }
     }
     // 5. Deny CDN caching on same-host origin redirects and strip internal label (sync).
     DenyRedirectCdnTransform::apply(ctx, resp);
@@ -1854,7 +2074,6 @@ async fn handle_inner(
 
     if proto == Proto::Http3
         && state.lsapi.is_some()
-        && req.headers().contains_key(http::header::HOST)
         && req.extensions().get::<hj_lsapi::LsapiResume>().is_none()
         && oncore_lsapi::tokio_h3_fast_lsapi_eligible(&state, listener, &req)
         && let Some(resp) = oncore_lsapi::try_handle_tokio_h3_fast_lsapi(
@@ -2088,7 +2307,12 @@ async fn handle_inner(
         .is_allowed()
     {
         error_page(StatusCode::FORBIDDEN)
-    } else if !state.client_throttle.allow(client_ip) {
+    } else if req
+        .extensions()
+        .get::<oncore_lsapi::ThrottleCharged>()
+        .is_none()
+        && !state.client_throttle.allow(client_ip)
+    {
         let mut r = error_page(StatusCode::TOO_MANY_REQUESTS);
         let secs = state.server.tuning.per_ip_rate_window.as_secs().max(1);
         if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
@@ -2951,13 +3175,15 @@ fn head_sub_filter(plan: &hj_core::config::SubFilterConfig, resp: &mut Response)
     else {
         return;
     };
-    let Some(target) = resp.extensions().get::<hj_static::ResolvedTargetPath>() else {
+    let bytes = if let Some(pinned) = resp.extensions().get::<hj_static::HeadFilterFile>() {
+        read_pinned_file(&pinned.0, declared)
+    } else if let Some(target) = resp.extensions().get::<hj_static::ResolvedTargetPath>() {
+        read_regular_file_exact(&target.0, declared)
+    } else {
         forget_unfiltered_entity(plan, resp);
         return;
     };
-    let Ok(bytes) = read_regular_file_exact(&target.0, declared) else {
-        return; // the GET fails the same read and passes through unfiltered
-    };
+    let Ok(bytes) = bytes else { return };
     // Past the output cap the GET also serves the unfiltered entity.
     let Some(filtered) = apply_sub_filter(plan, bytes) else {
         return;
@@ -2989,7 +3215,10 @@ fn read_regular_file_exact(path: &Path, len: u64) -> std::io::Result<bytes::Byte
     if meta.st_mode & 0o170000 != S_IFREG || u64::try_from(meta.st_size).ok() != Some(len) {
         return Err(std::io::Error::from(rustix::io::Errno::NXIO));
     }
-    let file = std::fs::File::from(file);
+    read_pinned_file(&std::fs::File::from(file), len)
+}
+
+fn read_pinned_file(file: &std::fs::File, len: u64) -> std::io::Result<bytes::Bytes> {
     let size = usize::try_from(len).map_err(|_| std::io::Error::from(rustix::io::Errno::FBIG))?;
     let mut bytes = vec![0; size];
     use std::os::unix::fs::FileExt;
@@ -3011,16 +3240,7 @@ fn selected_file_bytes(file: &hj_core::FileBody) -> std::io::Result<bytes::Bytes
         opened = std::fs::File::open(&file.path)?;
         &opened
     };
-    use std::os::unix::fs::FileExt;
-    let len = usize::try_from(file.len).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file body length too large",
-        )
-    })?;
-    let mut bytes = vec![0; len];
-    selected.read_exact_at(&mut bytes, 0)?;
-    Ok(bytes.into())
+    read_pinned_file(selected, file.len)
 }
 
 /// A body that replays frames consumed during inspection before forwarding the
@@ -4209,17 +4429,21 @@ async fn dispatch(
     let htaccess_enabled = ctx
         .vhost
         .overrides_enabled(ctx.vhost.rewrite.auto_load_htaccess);
-    let chain_with_dirs: Vec<(PathBuf, Arc<Htaccess>)> = if htaccess_enabled {
-        state.rewrite_cache.load_chain_with_dirs(
-            &ctx.vhost.doc_root,
-            &orig_path,
-            ctx.vhost.access_file_name_or_default(),
-        )
+    let chain = if htaccess_enabled {
+        state
+            .rewrite_cache
+            .load_shared_chain_at(
+                &ctx.vhost.doc_root,
+                &orig_path,
+                ctx.vhost.access_file_name_or_default(),
+                std::time::Instant::now(),
+            )
+            .0
     } else {
-        Vec::new()
+        hj_rewrite::HtaccessChain::default()
     };
-    // A flat view for the access / header / error-doc helpers (order preserved).
-    let chain: Vec<Arc<Htaccess>> = chain_with_dirs.iter().map(|(_, h)| h.clone()).collect();
+    let chain_with_dirs = chain.with_dirs;
+    let chain = chain.files;
 
     // ---- 2. Seed server env (HTTPS=on for TLS), then SetEnvIf (#8b): merge into
     // ctx.env BEFORE the rewrite so later RewriteConds and Header env= guards see
@@ -4531,17 +4755,17 @@ async fn dispatch(
     let reloaded = rewritten
         && htaccess_enabled
         && !url_parent_dir(&orig_path).starts_with(url_parent_dir(&cur_path));
-    let chain: Vec<Arc<Htaccess>> = if reloaded {
+    let chain = if reloaded {
         state
             .rewrite_cache
-            .load_chain_with_dirs(
+            .load_shared_chain_at(
                 &ctx.vhost.doc_root,
                 &cur_path,
                 ctx.vhost.access_file_name_or_default(),
+                std::time::Instant::now(),
             )
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect()
+            .0
+            .files
     } else {
         chain
     };
@@ -4893,6 +5117,8 @@ async fn dispatch(
         && !resumed_get
         && !unresolved_script_candidate
         && !precompressed_script_candidate
+        && !(matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+            && lscache::origin_preconditions(req.headers()))
         && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
         && lscache::raw_host_is_cache_canonical(&req, ctx.is_tls)
         // A handshake belongs to the upgrade relay (OLS routes it before cache), and a
@@ -5070,7 +5296,7 @@ async fn dispatch(
         false
     };
     let cache_on = cache_on && !auth_protected;
-    let cc = lscache::CacheCtx {
+    let mut cc = lscache::CacheCtx {
         enabled: cache_on,
         method: &cache_method,
         host: &cache_host,
@@ -5111,8 +5337,12 @@ async fn dispatch(
         if cache_on && !cache_has_range && !is_refresh_p && !ws_relay {
             let inm = req
                 .headers()
-                .get(http::header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok());
+                .contains_key(http::header::IF_NONE_MATCH)
+                .then_some(lscache::CachePrecondition {
+                    headers: req.headers(),
+                    response_chain: header_chain,
+                    response_rel: &rel,
+                });
             if let lscache::CacheOutcome::Hit(mut hit) =
                 lscache::cache_lookup(state, ctx, &cc, inm, false, None)
             {
@@ -5254,8 +5484,12 @@ async fn dispatch(
         }
         let inm = req
             .headers()
-            .get(http::header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok());
+            .contains_key(http::header::IF_NONE_MATCH)
+            .then_some(lscache::CachePrecondition {
+                headers: req.headers(),
+                response_chain: &chain,
+                response_rel: rewrite_glue::rel_from_normalized(&cur_path),
+            });
         let _lt = state
             .telemetry
             .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
@@ -5815,7 +6049,11 @@ async fn dispatch(
                 sl.record(
                     || {
                         let host = if cache_host.is_empty() {
-                            lscache::request_host_from_head(&req_head.headers, &req_head.uri, ctx)
+                            lscache::request_host_from_head(
+                                &req_head.headers,
+                                &req_head.uri,
+                                &ctx.vhost_name,
+                            )
                         } else {
                             cache_host.clone()
                         };
@@ -5915,15 +6153,29 @@ async fn dispatch(
     // auth and ErrorDocument policy without a per-request HeaderMap clone.
     let mut resp = loop {
         let mut resp = run_borrowed_handler(&state.static_handler, ctx, &mut req).await;
-        // Respect `.htaccess` `Options -Indexes` (last-wins across inherited chain).
+        // Directory listing support is confined to the original document-root
+        // path. Inherited access rules can also turn it off for this directory.
         if resp
             .extensions()
             .get::<hj_core::AutoindexCandidate>()
             .is_some()
-            && chain.iter().filter_map(|h| h.indexes).next_back() == Some(false)
+            && (!ctx.vhost.autoindex
+                || cur_path.as_ref() != orig_path
+                || req
+                    .extensions()
+                    .get::<hj_static::DocRootOverride>()
+                    .is_some()
+                || ctx
+                    .vhost
+                    .autoindex_off_contexts
+                    .iter()
+                    .any(|uri| context_uri_matches(&cur_path, uri))
+                || chain.iter().filter_map(|h| h.indexes).next_back() == Some(false))
         {
-            resp.extensions_mut()
-                .remove::<hj_core::AutoindexCandidate>();
+            let ext = resp.extensions_mut();
+            ext.remove::<hj_core::AutoindexCandidate>();
+            ext.remove::<hj_static::ResolvedTargetPath>();
+            ext.remove::<hj_static::LexicalTargetPath>();
         }
         // StaticFiles never consumes a request body. Drop it as soon as its response
         // head is ready so target auth or a script ErrorDocument cannot retain an
@@ -5937,17 +6189,38 @@ async fn dispatch(
             .extensions()
             .get::<hj_static::PrecompressedSiblingSelected>()
             .is_some();
-        if htaccess_enabled && let Some(target) = scoped_auth::served_target(&resp) {
-            if let Err(auth_resp) = scoped_auth::enforce_target(
-                state,
-                ctx,
-                ResourceRequest::new(&req, &cur_query),
-                &target,
-                &orig_path,
-                &mut authenticated_realms,
-            )
-            .await
-            {
+        let listing = ctx.vhost.autoindex
+            && resp
+                .extensions()
+                .get::<hj_core::AutoindexCandidate>()
+                .is_some();
+        if (htaccess_enabled || listing)
+            && let Some(target) = scoped_auth::served_target(&resp)
+        {
+            let request = ResourceRequest::new(&req, &cur_query);
+            let authorized = if listing {
+                scoped_auth::enforce_listing_target(
+                    state,
+                    ctx,
+                    request,
+                    &target,
+                    &orig_path,
+                    &mut authenticated_realms,
+                    htaccess_enabled,
+                )
+                .await
+            } else {
+                scoped_auth::enforce_target(
+                    state,
+                    ctx,
+                    request,
+                    &target,
+                    &orig_path,
+                    &mut authenticated_realms,
+                )
+                .await
+            };
+            if let Err(auth_resp) = authorized {
                 if sibling {
                     req.extensions_mut()
                         .insert(hj_static::NoPrecompressedSibling);
@@ -6001,12 +6274,39 @@ async fn dispatch(
         return lscache::cache_store(state, ctx, &cc, error_page(StatusCode::SERVICE_UNAVAILABLE))
             .await;
     }
+    if ctx.vhost.autoindex
+        && let Some(directory) = resp
+            .extensions_mut()
+            .remove::<hj_core::AutoindexCandidate>()
+        && let Some(target) = resp.extensions().get::<hj_static::ResolvedTargetPath>()
+        && let Some(listing) = native_mw::try_render_autoindex(
+            directory,
+            &target.0,
+            &orig_path,
+            req.method() == http::Method::HEAD,
+            &state.acl,
+        )
+        .await
+    {
+        resp = listing;
+        cc.enabled = false;
+    }
     // Apply the static context's extra headers (Vary / Cache-Control) first,
     // then the .htaccess response-header ops + error documents.
     if let Some(extra) = static_extra_headers {
         apply_static_context_headers(&extra, &mut resp);
     }
     let index_basename = served_index_basename(&cur_path, &resp);
+    settle_static_preconditions(
+        state,
+        ctx,
+        req.headers(),
+        &chain,
+        &rel_path,
+        index_basename.as_deref(),
+        &orig_path,
+        &mut resp,
+    );
     finalize_response(
         state,
         ctx,
@@ -6019,6 +6319,38 @@ async fn dispatch(
         &mut resp,
     )
     .await;
+    if resp.status() == StatusCode::PARTIAL_CONTENT
+        && !rewritten
+        && req.method() == http::Method::GET
+        && matches!(resp.body(), Body::File(file) if file.range.is_some()
+            && file.len > state.static_cache.config().max_static_obj_bytes)
+    {
+        let hint =
+            state
+                .early_bridge
+                .range_hint(state.generation, &ctx.vhost_name, req.uri().path());
+        resp.extensions_mut().insert(hint);
+    }
+    // A route that names no file itself can still rewrite to one. On its
+    // next GET let the worker try the normal on-core path before declining.
+    if cur_path.as_ref() != orig_path
+        && looks_like_route(&orig_path)
+        && matches!(
+            state.early_bridge.mode(),
+            early_bridge::Mode::On | early_bridge::Mode::Shadow
+        )
+        && req.method() == http::Method::GET
+        && resp.status() == StatusCode::OK
+        && matches!(resp.body(), Body::File(file) if file.range.is_none()
+            && file.len <= state.static_cache.config().max_static_obj_bytes)
+        && !resp.headers().contains_key(http::header::CACHE_CONTROL)
+        && !resp.headers().contains_key(http::header::SET_COOKIE)
+        && !lscache::has_control_header(resp.headers())
+    {
+        state
+            .early_bridge
+            .remember_static_alias(state.generation, &ctx.vhost_name, &orig_path);
+    }
     lscache::cache_store(state, ctx, &cc, resp).await
 }
 
@@ -6844,8 +7176,13 @@ fn finish_handler_result(
                 tracing::debug!(vhost = %ctx.vhost_name, error = %err, "handler error");
             }
             let mut resp = error_page(status);
-            if matches!(err, hj_core::HandlerError::DirWithoutIndex) {
-                resp.extensions_mut().insert(hj_core::AutoindexCandidate);
+            if let hj_core::HandlerError::DirectoryListing(target) = err {
+                let ext = resp.extensions_mut();
+                ext.insert(hj_static::ResolvedTargetPath(target.resolved_path));
+                if let Some(lexical) = target.lexical_path {
+                    ext.insert(hj_static::LexicalTargetPath(lexical));
+                }
+                ext.insert(hj_core::AutoindexCandidate(Arc::new(target.directory)));
             }
             resp
         }
@@ -6919,6 +7256,16 @@ async fn acme_plaintext_static(
             return denied;
         }
     }
+    settle_static_preconditions(
+        state,
+        ctx,
+        sreq.headers(),
+        chain,
+        &rel,
+        None,
+        orig_path,
+        &mut resp,
+    );
     apply_response_headers_for_request(
         ctx,
         chain,
@@ -7628,19 +7975,20 @@ pub(super) fn maybe_cache_static(
         Body::File(f) => f,
         _ => return,
     };
-    if let Some(bytes) = static_cached_bytes(
+    if let Some(buffered) = static_cached_bytes(
         static_cache,
         vhost_id,
         selected,
         resp.headers(),
         StaticReadMode::TokioBlocking,
+        !ranged,
     ) {
         if ranged {
             if let Body::File(f) = resp.body_mut() {
-                f.cached = Some(bytes);
+                f.cached = Some(buffered.bytes);
             }
         } else {
-            *resp.body_mut() = Body::Full(bytes);
+            buffered.promote(resp);
         }
     }
 }
@@ -7652,6 +8000,31 @@ enum StaticReadMode {
     TokioBlocking,
 }
 
+struct BufferedStatic {
+    bytes: bytes::Bytes,
+    encodings: Option<hj_pagecache::store::StaticEncodings>,
+}
+
+/// Keep the exact validated identity alive until all response transforms have
+/// run. A replacement or filtered body can never seed a file representation.
+#[derive(Clone)]
+struct StaticEncodingSource {
+    identity: bytes::Bytes,
+    encodings: hj_pagecache::store::StaticEncodings,
+}
+
+impl BufferedStatic {
+    fn promote(self, resp: &mut Response) {
+        if let Some(encodings) = self.encodings {
+            resp.extensions_mut().insert(StaticEncodingSource {
+                identity: self.bytes.clone(),
+                encodings,
+            });
+        }
+        *resp.body_mut() = Body::Full(self.bytes);
+    }
+}
+
 /// The cached body of `selected`, read and stored on a miss. `headers` are the response's,
 /// recorded with a stored entry.
 fn static_cached_bytes(
@@ -7660,7 +8033,8 @@ fn static_cached_bytes(
     selected: &hj_core::FileBody,
     headers: &http::HeaderMap,
     read_mode: StaticReadMode,
-) -> Option<bytes::Bytes> {
+    track_encodings: bool,
+) -> Option<BufferedStatic> {
     let path = &selected.path;
     let len = selected.len;
     if len > cache.config().max_static_obj_bytes {
@@ -7695,9 +8069,27 @@ fn static_cached_bytes(
         cache.invalidate_static(vhost_id, path);
         return None;
     }
-    if let Some(body) = cache.get_static_body(vhost_id, path, &fresh_id) {
-        if body.len() as u64 == len {
-            return Some(body);
+    let hit = if track_encodings
+        && len >= hj_compress::DEFAULT_MIN_SIZE
+        && !headers.contains_key(http::header::CONTENT_ENCODING)
+    {
+        cache
+            .get_static_with_encodings(vhost_id, path, &fresh_id)
+            .map(|(bytes, encodings)| BufferedStatic {
+                bytes,
+                encodings: Some(encodings),
+            })
+    } else {
+        cache
+            .get_static_body(vhost_id, path, &fresh_id)
+            .map(|bytes| BufferedStatic {
+                bytes,
+                encodings: None,
+            })
+    };
+    if let Some(buffered) = hit {
+        if buffered.bytes.len() as u64 == len {
+            return Some(buffered);
         }
         cache.invalidate_static(vhost_id, path);
         return None;
@@ -7731,7 +8123,10 @@ fn static_cached_bytes(
         header_value_string(headers, http::header::ETAG),
         header_value_string(headers, http::header::LAST_MODIFIED),
     );
-    Some(bytes)
+    Some(BufferedStatic {
+        bytes,
+        encodings: None,
+    })
 }
 
 fn header_value_string(headers: &http::HeaderMap, name: http::header::HeaderName) -> String {

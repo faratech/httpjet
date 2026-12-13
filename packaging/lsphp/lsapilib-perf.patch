@@ -72,7 +72,7 @@
          if (ret == 1 )
          {
              int accepting = 0;
-@@ -3608,6 +3632,31 @@
+@@ -3608,6 +3632,44 @@
              break;
          }
          wait_secs = 0;
@@ -89,6 +89,19 @@
 +            if ( s_worker_status && s_worker_status->m_iKillSent )
 +                return -1;
 +            ssize_t fast_n = recv( fd, pReq->m_pReqBuf, pReq->m_reqBufSize, MSG_DONTWAIT );
++            /* Complete the packet header here: stock readReq re-reads a short header
++             * at offset 0 and adds the length, overrunning m_pReqBuf later. */
++            while ( fast_n > 0 && fast_n < LSAPI_PACKET_HEADER_LEN )
++            {
++                int more = lsapi_read( fd, pReq->m_pReqBuf + fast_n,
++                                       pReq->m_reqBufSize - (int)fast_n );
++                if ( more <= 0 )
++                {
++                    fast_n = 0;
++                    break;
++                }
++                fast_n += more;
++            }
 +            if ( fast_n > 0 )
 +            {
 +                pReq->m_bufRead = (int)fast_n;

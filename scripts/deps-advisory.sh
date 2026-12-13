@@ -70,8 +70,13 @@ if [ -f "$PINS/Cargo.lock" ]; then
       echo "- \`$fork\` is $name $version, which \`$PINS\` does not pin and lock." >>"$report"
     fi
   done
+elif compgen -G 'vendor/*/Cargo.toml' >/dev/null; then
+  # Forks without their pins are scanned by nothing: a source tree that drops the pins
+  # (the public export once did) must fail here, not pass with a note.
+  findings=1
+  { echo; echo "## Vendored releases: vendor/ has forks but there is no $PINS/Cargo.lock to scan them."; echo; } >>"$report"
 else
-  { echo; echo "## Vendored releases: no $PINS/Cargo.lock to scan." ; echo; } >>"$report"
+  { echo; echo "## Vendored releases: none."; echo; } >>"$report"
 fi
 
 for manifest in Cargo.toml fuzz/Cargo.toml "$PINS/Cargo.toml"; do

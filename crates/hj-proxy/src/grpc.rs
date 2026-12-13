@@ -228,7 +228,13 @@ impl Proxy {
                     _permit: permit,
                     reservation: parking_lot::Mutex::new(reservation),
                 });
-                let outbound = crate::build_forward_request(ctx, req, target, &upstream.authority)?;
+                let mut outbound =
+                    crate::build_forward_request(ctx, req, target, &upstream.authority)?;
+                // `build_forward_request` strips hop-by-hop headers including `te`;
+                // gRPC over HTTP/2 requires `te: trailers` (RFC 9113 §8.2.2).
+                outbound
+                    .headers_mut()
+                    .insert(http::header::TE, http::HeaderValue::from_static("trailers"));
                 let (parts, upload) = outbound.into_parts();
                 let upload = RpcBody::new(upload, lifetime.clone(), deadline, false).boxed();
                 let mut outbound = http::Request::from_parts(parts, upload);

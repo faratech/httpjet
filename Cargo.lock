@@ -941,7 +941,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hj-acl"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "globset",
  "hj-core",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "hj-acme"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "hj-compress"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "brotli",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "hj-config"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ipnet",
  "quick-xml",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "hj-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "hj-extension"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "hj-core",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "hj-gcm"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1065,14 +1065,14 @@ dependencies = [
 
 [[package]]
 name = "hj-geo"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ipnet",
 ]
 
 [[package]]
 name = "hj-h2"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1091,14 +1091,14 @@ dependencies = [
 
 [[package]]
 name = "hj-http"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "hj-core",
 ]
 
 [[package]]
 name = "hj-log"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "flate2",
  "flume",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "hj-ocsp"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.23.1",
  "foreign-types",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1165,12 +1165,13 @@ dependencies = [
 
 [[package]]
 name = "hj-proxy"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "getrandom 0.4.3",
  "h2",
+ "hashbrown",
  "hj-core",
  "http",
  "http-body",
@@ -1191,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "hj-rewrite"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1212,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "hj-static"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1230,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "hj-tls"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1302,7 +1303,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "httpjet"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2840,9 +2841,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2850,18 +2851,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

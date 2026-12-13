@@ -1,5 +1,104 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_encodings_reuse_only_the_unmodified_body_under_current_policy() {
+    let root = std::env::temp_dir().join(format!("hj-static-variants-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let state = e2e::build_state(root.clone());
+    state.buffered_work.set_threshold(1024);
+    let path = root.join("site.css");
+    let original = bytes::Bytes::from(vec![b'a'; 8192]);
+    std::fs::write(&path, &original).unwrap();
+    let mut ctx = bare_ctx_for_headers();
+    ctx.env
+        .push((hj_compress::ACCEPT_ENCODING_ENV.into(), "gzip".into()));
+    let host = lscache::vhost_id_hash(&ctx.vhost_name);
+    let make = |track_encodings| {
+        let file = std::fs::File::open(&path).unwrap();
+        let response = http::Response::builder()
+            .header(CONTENT_TYPE, "text/css")
+            .header(http::header::ETAG, "\"original\"")
+            .body(Body::File(hj_core::FileBody {
+                path: path.clone(),
+                file: Some(file),
+                len: original.len() as u64,
+                cached: None,
+                range: None,
+            }))
+            .unwrap();
+        buffer_static_file(
+            &state,
+            host,
+            response,
+            StaticReadMode::Direct,
+            track_encodings,
+            None,
+        )
+        .unwrap()
+    };
+    let _ = make(false);
+    assert!(
+        make(false)
+            .extensions()
+            .get::<StaticEncodingSource>()
+            .is_none()
+    );
+    let mut changed = make(true);
+    let replacement = bytes::Bytes::from(vec![b'b'; original.len()]);
+    *changed.body_mut() = Body::Full(replacement.clone());
+    apply_response_transforms(&state, &ctx, &mut changed, false).await;
+    let Body::Full(bytes) = changed.into_body() else {
+        panic!("compressed full body")
+    };
+    assert_eq!(
+        hj_compress::decode_bytes(hj_compress::Encoding::Gzip, &bytes).unwrap(),
+        replacement
+    );
+    for bridged in [false, true] {
+        let mut wire = None;
+        for reuse in [false, true] {
+            let mut resp = make(true);
+            let before = state.buffered_work.encodes();
+            apply_response_transforms(&state, &ctx, &mut resp, bridged).await;
+            assert_eq!(
+                state.buffered_work.encodes() - before,
+                u64::from(bridged && !reuse)
+            );
+            assert_eq!(resp.headers()[http::header::CONTENT_ENCODING], "gzip");
+            assert_eq!(resp.headers()[http::header::VARY], "Accept-Encoding");
+            assert_eq!(
+                resp.extensions().get::<hj_core::FreshBody>().is_none(),
+                reuse
+            );
+            let Body::Full(bytes) = resp.into_body() else {
+                panic!("compressed full body")
+            };
+            assert_eq!(
+                hj_compress::decode_bytes(hj_compress::Encoding::Gzip, &bytes).unwrap(),
+                original
+            );
+            assert_eq!(wire.get_or_insert_with(|| bytes.clone()), &bytes);
+        }
+        let mut refused = make(true);
+        refused.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-transform"),
+        );
+        apply_response_transforms(&state, &ctx, &mut refused, bridged).await;
+        assert!(
+            !refused
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING)
+        );
+        assert!(matches!(refused.body(),Body::Full(b) if b==&original));
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(state.metrics.static_variant_stores.load(Relaxed), 2);
+    assert_eq!(state.metrics.static_variant_hits.load(Relaxed), 2);
+    assert_eq!(state.metrics.static_variant_rejects.load(Relaxed), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn buffered_handoff_respects_core_funnel_and_compression_guards() {
     let root = std::env::temp_dir().join(format!("hj-buffered-transform-{}", std::process::id()));
@@ -630,6 +729,31 @@ async fn context_body_limit_uses_actual_body_size_without_content_length() {
 
     let empty = request_with_bytes(b"");
     assert_eq!(exact_request_body_size(&empty), Some(0));
+}
+
+/// #1406: an on-core POST rewritten into a context with a body limit must leave the
+/// on-core path, where only the requested path's limit used to be tested.
+#[test]
+fn oncore_post_honours_the_rewrite_targets_body_limit() {
+    let mut ctx = bare_ctx_for_headers();
+    let mut vhost = hj_core::config::VHostConfig::default();
+    vhost.contexts = vec![resource_context("/index.php", true, Some(1024), None)];
+    ctx.vhost = Arc::new(vhost);
+    assert!(oncore_lsapi::post_body_capped(
+        &ctx,
+        "/threads/x/add-reply",
+        "/index.php"
+    ));
+    assert!(oncore_lsapi::post_body_capped(
+        &ctx,
+        "/index.php",
+        "/index.php"
+    ));
+    assert!(!oncore_lsapi::post_body_capped(
+        &ctx,
+        "/threads/x/add-reply",
+        "/other.php"
+    ));
 }
 
 #[tokio::test]
@@ -1807,16 +1931,14 @@ fn h1_memo_hint_never_served_without_matching_slot() {
             let res = super::fast_serve_uring_local(
                 &state,
                 "Default",
-                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                "127.0.0.1:80".parse().unwrap(),
-                12345,
-                false,
-                false,
-                false,
-                Proto::Http1,
-                None,
+                &crate::uring::bridge::BridgeCtx::plain(
+                    "127.0.0.1:12345".parse().unwrap(),
+                    "127.0.0.1:80".parse().unwrap(),
+                    Proto::Http1,
+                ),
                 &mut req,
                 false,
+                0,
                 &mut resume,
             )
             .await;
@@ -1891,4 +2013,77 @@ fn h1_memo_hint_never_served_without_matching_slot() {
         assert_eq!(got.as_ref(), b"ALPHA");
     });
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #1404: the shared page-hit headers were keyed by the entry's address alone, so an
+/// entry freed and another allocated in its place within the same second was served
+/// the first entry's headers (ETag, Link, security headers) with its own body.
+#[test]
+fn shared_page_hit_headers_never_follow_a_freed_entry_address() {
+    fn entry() -> Arc<hj_pagecache::CachedResponse> {
+        Arc::new(hj_pagecache::CachedResponse {
+            status: 200,
+            identity: "https\nforum.example\n/p".to_string(),
+            headers: Vec::new(),
+            prebuilt_headers: None,
+            body: hj_pagecache::PageBody::InMem(bytes::Bytes::from_static(b"same-length")),
+            variants: Vec::new(),
+            variants_filled: false,
+            dict_gen: 0,
+            tags: Vec::new(),
+            vary_cookie_name: String::new(),
+            vary_value: String::new(),
+            scope: hj_pagecache::PageScope::Public,
+            stored_at: std::time::Instant::now(),
+            ttl: std::time::Duration::from_secs(60),
+            swr: std::time::Duration::ZERO,
+            sie: std::time::Duration::ZERO,
+        })
+    }
+    fn hit(entry: &Arc<hj_pagecache::CachedResponse>, etag: &'static str) -> Response {
+        let mut resp = Response::new(Body::Full(bytes::Bytes::from_static(b"same-length")));
+        resp.headers_mut().insert(
+            http::header::DATE,
+            HeaderValue::from_static("Thu, 10 Dec 2026 07:00:00 GMT"),
+        );
+        resp.headers_mut()
+            .insert(http::header::ETAG, HeaderValue::from_static(etag));
+        resp.extensions_mut().insert(lscache::PageHitSharedKey {
+            entry: Some(Arc::downgrade(entry)),
+            age_sec: 0,
+        });
+        resp
+    }
+    fn etag(resp: &Response) -> String {
+        let shared = resp
+            .extensions()
+            .get::<hj_core::SharedHeaders>()
+            .expect("a page hit shares its headers");
+        shared.0[http::header::ETAG].to_str().unwrap().to_string()
+    }
+    let first = entry();
+    let mut resp = hit(&first, "\"first\"");
+    promote_page_hit_shared_headers(7, &mut resp);
+    assert_eq!(etag(&resp), "\"first\"");
+    drop(first);
+    for _ in 0..256 {
+        let next = entry();
+        let mut resp = hit(&next, "\"next\"");
+        promote_page_hit_shared_headers(7, &mut resp);
+        assert_eq!(etag(&resp), "\"next\"", "served a freed entry's headers");
+    }
+    let mut unpinned = hit(&entry(), "\"x\"");
+    unpinned
+        .extensions_mut()
+        .get_mut::<lscache::PageHitSharedKey>()
+        .unwrap()
+        .entry = None;
+    promote_page_hit_shared_headers(7, &mut unpinned);
+    assert!(
+        unpinned
+            .extensions()
+            .get::<hj_core::SharedHeaders>()
+            .is_none(),
+        "a hit without its entry handle is not shared"
+    );
 }

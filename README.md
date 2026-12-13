@@ -448,6 +448,14 @@ surface:
 
 - LiteSpeed XML is the configuration format; directives outside the
   implemented subset do not behave as they would under LiteSpeed.
+- XML `autoIndex` at server or vhost scope enables HTTPJet’s built-in
+  HTML listing for ordinary document-root directories without an index file.
+  Listings are off by default. Vhosts inherit the server setting unless they
+  explicitly override it. `Options -Indexes` and static-context `autoIndex=0`
+  suppress listings. Enabled listings require the built-in generator. An active
+  custom `autoIndexURI` or an attempt to enable listings inside a static context
+  rejects the configuration. Context location mappings and rewritten paths do not
+  produce built-in listings.
 - `.htaccess` response-header operations are intentionally a subset of
   Apache `mod_headers`; unsupported forms are ignored rather than emulated.
 - Request decompression is bounded: gzip keeps its existing default

@@ -31,6 +31,17 @@ struct Table {
     free: Vec<usize>,
     live: usize,
     sweeping: bool,
+    min_deadline: Option<Instant>,
+}
+
+impl Table {
+    #[inline]
+    fn note_deadline(&mut self, deadline: Instant) {
+        self.min_deadline = Some(match self.min_deadline {
+            Some(cur) => cur.min(deadline),
+            None => deadline,
+        });
+    }
 }
 
 thread_local! {
@@ -94,6 +105,7 @@ impl Slot {
                 if activated {
                     t.live += 1;
                 }
+                t.note_deadline(deadline);
                 if !t.sweeping {
                     t.sweeping = true;
                     COARSE_NOW.with(|c| c.set(Some(Instant::now())));
@@ -120,6 +132,7 @@ impl Slot {
             };
             self.index = Some(slot);
             t.live += 1;
+            t.note_deadline(deadline);
             if !t.sweeping {
                 t.sweeping = true;
                 COARSE_NOW.with(|c| c.set(Some(Instant::now())));
@@ -157,6 +170,36 @@ impl Slot {
             self.arm(idle_started + window, waker);
             false
         }
+    }
+
+    /// Lazy send-progress deadline check: keeps `self` registered in `TABLE`
+    /// across consecutive responses on the same connection task with zero
+    /// `TABLE` `RefCell` borrows while `coarse_now() < armed_deadline` and
+    /// `armed_deadline <= desired_deadline` (so a tighter per-write budget is
+    /// still respected). Returns `true` only when `started + budget` has
+    /// genuinely elapsed.
+    #[inline]
+    pub(crate) fn poll_send_timeout(
+        &mut self,
+        started: Instant,
+        budget: Duration,
+        waker: &Waker,
+    ) -> bool {
+        let desired = started + budget;
+        if self.active
+            && let Some(armed_dl) = self.armed_deadline
+        {
+            let now = coarse_now();
+            if now < armed_dl && armed_dl <= desired {
+                return false;
+            }
+            if now >= desired && Instant::now().saturating_duration_since(started) >= budget {
+                self.disarm();
+                return true;
+            }
+        }
+        self.arm(desired, waker);
+        false
     }
 
     #[inline]
@@ -259,6 +302,7 @@ impl Deadline {
             };
             self.slot = Some(slot);
             t.live += 1;
+            t.note_deadline(self.at);
             if !t.sweeping {
                 t.sweeping = true;
                 COARSE_NOW.with(|c| c.set(Some(Instant::now())));
@@ -294,14 +338,27 @@ async fn sweep() {
         COARSE_NOW.with(|c| c.set(Some(now)));
         let more = TABLE.with(|t| {
             let mut t = t.borrow_mut();
-            for entry in t.entries.iter_mut().flatten() {
-                if entry.active && !entry.expired && entry.deadline <= now {
-                    entry.expired = true;
-                    due.push(entry.waker.clone());
+            let should_scan = t.min_deadline.is_none_or(|min_dl| min_dl <= now);
+            if should_scan {
+                let mut next_min: Option<Instant> = None;
+                for entry in t.entries.iter_mut().flatten() {
+                    if entry.active && !entry.expired {
+                        if entry.deadline <= now {
+                            entry.expired = true;
+                            due.push(entry.waker.clone());
+                        } else {
+                            next_min = Some(match next_min {
+                                Some(cur) => cur.min(entry.deadline),
+                                None => entry.deadline,
+                            });
+                        }
+                    }
                 }
+                t.min_deadline = next_min;
             }
             if t.live == 0 {
                 t.sweeping = false;
+                t.min_deadline = None;
                 COARSE_NOW.with(|c| c.set(None));
             }
             t.live > 0

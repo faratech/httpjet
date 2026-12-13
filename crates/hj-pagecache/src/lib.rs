@@ -34,7 +34,10 @@ pub mod urlvary;
 
 pub use admission::AdmissionFilter;
 pub use classify::{Disposition, classify_response};
-pub use diskstore::{key_hash, key_hash_ref};
+pub use diskstore::{
+    key_hash, key_hash_host_prefix, key_hash_prefix, key_hash_ref, key_hash_ref_with_prefix,
+    key_hash_vhost_prefix,
+};
 pub use key::{
     PageCacheKey, PageCacheKeyRef, PhpCookieName, QsStrip, compute_vary_value,
     compute_vary_value_with_defaults, normalize_query, php_cookie_lookup, php_cookie_name,

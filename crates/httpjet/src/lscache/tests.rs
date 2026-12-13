@@ -1220,13 +1220,45 @@ async fn canonical_host_cache_keys_are_byte_stable_across_the_alias_fold() {
     // An exact alias gets its own key in every family: same vhost id, alias host.
     let alias = all_keys_for(&ctx, &store, "alias.example", false, None);
     let canonical = all_keys_for(&ctx, &store, "forum.example", false, None);
+    let vhost_debug = format!("{:?}", ctx.vhost);
+    let namespace = canonical_cache_namespace(&ctx).unwrap();
+    assert_eq!(format!("{:?}", ctx.vhost), vhost_debug);
+    assert_eq!(namespace.host, "forum.example");
     for (a, c) in alias.iter().zip(&canonical) {
         assert_ne!(a, c);
         assert_ne!(hash_key(a), hash_key(c));
         assert_eq!(a.vhost_id, c.vhost_id);
         assert_eq!(a.host, "alias.example");
         assert_eq!((&a.path, &a.vary_value), (&c.path, &c.vary_value));
+        for secure in [false, true] {
+            let canonical_key = hj_pagecache::PageCacheKeyRef {
+                secure,
+                ..c.as_ref()
+            };
+            assert_eq!(
+                hj_pagecache::key_hash_ref_with_prefix(
+                    &canonical_key,
+                    namespace.canonical_hash_prefix[usize::from(secure)],
+                ),
+                hj_pagecache::key_hash_ref(&canonical_key)
+            );
+            let alias_key = hj_pagecache::PageCacheKeyRef {
+                secure,
+                ..a.as_ref()
+            };
+            let alias_prefix = hj_pagecache::key_hash_host_prefix(
+                namespace.vhost_hash_prefix[usize::from(secure)],
+                alias_key.host,
+            );
+            assert_eq!(
+                hj_pagecache::key_hash_ref_with_prefix(&alias_key, alias_prefix),
+                hj_pagecache::key_hash_ref(&alias_key)
+            );
+        }
     }
+    let mut other = ctx.clone();
+    other.vhost_name = "another.example".to_owned();
+    assert!(canonical_cache_namespace(&other).is_none());
 }
 
 fn cache_test_ctx() -> (Arc<ServerState>, ReqCtx, Arc<hj_pagecache::PageStore>) {
@@ -2172,6 +2204,44 @@ async fn next_data(body: &mut hj_core::StreamBody) -> Option<Bytes> {
             Err(_) => return None,
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_bypass_preserves_response_and_controls_the_outgoing_headers() {
+    let (state, ctx, store) = cache_test_ctx();
+    let method = Method::GET;
+    let cc = page_cc(
+        &method,
+        "/uncached.php",
+        "https\nforum.example\n/uncached.php",
+        store.purge_epoch(),
+    );
+    let payload = Bytes::from_static(b"uncached");
+    for status in [200, 302, 404] {
+        let response = http::Response::builder()
+            .status(status)
+            .header(HDR_CACHE_CONTROL, "no-cache")
+            .header(HDR_TAG, "nocache")
+            .header(HDR_VARY, "cookie=locale")
+            .header(http::header::CACHE_CONTROL, "private, no-store")
+            .header(http::header::SET_COOKIE, "visitor=blue")
+            .body(Body::Full(payload.clone()))
+            .unwrap();
+        let response = cache_store(&state, &ctx, &cc, response).await;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()[http::header::SET_COOKIE], "visitor=blue");
+        assert_eq!(
+            response.headers()[http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        for name in [HDR_CACHE_CONTROL, HDR_TAG, HDR_VARY, "x-litespeed-cache"] {
+            assert!(!response.headers().contains_key(name));
+        }
+        assert!(
+            matches!(response.into_body(), Body::Full(bytes) if bytes.as_ptr() == payload.as_ptr())
+        );
+    }
+    assert_eq!(store.entry_count(), 0);
 }
 
 /// A miss on a stream-fill vhost reaches the client frame by frame while the backend is
@@ -4170,6 +4240,31 @@ async fn capsule_store_then_marked_member_cookie_lookup_hits_public_shell() {
     );
     assert_eq!(
         hit.headers().get(http::header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    let mut conditioned = HeaderMap::new();
+    conditioned.append(
+        http::header::IF_NONE_MATCH,
+        HeaderValue::from_static("\"old\""),
+    );
+    conditioned.append(http::header::IF_NONE_MATCH, hit.headers()[ETAG].clone());
+    let CacheOutcome::Hit(revalidated) = capsule_lookup(
+        &state,
+        &ctx,
+        &member_cc,
+        Some(CachePrecondition {
+            headers: &conditioned,
+            response_chain: &chain,
+            response_rel: "threads/example.1/",
+        }),
+        None,
+    ) else {
+        panic!("expected capsule fallback to revalidate the public entry");
+    };
+    assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(revalidated.headers()[ETAG], hit.headers()[ETAG]);
+    assert_eq!(
+        revalidated.headers()[http::header::CACHE_CONTROL],
         "private, no-store"
     );
     match hit.into_body() {
