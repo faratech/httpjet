@@ -38,7 +38,7 @@ Complete technical documentation, architecture diagrams, interactive `.htaccess`
 - **[Rewrite & `.htaccess`](https://httpjet.net/docs/rewrite)** — Apache `mod_rewrite` engine, dense-DFA prefilter, `fast_memo` eligibility, and interactive `.htaccess` inspector.
 - **[Origin Page Cache](https://httpjet.net/docs/page-cache)** — LSCache-compatible public/private tiers, W-TinyLFU admission, `jetcache` tmpfs file tier, and per-vhost zstd dictionaries.
 - **[Configuration Reference](https://httpjet.net/docs/configuration)** & **[CLI Reference](https://httpjet.net/docs/cli)** — Filterable LiteSpeed XML directive and `httpjet` flag references.
-- **[Performance Benchmarks](https://httpjet.net/docs/performance)** & **[Migrating from LiteSpeed](https://httpjet.net/docs/migration)** — Three-way benchmarks (dedicated-client and loopback), production attribution, and validation-first cutover guide.
+- **[Performance Benchmarks](https://httpjet.net/performance/)** & **[Migrating from LiteSpeed](https://httpjet.net/docs/migration)** — Three-way benchmarks (dedicated-client and loopback), production attribution, and validation-first cutover guide.
 - **[LLM Documentation Corpus (`llms-full.txt`)](https://httpjet.net/llms-full.txt)** — Single-file Markdown reference of all 21 documentation pages.
 
 ## Features at a glance
@@ -65,6 +65,110 @@ default: `acme`, `ocsp`, `otel`, `profiling`, `allocount`, and the staged
 `ktls`.
 
 ## Performance
+
+### [HTTPJet v0.3.5](https://github.com/faratech/httpjet/releases/tag/v0.3.5) vs v0.3.4
+
+Throughput in the dedicated lab stayed within 2% of v0.3.4 on all 17 workloads.
+The largest latency change was on 64 KiB HTTP/3 transfers. The median fell
+5.08%, while p99 rose 38.84% in the 8,000-request test. A separate
+file-backed test on x86-64 and ARM64 found larger gains for rewrites,
+byte ranges and cached PHP.
+
+**Dedicated x86-64 lab, December 13, 2026.** We built both release tags
+with profile-guided optimization (PGO) on one `c4-highmem-8` Spot VM. Four vCPUs ran the server and four
+ran the load generator over loopback TLS. Ten interleaved pairs completed
+**53.2 million requests with zero errors**. Four additional same-build pairs
+are reported separately. Rates and latencies are medians across rounds.
+Arrows show v0.3.4 → v0.3.5. Lower p50 and p99 are better.
+
+| Workload | v0.3.4 req/s | v0.3.5 req/s | Throughput | p50 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| H2 empty body | 2,160,597 | 2,197,697 | +1.72% | 0.069 → 0.069 | 0.230 → 0.226 |
+| H2 static 1 KiB | 1,860,375 | 1,830,095 | −1.63% | 0.082 → 0.082 | 0.245 → 0.234 |
+| H2 static 64 KiB | 175,603 | 178,195 | +1.48% | 0.918 → 0.837 | 1.855 → 1.605 |
+| H2 rewrite rules | 1,394,434 | 1,402,312 | +0.56% | 0.111 → 0.111 | 0.196 → 0.192 |
+| H2 cached page | 1,599,937 | 1,618,036 | +1.13% | 0.265 → 0.267 | 0.584 → 0.594 |
+| H2 cached page with cookie | 1,595,490 | 1,612,145 | +1.04% | 0.267 → 0.268 | 0.583 → 0.589 |
+| H1 static 1 KiB | 491,724 | 489,204 | −0.51% | 0.188 → 0.189 | 0.361 → 0.379 |
+| H1 rewrite rules | 449,495 | 452,351 | +0.64% | 0.205 → 0.205 | 0.369 → 0.348 |
+| H1 PHP | 82,312 | 82,733 | +0.51% | 0.449 → 0.455 | 0.828 → 0.797 |
+| H2 PHP | 79,876 | 80,664 | +0.99% | 1.565 → 1.550 | 1.905 → 1.900 |
+| H3 empty body | 591,111 | 594,773 | +0.62% | 0.625 → 0.626 | 0.837 → 0.841 |
+| H3 static 1 KiB | 429,676 | 428,279 | −0.33% | 0.863 → 0.864 | 1.135 → 1.124 |
+| H3 rewrite rules | 218,634 | 218,859 | +0.10% | 1.722 → 1.725 | 2.115 → 2.117 |
+| H3 cached page | 198,989 | 198,217 | −0.39% | 1.886 → 1.892 | 2.309 → 2.332 |
+| H3 cached page with cookie | 196,551 | 195,095 | −0.74% | 1.920 → 1.921 | 2.375 → 2.381 |
+| H3 PHP | 50,927 | 50,451 | −0.93% | 7.486 → 7.598 | 8.565 → 9.214 |
+| H3 static 64 KiB | 51,024 | 51,413 | +0.76% | 6.633 → 6.296 | 11.453 → 15.901 |
+
+With 80,000 requests per round for the same 64 KiB file, HTTP/3 p99 rose
+from 10.195 to 10.716 ms (+5.11%). It was higher in eight of ten pairs.
+The median absolute difference in the same-build controls was 7.12%.
+[Longer HTTP/3 test and controls](https://httpjet.net/docs/assets/release-h3-64k-long-2026-12-13-v0.3.5.tsv).
+
+HTTP/3 PHP p99 also rose, by 7.59%. It was higher in every pair.
+The largest throughput decline was 1.63% for 1 KiB HTTP/2 responses.
+
+HTTP/1.1 and HTTP/2 used `h2load` with fresh connections. HTTP/3 used a
+rebuilt Quinn and Hyperium h3 client with 96 warmed connections, four
+streams each and full body verification. Compare builds within a row.
+The public Linux packages use portable CPU targets. These measurements
+describe the PGO builds.
+
+[Method and charts](https://httpjet.net/performance/v0.3.5/) ·
+[HTTP/1.1 and HTTP/2 rounds](https://httpjet.net/docs/assets/release-matched-h12-rounds-2026-12-13-v0.3.5.tsv) ·
+[HTTP/3 rounds](https://httpjet.net/docs/assets/release-matched-h3-rounds-2026-12-13-v0.3.5.tsv) ·
+[Same-build controls](https://httpjet.net/docs/assets/release-matched-controls-2026-12-13-v0.3.5.tsv)
+
+### Native PGO builds on x86-64 and ARM64
+
+A separate test compared v0.3.5 with v0.3.4 on two hosts using one worker
+per server, a file-backed cache and private loopback listeners. Each build
+completed 2,808,000 requests across 13 workloads, three protocols and
+one or eight requests in flight. Tests included byte ranges, rewrites, conditional
+responses, cache hits and PHP. Host and protocol rows group the same data.
+
+| Scope | Throughput | Typical p50 | Typical p99 | CPU per request |
+|---|---:|---:|---:|---:|
+| Both hosts | +30.59% | −16.91% | −16.34% | −35.07% |
+| x86-64 | +23.52% | −17.53% | −18.10% | −35.03% |
+| ARM64 | +33.45% | −15.82% | −15.01% | −35.08% |
+| HTTP/1.1 | +32.99% | −17.53% | −17.03% | −35.84% |
+| HTTP/2 | +26.34% | −12.30% | −14.72% | −29.88% |
+| HTTP/3 | +32.16% | −20.76% | −19.01% | −37.89% |
+
+Throughput uses total requests divided by summed duration. Latency
+changes are medians of paired changes across configurations. CPU time
+covers HTTPJet and excludes PHP and the client. These results depend
+on the workload mix and do not predict latency at the CDN edge.
+
+[Native results and 95% intervals](https://httpjet.net/docs/assets/release-native-summary-2026-12-13-v0.3.5.tsv) ·
+[All native timings](https://httpjet.net/docs/assets/release-native-rounds-2026-12-13-v0.3.5.tsv)
+
+### Three-server comparison on the shared x86-64 host
+
+Each server served the same static file over TLS to 50 connections.
+Values are requests per second. Short tests used nine rotated rounds
+of 20,000 requests. Warmed tests used three rounds of ten seconds each
+after two seconds of warm-up. The servers and clients shared eight vCPUs.
+
+| Test | HTTPJet 0.3.5 | OpenLiteSpeed | nginx 1.30.4 |
+|---|---:|---:|---:|
+| HTTP/1.1 · 1 KiB · short | 191,547 | 200,160 | 142,330 |
+| HTTP/1.1 · 1 KiB · warmed | 251,375 | 187,537 | 193,409 |
+| HTTP/2 · 1 KiB · short | 412,712 | 392,842 | 186,564 |
+| HTTP/2 · 1 KiB · warmed | 595,990 | 445,196 | 260,295 |
+| HTTP/2 · 64 KiB · short | 100,504 | 59,236 | 35,415 |
+| HTTP/2 · 64 KiB · warmed | 110,929 | 65,659 | 56,069 |
+
+OpenLiteSpeed led the short HTTP/1.1 test. HTTPJet led the warmed tests
+shown here. The short 1 KiB HTTP/2 ranges for HTTPJet and OpenLiteSpeed overlapped.
+HTTPJet and nginx wrote access logs. OpenLiteSpeed had logging disabled
+in the main run. The [complete comparison](https://httpjet.net/performance/comparisons/)
+includes more paths and the [release details](https://httpjet.net/performance/v0.3.5/)
+include a separate OpenLiteSpeed run with rewrite rules and logging enabled.
+
+### Historical measurements
 
 Dedicated-client table, measured 2026-11-11 for the 0.2.0 release in the topology LiteSpeed and nginx
 publish their benchmarks in: `h2load` (nghttp2) on a **dedicated
