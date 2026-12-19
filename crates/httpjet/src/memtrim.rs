@@ -17,13 +17,39 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 static THREAD_COLLECT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static THREAD_COLLECT_REQUESTED_MS: AtomicU64 = AtomicU64::new(0);
+static NEXT_THREAD_SLOT: AtomicU64 = AtomicU64::new(0);
 static CLOSE_COLLECT_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_CLOSE_COLLECT_MS: AtomicU64 = AtomicU64::new(0);
+/// Packed `(rss_kib << 32) | swap_kib` (0 = uninitialized) for tear-free reads.
+static CACHED_SNAPSHOT_PACKED: AtomicU64 = AtomicU64::new(0);
 
 const CLOSE_COLLECT_MIN_INTERVAL_MS: u64 = 30_000;
+const STAGGER_SLOT_MS: u64 = 200;
 
 thread_local! {
     static LAST_THREAD_COLLECT_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static THREAD_STAGGER_SLOT: Cell<u64> = const { Cell::new(u64::MAX) };
+}
+
+fn update_cached_snapshot(snap: Option<MemSnapshot>) {
+    if let Some(m) = snap {
+        let rss_kib = (m.rss / 1024).min(u32::MAX as u64);
+        let swap_kib = (m.swap / 1024).min(u32::MAX as u64);
+        CACHED_SNAPSHOT_PACKED.store((rss_kib << 32) | swap_kib, Ordering::Release);
+    }
+}
+
+#[allow(dead_code)]
+fn cached_snapshot() -> Option<MemSnapshot> {
+    let packed = CACHED_SNAPSHOT_PACKED.load(Ordering::Acquire);
+    if packed == 0 {
+        return None;
+    }
+    Some(MemSnapshot {
+        rss: (packed >> 32) * 1024,
+        swap: (packed & 0xffff_ffff) * 1024,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +68,7 @@ pub async fn run_trim(interval: Duration, threshold_bytes: u64, shutdown: Cancel
         threshold_mib = threshold_bytes / (1024 * 1024),
         "mimalloc periodic OS-trim enabled"
     );
+    update_cached_snapshot(read_snapshot());
     loop {
         let stopping = tokio::select! {
             _ = tokio::time::sleep(interval) => false,
@@ -51,6 +78,7 @@ pub async fn run_trim(interval: Duration, threshold_bytes: u64, shutdown: Cancel
             break;
         }
         let before = read_snapshot();
+        update_cached_snapshot(before);
         if should_collect(before, threshold_bytes) {
             // The full reclaim does madvise/decommit syscalls (single-ms to tens-of-ms);
             // run it on the blocking pool so it never stalls an async worker mid-request
@@ -63,6 +91,7 @@ pub async fn run_trim(interval: Duration, threshold_bytes: u64, shutdown: Cancel
             })
             .await;
             let after = read_snapshot();
+            update_cached_snapshot(after);
             tracing::debug!(
                 epoch,
                 rss_mib = before.map_or(0, |m| m.rss / (1024 * 1024)),
@@ -77,10 +106,13 @@ pub async fn run_trim(interval: Duration, threshold_bytes: u64, shutdown: Cancel
 
 /// Ask every long-lived runtime thread to collect its own mimalloc heap at its next safe hook.
 pub fn request_thread_collect() -> u64 {
+    THREAD_COLLECT_REQUESTED_MS.store(unix_ms(), Ordering::Release);
     THREAD_COLLECT_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Cheap runtime-thread hook: one relaxed load unless a collect epoch is pending.
+/// Staggers per-thread `mi_collect` across `STAGGER_SLOT_MS` (200 ms) slots so
+/// all workers do not stall simultaneously in `madvise`.
 pub fn collect_if_requested_on_thread() {
     let epoch = THREAD_COLLECT_EPOCH.load(Ordering::Acquire);
     if epoch == 0 {
@@ -88,8 +120,22 @@ pub fn collect_if_requested_on_thread() {
     }
     LAST_THREAD_COLLECT_EPOCH.with(|last| {
         if last.get() != epoch {
-            force_collect();
-            last.set(epoch);
+            let slot = THREAD_STAGGER_SLOT.with(|s| {
+                let mut v = s.get();
+                if v == u64::MAX {
+                    v = NEXT_THREAD_SLOT.fetch_add(1, Ordering::Relaxed) % 16;
+                    s.set(v);
+                }
+                v
+            });
+            let requested = THREAD_COLLECT_REQUESTED_MS.load(Ordering::Acquire);
+            if slot == 0
+                || unix_ms() >= requested.saturating_add(slot.saturating_mul(STAGGER_SLOT_MS))
+            {
+                crate::uring::clear_pooled_h1_response_buffers();
+                force_collect();
+                last.set(epoch);
+            }
         }
     });
 }
@@ -116,7 +162,11 @@ pub fn collect_after_connection_close() {
         return;
     }
 
+    // `claim_close_collect_window` rate-limits this to at most 1 `/proc/self/status`
+    // read per 30 s globally, so always read live RSS+swap rather than a stale 120 s
+    // cached snapshot that would miss post-burst memory spikes.
     let before = read_snapshot();
+    update_cached_snapshot(before);
     if !should_collect(before, threshold) {
         return;
     }

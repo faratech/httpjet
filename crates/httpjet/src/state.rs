@@ -582,6 +582,12 @@ pub struct Metrics {
     pub fast_memo_hits: Arc<ShardedAtomic>,
     /// (#349) Finished-response memo stores (first full-pipeline serve per key/TTL).
     pub fast_memo_stores: Arc<AtomicU64>,
+    /// Per-thread routed-prefix memo hits for cookied page-cache requests.
+    pub prefix_memo_hits: Arc<ShardedAtomic>,
+    /// Per-thread routed-prefix memo stores for cookied page-cache requests.
+    pub prefix_memo_stores: Arc<AtomicU64>,
+    /// Shadow-mode parity diffs detected by `HJ_PREFIX_MEMO=shadow`.
+    pub prefix_memo_shadow_diff: Arc<AtomicU64>,
     /// (#349) Memo-eligible static requests whose `.htaccess` chain refused the store
     /// (a `MemoClass` blocker) — "why is this vhost not memoizing" in one number.
     pub fast_memo_ineligible: Arc<AtomicU64>,

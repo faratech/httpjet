@@ -319,42 +319,72 @@ pub enum Purge {
 /// public entry instead of just thread T1). A bare non-scope token is accepted
 /// as a tag for robustness.
 pub fn parse_purge(v: &str) -> Purge {
+    parse_purge_scoped(v).purge
+}
+
+/// [`parse_purge`] with the `private` group scope kept apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedPurge {
+    /// What to purge for everyone.
+    pub purge: Purge,
+    /// A `private`-scoped group asked for everything (`*`, a wildcard tag, a URL):
+    /// the requesting session's private pages, never the whole cache.
+    pub private_all: bool,
+}
+
+pub fn parse_purge_scoped(v: &str) -> ScopedPurge {
     let mut tags = Vec::new();
+    let mut private_all = false;
     // `;` separates command groups, each with its own optional scope (OLS
     // processPurge2); `,` separates the items of one group.
-    for tok in v.split([';', ',']) {
-        let tok = tok.trim();
-        if tok.is_empty() {
-            continue;
+    for group in v.split(';') {
+        let private = group
+            .split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("private"));
+        for tok in group.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            // Only a bare `public`/`private`/`stale` is a scope word; `tag=private` is
+            // the tag CacheOptimizer puts on every private entry for ops sweeps (#875).
+            let explicit_tag = tok.starts_with("tag=");
+            let name = tok.strip_prefix("tag=").unwrap_or(tok).trim();
+            // A stale purge (`~s`/`~stale`) is purged hard, which never serves more.
+            let name = name
+                .strip_suffix("~stale")
+                .or_else(|| name.strip_suffix("~s"))
+                .unwrap_or(name)
+                .trim();
+            // A bare `*` or `tag=*` is purge-everything (LiteSpeed compat). A
+            // wildcard tag (`T*`, `*T`) or a URL purge (`/path`) selects entries this
+            // store does not index by pattern or URI; purging everything is the only
+            // way to never keep one of them (#860).
+            if name == "*" || name.contains('*') || name.starts_with('/') {
+                if private {
+                    private_all = true;
+                    continue;
+                }
+                return ScopedPurge {
+                    purge: Purge::All,
+                    private_all,
+                };
+            }
+            if name.is_empty()
+                || (!explicit_tag
+                    && (name.eq_ignore_ascii_case("public")
+                        || name.eq_ignore_ascii_case("private")
+                        || name.eq_ignore_ascii_case("stale")))
+            {
+                continue;
+            }
+            tags.push(name.to_string());
         }
-        // Only a bare `public`/`private`/`stale` is a scope word; `tag=private` is
-        // the tag CacheOptimizer puts on every private entry for ops sweeps (#875).
-        let explicit_tag = tok.starts_with("tag=");
-        let name = tok.strip_prefix("tag=").unwrap_or(tok).trim();
-        // A stale purge (`~s`/`~stale`) is purged hard, which never serves more.
-        let name = name
-            .strip_suffix("~stale")
-            .or_else(|| name.strip_suffix("~s"))
-            .unwrap_or(name)
-            .trim();
-        // A bare `*` or `tag=*` is purge-everything (LiteSpeed compat). A
-        // wildcard tag (`T*`, `*T`) or a URL purge (`/path`) selects entries this
-        // store does not index by pattern or URI; purging everything is the only
-        // way to never keep one of them (#860).
-        if name == "*" || name.contains('*') || name.starts_with('/') {
-            return Purge::All;
-        }
-        if name.is_empty()
-            || (!explicit_tag
-                && (name.eq_ignore_ascii_case("public")
-                    || name.eq_ignore_ascii_case("private")
-                    || name.eq_ignore_ascii_case("stale")))
-        {
-            continue;
-        }
-        tags.push(name.to_string());
     }
-    Purge::Tags(tags)
+    ScopedPurge {
+        purge: Purge::Tags(tags),
+        private_all,
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +742,27 @@ mod tests {
         assert_eq!(tags("tag=private"), ["private"]);
         assert_eq!(tags("public, tag=public"), ["public"]);
         assert_eq!(tags("private, tag=T1"), ["T1"]);
+    }
+
+    #[test]
+    fn a_private_scope_wildcard_never_purges_everything() {
+        for v in [
+            "private, *",
+            "private, /forum/",
+            "private, tag=T*",
+            "PRIVATE,*",
+        ] {
+            let scoped = parse_purge_scoped(v);
+            assert_eq!(scoped.purge, Purge::Tags(vec![]), "{v}");
+            assert!(scoped.private_all, "{v}");
+        }
+        let scoped = parse_purge_scoped("private, *; public, tag=T1");
+        assert_eq!(scoped.purge, Purge::Tags(vec!["T1".into()]));
+        assert!(scoped.private_all);
+        // An unscoped or public wildcard still purges everything.
+        assert_eq!(parse_purge_scoped("*").purge, Purge::All);
+        assert_eq!(parse_purge_scoped("public, *").purge, Purge::All);
+        assert_eq!(parse_purge_scoped("private, tag=A; *").purge, Purge::All);
     }
 
     #[test]

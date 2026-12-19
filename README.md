@@ -66,6 +66,53 @@ default: `acme`, `ocsp`, `otel`, `profiling`, `allocount`, and the staged
 
 ## Performance
 
+### [HTTPJet v0.3.6](https://github.com/faratech/httpjet/releases/tag/v0.3.6) vs v0.3.5
+
+All four core HTTP/3 serving workloads won **10 out of 10** paired rounds
+with **+5.57% to +11.97%** higher throughput and **−13.70% to −15.25%**
+lower server CPU per request. Static 64 KiB HTTP/3 gained +4.80% RPS
+(−14.30% p99). HTTP/1.1 and HTTP/2 throughput stayed within ~1–2% of
+v0.3.5 while tail latencies tightened on cookied cache H2 (−12.04% p99),
+64 KiB H2 (−7.73% p99, −4.47% p50), cached page H2 (−5.04% p99), and H1
+static/rewrite (−3.73% / −3.11% p99).
+
+**Dedicated x86-64 lab, December 19, 2026.** We built both revisions with
+profile-guided optimization (PGO) on one `c4-highmem-8` Spot VM
+(`rustc 1.100.1`). Four vCPUs ran the server and four ran the load
+generator over loopback TLS. Ten interleaved pairs completed **53.2 million
+requests with zero errors** (plus 21.28 million same-build control
+requests). Rates and latencies are medians across rounds. Arrows show
+v0.3.5 → v0.3.6. Lower p50, p99 and CPU are better.
+
+| Workload | v0.3.5 req/s | v0.3.6 req/s | Throughput | p50 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| H2 empty body | 2,133,602 | 2,137,314 | +0.17% | 0.070 → 0.070 | 0.220 → 0.222 |
+| H2 static 1 KiB | 1,833,417 | 1,819,908 | −0.74% | 0.083 → 0.084 | 0.246 → 0.248 |
+| H2 static 64 KiB | 169,968 | 171,659 | +0.99% | 0.952 → 0.909 | 2.070 → 1.910 |
+| H2 rewrite rules | 1,385,412 | 1,399,034 | +0.98% | 0.113 → 0.112 | 0.198 → 0.195 |
+| H2 cached page | 1,582,245 | 1,584,621 | +0.15% | 0.268 → 0.266 | 0.625 → 0.593 |
+| H2 cached page with cookie | 1,589,910 | 1,569,898 | −1.26% | 0.269 → 0.269 | 0.652 → 0.574 |
+| H1 static 1 KiB | 478,573 | 475,541 | −0.63% | 0.192 → 0.193 | 0.375 → 0.361 |
+| H1 rewrite rules | 441,828 | 439,453 | −0.54% | 0.209 → 0.210 | 0.370 → 0.358 |
+| H1 PHP | 81,023 | 79,208 | −2.24% | 0.464 → 0.471 | 0.818 → 0.820 |
+| H2 PHP | 78,683 | 77,731 | −1.21% | 1.580 → 1.600 | 1.940 → 1.985 |
+| H3 empty body | 574,456 | 579,846 | +0.94% | 0.635 → 0.634 | 0.850 → 0.847 |
+| H3 static 1 KiB | 418,746 | 468,860 | +11.97% | 0.880 → 0.771 | 1.219 → 1.082 |
+| H3 rewrite rules | 213,504 | 228,650 | +7.09% | 1.760 → 1.635 | 2.158 → 2.023 |
+| H3 cached page | 194,087 | 207,737 | +7.03% | 1.925 → 1.797 | 2.391 → 2.239 |
+| H3 cached page with cookie | 192,290 | 203,010 | +5.57% | 1.956 → 1.832 | 2.427 → 2.300 |
+| H3 PHP | 48,869 | 48,046 | −1.68% | 7.815 → 7.938 | 9.520 → 9.697 |
+| H3 static 64 KiB | 49,264 | 51,628 | +4.80% | 6.082 → 6.576 | 17.487 → 14.985 |
+
+Honest slower rows: `php-h1` fell 2.24% RPS, `php-h3` fell 1.68%,
+`cache-cookie-h2` fell 1.26% (while p99 fell 12.04%), and `php-h2` fell
+1.21%.
+
+[Method and charts](https://httpjet.net/performance/v0.3.6/) ·
+[HTTP/1.1 and HTTP/2 rounds](https://httpjet.net/docs/assets/release-matched-h12-rounds-2026-12-19-v0.3.6.tsv) ·
+[HTTP/3 rounds](https://httpjet.net/docs/assets/release-matched-h3-rounds-2026-12-19-v0.3.6.tsv) ·
+[Same-build controls](https://httpjet.net/docs/assets/release-matched-controls-2026-12-19-v0.3.6.tsv)
+
 ### [HTTPJet v0.3.5](https://github.com/faratech/httpjet/releases/tag/v0.3.5) vs v0.3.4
 
 Throughput in the dedicated lab stayed within 2% of v0.3.4 on all 17 workloads.

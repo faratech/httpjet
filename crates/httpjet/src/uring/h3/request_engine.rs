@@ -20,7 +20,12 @@ pub(crate) enum H3EngineMode {
 }
 
 static ENGINE_MODE: AtomicU8 = AtomicU8::new(H3EngineMode::Auto as u8);
-static ON_CORE_RESPONSES: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct PaddedCounter(AtomicU64);
+
+const ENGINE_COUNTER_SHARDS: usize = 64;
+static ON_CORE_RESPONSES: [PaddedCounter; ENGINE_COUNTER_SHARDS] =
+    [const { PaddedCounter(AtomicU64::new(0)) }; ENGINE_COUNTER_SHARDS];
 static BRIDGED_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
@@ -37,15 +42,21 @@ pub(crate) struct H3EngineCounts {
 }
 
 pub(crate) fn engine_counts() -> H3EngineCounts {
+    let on_core_responses = ON_CORE_RESPONSES
+        .iter()
+        .map(|c| c.0.load(Ordering::Relaxed))
+        .sum();
     H3EngineCounts {
-        on_core_responses: ON_CORE_RESPONSES.load(Ordering::Relaxed),
+        on_core_responses,
         bridged_requests: BRIDGED_REQUESTS.load(Ordering::Relaxed),
         telemetry_fallbacks: TELEMETRY_FALLBACKS.load(Ordering::Relaxed),
     }
 }
 
+#[inline]
 pub(super) fn record_on_core_response() {
-    ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+    let idx = crate::telemetry::shard_index() & (ENGINE_COUNTER_SHARDS - 1);
+    ON_CORE_RESPONSES[idx].0.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Clone)]
@@ -123,7 +134,7 @@ impl H3RequestEngine {
                             raw_qpack,
                         );
                         if let Some((shared_headers, body)) = memo_hit {
-                            ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                            record_on_core_response();
                             return Some(BridgeResp {
                                 suppress_h2_hints: false,
                                 completion: None,
@@ -152,7 +163,7 @@ impl H3RequestEngine {
                     )
                     .await
                     {
-                        ON_CORE_RESPONSES.fetch_add(1, Ordering::Relaxed);
+                        record_on_core_response();
                         return bridge
                             .forward_fast_response(response, context.response_budget)
                             .await;

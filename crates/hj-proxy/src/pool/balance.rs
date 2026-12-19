@@ -145,6 +145,85 @@ impl Group {
         }
         let mut current = self.currents.lock();
         let least_active = self.config.policy == LoadBalancePolicy::WeightedLeastActive;
+        let peer_count = self.peers.len();
+        let now = now_epoch_ms();
+        // Stack fast path for <= 16 peers (covers all typical backend groups with zero heap allocs).
+        if peer_count <= 16 {
+            let mut active_arr = [0u64; 16];
+            let mut cand_arr = [0usize; 16];
+            let mut cand_len = 0usize;
+            for (i, p) in self.peers.iter().enumerate() {
+                if least_active && let Some(slot) = active_arr.get_mut(i) {
+                    *slot = p.active.load(Ordering::Relaxed);
+                }
+                if p.available(now)
+                    && let Some(slot) = cand_arr.get_mut(cand_len)
+                {
+                    *slot = i;
+                    cand_len += 1;
+                }
+            }
+            if cand_len == 0 {
+                return None;
+            }
+            if least_active {
+                let mut best = *cand_arr.first()?;
+                for &idx in cand_arr.get(1..cand_len).unwrap_or_default() {
+                    let lhs = u128::from(active_arr.get(idx).copied().unwrap_or(0))
+                        * u128::from(self.peers.get(best).map_or(1, |p| p.weight));
+                    let rhs = u128::from(active_arr.get(best).copied().unwrap_or(0))
+                        * u128::from(self.peers.get(idx).map_or(1, |p| p.weight));
+                    if lhs < rhs {
+                        best = idx;
+                    }
+                }
+                let min = active_arr.get(best).copied().unwrap_or(0);
+                let weight = self.peers.get(best).map_or(1, |p| p.weight);
+                let mut write = 0usize;
+                for read in 0..cand_len {
+                    let i = cand_arr.get(read).copied().unwrap_or(0);
+                    let lhs =
+                        u128::from(active_arr.get(i).copied().unwrap_or(0)) * u128::from(weight);
+                    let rhs =
+                        u128::from(min) * u128::from(self.peers.get(i).map_or(1, |p| p.weight));
+                    if lhs == rhs {
+                        if let Some(dst) = cand_arr.get_mut(write) {
+                            *dst = i;
+                        }
+                        write += 1;
+                    }
+                }
+                cand_len = write;
+            }
+            let selected = if self.config.policy == LoadBalancePolicy::PrimaryFirst {
+                *cand_arr.first()?
+            } else {
+                let mut total = 0i64;
+                for &i in cand_arr.get(..cand_len).unwrap_or_default() {
+                    let w = i64::from(self.peers.get(i).map_or(1, |p| p.weight));
+                    if let Some(c) = current.get_mut(i) {
+                        *c += w;
+                    }
+                    total += w;
+                }
+                let best = cand_arr
+                    .get(..cand_len)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .max_by_key(|&i| {
+                        (
+                            current.get(i).copied().unwrap_or(i64::MIN),
+                            std::cmp::Reverse(i),
+                        )
+                    })?;
+                if let Some(c) = current.get_mut(best) {
+                    *c -= total;
+                }
+                best
+            };
+            return self.peers.get(selected).cloned().map(Self::reserve);
+        }
         let active: Vec<_> = if least_active {
             self.peers
                 .iter()
@@ -153,7 +232,6 @@ impl Group {
         } else {
             Vec::new()
         };
-        let now = now_epoch_ms();
         let mut candidates: Vec<usize> = self
             .peers
             .iter()
@@ -219,12 +297,7 @@ impl Group {
 
 impl Peer {
     fn available(&self, now: u64) -> bool {
-        let bad = self
-            .upstream
-            .bad_until
-            .lock()
-            .as_ref()
-            .map_or(0, |value| value.load(Ordering::Relaxed));
+        let bad = self.upstream.bad_until.load().load(Ordering::Relaxed);
         bad <= now && self.health.lock().healthy
     }
 }

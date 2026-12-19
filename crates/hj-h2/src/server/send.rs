@@ -185,7 +185,7 @@ pub(super) fn begin_response(
 /// HTML/JSON pages (`cache-h2` / `cache-cookie-h2` 40.5 KiB) while leaving
 /// `64 KiB` (`big-h2`) and larger / streaming bodies on 16 KiB round-robin
 /// fairness.
-pub(super) const DIRECT_EMIT_MAX_BYTES: usize = 45_056;
+pub(super) const DIRECT_EMIT_MAX_BYTES: usize = 49_152;
 
 /// Emit `1..=N` `mf`-sized DATA frames for an already-registered `backing`
 /// slice directly into `out`, marking the final frame `END_STREAM`.

@@ -805,12 +805,19 @@ fn href_encode_segment(s: &str) -> String {
     out
 }
 
+/// Most entries a directory listing reads and renders; past it the listing is cut.
+const AUTOINDEX_MAX_ENTRIES: usize = 10_000;
+
+/// Decides whether a listing leaves an entry out: `(name, is_dir)`.
+pub(super) type AutoindexHide = Box<dyn Fn(&str, bool) -> bool + Send>;
+
 pub(super) async fn try_render_autoindex(
     directory: hj_core::AutoindexCandidate,
     dir: &Path,
     req_path: &str,
     head_only: bool,
     acl: &std::sync::Arc<hj_acl::AccessControl>,
+    hide: AutoindexHide,
 ) -> Option<Response> {
     let dir = dir.to_path_buf();
     let req_path = req_path.to_string();
@@ -828,9 +835,15 @@ pub(super) async fn try_render_autoindex(
 
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut truncated = false;
         use std::os::unix::ffi::OsStrExt;
         use rustix::fs::{AtFlags, Dir, FileType, statat};
-        for entry in Dir::read_from(&*directory.0).ok()?.flatten() {
+        for (seen, entry) in Dir::read_from(&*directory.0).ok()?.flatten().enumerate() {
+            // Counted per entry read, hidden or not: each costs a stat and a rule check.
+            if seen >= AUTOINDEX_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
             let entry_name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
             let name = entry_name.to_string_lossy();
             if name.starts_with('.') || acl.deny_dir_match(&dir.join(entry_name)) {
@@ -840,9 +853,12 @@ pub(super) async fn try_render_autoindex(
                 continue;
             };
             let ft = FileType::from_raw_mode(stat.st_mode);
+            if !(ft.is_dir() || ft.is_file()) || hide(&name, ft.is_dir()) {
+                continue;
+            }
             if ft.is_dir() {
                 dirs.push(name.into_owned());
-            } else if ft.is_file() {
+            } else {
                 files.push((name.into_owned(), stat.st_size));
             }
         }
@@ -865,6 +881,9 @@ pub(super) async fn try_render_autoindex(
             let href = href_encode_segment(&f);
             let text = html_escape(&f);
             html.push_str(&format!("<a href=\"{href}\">{text}</a>  ({size} B)\n"));
+        }
+        if truncated {
+            html.push_str("\n(listing truncated)\n");
         }
         html.push_str("</pre><hr></body></html>\n");
 
@@ -995,9 +1014,16 @@ mod tests {
         let acl = default_acl();
         let sub = dir.join("sub");
         let pinned = hj_core::AutoindexCandidate(Arc::new(std::fs::File::open(&sub).unwrap()));
-        let redir = try_render_autoindex(pinned.clone(), &sub, "/sub", false, &acl)
-            .await
-            .unwrap();
+        let redir = try_render_autoindex(
+            pinned.clone(),
+            &sub,
+            "/sub",
+            false,
+            &acl,
+            Box::new(|_, _| false),
+        )
+        .await
+        .unwrap();
         assert_eq!(redir.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(redir.headers().get(header::LOCATION).unwrap(), "/sub/");
 
@@ -1005,9 +1031,10 @@ mod tests {
         std::fs::rename(&sub, dir.join("original-sub")).unwrap();
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("replacement.txt"), b"replacement").unwrap();
-        let listing = try_render_autoindex(pinned, &sub, "/sub/", false, &acl)
-            .await
-            .unwrap();
+        let listing =
+            try_render_autoindex(pinned, &sub, "/sub/", false, &acl, Box::new(|_, _| false))
+                .await
+                .unwrap();
         assert_eq!(listing.status(), StatusCode::OK);
         let Body::Full(bytes) = listing.into_body() else {
             panic!("expected full body");

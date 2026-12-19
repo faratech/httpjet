@@ -365,6 +365,10 @@ const GOAWAY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Default [`Config::shutdown_idle_stream_timeout`].
 const SHUTDOWN_IDLE_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Most request heads one read turn processes before it flushes. A burst of heads
+/// answered inline (a memo or cache hit) queues a header block each without ever
+/// holding a stream slot; the rest of the buffer is handled after the flush.
+const MAX_HEADS_PER_TURN: usize = 256;
 const H2_READ_CHUNK: usize = 16 * 1024;
 const H2_INBUF_SHRINK_TRIGGER: usize = 64 * 1024;
 
@@ -1787,6 +1791,7 @@ enum Seg {
 pub(super) struct OutQueue {
     inline: PooledInlineBuf,
     segs: Vec<Seg>,
+    queued_bytes: usize,
     body_backings: Vec<Bytes>,
     flush_gen: u64,
     completions: Vec<hj_core::ResponseCompletion>,
@@ -1894,14 +1899,18 @@ impl OutQueue {
     /// (Tier 2) Total queued wire bytes — the token bucket's acquire size.
     #[inline]
     fn total_bytes(&self) -> usize {
-        self.segs
-            .iter()
-            .map(|s| match s {
-                Seg::Inline(_, l) => *l,
-                Seg::Body(b) => b.len(),
-                Seg::BodySlice { len, .. } => *len,
-            })
-            .sum()
+        debug_assert_eq!(
+            self.queued_bytes,
+            self.segs
+                .iter()
+                .map(|s| match s {
+                    Seg::Inline(_, l) => *l,
+                    Seg::Body(b) => b.len(),
+                    Seg::BodySlice { len, .. } => *len,
+                })
+                .sum::<usize>()
+        );
+        self.queued_bytes
     }
     /// Append small frame bytes via `f` (control frames / a HEADERS block / a DATA frame
     /// header), recording the written span as one inline segment.
@@ -1911,6 +1920,7 @@ impl OutQueue {
         f(&mut self.inline);
         let len = self.inline.len() - start;
         if len > 0 {
+            self.queued_bytes += len;
             if let Some(Seg::Inline(offset, previous)) = self.segs.last_mut()
                 && *offset + *previous == start
             {
@@ -2001,6 +2011,7 @@ impl OutQueue {
         if added == 0 {
             return;
         }
+        self.queued_bytes += added;
         let sid_bytes = (sid & 0x7fff_ffff).to_be_bytes();
         if let Some(slot) = self.inline.get_mut(dst + 5..dst + 9) {
             slot.copy_from_slice(&sid_bytes);
@@ -2031,6 +2042,7 @@ impl OutQueue {
             return;
         }
         self.consume_data(len);
+        self.queued_bytes += len;
         if len <= SMALL_BODY_INLINE_MAX
             && let Some(slice) = self
                 .body_backings
@@ -2068,6 +2080,7 @@ impl OutQueue {
             self.frames(|buf| buf.extend_from_slice(&b));
             return;
         }
+        self.queued_bytes += b.len();
         self.segs.push(Seg::Body(b));
     }
     fn clear(&mut self) {
@@ -2076,6 +2089,7 @@ impl OutQueue {
             self.inline.shrink_to(64 * 1024);
         }
         self.segs.clear();
+        self.queued_bytes = 0;
         self.body_backings.clear();
         self.flush_gen = self.flush_gen.wrapping_add(1);
     }
@@ -2192,6 +2206,95 @@ async fn paced_flush<IO: monoio::io::AsyncWriteRent>(
         }
     }
     monoio_flush(wh, q, ktls_fd).await
+}
+
+/// The send-progress timer of [`bounded_paced_flush`], owned by the connection and
+/// re-armed lazily: an armed deadline that is still ahead and no later than the one
+/// a flush needs is reused, so steady traffic touches the timer wheel about once
+/// per window instead of once per flush.
+#[derive(Default)]
+struct FlushTimer {
+    armed: Option<(std::time::Instant, std::pin::Pin<Box<monoio::time::Sleep>>)>,
+}
+
+impl FlushTimer {
+    fn arm_by(&mut self, deadline: std::time::Instant, now: std::time::Instant) {
+        if let Some((armed, _)) = &self.armed
+            && *armed > now
+            && *armed <= deadline
+        {
+            return;
+        }
+        let wait = deadline.saturating_duration_since(now);
+        match self.armed.as_mut() {
+            Some((armed, sleep)) => {
+                *armed = deadline;
+                sleep.as_mut().set(monoio::time::sleep(wait));
+            }
+            None => self.armed = Some((deadline, Box::pin(monoio::time::sleep(wait)))),
+        }
+    }
+}
+
+/// [`paced_flush`] with a send-progress deadline, the HTTP/1.1 rule: the flush may
+/// stay blocked on the peer one `window` per [`send::SEND_STALL_MIN_PROGRESS`] it
+/// carries. Without it a reader with wide flow-control windows that drains a
+/// trickle (and PINGs to stay out of the idle timer) pinned every queued response.
+/// A flush that completes on its first poll never touches the timer. A configured
+/// bandwidth pace is waited out before the clock starts.
+async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
+    wh: &mut IO,
+    q: &mut OutQueue,
+    ktls_fd: Option<i32>,
+    pacer: &mut Option<hj_core::budget::BandwidthThrottle>,
+    window: Option<std::time::Duration>,
+    timer: &mut FlushTimer,
+) -> std::io::Result<()> {
+    let Some(window) = window.filter(|_| !q.is_empty()) else {
+        return paced_flush(wh, q, ktls_fd, pacer).await;
+    };
+    if let Some(p) = pacer.as_mut() {
+        let wait = p.acquire(q.total_bytes() as u64);
+        if wait > 0 {
+            monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
+        }
+    }
+    let bytes = q.total_bytes() as u64;
+    let mut flush = std::pin::pin!(monoio_flush(wh, q, ktls_fd));
+    let first = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match flush.as_mut().poll(cx) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await;
+    if let Some(result) = first {
+        return result;
+    }
+    let grains = bytes.div_ceil(send::SEND_STALL_MIN_PROGRESS).max(1);
+    let now = std::time::Instant::now();
+    let deadline = now + window.saturating_mul(u32::try_from(grains).unwrap_or(u32::MAX));
+    timer.arm_by(deadline, now);
+    loop {
+        let Some((_, sleep)) = timer.armed.as_mut() else {
+            return flush.await;
+        };
+        monoio::select! {
+            result = flush.as_mut() => return result,
+            () = sleep.as_mut() => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    timer.armed = None;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "h2 send made no progress within its window",
+                    ));
+                }
+                // An earlier deadline, reused from a smaller flush, fired first.
+                timer.arm_by(deadline, now);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "monoio")]
@@ -2341,6 +2444,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
     {
         let buf = std::mem::take(&mut q.inline.0);
         q.segs.clear();
+        q.queued_bytes = 0;
         q.body_backings.clear();
         q.flush_gen = q.flush_gen.wrapping_add(1);
         let (res, mut buf) = stream.write_all(buf).await;
@@ -2498,6 +2602,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
         let body_base = backings.len();
         backings.extend(q.body_backings.drain(..));
         q.flush_gen = q.flush_gen.wrapping_add(1);
+        q.queued_bytes = 0;
         for segment in q.segs.drain(..) {
             match segment {
                 Seg::Inline(offset, len) => spans.push(IoVecSpan::new(0, offset, len)),
@@ -2866,6 +2971,7 @@ where
     let mut cursor = 0usize;
     let mut reading = true;
     let mut accepting = true;
+    let mut sync_turns: u8 = 0;
     // Graceful-drain state (mirrors the tokio `serve` path): on the shutdown signal we
     // GOAWAY, stop accepting new streams (`accepting=false`), keep reading so in-flight
     // bodies still get flow-control credit, and `draining=true` so the loop exits once
@@ -2921,6 +3027,7 @@ where
     }
     let mut deadline_sleep: Option<(std::time::Instant, std::pin::Pin<Box<monoio::time::Sleep>>)> =
         None;
+    let mut flush_timer = FlushTimer::default();
 
     loop {
         // 1) Process every complete buffered frame (mirrors serve()).
@@ -2941,7 +3048,16 @@ where
         }
         let mut active_batch: Option<ActiveMemoBatch> = None;
         let mut heads_this_turn = 0;
+        // Set when this turn stopped with whole frames still buffered: the loop
+        // flushes, then runs again at once instead of waiting for the socket.
+        let mut more_input = false;
         while reading && inbuf.len() - cursor >= FrameHeader::LEN {
+            // Responses answered inline never hold a stream slot, so the stream
+            // limit does not bound what one read queues: bound the turn instead.
+            if heads_this_turn >= MAX_HEADS_PER_TURN {
+                more_input = true;
+                break;
+            }
             let Some(hdr) = FrameHeader::parse(&inbuf[cursor..]) else {
                 {
                     // Report the streams already processed (RFC 9113 §6.8, #876).
@@ -3020,7 +3136,46 @@ where
                     && inbuf.get(payload.clone())
                         == inbuf.get(batch.req_block_start..batch.req_block_end)
                 {
-                    if let Some(shared_body) = batch.shared_body.as_ref() {
+                    if let Some(backing) = batch.shared_backing
+                        && outstreams.is_empty()
+                        && recv.max_concurrent >= 1
+                        && batch.body_len <= out.remaining_data_for(batch.body_len)
+                        && (batch.body_len as i64) <= send_conn.min(peer.initial_window)
+                    {
+                        let body_len = batch.body_len;
+                        recv.last_client_stream = hdr.stream_id;
+                        recv.no_progress_frames = 0;
+                        let second_hdr_rel = if batch.second_hdr_off > 0 {
+                            batch.second_hdr_off.saturating_sub(batch.resp_start)
+                        } else {
+                            0
+                        };
+                        let data_rel = batch.data_hdr_off.saturating_sub(batch.resp_start);
+                        let has_data = batch.data_hdr_off > 0;
+                        out.reserve_bulk_headroom(body_len);
+                        out.replay_inline_frame(
+                            batch.resp_start,
+                            batch.resp_end,
+                            hdr.stream_id,
+                            second_hdr_rel,
+                            data_rel,
+                            has_data,
+                        );
+                        if has_data {
+                            out.body_slice(backing, 0, body_len);
+                        } else {
+                            send::emit_direct_backing_frames(
+                                &mut out,
+                                hdr.stream_id,
+                                backing,
+                                body_len,
+                                peer.max_frame_size as usize,
+                            );
+                        }
+                        send_conn -= body_len as i64;
+                        batch.extra_count += 1;
+                        continue;
+                    } else if let Some(shared_body) = batch.shared_body.as_ref() {
                         if outstreams.len() < recv.max_concurrent {
                             recv.last_client_stream = hdr.stream_id;
                             recv.no_progress_frames = 0;
@@ -3033,9 +3188,16 @@ where
                             } else {
                                 0
                             };
+                            // If the seed was a single-frame direct-emit, strip its trailing
+                            // 9-byte DATA FrameHeader so OutStream emits its own DATA frame.
+                            let hdr_only_end = if batch.data_hdr_off > 0 {
+                                batch.data_hdr_off
+                            } else {
+                                batch.resp_end
+                            };
                             out.replay_inline_frame(
                                 batch.resp_start,
-                                batch.resp_end,
+                                hdr_only_end,
                                 hdr.stream_id,
                                 second_hdr_rel,
                                 0,
@@ -3060,46 +3222,6 @@ where
                                 },
                             );
                             send_schedule.ready.push_back(hdr.stream_id);
-                            batch.extra_count += 1;
-                            continue;
-                        }
-                    } else if let Some(backing) = batch.shared_backing {
-                        let body_len = batch.body_len;
-                        if outstreams.is_empty()
-                            && recv.max_concurrent >= 1
-                            && body_len <= out.remaining_data_for(body_len)
-                            && (body_len as i64) <= send_conn.min(peer.initial_window)
-                        {
-                            recv.last_client_stream = hdr.stream_id;
-                            recv.no_progress_frames = 0;
-                            let second_hdr_rel = if batch.second_hdr_off > 0 {
-                                batch.second_hdr_off.saturating_sub(batch.resp_start)
-                            } else {
-                                0
-                            };
-                            let data_rel = batch.data_hdr_off.saturating_sub(batch.resp_start);
-                            let has_data = batch.data_hdr_off > 0;
-                            out.reserve_bulk_headroom(body_len);
-                            out.replay_inline_frame(
-                                batch.resp_start,
-                                batch.resp_end,
-                                hdr.stream_id,
-                                second_hdr_rel,
-                                data_rel,
-                                has_data,
-                            );
-                            if has_data {
-                                out.body_slice(backing, 0, body_len);
-                            } else {
-                                send::emit_direct_backing_frames(
-                                    &mut out,
-                                    hdr.stream_id,
-                                    backing,
-                                    body_len,
-                                    peer.max_frame_size as usize,
-                                );
-                            }
-                            send_conn -= body_len as i64;
                             batch.extra_count += 1;
                             continue;
                         }
@@ -3565,7 +3687,15 @@ where
         };
 
         // 3) Flush queued output.
-        paced_flush(&mut wh, &mut out, ktls_fd, &mut pacer).await?;
+        bounded_paced_flush(
+            &mut wh,
+            &mut out,
+            ktls_fd,
+            &mut pacer,
+            config.send_stall_timeout,
+            &mut flush_timer,
+        )
+        .await?;
         out.data_remaining = data_limit;
         #[cfg(any(target_arch = "aarch64", test))]
         {
@@ -3598,7 +3728,7 @@ where
         // response bodies still receive flow-control credit and finish (matches `serve`).
         let mut read_done: Option<(std::io::Result<usize>, Vec<u8>, IO::OwnedRead)> = None;
         let mut nearest_deadline: Option<(std::time::Instant, ActiveDeadlineKind)> = None;
-        if !send_again {
+        if !send_again && !more_input {
             let frame_dl = if reading {
                 earliest(partial_frame_deadline, header_block_deadline)
             } else {
@@ -3650,7 +3780,7 @@ where
                 }
             }
         }
-        let stream_notify = if send_again {
+        let stream_notify = if send_again || more_input {
             None
         } else {
             recv.streaming
@@ -3659,7 +3789,9 @@ where
         };
         monoio::select! {
             biased;
-            rb = read_fut.as_mut(), if reading => { read_done = Some(rb); }
+            // With whole frames still buffered, take no new input until they are
+            // handled: the read stays queued in the kernel and the buffer bounded.
+            rb = read_fut.as_mut(), if reading && !more_input => { read_done = Some(rb); }
             _ = async {
                 match deadline_sleep.as_mut() {
                     Some((_, sleep)) => sleep.as_mut().await,
@@ -3764,7 +3896,29 @@ where
             }
             // With credit still available, pump again even if the peer has no
             // new frames to send. Give reads, completions and timers first poll.
-            _ = std::future::ready(()), if send_again => {}
+            // Cooperatively yield after 8 consecutive synchronous turns so
+            // sibling connections on the same monoio core never starve.
+            _ = async {
+                if sync_turns >= 8 {
+                    sync_turns = 0;
+                    let mut yielded = false;
+                    std::future::poll_fn(|cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                } else {
+                    sync_turns += 1;
+                }
+            }, if send_again || more_input => {}
+        }
+        if read_done.is_some() {
+            sync_turns = 0;
         }
         if let Some((res, mut b, reader)) = read_done {
             last_activity = std::time::Instant::now();
@@ -4371,6 +4525,167 @@ mod tests {
         assert_eq!(
             report.goaway, None,
             "{mode}: only the starved responses are reset"
+        );
+    }
+
+    /// More request heads than one turn processes, all in one write: the turn
+    /// flushes and resumes on the buffered rest without waiting for new input.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn monoio_heads_past_the_turn_limit_are_all_answered() {
+        use std::io::{Read, Write};
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                .enable_timer()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = Config {
+                    conn_idle_timeout: Some(Duration::from_secs(5)),
+                    ..Config::default()
+                };
+                let _ = serve_local_with_prefix(
+                    stream,
+                    Vec::new(),
+                    |_| {
+                        std::future::ready(Response::new(hj_core::Body::Full(Bytes::from_static(
+                            b"ok",
+                        ))))
+                    },
+                    config,
+                    None,
+                    None,
+                )
+                .await;
+            });
+        });
+        let count = 3 * MAX_HEADS_PER_TURN as u32;
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let mut enc = Encoder::new();
+        let mut wire = crate::conn::PREFACE.to_vec();
+        frame::write_settings(&mut wire, &[]);
+        for i in 0..count {
+            let mut block = Vec::new();
+            enc.encode_header(&mut block, ":method", "GET");
+            enc.encode_header(&mut block, ":path", "/");
+            enc.encode_header(&mut block, ":scheme", "https");
+            enc.encode_header(&mut block, ":authority", "example.com");
+            frame::write_frame(
+                &mut wire,
+                frame::kind::HEADERS,
+                frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                2 * i + 1,
+                &block,
+            );
+        }
+        stream.write_all(&wire).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut answered = std::collections::HashSet::new();
+        let mut at = 0usize;
+        let mut buf = [0u8; 65536];
+        while answered.len() < count as usize {
+            let n = match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            seen.extend_from_slice(&buf[..n]);
+            while let Some(header) = seen.get(at..at + 9) {
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                if seen.len() < at + 9 + len {
+                    break;
+                }
+                let sid = u32::from_be_bytes(header[5..9].try_into().unwrap()) & 0x7fff_ffff;
+                if header[3] == frame::kind::HEADERS {
+                    answered.insert(sid);
+                }
+                at += 9 + len;
+            }
+        }
+        assert_eq!(answered.len(), count as usize, "every request is answered");
+    }
+
+    /// A reader that grants wide windows but drains nothing (PINGs keep the idle
+    /// timer away) blocks the steady-state flush on the socket: the flush's own
+    /// send-progress deadline must end the connection.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn monoio_blocked_flush_with_wide_windows_closes_the_connection() {
+        use std::io::Write;
+        use std::time::Instant;
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                .enable_timer()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = Config {
+                    conn_idle_timeout: Some(Duration::from_secs(30)),
+                    send_stall_timeout: Some(Duration::from_millis(100)),
+                    ..Config::default()
+                };
+                let _ = serve_local_with_prefix(
+                    stream,
+                    Vec::new(),
+                    |_| {
+                        std::future::ready(Response::new(hj_core::Body::Full(Bytes::from(
+                            vec![b'x'; 8 << 20],
+                        ))))
+                    },
+                    config,
+                    None,
+                    None,
+                )
+                .await;
+            });
+        });
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let mut enc = Encoder::new();
+        let mut wire = crate::conn::PREFACE.to_vec();
+        frame::write_settings(&mut wire, &[(settings::INITIAL_WINDOW_SIZE, 0x7fff_ffff)]);
+        frame::write_window_update(&mut wire, 0, 0x7fff_0000);
+        for sid in [1u32, 3, 5, 7] {
+            let mut block = Vec::new();
+            enc.encode_header(&mut block, ":method", "GET");
+            enc.encode_header(&mut block, ":path", "/big");
+            enc.encode_header(&mut block, ":scheme", "https");
+            enc.encode_header(&mut block, ":authority", "example.com");
+            frame::write_frame(
+                &mut wire,
+                frame::kind::HEADERS,
+                frame::flags::END_HEADERS | frame::flags::END_STREAM,
+                sid,
+                &block,
+            );
+        }
+        stream.write_all(&wire).unwrap();
+        let started = Instant::now();
+        let mut closed_at = None;
+        while started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut ping = Vec::new();
+            frame::write_frame(&mut ping, frame::kind::PING, 0, 0, &[0u8; 8]);
+            if stream.write_all(&ping).is_err() {
+                closed_at = Some(started.elapsed());
+                break;
+            }
+        }
+        let closed_at = closed_at.expect("a never-draining reader kept the connection");
+        assert!(
+            closed_at < Duration::from_secs(15),
+            "closed after {closed_at:?}"
         );
     }
 

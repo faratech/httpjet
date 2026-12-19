@@ -239,7 +239,7 @@ impl BlockEncoder for GzipEnc {
 /// next response. Global (not per-thread) and small: streamed responses are a few per second,
 /// and a per-thread pool would keep a multi-MiB context resident on every runtime thread.
 static ZSTD_STREAM_POOL: Mutex<Vec<(i32, RawZstdEncoder<'static>)>> = Mutex::new(Vec::new());
-const ZSTD_STREAM_POOL_CAP: usize = 4;
+const ZSTD_STREAM_POOL_CAP: usize = 8;
 
 fn take_zstd_stream_encoder(level: i32) -> io::Result<RawZstdEncoder<'static>> {
     let pooled = {

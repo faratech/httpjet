@@ -21,7 +21,10 @@
 //! constant in traffic. Reads (scrape / 30 s flush) sum the shards — rare and cheap.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{AcqRel, Relaxed, Release},
+};
 use std::time::Duration;
 
 /// Upper bounds (inclusive, microseconds) for the latency histogram buckets.
@@ -31,6 +34,10 @@ use std::time::Duration;
 const LE_US: [u64; 16] = [
     50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
     1_000_000, 2_500_000, 5_000_000,
+];
+const LE_STR: [&str; 16] = [
+    "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05",
+    "0.1", "0.25", "0.5", "1", "2.5", "5",
 ];
 const NB: usize = LE_US.len();
 
@@ -125,21 +132,20 @@ impl HistogramSnapshot {
     }
 
     fn render_into(&self, name: &str, help: &str, out: &mut String) {
-        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
         let mut cum = 0u64;
         for i in 0..NB {
             cum += self.buckets[i];
-            // le bounds are emitted in seconds (Prometheus base unit).
-            let le = LE_US[i] as f64 / 1_000_000.0;
-            out.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {cum}\n"));
+            let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {cum}", LE_STR[i]);
         }
         cum += self.inf;
-        out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {cum}\n"));
-        out.push_str(&format!(
-            "{name}_sum {:.6}\n",
-            self.sum_us as f64 / 1_000_000.0
-        ));
-        out.push_str(&format!("{name}_count {}\n", self.count));
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{le=\"+Inf\"}} {cum}\n{name}_sum {:.6}\n{name}_count {}",
+            self.sum_us as f64 / 1_000_000.0,
+            self.count
+        );
     }
 }
 
@@ -539,16 +545,60 @@ pub(crate) const SHARDS: usize = 64;
 #[derive(Default)]
 struct PaddedShard(TelemetryShard);
 
-/// Lazily-assigned, stable per-thread shard index: one atomic bump on a thread's
-/// first telemetry write, then a thread-local read forever after.
-static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+/// Bitmap-recycled per-thread shard slots (`0..SHARDS-1`) with a shared overflow
+/// slot (`SHARDS - 1 = 63`): short-lived `spawn_blocking` threads release their
+/// slot on exit and never collide with long-lived pinned `hj-uring-*` cores.
+static SHARD_BITMAP: AtomicU64 = AtomicU64::new(0);
+
+fn claim_shard_slot() -> usize {
+    let mut cur = SHARD_BITMAP.load(Relaxed);
+    loop {
+        let free = (!cur) & ((1u64 << (SHARDS - 1)) - 1);
+        if free == 0 {
+            return SHARDS - 1;
+        }
+        let bit = free.trailing_zeros() as usize;
+        match SHARD_BITMAP.compare_exchange_weak(cur, cur | (1u64 << bit), AcqRel, Relaxed) {
+            Ok(_) => return bit,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct ShardSlotGuard(usize);
+
+impl Drop for ShardSlotGuard {
+    fn drop(&mut self) {
+        if self.0 < SHARDS - 1 {
+            SHARD_BITMAP.fetch_and(!(1u64 << self.0), Release);
+        }
+    }
+}
+
 thread_local! {
-    static SHARD_IDX: usize = NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS;
+    static SHARD_IDX_CELL: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static SHARD_GUARD: std::cell::RefCell<Option<ShardSlotGuard>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The calling thread's shard index, for other per-thread counters sharded the same way.
+#[inline]
 pub(crate) fn shard_index() -> usize {
-    SHARD_IDX.with(|i| *i)
+    SHARD_IDX_CELL.with(|cell| {
+        let idx = cell.get();
+        if idx < SHARDS {
+            idx
+        } else {
+            let claimed = claim_shard_slot();
+            cell.set(claimed);
+            let _ = SHARD_GUARD.try_with(|g| {
+                if let Ok(mut guard) = g.try_borrow_mut() {
+                    *guard = Some(ShardSlotGuard(claimed));
+                }
+            });
+            claimed
+        }
+    })
 }
 
 /// Per-core sharded telemetry: writes hit the calling thread's shard (no
@@ -612,7 +662,7 @@ impl Telemetry {
     /// re-introduce the contention this is meant to remove).
     #[inline]
     pub fn shard(&self) -> &TelemetryShard {
-        SHARD_IDX.with(|i| &self.shards[*i].0)
+        &self.shards[shard_index()].0
     }
 
     #[inline]

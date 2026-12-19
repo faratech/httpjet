@@ -187,6 +187,8 @@ struct HdrCache {
     symlinked_roots_count: AtomicUsize,
     siblings_count: AtomicUsize,
     root_dirs_count: AtomicUsize,
+    evicting: std::sync::atomic::AtomicBool,
+    evict_cursor: AtomicUsize,
 }
 
 impl Default for HdrCache {
@@ -204,6 +206,8 @@ impl Default for HdrCache {
             symlinked_roots_count: AtomicUsize::new(0),
             siblings_count: AtomicUsize::new(0),
             root_dirs_count: AtomicUsize::new(0),
+            evicting: std::sync::atomic::AtomicBool::new(false),
+            evict_cursor: AtomicUsize::new(0),
         }
     }
 }
@@ -213,19 +217,50 @@ const SIBLING_BR_PRESENT: u8 = 1 << 1;
 const SIBLING_GZ_PROBED: u8 = 1 << 2;
 const SIBLING_GZ_PRESENT: u8 = 1 << 3;
 
-/// Insert into a capped cache, clearing it first when it is full: a cache that
-/// stopped admitting at its cap left every later key uncached for the rest of
-/// the config generation.
-fn admit<K: Eq + Hash, V, S: std::hash::BuildHasher + Clone>(
+struct EvictGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Insert into a capped cache, pruning ~25% of entries uniformly across all
+/// shards (rotating `phase = 0..4`) under a single-flight CAS guard so
+/// concurrent misses cannot stampede or pin upper shards.
+fn admit<K: Eq + Hash + Clone, V, S: std::hash::BuildHasher + Clone>(
     map: &DashMap<K, V, S>,
     count: &AtomicUsize,
+    evicting: &std::sync::atomic::AtomicBool,
+    cursor: &AtomicUsize,
     cap: usize,
     key: K,
     value: V,
 ) {
-    if count.load(Ordering::Relaxed) >= cap {
-        map.clear();
-        count.store(0, Ordering::Relaxed);
+    if count.load(Ordering::Relaxed) >= cap
+        && !map.contains_key(&key)
+        && evicting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let _guard = EvictGuard(evicting);
+        let phase = cursor.fetch_add(1, Ordering::Relaxed) & 3;
+        let mut seen = 0usize;
+        let mut evicted = 0usize;
+        map.retain(|_, _| {
+            let drop = (seen & 3) == phase;
+            seen = seen.wrapping_add(1);
+            if drop {
+                evicted += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if evicted > 0 {
+            let _ = count.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(evicted))
+            });
+        }
     }
     if map.insert(key, value).is_none() {
         count.fetch_add(1, Ordering::Relaxed);
@@ -308,6 +343,8 @@ impl StaticFiles {
         admit(
             &self.hdr.meta,
             &self.hdr.meta_count,
+            &self.hdr.evicting,
+            &self.hdr.evict_cursor,
             META_CACHE_CAP,
             key,
             built.clone(),
@@ -338,6 +375,8 @@ impl StaticFiles {
             admit(
                 &self.hdr.ct,
                 &self.hdr.ct_count,
+                &self.hdr.evicting,
+                &self.hdr.evict_cursor,
                 CT_CACHE_CAP,
                 ext.into(),
                 hv.clone(),
@@ -363,18 +402,6 @@ impl StaticFiles {
         want_resolved: bool,
         allow_listing: bool,
     ) -> Result<Resolved, HandlerError> {
-        if !allow_symlink {
-            return resolve_file(
-                root,
-                doc_root,
-                rel,
-                wants_dir,
-                index_files,
-                allow_symlink,
-                want_resolved,
-                allow_listing,
-            );
-        }
         let mut h = rustc_hash::FxHasher::default();
         doc_root.hash(&mut h);
         rel.hash(&mut h);
@@ -384,25 +411,24 @@ impl StaticFiles {
         let key = h.finish();
 
         let now = Instant::now();
-        if allow_symlink {
-            if let Some(e) = self.hdr.resolve.get(&key) {
-                // Collision guard: serve the memo only when the originating identity
-                // matches exactly and the pathname still resolves to the same file
-                // version. The identity check keeps validators/body length coherent
-                // across atomic deploy replacements inside the memo TTL.
-                if e.expires > now
-                    && e.wants_dir == wants_dir
-                    && e.allow_symlink == allow_symlink
-                    && e.root == doc_root
-                    && e.rel == rel
-                    && let Some((file, resolved_path)) =
-                        e.file.reopen_matching(root, doc_root, allow_symlink)
-                {
-                    let mut resolved = e.file.clone();
-                    resolved.file = Some(file);
-                    resolved.resolved_path = resolved_path;
-                    return Ok(Resolved::File(resolved));
-                }
+        if let Some(e) = self.hdr.resolve.get(&key) {
+            // Collision guard: serve the memo only when the originating identity
+            // matches exactly and the pathname still resolves to the same file
+            // version. `reopen_matching` enforces `open_beneath(..., allow_symlink)`
+            // (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` when `!allow_symlink`) and
+            // checks full nanosecond `mtime`, `inode`, `dev`, and `len`.
+            if e.expires > now
+                && e.wants_dir == wants_dir
+                && e.allow_symlink == allow_symlink
+                && e.root == doc_root
+                && e.rel == rel
+                && let Some((file, resolved_path)) =
+                    e.file.reopen_matching(root, doc_root, allow_symlink)
+            {
+                let mut resolved = e.file.clone();
+                resolved.file = Some(file);
+                resolved.resolved_path = resolved_path;
+                return Ok(Resolved::File(resolved));
             }
         }
         let resolved = resolve_file(
@@ -415,44 +441,83 @@ impl StaticFiles {
             want_resolved,
             allow_listing,
         )?;
-        if allow_symlink {
-            if let Resolved::File(ref f) = resolved {
-                // Refreshing an existing (now-expired) key never needs room.
-                if self.hdr.resolve_count.load(Ordering::Relaxed) >= RESOLVE_CACHE_CAP
-                    && !self.hdr.resolve.contains_key(&key)
-                {
-                    self.make_resolve_room(now);
-                }
-                let prev = self.hdr.resolve.insert(
-                    key,
-                    Arc::new(ResolveEntry {
-                        root: doc_root.to_path_buf(),
-                        rel: rel.to_path_buf(),
-                        wants_dir,
-                        allow_symlink,
-                        file: f.clone(),
-                        expires: now + RESOLVE_TTL,
-                    }),
-                );
-                if prev.is_none() {
-                    self.hdr.resolve_count.fetch_add(1, Ordering::Relaxed);
-                }
+        if let Resolved::File(ref f) = resolved {
+            // Refreshing an existing (now-expired) key never needs room.
+            if self.hdr.resolve_count.load(Ordering::Relaxed) >= RESOLVE_CACHE_CAP
+                && !self.hdr.resolve.contains_key(&key)
+            {
+                self.make_resolve_room(now);
+            }
+            let prev = self.hdr.resolve.insert(
+                key,
+                Arc::new(ResolveEntry {
+                    root: doc_root.to_path_buf(),
+                    rel: rel.to_path_buf(),
+                    wants_dir,
+                    allow_symlink,
+                    file: f.clone(),
+                    expires: now + RESOLVE_TTL,
+                }),
+            );
+            if prev.is_none() {
+                self.hdr.resolve_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(resolved)
     }
 
-    /// Free the full resolve memo: expired entries can never serve again, so they
-    /// go first; when live entries still fill half of it (more distinct paths per
-    /// TTL than it holds), clear it so the next sweep is a cap's worth of inserts away.
+    /// Free room in the resolve memo: sweep expired entries first, then uniformly
+    /// prune ~25% across all shards (rotating `phase = 0..4`) under a single-flight
+    /// CAS guard so concurrent misses cannot stampede or starve shard 0.
     fn make_resolve_room(&self, now: Instant) {
-        self.hdr.resolve.retain(|_, e| e.expires > now);
-        let mut live = self.hdr.resolve.len();
-        if live >= RESOLVE_CACHE_CAP / 2 {
-            self.hdr.resolve.clear();
-            live = 0;
+        if self
+            .hdr
+            .evicting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
         }
-        self.hdr.resolve_count.store(live, Ordering::Relaxed);
+        let _guard = EvictGuard(&self.hdr.evicting);
+        let mut evicted = 0usize;
+        self.hdr.resolve.retain(|_, e| {
+            if e.expires > now {
+                true
+            } else {
+                evicted += 1;
+                false
+            }
+        });
+        if evicted > 0 {
+            let _ =
+                self.hdr
+                    .resolve_count
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(evicted))
+                    });
+        }
+        if self.hdr.resolve_count.load(Ordering::Relaxed) >= (RESOLVE_CACHE_CAP * 3) / 4 {
+            let phase = self.hdr.evict_cursor.fetch_add(1, Ordering::Relaxed) & 3;
+            let mut seen = 0usize;
+            let mut extra = 0usize;
+            self.hdr.resolve.retain(|_, _| {
+                let drop = (seen & 3) == phase;
+                seen = seen.wrapping_add(1);
+                if drop {
+                    extra += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if extra > 0 {
+                let _ = self.hdr.resolve_count.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |cur| Some(cur.saturating_sub(extra)),
+                );
+            }
+        }
     }
 
     /// Open `doc_root` with `RESOLVE_NO_SYMLINKS`, so a symlink-free docroot is
@@ -490,6 +555,8 @@ impl StaticFiles {
                     admit(
                         &self.hdr.root_dirs,
                         &self.hdr.root_dirs_count,
+                        &self.hdr.evicting,
+                        &self.hdr.evict_cursor,
                         SYMLINKED_ROOT_CAP,
                         doc_root.to_path_buf(),
                         (Arc::clone(&rd), now + RESOLVE_TTL),
@@ -511,6 +578,8 @@ impl StaticFiles {
                     admit(
                         &self.hdr.symlinked_roots,
                         &self.hdr.symlinked_roots_count,
+                        &self.hdr.evicting,
+                        &self.hdr.evict_cursor,
                         SYMLINKED_ROOT_CAP,
                         doc_root.to_path_buf(),
                         Instant::now() + SYMLINKED_ROOT_TTL,
@@ -526,11 +595,39 @@ impl StaticFiles {
         admit(
             &self.hdr.root_dirs,
             &self.hdr.root_dirs_count,
+            &self.hdr.evicting,
+            &self.hdr.evict_cursor,
             SYMLINKED_ROOT_CAP,
             doc_root.to_path_buf(),
             (Arc::clone(&rd), now + RESOLVE_TTL),
         );
         Ok(rd)
+    }
+}
+
+/// Verified `(size, mtime, inode)` identity of the exact `std::fs::File`
+/// descriptor attached to a `Body::File` response. Consumed by the static
+/// cache lookup to skip a redundant `fstat` on the already-verified fd.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedFileId {
+    pub size: u64,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub inode: u64,
+}
+
+impl VerifiedFileId {
+    fn from_resolved(resolved: &ResolvedFile) -> Self {
+        let dur = resolved
+            .mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            size: resolved.len,
+            mtime_secs: dur.as_secs(),
+            mtime_nanos: dur.subsec_nanos(),
+            inode: resolved.inode,
+        }
     }
 }
 
@@ -1043,6 +1140,8 @@ impl StaticFiles {
                     admit(
                         &self.hdr.siblings,
                         &self.hdr.siblings_count,
+                        &self.hdr.evicting,
+                        &self.hdr.evict_cursor,
                         RESOLVE_CACHE_CAP,
                         sib_key,
                         (
@@ -1148,6 +1247,11 @@ impl StaticFiles {
         if let Some(range) = range {
             match range {
                 RangeOutcome::Single(start, end) => {
+                    let verified_id = if !is_head && resolved.file.is_some() {
+                        Some(VerifiedFileId::from_resolved(&resolved))
+                    } else {
+                        None
+                    };
                     let body = if is_head {
                         Body::Empty
                     } else {
@@ -1160,6 +1264,9 @@ impl StaticFiles {
                         })
                     };
                     let mut resp = Response::new(body);
+                    if let Some(id) = verified_id {
+                        resp.extensions_mut().insert(id);
+                    }
                     *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                     let h = resp.headers_mut();
                     h.insert(CONTENT_TYPE, content_type.clone());
@@ -1251,6 +1358,11 @@ impl StaticFiles {
         // the body. Every transport consumes it before considering `path`, so
         // followSymbolLink=off keeps its resolve-to-serve guarantee without a
         // request-sized allocation for the whole file.
+        let verified_id = if !is_head && resolved.file.is_some() {
+            Some(VerifiedFileId::from_resolved(&resolved))
+        } else {
+            None
+        };
         let body = if is_head {
             Body::Empty
         } else {
@@ -1263,6 +1375,9 @@ impl StaticFiles {
             })
         };
         let mut resp = Response::new(body);
+        if let Some(id) = verified_id {
+            resp.extensions_mut().insert(id);
+        }
         *resp.status_mut() = StatusCode::OK;
         let h = resp.headers_mut();
         h.insert(CONTENT_TYPE, content_type.clone());

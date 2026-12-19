@@ -9,6 +9,9 @@ pub(super) struct PreparedFastLsapi {
     pub(super) orig_path_override: Option<String>,
     pub(super) vhost_idx: usize,
     pub(super) script: Arc<LsapiScript>,
+    /// Until when this request's route may be memoized: every mapped target's
+    /// access chain was memo-eligible (`None` = never).
+    pub(super) route_memo_until: Option<std::time::Instant>,
 }
 
 pub(super) const FAST_SCRIPT_ROUTE_SLOTS: usize = 64;
@@ -46,6 +49,29 @@ pub(super) struct FastScriptRouteEntry {
 thread_local! {
     pub(super) static FAST_SCRIPT_ROUTE_MEMO: std::cell::RefCell<[Option<FastScriptRouteEntry>; FAST_SCRIPT_ROUTE_SLOTS]> =
         const { std::cell::RefCell::new([const { None }; FAST_SCRIPT_ROUTE_SLOTS]) };
+    static ONCORE_PHP_INFLIGHT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn oncore_php_inflight() -> u32 {
+    ONCORE_PHP_INFLIGHT.with(std::cell::Cell::get)
+}
+
+struct OncorePhpInflightGuard;
+
+impl OncorePhpInflightGuard {
+    #[inline]
+    fn enter() -> Self {
+        ONCORE_PHP_INFLIGHT.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for OncorePhpInflightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ONCORE_PHP_INFLIGHT.with(|c| c.set(c.get().saturating_sub(1)));
+    }
 }
 
 /// Fast fingerprint of a single `Cookie` header (`Some(0)` when absent, `None`
@@ -109,8 +135,10 @@ pub(crate) async fn fast_serve_uring_local(
     skip_memo_probe: bool,
     stream_peak: usize,
     resume: &mut Option<hj_lsapi::LsapiResume>,
+    prepared_prefix: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>,
 ) -> Option<Response> {
     let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
+    let mut prefix: Option<Box<crate::uring::bridge::PreparedPrefix>> = None;
     if let Some(resp) = fast_serve_inner(
         state,
         listener,
@@ -126,6 +154,7 @@ pub(crate) async fn fast_serve_uring_local(
         !state.request_id_header,
         skip_memo_probe,
         Some(&mut lsapi_prep),
+        Some(&mut prefix),
         fast_serve::PageFiles::OnCore(conn, stream_peak),
     )
     .await
@@ -133,22 +162,26 @@ pub(crate) async fn fast_serve_uring_local(
         return Some(resp);
     }
     let Some(prep) = lsapi_prep else {
+        *prepared_prefix = prefix;
         return None;
     };
+    let is_ack_first = req.method() == http::Method::POST
+        && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""));
     if !admit_to_php(state, req, &prep) {
-        if req.method() == http::Method::POST
-            && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""))
-        {
+        if is_ack_first {
             ack_first::COUNTERS
                 .throttled
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        *prepared_prefix = prefix;
         return bridge(state, FastBridge::Throttle);
     }
+    let _inflight_guard = OncorePhpInflightGuard::enter();
     let dispatched = if req.method() == http::Method::POST {
         // The transport buffered the body; it is taken out to be sent and put back,
         // so a request this path does not send still carries it into dispatch.
         let Some(body) = buffered_small_body(req).await else {
+            *prepared_prefix = prefix;
             return bridge(state, FastBridge::RequestBody);
         };
         if let Some(slot) = ack_first::try_slot(req.uri().path(), req.uri().query().unwrap_or("")) {
@@ -166,7 +199,16 @@ pub(crate) async fn fast_serve_uring_local(
         crate::uring::monoio_lsapi::dispatch_bodyless(&prep.target, req, &prep.ctx, &prep.script)
             .await
     };
-    settle_inline_dispatch(state, prep, req, dispatched, resume)
+    settle_inline_dispatch(
+        state,
+        prep,
+        req,
+        dispatched,
+        stream_peak,
+        resume,
+        prefix,
+        prepared_prefix,
+    )
 }
 
 /// O(1) pre-gate before `try_handle_tokio_h3_fast_lsapi`: ensures we only run
@@ -263,6 +305,7 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
         !state.request_id_header,
         true,
         Some(&mut lsapi_prep),
+        None,
         fast_serve::PageFiles::Forward,
     )
     .await
@@ -349,19 +392,33 @@ fn admit_to_php(state: &ServerState, req: &mut Request, prep: &PreparedFastLsapi
 
 /// What an on-core dispatch's result becomes: finalized here, or handed to the bridged
 /// pipeline without sending the request again.
+#[allow(clippy::too_many_arguments)]
 fn settle_inline_dispatch(
     state: &Arc<ServerState>,
     prep: Box<PreparedFastLsapi>,
     req: &Request,
     dispatched: crate::uring::monoio_lsapi::InlineDispatch,
+    stream_peak: usize,
     resume: &mut Option<hj_lsapi::LsapiResume>,
+    prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>,
 ) -> Option<Response> {
     use crate::uring::monoio_lsapi::InlineDispatch;
     match dispatched {
         InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
-            match finish_fast_lsapi(state, *prep, req, resp, sent_at, acquire, ttfb) {
+            match finish_fast_lsapi_inner(
+                state,
+                *prep,
+                req,
+                resp,
+                sent_at,
+                acquire,
+                ttfb,
+                stream_peak,
+            ) {
                 Ok(done) => Some(done),
                 Err(response) => {
+                    *prepared_prefix = prefix;
                     *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
                         response,
                         elapsed: sent_at.elapsed(),
@@ -373,10 +430,14 @@ fn settle_inline_dispatch(
         }
         InlineDispatch::Executed(executed) => {
             note_handback(req.method(), 8);
+            *prepared_prefix = prefix;
             *resume = Some(executed);
             bridge(state, FastBridge::ScriptExecuted)
         }
-        InlineDispatch::NotSent => bridge(state, FastBridge::Script),
+        InlineDispatch::NotSent => {
+            *prepared_prefix = prefix;
+            bridge(state, FastBridge::Script)
+        }
     }
 }
 
@@ -395,7 +456,8 @@ fn ack_first_finish(
         InlineDispatch::Response(mut resp, sent_at, acquire, ttfb) => {
             record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
             if lscache::has_purge_header(resp.headers()) {
-                lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
+                let owner = lscache::request_session_owner(state, req.headers());
+                lscache::defer_purges_for(state, &prep.ctx.vhost_name, resp.headers_mut(), owner);
             }
             resp.status().as_u16() < 400
         }
@@ -440,7 +502,7 @@ async fn ack_first_dispatch(
             &body,
         )
         .await;
-        return settle_inline_dispatch(state, prep, req, dispatched, resume);
+        return settle_inline_dispatch(state, prep, req, dispatched, 0, resume, None, &mut None);
     };
     *head.headers_mut() = req.headers().clone();
     let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel::<()>();
@@ -511,7 +573,7 @@ async fn ack_first_dispatch(
     // PHP's own answer, when it is already here, always wins over the acknowledgement.
     let finished = |done: Done, req: &Request, resume: &mut Option<hj_lsapi::LsapiResume>| {
         ack_first::COUNTERS.not_acked.fetch_add(1, Relaxed);
-        settle_inline_dispatch(state, done.1, req, done.0, resume)
+        settle_inline_dispatch(state, done.1, req, done.0, 0, resume, None, &mut None)
     };
     // The task never ends without handing its result over or settling it; a lost one
     // (a panic) answers 502 rather than `None`, which would dispatch the request again.
@@ -591,7 +653,7 @@ pub(super) fn probe_script_target_cache(
     orig_path: &str,
     chain: &[Arc<Htaccess>],
     req_start: std::time::Instant,
-) -> Option<(Arc<LsapiScript>, usize)> {
+) -> Option<(Arc<LsapiScript>, usize, std::time::Instant)> {
     let state_ptr = std::ptr::from_ref(&**state) as usize;
     SCRIPT_TARGET_CACHE.with(|cell| {
         let cache = cell.borrow();
@@ -609,7 +671,7 @@ pub(super) fn probe_script_target_cache(
                     .zip(chain.iter())
                     .all(|(w, h)| w.as_ptr() == Arc::as_ptr(h) && w.strong_count() > 0)
             {
-                Some((Arc::clone(&entry.script), entry.vhost_idx))
+                Some((Arc::clone(&entry.script), entry.vhost_idx, entry.expires))
             } else {
                 None
             }
@@ -657,7 +719,14 @@ pub(super) fn maybe_store_fast_script_route(
     let Some(vary) = memo_vary_set(state, &prep.ctx, req, memo_inline, chain_with_dirs) else {
         return;
     };
-    let expires = policy_deadline.min(prep.req_start + SCRIPT_TARGET_CACHE_TTL);
+    // The script's own target (through a symlink, under another directory's
+    // access rules) must be as memo-eligible as the URL chain.
+    let Some(target_until) = prep.route_memo_until else {
+        return;
+    };
+    let expires = policy_deadline
+        .min(target_until)
+        .min(prep.req_start + SCRIPT_TARGET_CACHE_TTL);
     if expires <= prep.req_start {
         return;
     }
@@ -771,9 +840,11 @@ pub(super) fn prepare_fast_lsapi(
     proxy_rewrite: bool,
     local_rewrite: bool,
     rewrite_env_empty: bool,
-    orig_policy_checked: bool,
+    // The source path's target verdict (memo-eligible, deadline) when the caller
+    // already judged it; `None` = judge it here.
+    orig_policy: Option<(bool, Option<std::time::Instant>)>,
     pre_split: Option<(PathBuf, String, String)>,
-    pre_cached_script: Option<(Arc<LsapiScript>, usize)>,
+    pre_cached_script: Option<(Arc<LsapiScript>, usize, std::time::Instant)>,
 ) -> Option<PreparedFastLsapi> {
     // A GET/HEAD in front of a page cache belongs to dispatch (lookup, single flight,
     // store). A POST is never looked up or stored: what the store step does for its
@@ -849,7 +920,10 @@ pub(super) fn prepare_fast_lsapi(
     if !state.client_throttle.would_allow(ctx.client_ip) {
         return None;
     }
-    if local_rewrite && !orig_policy_checked {
+    let mut source_memo_until = Some(req_start + SCRIPT_TARGET_CACHE_TTL);
+    if let Some((memo_ok, deadline)) = orig_policy {
+        source_memo_until = memo_until(memo_ok, deadline, source_memo_until);
+    } else if local_rewrite {
         let source = scoped_auth::target_policy(
             state,
             &ctx,
@@ -861,6 +935,7 @@ pub(super) fn prepare_fast_lsapi(
         if source.protected {
             return None;
         }
+        source_memo_until = memo_until(source.memo_ok, source.deadline, source_memo_until);
     }
 
     // 1-second thread-local cache of verified non-symlink script targets:
@@ -871,7 +946,7 @@ pub(super) fn prepare_fast_lsapi(
     // for `/index.php`.
     let cacheable = rewrite_env_empty && !req.headers().contains_key(http::header::AUTHORIZATION);
     let state_ptr = std::ptr::from_ref(&**state) as usize;
-    if let Some((script, vhost_idx)) = pre_cached_script.or_else(|| {
+    if let Some((script, vhost_idx, cached_until)) = pre_cached_script.or_else(|| {
         cacheable
             .then(|| {
                 probe_script_target_cache(
@@ -903,6 +978,7 @@ pub(super) fn prepare_fast_lsapi(
             orig_path_override,
             vhost_idx,
             script,
+            route_memo_until: memo_until(true, Some(cached_until), source_memo_until),
         });
     }
 
@@ -1040,7 +1116,19 @@ pub(super) fn prepare_fast_lsapi(
         orig_path_override,
         vhost_idx,
         script,
+        route_memo_until: memo_until(policy.memo_ok, policy.deadline, source_memo_until),
     })
+}
+
+/// The earlier of `until` and `deadline`, or `None` when a target chain was not
+/// memo-eligible (its access rules read something outside the memo key).
+fn memo_until(
+    memo_ok: bool,
+    deadline: Option<std::time::Instant>,
+    until: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    let until = until.filter(|_| memo_ok)?;
+    Some(deadline.map_or(until, |d| d.min(until)))
 }
 
 /// True when a page cache stands in front of this vhost's scripts (a cache policy, or
@@ -1313,13 +1401,37 @@ fn oncore_finish_allowed(state: &ServerState, req: &Request, resp: &Response) ->
 
 pub(super) fn finish_fast_lsapi(
     state: &Arc<ServerState>,
+    prep: PreparedFastLsapi,
+    req: &Request,
+    resp: Response,
+    sent_at: std::time::Instant,
+    acquire: std::time::Duration,
+    ttfb: std::time::Duration,
+) -> Result<Response, Response> {
+    finish_fast_lsapi_inner(state, prep, req, resp, sent_at, acquire, ttfb, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_fast_lsapi_inner(
+    state: &Arc<ServerState>,
     mut prep: PreparedFastLsapi,
     req: &Request,
     mut resp: Response,
     sent_at: std::time::Instant,
     acquire: std::time::Duration,
     ttfb: std::time::Duration,
+    stream_peak: usize,
 ) -> Result<Response, Response> {
+    // Under concurrent on-core PHP or H2 multiplexing, hand large compressible
+    // bodies back via `LsapiResume` so Tokio offloads compression off the core.
+    if (oncore_php_inflight() > 1 || stream_peak > 1)
+        && (state.server.tuning.enable_dyn_gzip || state.server.tuning.enable_dyn_brotli)
+        && matches!(resp.body(), hj_core::Body::Full(b) if b.len() > 48 * 1024)
+        && !resp.headers().contains_key(http::header::CONTENT_ENCODING)
+        && req.headers().contains_key(http::header::ACCEPT_ENCODING)
+    {
+        return Err(resp);
+    }
     // Only clean 200 OK responses without purge/cache-control headers finalize
     // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
     // response (when page cache is active) goes to dispatch() so page-cache
@@ -1346,7 +1458,8 @@ pub(super) fn finish_fast_lsapi(
         return Err(resp);
     }
     if lscache::has_control_header(resp.headers()) {
-        lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
+        let owner = lscache::request_session_owner(state, req.headers());
+        lscache::settle_control_headers_for(state, &prep.ctx.vhost_name, resp.headers_mut(), owner);
     }
     if *req.method() == http::Method::GET
         && vhost_has_cache_policy(state, &prep.ctx.vhost_name, &prep.ctx.vhost)
@@ -1393,8 +1506,14 @@ pub(super) fn finish_fast_lsapi(
         // blocking pool and strip the control headers here.
         if lscache::has_control_header(resp.headers()) {
             script_memo_flip(state, &prep, req, crate::script_memo::Flip::Control);
-            lscache::defer_purges(state, &prep.ctx.vhost_name, resp.headers_mut());
-            lscache::settle_control_headers(state, &prep.ctx.vhost_name, resp.headers_mut());
+            let owner = lscache::request_session_owner(state, req.headers());
+            lscache::defer_purges_for(state, &prep.ctx.vhost_name, resp.headers_mut(), owner);
+            lscache::settle_control_headers_for(
+                state,
+                &prep.ctx.vhost_name,
+                resp.headers_mut(),
+                owner,
+            );
         }
     }
     mark_auth_sensitive(

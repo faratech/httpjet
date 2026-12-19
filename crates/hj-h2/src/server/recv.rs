@@ -1005,7 +1005,7 @@ where
                                             second_hdr_off,
                                             data_hdr_off,
                                             body_len: total,
-                                            shared_body: None,
+                                            shared_body: Some(body.clone()),
                                             shared_backing: Some(backing),
                                         });
                                         return true;
@@ -1644,7 +1644,7 @@ impl RequestHeadTemplate {
             + usize::from(
                 self.authority.is_some() && !self.headers.contains_key(http::header::HOST),
             );
-        if needed == 0 || needed > 16 {
+        if needed == 0 || needed > 24 {
             return;
         }
         if self.headers.iter().any(|(k, v)| {
@@ -1657,12 +1657,12 @@ impl RequestHeadTemplate {
         if self
             .retained_raw_bytes()
             .saturating_add(Self::retained_map_heap(bound_slots, bound_slots, extras))
-            > 3072
+            > 6144
         {
             return;
         }
         let mut headers = http::HeaderMap::with_capacity(needed);
-        if headers.capacity() > 32 {
+        if headers.capacity() > 64 {
             return;
         }
         for (name, value) in &self.headers {
@@ -2195,14 +2195,15 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
         if path_is_asterisk && st.method.as_ref() != Some(&http::Method::OPTIONS) {
             return Decoded::Malformed;
         }
-        // RFC 3986 permits userinfo and an empty reg-name for a generic
-        // :authority, while RFC 9113 forbids both for HTTP(S).
-        // (`valid_uri_authority` was already verified when `:authority` was decoded above.)
-        if scheme_is_http && let Some(authority) = st.authority.as_ref() {
+        // RFC 9113 forbids userinfo and an empty host for HTTP(S). Every request is
+        // served as HTTP whatever `:scheme` says (routing uses the listener scheme),
+        // and `:authority` becomes Host, so apply the HTTP rule to every scheme, as
+        // the HTTP/1.1 and HTTP/3 transports do.
+        if let Some(authority) = st.authority.as_ref() {
             let Ok(text) = authority.to_str() else {
                 return Decoded::Malformed;
             };
-            if text.contains('@') || hj_core::host_without_port_cow(text).is_empty() {
+            if !hj_core::valid_http_authority(text) {
                 return Decoded::Malformed;
             }
         }
@@ -2806,7 +2807,17 @@ mod pseudo_header_tests {
     }
 
     #[test]
-    fn rejects_userinfo_only_for_http_and_https_authorities() {
+    fn rejects_userinfo_and_empty_authorities_for_every_scheme() {
+        // Routed and cached as `victim.example`, handed to PHP as the raw value.
+        assert!(matches!(
+            decode(&[
+                (":method", "GET"),
+                (":scheme", "x"),
+                (":path", "/page"),
+                (":authority", "victim.example:x@evil.example"),
+            ]),
+            Decoded::Malformed
+        ));
         assert!(matches!(
             decode(&[
                 (":authority", "user@example.com:443"),
@@ -2823,10 +2834,8 @@ mod pseudo_header_tests {
                 (":scheme", "web+custom"),
                 (":method", "GET"),
             ]),
-            Decoded::Ok
+            Decoded::Malformed
         ));
-        // RFC 3986's generic `reg-name` permits zero characters, so a custom
-        // scheme can carry an explicitly empty authority. HTTP(S) cannot.
         assert!(matches!(
             decode(&[
                 (":authority", ""),
@@ -2834,7 +2843,7 @@ mod pseudo_header_tests {
                 (":scheme", "web+custom"),
                 (":method", "GET"),
             ]),
-            Decoded::Ok
+            Decoded::Malformed
         ));
         assert!(matches!(
             decode(&[

@@ -316,6 +316,7 @@ where
     }
 
     fn submit(&self) -> io::Result<()> {
+        self.handle.process();
         self.park.submit()
     }
 

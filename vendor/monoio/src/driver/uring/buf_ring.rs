@@ -528,7 +528,12 @@ pub fn reap_completions() -> bool {
         Inner::Uring(u) => {
             let u = unsafe { &mut *u.get() };
             if u.uring.completion().is_empty() {
-                return false;
+                if u.uring.submission().taskrun() {
+                    let _ = u.uring.submitter().submit_and_wait(0);
+                }
+                if u.uring.completion().is_empty() {
+                    return false;
+                }
             }
             let _ = u.tick();
             true

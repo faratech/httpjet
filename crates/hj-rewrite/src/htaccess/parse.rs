@@ -767,30 +767,54 @@ impl Htaccess {
                         .map(|option| option.to_ascii_lowercase())
                         .collect();
                     // A list without `+`/`-` replaces the whole set, as in Apache.
+                    // A mixed list (`All -Indexes`, which Apache 2.4 refuses) is
+                    // read fail-closed: a `-` token still withdraws its option.
                     if options.iter().any(|o| !o.starts_with(['+', '-'])) {
-                        h.follow_symlinks = Some(
+                        let withdrawn = |name: &str| {
                             options
                                 .iter()
-                                .any(|o| matches!(o.as_str(), "followsymlinks" | "all")),
+                                .any(|o| matches!(o.strip_prefix('-'), Some(w) if w == name || w == "all"))
+                        };
+                        h.follow_symlinks = Some(
+                            !withdrawn("followsymlinks")
+                                && !options.iter().any(|o| o == "+symlinksifownermatch")
+                                && options
+                                    .iter()
+                                    .any(|o| matches!(o.as_str(), "followsymlinks" | "all")),
                         );
                         h.indexes = Some(
-                            options
-                                .iter()
-                                .any(|o| matches!(o.as_str(), "indexes" | "all")),
+                            !withdrawn("indexes")
+                                && options
+                                    .iter()
+                                    .any(|o| matches!(o.as_str(), "indexes" | "all")),
                         );
                     } else {
                         if options.iter().any(|o| {
-                            matches!(o.as_str(), "-followsymlinks" | "+symlinksifownermatch")
+                            matches!(
+                                o.as_str(),
+                                "-followsymlinks" | "+symlinksifownermatch" | "-all"
+                            )
                         }) {
                             h.follow_symlinks = Some(false);
                         } else if options.iter().any(|o| o == "+followsymlinks") {
                             h.follow_symlinks = Some(true);
                         }
-                        if options.iter().any(|o| o == "-indexes") {
+                        if options.iter().any(|o| o == "-indexes" || o == "-all") {
                             h.indexes = Some(false);
                         } else if options.iter().any(|o| o == "+indexes") {
                             h.indexes = Some(true);
                         }
+                    }
+                }
+                // mod_autoindex: names a listing leaves out (shell wildcards).
+                "indexignore"
+                    if access_matchers(&section_stack, true).is_some_and(|m| m.is_empty()) =>
+                {
+                    // Every pattern runs against every listed name: past the cap the
+                    // set collapses to `*` (hide everything), never to a shorter list.
+                    h.index_ignore.extend(tokenize(rest));
+                    if h.index_ignore.len() > MAX_INDEX_IGNORE {
+                        h.index_ignore = vec!["*".to_owned()];
                     }
                 }
                 // These directives and unsupported forms remain lenient at runtime.
@@ -1730,6 +1754,8 @@ fn parse_if_scope(args: &str) -> Option<Scope> {
 }
 
 const MAX_IF_URI_EXPR_DEPTH: usize = 32;
+/// `IndexIgnore` patterns one file may hold.
+const MAX_INDEX_IGNORE: usize = 64;
 
 fn parse_if_uri_expr(expr: &str) -> Option<UriExpr> {
     parse_if_uri_expr_at(expr, 0)
@@ -2545,6 +2571,41 @@ fn finish_set_env_if(h: &mut Htaccess) {
         .iter()
         .any(|s| s.attribute.eq_ignore_ascii_case("query_string"));
     h.cookie_env_absent = Some(h.eval_cookie_env(None));
+    h.cookie_env_pure_suffix = compute_cookie_env_pure_suffix(&h.set_env_if);
+}
+
+/// True iff every `SetEnvIf` reading `Cookie` has `scopes.is_empty()` and no
+/// subsequent non-`Cookie` `SetEnvIf` assigns or reads a variable assigned by an
+/// earlier `Cookie` `SetEnvIf`.
+fn compute_cookie_env_pure_suffix(rules: &[SetEnvIf]) -> bool {
+    let mut cookie_vars: Vec<&str> = Vec::new();
+    for s in rules {
+        if s.attribute.eq_ignore_ascii_case("cookie") {
+            if !s.scopes.is_empty() {
+                return false;
+            }
+            for (var, _) in &s.assigns {
+                let name = var.strip_prefix('!').unwrap_or(var.as_str());
+                if !cookie_vars.iter().any(|v| v.eq_ignore_ascii_case(name)) {
+                    cookie_vars.push(name);
+                }
+            }
+        } else if !cookie_vars.is_empty() {
+            if cookie_vars
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(&s.attribute))
+            {
+                return false;
+            }
+            for (var, _) in &s.assigns {
+                let name = var.strip_prefix('!').unwrap_or(var.as_str());
+                if cookie_vars.iter().any(|v| v.eq_ignore_ascii_case(name)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether `cur` necessarily matches exactly when `prev` does: the same

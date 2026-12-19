@@ -509,6 +509,7 @@ async fn oncore_rewritten_front_controller_cgi_parity_and_flip() {
             false,
             false,
             Some(&mut lsapi_out),
+            None,
             crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
@@ -690,6 +691,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
             false,
             false,
             Some(&mut lsapi_out),
+            None,
             crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
@@ -742,6 +744,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
             false,
             false,
             Some(&mut lsapi_out),
+            None,
             crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
@@ -911,6 +914,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         false,
         false,
         Some(&mut guest_out),
+        None,
         crate::pipeline::fast_serve::PageFiles::Forward,
     )
     .await;
@@ -939,6 +943,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
             false,
             false,
             Some(&mut lsapi_out),
+            None,
             crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
@@ -1074,6 +1079,7 @@ async fn query_agnostic_script_route_memo_promotes_and_injects_live_query() {
             false,
             false,
             Some(&mut lsapi_out),
+            None,
             crate::pipeline::fast_serve::PageFiles::Forward,
         )
         .await;
@@ -1119,5 +1125,334 @@ async fn query_agnostic_script_route_memo_promotes_and_injects_live_query() {
     assert!(
         served_after >= served_before + 2,
         "script_memo::SERVED must increment for both unseen queries ({served_before} -> {served_after})"
+    );
+}
+
+/// A script reached through a symlink is judged by its target directory's own
+/// access rules. The on-core route memo must not let a refused client run it
+/// after an allowed one (the URL's chain alone said nothing about the target).
+#[tokio::test]
+async fn script_route_memo_never_skips_symlink_target_ip_rules() {
+    let root = temp_root("route-memo-symlink-target");
+    std::fs::create_dir(root.join("restricted")).unwrap();
+    std::fs::write(root.join("restricted/tool.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join("restricted/.htaccess"),
+        "Order Deny,Allow\nDeny from all\nAllow from 127.0.0.2\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("restricted/tool.php"), root.join("tool.php")).unwrap();
+    let (state, _peer) = php_state(root.clone());
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+    // A first dispatched PHP request brings up the on-core pool target.
+    std::fs::write(root.join("warm.php"), b"<?php\n").unwrap();
+    let (status, _) = echoed(run(&state, get(CANON_HOST, "/warm.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+
+    let prepare = |peer: &'static str| {
+        let state = Arc::clone(&state);
+        async move {
+            let req = get(CANON_HOST, "/tool.php", None);
+            let mut lsapi_out = None;
+            let resp = crate::pipeline::fast_serve_inner(
+                &state,
+                LISTENER,
+                peer.parse().unwrap(),
+                "127.0.0.1:80".parse().unwrap(),
+                12345,
+                false,
+                false,
+                false,
+                hj_core::Proto::Http1,
+                None,
+                &req,
+                false,
+                false,
+                Some(&mut lsapi_out),
+                None,
+                crate::pipeline::fast_serve::PageFiles::Forward,
+            )
+            .await;
+            (
+                resp.is_none() && lsapi_out.is_some(),
+                resp.map(|r| r.status()),
+            )
+        }
+    };
+    for round in 0..3 {
+        let (allowed_on_core, _) = prepare("127.0.0.2").await;
+        assert!(
+            allowed_on_core,
+            "round {round}: allowed client should run on-core"
+        );
+        let (refused_on_core, _) = prepare("127.0.0.3").await;
+        assert!(
+            !refused_on_core,
+            "round {round}: refused client ran the script on-core"
+        );
+    }
+}
+
+/// Whether `req` from `peer` is prepared for the on-core LSAPI path.
+async fn prepared_on_core(state: &Arc<ServerState>, peer: &str, req: Request) -> bool {
+    let mut lsapi_out = None;
+    let resp = crate::pipeline::fast_serve_inner(
+        state,
+        LISTENER,
+        peer.parse().unwrap(),
+        "127.0.0.1:80".parse().unwrap(),
+        12345,
+        false,
+        false,
+        false,
+        hj_core::Proto::Http1,
+        None,
+        &req,
+        false,
+        false,
+        Some(&mut lsapi_out),
+        None,
+        crate::pipeline::fast_serve::PageFiles::Forward,
+    )
+    .await;
+    resp.is_none() && lsapi_out.is_some()
+}
+
+/// With a page cache in front, a learned script GET is prepared on the serving core.
+/// When the URL it came in on is a symlink into a directory with an address rule,
+/// the route memo must not carry an allowed client's verdict to a refused one.
+#[tokio::test]
+async fn script_route_memo_never_skips_symlinked_source_ip_rules() {
+    let root = temp_root("route-memo-symlink-source");
+    std::fs::write(root.join("run.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^gate/item$ /run.php [L]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("gate")).unwrap();
+    std::fs::create_dir(root.join("restricted")).unwrap();
+    std::fs::write(root.join("restricted/item"), b"data").unwrap();
+    std::fs::write(
+        root.join("restricted/.htaccess"),
+        "Order Allow,Deny\nAllow from all\nDeny from 127.0.0.3\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("restricted/item"), root.join("gate/item")).unwrap();
+    let dir = temp_root("lsapi-echo-symlink-source");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(echo_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    path_presence: true,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            let vc = Arc::make_mut(vhost.config.as_mut().unwrap());
+            vc.index_files = vec!["index.php".into()];
+            vc.cache_policy = Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                ..Default::default()
+            });
+        },
+    );
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+    // Dispatch answers the path 200 with no cache opt-in: the script memo learns it.
+    for _ in 0..2 {
+        let (status, env) = echoed(run(&state, get(CANON_HOST, "/gate/item", None)).await).await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(env["SCRIPT_NAME"], "/run.php");
+    }
+    for round in 0..3 {
+        assert!(
+            prepared_on_core(&state, "127.0.0.1", get(CANON_HOST, "/gate/item", None)).await,
+            "round {round}: allowed client should run on-core"
+        );
+        assert!(
+            !prepared_on_core(&state, "127.0.0.3", get(CANON_HOST, "/gate/item", None)).await,
+            "round {round}: refused client ran the script on-core"
+        );
+    }
+}
+
+fn response_with(status: i32, headers: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(&(headers.len() as i32).to_le_bytes());
+    head.extend_from_slice(&status.to_le_bytes());
+    for line in headers {
+        head.extend_from_slice(&((line.len() + 1) as u16).to_le_bytes());
+    }
+    for line in headers {
+        head.extend_from_slice(line.as_bytes());
+        head.push(0);
+    }
+    let mut out = packet(hj_lsapi::PacketType::RespHeader, &head);
+    if !body.is_empty() {
+        out.extend(packet(hj_lsapi::PacketType::RespStream, body));
+    }
+    out.extend(packet(hj_lsapi::PacketType::RespEnd, b""));
+    out
+}
+
+/// `/p.php` is a private page that numbers each render; `/logout.php` deletes the
+/// session cookie, as a POST logout does.
+async fn session_peer(listener: tokio::net::UnixListener) {
+    static RENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            loop {
+                let mut head = [0u8; 8];
+                if stream.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                let mut body = vec![0; size - 8];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                if head[2] != hj_lsapi::PacketType::BeginRequest as u8 {
+                    continue;
+                }
+                let env = server_vars(&body);
+                let out = if env.get("SCRIPT_NAME").map(String::as_str) == Some("/logout.php") {
+                    response_with(
+                        303,
+                        &[
+                            "Location: /",
+                            "Set-Cookie: xf_session=deleted; Max-Age=0; Path=/",
+                        ],
+                        b"",
+                    )
+                } else {
+                    let n = RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    response_with(
+                        200,
+                        &[
+                            "Content-Type: text/html",
+                            "X-LiteSpeed-Cache-Control: private,max-age=120",
+                        ],
+                        format!("render {n}").as_bytes(),
+                    )
+                };
+                if stream.write_all(&out).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// A POST that deletes the session cookie ends that session's cached private
+/// pages, as a GET logout does: the old cookie must not read them afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_logout_ends_the_sessions_private_pages() {
+    let root = temp_root("post-logout-private");
+    std::fs::write(root.join("p.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join("logout.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join(".htaccess"), "CacheLookup public on\n").unwrap();
+    let dir = temp_root("lsapi-session-peer");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(session_peer(listener));
+    let _peer = Peer { dir, task };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+    let state = build_state_opts(
+        root,
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            page_cache: Some(Arc::new(hj_pagecache::PageStore::new(
+                hj_pagecache::StoreConfig {
+                    private_enabled: true,
+                    private_session_cookie: "xf_session".into(),
+                    private_user_cookie: "xf_user".into(),
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            Arc::make_mut(vhost.config.as_mut().unwrap()).cache_policy =
+                Some(hj_core::config::VhostCachePolicy {
+                    enable_cache: true,
+                    enable_public: true,
+                    enable_private: true,
+                });
+        },
+    );
+    let cookie = "xf_user=1; xf_session=sess-before-logout";
+    let request = |method: &str, uri: &str| {
+        http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, CANON_HOST)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_LENGTH, 0)
+            .body(hj_core::empty_incoming())
+            .unwrap()
+    };
+    let cache_status = |resp: &Response| {
+        resp.headers()
+            .get("x-litespeed-cache")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mut hit = false;
+    for _ in 0..6 {
+        let resp = run(&state, request("GET", "/p.php")).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        if cache_status(&resp).starts_with("hit") {
+            hit = true;
+            break;
+        }
+    }
+    assert!(hit, "the private page was never served from the cache");
+
+    let resp = run(&state, request("POST", "/logout.php")).await;
+    assert_eq!(resp.status().as_u16(), 303);
+
+    let resp = run(&state, request("GET", "/p.php")).await;
+    assert!(
+        !cache_status(&resp).starts_with("hit"),
+        "the logged-out session still read its cached private page"
     );
 }

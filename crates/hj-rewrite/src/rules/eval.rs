@@ -688,6 +688,9 @@ pub(super) struct EvalState {
     /// The working URI is an absolute URL from a substitution without `[R]`;
     /// `evaluate` promotes it to a 302 once the rule loop ends (#665).
     pub(super) pending_absolute: bool,
+    /// `uri` is an absolute URL whose scheme or authority a substitution built:
+    /// a later `- [P]` proxies to a host the request may have chosen.
+    pub(super) uri_authority_substituted: bool,
     /// An `[R]` rule without `[L]` fired: later rules still run on its target, and
     /// `evaluate` answers with this status and the final URL.
     pub(super) pending_redirect: Option<u16>,
@@ -1141,7 +1144,11 @@ fn apply_rule(
             target_url: target,
             proxy_host,
             env: state.env_vec(),
-            authority_substituted: !no_subst && super::proxy_authority_substituted(&rule.subst),
+            authority_substituted: if no_subst {
+                state.uri_authority_substituted
+            } else {
+                super::proxy_authority_substituted(&rule.subst)
+            },
         }));
     }
 
@@ -1189,6 +1196,10 @@ fn apply_rule(
             state.uri = path.to_string();
             state.uri_escaped = true;
             state.pending_absolute = false;
+            if !no_subst {
+                state.uri_authority_substituted =
+                    is_absolute_uri(&state.uri) && super::proxy_authority_substituted(&rule.subst);
+            }
             state.pending_redirect = Some(code);
             state
                 .env
@@ -1221,6 +1232,8 @@ fn apply_rule(
             resolve_subst_path(path, rs, input)
         };
         state.pending_absolute = absolute;
+        state.uri_authority_substituted =
+            absolute && super::proxy_authority_substituted(&rule.subst);
         // `[QSD]` discards the current query before any merge.
         let base_query = if rule.flags.qsd { "" } else { &state.query };
         let new_query = compute_query(q, base_query, rule.flags.qsa);

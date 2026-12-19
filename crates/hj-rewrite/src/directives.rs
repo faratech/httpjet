@@ -1393,6 +1393,31 @@ impl Htaccess {
         &self,
         attrs: &ReqAttrs<'_>,
     ) -> Result<Vec<(String, String)>, &'static str> {
+        self.eval_set_env_inner(attrs, false)
+    }
+
+    /// Like [`Self::eval_set_env`], skipping `SetEnvIf` directives whose
+    /// attribute is `Cookie`. Valid only when [`Self::cookie_env_is_pure_suffix`]
+    /// holds and the caller overlays [`Self::cookie_env`] afterwards.
+    pub fn eval_set_env_non_cookie(
+        &self,
+        attrs: &ReqAttrs<'_>,
+    ) -> Result<Vec<(String, String)>, &'static str> {
+        self.eval_set_env_inner(attrs, true)
+    }
+
+    /// True iff `Cookie` `SetEnvIf` directives in this file are unscoped and
+    /// independent of later non-`Cookie` `SetEnvIf` directives.
+    #[inline]
+    pub fn cookie_env_is_pure_suffix(&self) -> bool {
+        self.cookie_env_pure_suffix
+    }
+
+    fn eval_set_env_inner(
+        &self,
+        attrs: &ReqAttrs<'_>,
+        skip_cookie: bool,
+    ) -> Result<Vec<(String, String)>, &'static str> {
         let mut out = Vec::new();
         let scope_path = if attrs.scope_path.is_empty() {
             attrs.request_uri
@@ -1409,6 +1434,10 @@ impl Htaccess {
         // The previous directive's match result, for a `reuse_prev` directive.
         let mut prev: Option<bool> = None;
         for s in &self.set_env_if {
+            if skip_cookie && s.attribute.eq_ignore_ascii_case("cookie") {
+                prev = None;
+                continue;
+            }
             if !s.scopes.is_empty() && !scopes_match(&s.scopes, scope_path, if_path, scope_basename)
             {
                 prev = None;

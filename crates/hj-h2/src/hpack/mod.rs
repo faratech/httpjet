@@ -307,23 +307,12 @@ enum DynMatch {
 /// to a single index byte after their first appearance. Per-message-varying headers
 /// (`date`, `content-length`, validators, … — see `indexable`) and oversized values are
 /// intentionally NOT indexed so they don't churn the table.
-#[inline]
-fn fnv1a_value_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 pub struct Encoder {
     /// Values are raw octets: HPACK string literals are byte strings (RFC 7541 §5.2),
     /// and `http::HeaderValue` already guarantees no NUL/CR/LF — so the encoder never
     /// needs the per-byte `to_str` text validation a `str` value type would force on
-    /// every response header. The third tuple element stores a 64-bit hash of the value
-    /// bytes so multi-value header lookups reject non-matches in one integer compare.
-    dynamic: VecDeque<(Box<str>, Box<[u8]>, u64)>,
+    /// every response header.
+    dynamic: VecDeque<(Box<str>, Box<[u8]>)>,
     /// Seqno of each `dynamic` entry, parallel to `dynamic` (front = newest). The
     /// monotonic seqno lets the lookup maps compute an entry's current 1-based index
     /// (`hpack_index`) without rescanning, even though every insert/evict shifts
@@ -394,7 +383,7 @@ impl Default for Encoder {
             name_index: FxHashMap::default(),
             size: 0,
             max_size: 4096,
-            preferred_max: 4096,
+            preferred_max: 16_384,
             pending_size_update: None,
             pending_min_size: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -507,31 +496,48 @@ impl Encoder {
         hints: &[u8],
         wire: &[u8],
     ) {
+        const MAX_SHARED_REPLAY_BYTES: usize = 8192;
         let Some(position) = before else { return };
-        if self.table_position() != Some(position) || hints.len() + wire.len() > 4096 {
+        if self.table_position() != Some(position)
+            || hints.len() + wire.len() > MAX_SHARED_REPLAY_BYTES
+        {
             return;
         }
         let ptr = Arc::as_ptr(headers);
-        let entry = SharedHeaderBlock {
-            status,
-            headers: Arc::downgrade(headers),
-            position,
-            hints: hints.to_vec(),
-            wire: wire.to_vec(),
-        };
         for slot in &mut self.shared_responses {
-            if let Some(existing) = slot.as_ref()
+            if let Some(existing) = slot.as_mut()
                 && existing.status == status
                 && std::ptr::eq(existing.headers.as_ptr(), ptr)
             {
-                *slot = Some(entry);
+                existing.headers = Arc::downgrade(headers);
+                existing.position = position;
+                existing.hints.clear();
+                existing.hints.extend_from_slice(hints);
+                existing.wire.clear();
+                existing.wire.extend_from_slice(wire);
                 return;
             }
         }
         let idx = self.shared_response_next % self.shared_responses.len();
         self.shared_response_next = self.shared_response_next.wrapping_add(1);
         if let Some(slot) = self.shared_responses.get_mut(idx) {
-            *slot = Some(entry);
+            if let Some(existing) = slot.as_mut() {
+                existing.status = status;
+                existing.headers = Arc::downgrade(headers);
+                existing.position = position;
+                existing.hints.clear();
+                existing.hints.extend_from_slice(hints);
+                existing.wire.clear();
+                existing.wire.extend_from_slice(wire);
+            } else {
+                *slot = Some(SharedHeaderBlock {
+                    status,
+                    headers: Arc::downgrade(headers),
+                    position,
+                    hints: hints.to_vec(),
+                    wire: wire.to_vec(),
+                });
+            }
         }
     }
 
@@ -583,16 +589,13 @@ impl Encoder {
         };
         if check_value {
             let slice = list.as_slice();
-            let val_hash = if slice.len() > 1 {
-                Some(fnv1a_value_hash(value))
-            } else {
-                None
-            };
             // Ascending seqno order, so reverse = newest-first = front-most.
+            // Length pre-check + slice equality (SIMD memcmp) avoids per-byte FNV hashing
+            // on long multi-value headers like XenForo's Link/Origin-Trial sets.
             for &seqno in slice.iter().rev() {
                 let pos = (self.ins_count - 1 - seqno) as usize;
-                if let Some((_, v, h)) = self.dynamic.get(pos)
-                    && val_hash.is_none_or(|want| want == *h)
+                if let Some((_, v)) = self.dynamic.get(pos)
+                    && v.len() == value.len()
                     && v.as_ref() == value
                 {
                     return DynMatch::Exact(self.hpack_index(seqno));
@@ -627,8 +630,7 @@ impl Encoder {
     /// (its front), so an evicted *older* duplicate never removes the key still holding
     /// the newer copy — the per-name list holds every live copy, keyed by exact seqno.
     fn evict_back(&mut self) -> bool {
-        let (Some((n, v, _)), Some(seqno)) = (self.dynamic.pop_back(), self.seqnos.pop_back())
-        else {
+        let (Some((n, v)), Some(seqno)) = (self.dynamic.pop_back(), self.seqnos.pop_back()) else {
             return false;
         };
         self.size -= n.len() + v.len() + ENTRY_OVERHEAD;
@@ -655,8 +657,7 @@ impl Encoder {
             self.size += entry_size;
             let seqno = self.ins_count;
             self.ins_count += 1;
-            self.dynamic
-                .push_front((name.into(), value.into(), fnv1a_value_hash(value)));
+            self.dynamic.push_front((name.into(), value.into()));
             self.seqnos.push_front(seqno);
             // Borrow-lookup first so an existing name doesn't allocate a throwaway key.
             match self.name_index.get_mut(name) {
@@ -1309,14 +1310,37 @@ mod tests {
     fn fd_linear(enc: &Encoder, name: &str, value: &[u8]) -> Option<usize> {
         enc.dynamic
             .iter()
-            .position(|(n, v, _)| &**n == name && &**v == value)
+            .position(|(n, v)| &**n == name && &**v == value)
             .map(|p| STATIC_LEN + 1 + p)
     }
     fn fdn_linear(enc: &Encoder, name: &str) -> Option<usize> {
         enc.dynamic
             .iter()
-            .position(|(n, _, _)| &**n == name)
+            .position(|(n, _)| &**n == name)
             .map(|p| STATIC_LEN + 1 + p)
+    }
+
+    #[test]
+    fn multi_entry_same_name_same_length_exact_and_name_only() {
+        let mut enc = Encoder::new();
+        enc.insert("link", b"<https://a.example/1>; rel=preload");
+        enc.insert("link", b"<https://b.example/2>; rel=preload");
+        enc.insert("link", b"<https://a.example/1>; rel=preload");
+        // Newest exact match (front-most = STATIC_LEN + 1).
+        assert_eq!(
+            enc.find_dynamic("link", b"<https://a.example/1>; rel=preload"),
+            Some(STATIC_LEN + 1)
+        );
+        // Middle entry exact match (same length, different bytes).
+        assert_eq!(
+            enc.find_dynamic("link", b"<https://b.example/2>; rel=preload"),
+            Some(STATIC_LEN + 2)
+        );
+        // Same length, non-matching bytes -> NameOnly to newest entry.
+        assert!(matches!(
+            enc.lookup_dynamic("link", b"<https://c.example/3>; rel=preload", true),
+            DynMatch::NameOnly(idx) if idx == STATIC_LEN + 1
+        ));
     }
 
     /// Deterministic xorshift64 PRNG — the workspace has no `rand`/`proptest`.

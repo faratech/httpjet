@@ -1337,7 +1337,7 @@ where
         Ok(n)
     }
 
-    pub(crate) async fn handshake(&mut self) -> io::Result<(usize, usize)> {
+    pub(crate) async fn handshake(&mut self, defer_tls13_tickets: bool) -> io::Result<(usize, usize)> {
         let mut wrlen = 0;
         let mut rdlen = 0;
         let mut eof = false;
@@ -1366,11 +1366,18 @@ where
             };
         }
 
-        // flush buffer
-        while self.session.wants_write() {
-            wrlen += self.write_io().await?;
+        // On TLS 1.3 servers, once `is_handshaking()` is false, any pending
+        // `wants_write()` records are post-handshake `NewSessionTicket` messages
+        // (RFC 8446 §4.6.1). Leave them queued so the first application write
+        // (H2 SETTINGS or H1 response) coalesces them into one `writev`.
+        let skip_ticket_flush = defer_tls13_tickets
+            && self.session.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+        if !skip_ticket_flush {
+            while self.session.wants_write() {
+                wrlen += self.write_io().await?;
+            }
+            self.w_buffer.shrink_to_idle();
         }
-        self.w_buffer.shrink_to_idle();
 
         Ok((rdlen, wrlen))
     }
@@ -1579,16 +1586,20 @@ where
     C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
 {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        if self.wants_write() {
-            if let Err(err) = self.write_io().await {
-                return (Err(err), buf);
-            }
-        }
         let slice = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
-        let written = {
+        // Stage plaintext first so any deferred TLS 1.3 NewSessionTicket coalesces
+        // into the same `writev` batch; pre-flush only if rustls's send buffer is full.
+        let mut written = {
             let mut session = self.session.borrow_mut();
             session.writer().write(slice)
         };
+        if matches!(written, Ok(0)) && !slice.is_empty() && self.wants_write() {
+            if let Err(err) = self.write_io().await {
+                return (Err(err), buf);
+            }
+            let mut session = self.session.borrow_mut();
+            written = session.writer().write(slice);
+        }
         let written = match written {
             Ok(n) => n,
             Err(err) => return (Err(err), buf),
@@ -1601,15 +1612,17 @@ where
     }
 
     async fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
-        if self.wants_write() {
-            if let Err(err) = self.write_io().await {
-                return (Err(err), buf_vec);
-            }
-        }
-        let result = {
+        let mut result = {
             let mut session = self.session.borrow_mut();
             write_plaintext_iovecs(&mut session.writer(), &buf_vec)
         };
+        if matches!(result, Ok(0)) && buf_vec.read_iovec_len() > 0 && self.wants_write() {
+            if let Err(err) = self.write_io().await {
+                return (Err(err), buf_vec);
+            }
+            let mut session = self.session.borrow_mut();
+            result = write_plaintext_iovecs(&mut session.writer(), &buf_vec);
+        }
         let total = match result {
             Ok(n) => n,
             Err(err) => return (Err(err), buf_vec),
@@ -1649,6 +1662,16 @@ where
     #[inline]
     fn stage_borrowed_slices(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.session.borrow_mut().writer().write_vectored(slices)
+    }
+
+    #[inline]
+    fn stage_close_notify(&mut self) {
+        self.session.borrow_mut().send_close_notify();
+    }
+
+    async fn shutdown_transport(&mut self) -> io::Result<()> {
+        self.w_buffer.shrink_to_idle();
+        self.io.shutdown().await
     }
 
     async fn flush_staged(&mut self) -> io::Result<()> {
@@ -1716,15 +1739,16 @@ where
         // construct slice
         let slice = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
 
-        // flush rustls inner write buffer to make sure there is space for new data
-        if self.session.wants_write() {
+        // Stage plaintext first so any deferred TLS 1.3 NewSessionTicket coalesces
+        // into the same `writev` batch; pre-flush only if rustls's send buffer is full.
+        let mut res = self.session.writer().write(slice);
+        if matches!(res, Ok(0)) && !slice.is_empty() && self.session.wants_write() {
             if let Err(e) = self.write_io().await {
                 return (Err(e), buf);
             }
+            res = self.session.writer().write(slice);
         }
-
-        // write slice to rustls
-        let n = match self.session.writer().write(slice) {
+        let n = match res {
             Ok(n) => n,
             Err(e) => return (Err(e), buf),
         };
@@ -1747,12 +1771,6 @@ where
     // writer, then flush the encrypted bytes — matching tokio's `write_vectored`-into-rustls
     // path (one buffered copy). Upstream 0.4.0 only wrote the FIRST iovec.
     async fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
-        // Flush any pending rustls output first so there is room for new plaintext.
-        if self.session.wants_write() {
-            if let Err(e) = self.write_io().await {
-                return (Err(e), buf_vec);
-            }
-        }
         // Rustls consumes/copies plaintext synchronously; only its owned
         // ciphertext buffer enters the transport, while buf_vec stays rented
         // through every CQE. Descriptor scratch has already gone out of scope.
@@ -1763,7 +1781,17 @@ where
             self.session
                 .set_buffer_limit(Some(H1_TLS_BATCH_LIMIT + H1_TLS_HEADROOM));
         }
-        let result = write_plaintext_iovecs(&mut self.session.writer(), &buf_vec);
+        let mut result = write_plaintext_iovecs(&mut self.session.writer(), &buf_vec);
+        if matches!(result, Ok(0)) && buf_vec.read_iovec_len() > 0 && self.session.wants_write() {
+            if let Err(e) = self.write_io().await {
+                #[cfg(target_arch = "aarch64")]
+                if expand {
+                    self.session.set_buffer_limit(Some(H1_TLS_BATCH_LIMIT));
+                }
+                return (Err(e), buf_vec);
+            }
+            result = write_plaintext_iovecs(&mut self.session.writer(), &buf_vec);
+        }
         #[cfg(target_arch = "aarch64")]
         if expand {
             // Restore before the asynchronous write, including on writer error.
@@ -1838,5 +1866,15 @@ where
         }
         self.w_buffer.shrink_to_idle();
         Ok(())
+    }
+
+    #[inline]
+    fn stage_close_notify(&mut self) {
+        self.session.send_close_notify();
+    }
+
+    async fn shutdown_transport(&mut self) -> io::Result<()> {
+        self.w_buffer.shrink_to_idle();
+        self.io.shutdown().await
     }
 }

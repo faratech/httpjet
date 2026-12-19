@@ -2951,8 +2951,12 @@ fn full_header_caches_clear_and_keep_admitting() {
     let fresh = key(u64::MAX);
     handler.meta_for(fresh, &file);
     assert!(handler.hdr.meta.contains_key(&fresh));
-    assert_eq!(handler.hdr.meta.len(), 1);
-    assert_eq!(handler.hdr.meta_count.load(Ordering::Relaxed), 1);
+    let expected_meta = META_CACHE_CAP - (META_CACHE_CAP / 4) + 1;
+    assert_eq!(handler.hdr.meta.len(), expected_meta);
+    assert_eq!(
+        handler.hdr.meta_count.load(Ordering::Relaxed),
+        expected_meta
+    );
 
     let ctx = make_ctx(Arc::new(make_server()), Arc::new(VHostConfig::default()));
     for n in 0..CT_CACHE_CAP {
@@ -2960,7 +2964,7 @@ fn full_header_caches_clear_and_keep_admitting() {
     }
     assert_eq!(handler.content_type_for(&ctx, "css", None), "text/css");
     assert!(handler.hdr.ct.contains_key("css"));
-    assert_eq!(handler.hdr.ct.len(), 1);
+    assert_eq!(handler.hdr.ct.len(), CT_CACHE_CAP - (CT_CACHE_CAP / 4) + 1);
 }
 
 /// (#991) A full resolve memo drops its expired entries (or everything, when
@@ -2995,9 +2999,15 @@ async fn full_resolve_memo_makes_room_for_new_paths() {
     };
     let past = Instant::now() - Duration::from_millis(1);
     let future = Instant::now() + Duration::from_secs(60);
-    // (expired filler, live filler) -> entries expected to survive.
-    for (expired, live, survivors) in [(RESOLVE_CACHE_CAP - 10, 10, 10), (0, RESOLVE_CACHE_CAP, 0)]
-    {
+    // (expired filler, live filler) -> entries expected to survive after bounded 25% pruning.
+    for (expired, live, survivors) in [
+        (RESOLVE_CACHE_CAP - 10, 10, 10),
+        (
+            0,
+            RESOLVE_CACHE_CAP,
+            RESOLVE_CACHE_CAP - (RESOLVE_CACHE_CAP / 4),
+        ),
+    ] {
         let handler = StaticFiles::new();
         for n in 0..expired {
             handler.hdr.resolve.insert(n as u64, filler(past));

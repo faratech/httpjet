@@ -19,6 +19,10 @@ pub(crate) enum ProxyError {
     BodyTimeout,
     #[error("upstream circuit breaker open (too many recent connect failures)")]
     CircuitOpen,
+    /// This upstream's share of concurrent dials is in use. Says nothing about the
+    /// upstream's health: never counted toward its breaker.
+    #[error("upstream dial share in use")]
+    DialBusy,
     #[error("{0}")]
     Other(String),
 }
@@ -37,6 +41,7 @@ impl ProxyError {
             | ProxyError::Request(_)
             | ProxyError::CircuitOpen => HandlerError::BadGateway(self.to_string()),
             ProxyError::Other(_) => HandlerError::BadGateway(self.to_string()),
+            ProxyError::DialBusy => HandlerError::ServiceUnavailable,
         }
     }
 }

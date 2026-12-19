@@ -195,25 +195,35 @@ impl DedicatedConnection {
 
 pub(crate) enum AnySender {
     H1(SendRequest<OutBody>),
-    H2(hyper::client::conn::http2::SendRequest<OutBody>),
+    H2 {
+        id: u64,
+        sender: hyper::client::conn::http2::SendRequest<OutBody>,
+    },
 }
 
 impl AnySender {
     pub(crate) fn is_h2(&self) -> bool {
-        matches!(self, AnySender::H2(_))
+        matches!(self, AnySender::H2 { .. })
+    }
+
+    pub(crate) fn h2_id(&self) -> Option<u64> {
+        match self {
+            AnySender::H2 { id, .. } => Some(*id),
+            AnySender::H1(_) => None,
+        }
     }
 
     pub(crate) fn is_ready(&self) -> bool {
         match self {
             AnySender::H1(s) => s.is_ready(),
-            AnySender::H2(s) => s.is_ready(),
+            AnySender::H2 { sender, .. } => sender.is_ready(),
         }
     }
 
     pub(crate) async fn ready(&mut self) -> Result<(), hyper::Error> {
         match self {
             AnySender::H1(s) => s.ready().await,
-            AnySender::H2(s) => s.ready().await,
+            AnySender::H2 { sender, .. } => sender.ready().await,
         }
     }
 
@@ -223,7 +233,7 @@ impl AnySender {
     ) -> Result<http::Response<hyper::body::Incoming>, hyper::Error> {
         match self {
             AnySender::H1(s) => s.send_request(req).await,
-            AnySender::H2(s) => s.send_request(req).await,
+            AnySender::H2 { sender, .. } => sender.send_request(req).await,
         }
     }
 }
@@ -268,6 +278,12 @@ impl DialHandshake for GrpcHandshake {
     }
 }
 
+struct ActiveH2 {
+    id: u64,
+    sender: hyper::client::conn::http2::SendRequest<OutBody>,
+    last_active_ms: AtomicU64,
+}
+
 /// A pooled, ready-to-use upstream connection.
 pub(crate) struct PooledConn {
     pub(crate) sender: AnySender,
@@ -297,6 +313,12 @@ pub struct Upstream {
     sem: Arc<Semaphore>,
     /// Slots for long-lived relays (WebSocket), half of `max_conns` and at least one.
     relay_sem: Arc<Semaphore>,
+    /// Dials in progress to this upstream (shared by request-built `[P]` upstreams).
+    /// A dial to a stalled upstream holds a global permit for up to its timeout per
+    /// phase; without this one upstream could hold all of them.
+    dials: Arc<Semaphore>,
+    /// Set for a request-built upstream: the budget all of them share.
+    dynamic_dials: Option<Arc<Semaphore>>,
     /// Idle keep-alive lifetime; connections idle longer than this are dropped.
     keep_alive: Duration,
     /// Dial / handshake timeout.
@@ -317,8 +339,15 @@ pub struct Upstream {
     tls_config: Option<Result<Arc<rustls::ClientConfig>, Arc<str>>>,
     /// (Tier 1.2) Shared with the owning [`UpstreamPool`]: epoch-ms until which the
     /// POOL skips this peer for new requests (failover). Set when the breaker trips,
-    /// cleared on a successful dial.
-    bad_until: Mutex<Option<Arc<AtomicU64>>>,
+    /// cleared on a successful dial. Lock-free so `Peer::available` takes zero mutexes.
+    bad_until: arc_swap::ArcSwap<AtomicU64>,
+    /// Lock-free active HTTP/2 multiplexed sender slot: concurrent H2 checkouts
+    /// clone `SendRequest` without contending on `self.idle`'s mutex.
+    h2_active: arc_swap::ArcSwapOption<ActiveH2>,
+    next_h2_id: AtomicU64,
+    /// Single-flight guard for cold H2 upstream dials so a concurrent burst
+    /// dials one multiplexed connection instead of 16 parallel connections.
+    h2_dial_lock: tokio::sync::Mutex<()>,
 }
 
 impl Upstream {
@@ -331,6 +360,26 @@ impl Upstream {
         max_conns: u32,
         keep_alive: Duration,
         connect_timeout: Duration,
+    ) -> Arc<Upstream> {
+        Self::new_with_dials(
+            target,
+            max_conns,
+            keep_alive,
+            connect_timeout,
+            Arc::new(Semaphore::new(MAX_DIALS_PER_UPSTREAM)),
+            None,
+        )
+    }
+
+    /// [`Upstream::new`] drawing its dials from `dials`, which request-built `[P]`
+    /// upstreams share so a rule cannot spread dials over many authorities.
+    fn new_with_dials(
+        target: &ProxyTarget,
+        max_conns: u32,
+        keep_alive: Duration,
+        connect_timeout: Duration,
+        dials: Arc<Semaphore>,
+        dynamic_dials: Option<Arc<Semaphore>>,
     ) -> Arc<Upstream> {
         let max_conns = max_conns.max(1);
         let requires_tls = target.is_tls();
@@ -367,6 +416,8 @@ impl Upstream {
             tls_server_name,
             sem: Arc::new(Semaphore::new(max_conns as usize)),
             relay_sem: Arc::new(Semaphore::new((max_conns as usize / 2).max(1))),
+            dials,
+            dynamic_dials,
             max_conns,
             keep_alive,
             connect_timeout: if connect_timeout.is_zero() {
@@ -381,7 +432,10 @@ impl Upstream {
             breaker_tripped: std::sync::atomic::AtomicBool::new(false),
             tripped_at: Mutex::new(None),
             tls_config,
-            bad_until: Mutex::new(None),
+            bad_until: arc_swap::ArcSwap::from_pointee(AtomicU64::new(0)),
+            h2_active: arc_swap::ArcSwapOption::empty(),
+            next_h2_id: AtomicU64::new(1),
+            h2_dial_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -474,9 +528,7 @@ impl Upstream {
             *tripped = None;
             self.breaker_tripped.store(false, Ordering::Release);
         }
-        if let Some(b) = self.bad_until.lock().as_ref() {
-            b.store(0, Ordering::Relaxed);
-        }
+        self.bad_until.load().store(0, Ordering::Relaxed);
     }
 
     /// Record a failed dial: trip the breaker once the threshold is reached. A
@@ -490,21 +542,32 @@ impl Upstream {
                 *tripped = Some(Instant::now());
                 self.breaker_tripped.store(true, Ordering::Release);
             }
-            if let Some(b) = self.bad_until.lock().as_ref() {
-                let until = now_epoch_ms() + CB_HALF_OPEN_AFTER.as_millis() as u64;
-                b.store(until, Ordering::Relaxed);
-            }
+            let until = now_epoch_ms() + CB_HALF_OPEN_AFTER.as_millis() as u64;
+            self.bad_until.load().store(until, Ordering::Relaxed);
         }
     }
 
     /// Install the pool-shared failover handle (called once at pool creation).
     fn set_bad_until_handle(&self, handle: Arc<AtomicU64>) {
-        *self.bad_until.lock() = Some(handle);
+        self.bad_until.store(handle);
     }
 
     /// Number of connections currently idle in the pool (for tests/metrics).
     pub fn idle_count(&self) -> usize {
-        self.idle.lock().len()
+        let h2 = usize::from(self.h2_active.load().as_ref().is_some_and(|h| {
+            let age_ms = now_epoch_ms().saturating_sub(h.last_active_ms.load(Ordering::Relaxed));
+            age_ms <= self.keep_alive.as_millis() as u64 && h.sender.is_ready()
+        }));
+        self.idle.lock().len() + h2
+    }
+
+    /// Evict a poisoned/timed-out HTTP/2 session by ID so subsequent requests
+    /// do not keep cloning a wedged or blackholed connection.
+    pub(crate) fn evict_h2(&self, failed_id: u64) {
+        self.h2_active.rcu(|cur| match cur.as_ref() {
+            Some(active) if active.id == failed_id => None,
+            other => other.cloned(),
+        });
     }
 
     /// Check out a usable connection, reusing a live idle one if available, else
@@ -517,10 +580,55 @@ impl Upstream {
         // without note_dial_success, leaving the breaker armed forever.
         match self.breaker_gate() {
             BreakerGate::Open => return Err(ProxyError::CircuitOpen),
-            BreakerGate::HalfOpenTrial => return self.dial_tracked().await,
+            BreakerGate::HalfOpenTrial => {
+                let sender = self.dial_tracked().await?;
+                if let AnySender::H2 { id, ref sender } = sender {
+                    self.h2_active.store(Some(Arc::new(ActiveH2 {
+                        id,
+                        sender: sender.clone(),
+                        last_active_ms: AtomicU64::new(now_epoch_ms()),
+                    })));
+                }
+                return Ok(sender);
+            }
             BreakerGate::Closed => {}
         }
         if let Some(sender) = self.take_idle() {
+            return Ok(sender);
+        }
+        if self.requires_h2 {
+            // Single-flight cold H2 dial: serialize concurrent cold misses so
+            // one multiplexed H2 connection is established and shared immediately.
+            let _dial_guard = tokio::time::timeout(self.dial_timeout(), self.h2_dial_lock.lock())
+                .await
+                .map_err(|_| ProxyError::ConnectTimeout)?;
+            if let Some(sender) = self.take_idle() {
+                return Ok(sender);
+            }
+            let permit = match dial_budget().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let permit = wait_for_dial(&DIAL_WAITERS, self.dial_timeout()).await?;
+                    match self.breaker_gate() {
+                        BreakerGate::Open => return Err(ProxyError::CircuitOpen),
+                        BreakerGate::Closed => {
+                            if let Some(sender) = self.take_idle() {
+                                return Ok(sender);
+                            }
+                        }
+                        BreakerGate::HalfOpenTrial => {}
+                    }
+                    permit
+                }
+            };
+            let sender = self.dial_admitted(permit).await?;
+            if let AnySender::H2 { id, ref sender } = sender {
+                self.h2_active.store(Some(Arc::new(ActiveH2 {
+                    id,
+                    sender: sender.clone(),
+                    last_active_ms: AtomicU64::new(now_epoch_ms()),
+                })));
+            }
             return Ok(sender);
         }
         let permit = match dial_budget().try_acquire_owned() {
@@ -547,6 +655,21 @@ impl Upstream {
     }
 
     fn take_idle(&self) -> Option<AnySender> {
+        // Lock-free HTTP/2 multiplexed fast path: clone a ready H2 sender
+        // without contending on `self.idle`'s mutex.
+        if let Some(h2) = self.h2_active.load().as_ref() {
+            let age_ms = now_epoch_ms().saturating_sub(h2.last_active_ms.load(Ordering::Relaxed));
+            if age_ms <= self.keep_alive.as_millis() as u64 && h2.sender.is_ready() {
+                return Some(AnySender::H2 {
+                    id: h2.id,
+                    sender: h2.sender.clone(),
+                });
+            }
+            self.evict_h2(h2.id);
+        }
+        if self.requires_h2 {
+            return None;
+        }
         // Try to reuse a non-expired, still-open idle connection.
         loop {
             let candidate = {
@@ -559,15 +682,6 @@ impl Upstream {
                     .is_some_and(|c| now.duration_since(c.idle_since) > self.keep_alive)
                 {
                     idle.pop_front();
-                }
-                // HTTP/2 senders multiplex concurrent streams on a single connection:
-                // clone a ready H2 sender in place instead of popping it so concurrent
-                // requests share the connection instead of dialing a new TCP+TLS+H2 conn.
-                if let Some(back) = idle.back()
-                    && let AnySender::H2(ref s) = back.sender
-                    && s.is_ready()
-                {
-                    return Some(AnySender::H2(s.clone()));
                 }
                 idle.pop_back()
             };
@@ -629,7 +743,9 @@ impl Upstream {
                 Ok(sender)
             }
             Err(e) => {
-                self.note_dial_failure();
+                if !matches!(e, ProxyError::DialBusy) {
+                    self.note_dial_failure();
+                }
                 Err(e)
             }
         }
@@ -648,10 +764,10 @@ impl Upstream {
                 "dedicated RPC connection requires HTTP/2".into(),
             ));
         }
+        let _permit = dial_permit()?;
         if matches!(self.breaker_gate(), BreakerGate::Open) {
             return Err(ProxyError::CircuitOpen);
         }
-        let _permit = dial_permit()?;
         let (owner, driver) = tokio::sync::oneshot::channel();
         match self.dial_inner(Some(owner)).await {
             Ok(sender) => {
@@ -665,7 +781,9 @@ impl Upstream {
                 })
             }
             Err(error) => {
-                self.note_dial_failure();
+                if !matches!(error, ProxyError::DialBusy) {
+                    self.note_dial_failure();
+                }
                 Err(error)
             }
         }
@@ -691,10 +809,10 @@ impl Upstream {
         {
             return Ok(current.clone());
         }
+        let _permit = dial_permit()?;
         if matches!(self.breaker_gate(), BreakerGate::Open) {
             return Err(ProxyError::CircuitOpen);
         }
-        let _permit = dial_permit()?;
         match self.dial_transport(GrpcHandshake).await {
             Ok(session) => {
                 self.note_dial_success();
@@ -704,7 +822,9 @@ impl Upstream {
             }
             Err(error) => {
                 slot.take();
-                self.note_dial_failure();
+                if !matches!(error, ProxyError::DialBusy) {
+                    self.note_dial_failure();
+                }
                 Err(error)
             }
         }
@@ -714,6 +834,19 @@ impl Upstream {
         &self,
         handshake: H,
     ) -> Result<H::Output, ProxyError> {
+        // Request-built upstreams also stay inside their common budget, so the
+        // per-vhost shares together cannot take the dials of configured upstreams.
+        let _dynamic = match &self.dynamic_dials {
+            Some(all) => Some(all.try_acquire().map_err(|_| ProxyError::DialBusy)?),
+            None => None,
+        };
+        let _dialing = match self.dials.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => tokio::time::timeout(DIAL_GRACE, self.dials.acquire())
+                .await
+                .map_err(|_| ProxyError::DialBusy)?
+                .map_err(|_| ProxyError::DialBusy)?,
+        };
         match &self.transport {
             TargetTransport::Tcp(hostport) => {
                 // Resolve configured TLS credentials before opening a socket. A
@@ -853,8 +986,15 @@ impl Upstream {
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let io = hyper_util::rt::TokioIo::new(io);
+        // Every request to an h2 upstream shares one connection (`take_idle`), and a
+        // response's credit is returned only as its client reads. With hyper's 5 MiB
+        // connection window three clients that stop reading 2 MiB responses stalled
+        // the upstream for everyone; 16 stream windows' worth (32 MiB of buffering at
+        // most) makes that 16.
         let (sender, conn): (hyper::client::conn::http2::SendRequest<OutBody>, _) =
             hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(H2_UPSTREAM_STREAM_WINDOW)
+                .initial_connection_window_size(H2_UPSTREAM_STREAM_WINDOW * 16)
                 .handshake(io)
                 .await
                 .map_err(|e| ProxyError::Handshake(e.to_string()))?;
@@ -875,7 +1015,8 @@ impl Upstream {
             .ready()
             .await
             .map_err(|e| ProxyError::Handshake(e.to_string()))?;
-        Ok(AnySender::H2(sender))
+        let id = self.next_h2_id.fetch_add(1, Ordering::Relaxed);
+        Ok(AnySender::H2 { id, sender })
     }
 
     /// Return a connection to the idle pool after a completed request, if it is
@@ -884,22 +1025,31 @@ impl Upstream {
         if !sender.is_ready() {
             return;
         }
-        let mut idle = self.idle.lock();
-        if matches!(sender, AnySender::H2(_))
-            && let Some(existing) = idle
-                .iter_mut()
-                .rev()
-                .find(|c| matches!(c.sender, AnySender::H2(_)) && c.sender.is_ready())
-        {
-            existing.idle_since = Instant::now();
+        if let AnySender::H2 { id, sender } = sender {
+            let now_ms = now_epoch_ms();
+            if let Some(cur) = self.h2_active.load().as_ref()
+                && cur.id == id
+            {
+                cur.last_active_ms.store(now_ms, Ordering::Relaxed);
+                return;
+            }
+            if self.h2_active.load().is_none() {
+                self.h2_active.store(Some(Arc::new(ActiveH2 {
+                    id,
+                    sender,
+                    last_active_ms: AtomicU64::new(now_ms),
+                })));
+            }
             return;
         }
+        let now = Instant::now();
+        let mut idle = self.idle.lock();
         if idle.len() >= self.max_conns as usize {
             return; // pool full: let this connection drop & close
         }
         idle.push_back(PooledConn {
             sender,
-            idle_since: Instant::now(),
+            idle_since: now,
         });
     }
 }
@@ -934,13 +1084,43 @@ const MAX_DYNAMIC_POOLS: usize = 256;
 const DYNAMIC_POOL_TTL: Duration = Duration::from_secs(60);
 const DYNAMIC_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 static NEXT_IDENTITY_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// hyper's default h2 client stream window, kept explicit beside the connection window.
+const H2_UPSTREAM_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const MAX_DIALS: usize = 64;
+/// Concurrent dials one configured upstream may hold out of [`MAX_DIALS`].
+const MAX_DIALS_PER_UPSTREAM: usize = MAX_DIALS / 4;
+/// Concurrent dials all request-built `[P]` upstreams together may hold.
+static DYNAMIC_DIALS: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_DIALS / 2)));
+/// Request-built pools one vhost may keep out of [`MAX_DYNAMIC_POOLS`].
+const MAX_DYNAMIC_POOLS_PER_SCOPE: usize = MAX_DYNAMIC_POOLS / 4;
 static GLOBAL_DIALS: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_DIALS)));
 // Only ordinary HTTP pool misses can wait, at most one extra batch.
 // Retries, half-open probes, upgrades and RPCs retain immediate admission.
 static DIAL_WAITERS: Semaphore = Semaphore::const_new(MAX_DIALS);
 const DIAL_GRACE: Duration = Duration::from_millis(2);
+/// Concurrent dials one vhost's request-built `[P]` upstreams may hold.
+const DYNAMIC_DIALS_PER_SCOPE: usize = MAX_DIALS_PER_UPSTREAM / 2;
+static SCOPED_DYNAMIC_DIALS: std::sync::LazyLock<
+    Mutex<hashbrown::HashMap<String, Arc<Semaphore>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(hashbrown::HashMap::new()));
+
+/// The dial share of the vhost (`scope`) a request-built upstream serves. Without a
+/// scope such upstreams share one.
+fn dynamic_dial_share(scope: Option<&str>) -> Arc<Semaphore> {
+    let scope = scope.unwrap_or("");
+    let mut shares = SCOPED_DYNAMIC_DIALS.lock();
+    if let Some(share) = shares.get(scope) {
+        return share.clone();
+    }
+    if shares.len() >= 4096 {
+        shares.retain(|_, share| Arc::strong_count(share) > 1);
+    }
+    let share = Arc::new(Semaphore::new(DYNAMIC_DIALS_PER_SCOPE));
+    shares.insert(scope.to_owned(), share.clone());
+    share
+}
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_DIAL_BUDGET: Arc<Semaphore>;
@@ -980,7 +1160,7 @@ struct DynamicPool {
 
 #[derive(Default)]
 struct DynamicRegistry {
-    pools: HashMap<PoolKey, DynamicPool>,
+    pools: hashbrown::HashMap<PoolKey, DynamicPool>,
     last_prune: Option<Instant>,
 }
 
@@ -1012,7 +1192,7 @@ fn now_epoch_ms() -> u64 {
     (EPOCH.elapsed().as_millis() as u64).saturating_add(1)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PoolKey {
     identity_epoch: u64,
     scope: Option<String>,
@@ -1028,8 +1208,28 @@ struct PoolKey {
     connect_timeout: Duration,
 }
 
+impl std::hash::Hash for PoolKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity_epoch.hash(state);
+        self.scope.as_deref().hash(state);
+        self.name.as_deref().hash(state);
+        for b in self.scheme.bytes() {
+            b.to_ascii_lowercase().hash(state);
+        }
+        self.authority.as_str().hash(state);
+        self.transport.hash(state);
+        self.client_cert_file.as_deref().hash(state);
+        self.client_key_file.as_deref().hash(state);
+        self.upstream_ca_file.as_deref().hash(state);
+        self.max_conns.hash(state);
+        self.keep_alive.hash(state);
+        self.connect_timeout.hash(state);
+    }
+}
+
 /// Borrowed lookup key matching [`PoolKey`] without allocating any Strings or PathBufs.
 struct PoolKeyRef<'a> {
+    identity_epoch: u64,
     scope: Option<&'a str>,
     name: Option<&'a str>,
     scheme: &'a str,
@@ -1043,6 +1243,31 @@ struct PoolKeyRef<'a> {
     connect_timeout: Duration,
 }
 
+impl std::hash::Hash for PoolKeyRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity_epoch.hash(state);
+        self.scope.hash(state);
+        self.name.hash(state);
+        for b in self.scheme.bytes() {
+            b.to_ascii_lowercase().hash(state);
+        }
+        self.authority.hash(state);
+        self.transport.hash(state);
+        self.client_cert_file.hash(state);
+        self.client_key_file.hash(state);
+        self.upstream_ca_file.hash(state);
+        self.max_conns.hash(state);
+        self.keep_alive.hash(state);
+        self.connect_timeout.hash(state);
+    }
+}
+
+impl hashbrown::Equivalent<PoolKey> for PoolKeyRef<'_> {
+    fn equivalent(&self, key: &PoolKey) -> bool {
+        key.eq_ref(self)
+    }
+}
+
 impl<'a> PoolKeyRef<'a> {
     fn from_target(
         target: &'a ProxyTarget,
@@ -1050,7 +1275,21 @@ impl<'a> PoolKeyRef<'a> {
         keep_alive: Duration,
         connect_timeout: Duration,
     ) -> Self {
+        Self::from_target_with_epoch(target, 0, max_conns, keep_alive, connect_timeout)
+    }
+
+    fn from_target_with_epoch(
+        target: &'a ProxyTarget,
+        identity_epoch: u64,
+        max_conns: u32,
+        keep_alive: Duration,
+        connect_timeout: Duration,
+    ) -> Self {
+        let has_tls_files = target.client_cert_file.is_some()
+            || target.client_key_file.is_some()
+            || target.upstream_ca_file.is_some();
         PoolKeyRef {
+            identity_epoch: if has_tls_files { identity_epoch } else { 0 },
             scope: target.scope.as_deref(),
             name: target.name.as_deref(),
             scheme: &target.scheme,
@@ -1072,28 +1311,14 @@ impl<'a> PoolKeyRef<'a> {
     fn hash64(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.scope.hash(&mut h);
-        self.name.hash(&mut h);
-        for b in self.scheme.bytes() {
-            b.to_ascii_lowercase().hash(&mut h);
-        }
-        self.authority.hash(&mut h);
-        self.transport.hash(&mut h);
-        self.client_cert_file.hash(&mut h);
-        self.client_key_file.hash(&mut h);
-        if let Some(path) = self.upstream_ca_file {
-            ("upstream-ca", path).hash(&mut h);
-        }
-        self.max_conns.hash(&mut h);
-        self.keep_alive.hash(&mut h);
-        self.connect_timeout.hash(&mut h);
+        self.hash(&mut h);
         h.finish()
     }
 }
 
 impl PoolKey {
     fn eq_ref(&self, r: &PoolKeyRef<'_>) -> bool {
-        self.identity_epoch == 0
+        self.identity_epoch == r.identity_epoch
             && self.scope.as_deref() == r.scope
             && self.name.as_deref() == r.name
             && self.scheme.eq_ignore_ascii_case(r.scheme)
@@ -1108,20 +1333,10 @@ impl PoolKey {
     }
 
     fn hash64(&self) -> u64 {
-        PoolKeyRef {
-            scope: self.scope.as_deref(),
-            name: self.name.as_deref(),
-            scheme: &self.scheme,
-            authority: &self.authority,
-            transport: &self.transport,
-            client_cert_file: self.client_cert_file.as_deref(),
-            client_key_file: self.client_key_file.as_deref(),
-            upstream_ca_file: self.upstream_ca_file.as_deref(),
-            max_conns: self.max_conns,
-            keep_alive: self.keep_alive,
-            connect_timeout: self.connect_timeout,
-        }
-        .hash64()
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
     }
 
     fn new(
@@ -1312,41 +1527,58 @@ impl UpstreamPool {
         let registry = &mut registry.pools;
         let peers = target.peers();
         let now_ms = now_epoch_ms();
-        let key_for = |peer: &ProxyTarget| {
-            let mut key = PoolKey::new(peer, max, keep, connect);
-            if key.has_configured_tls_files() {
-                key.identity_epoch = self.identity_epoch;
-            }
-            key
-        };
         let (index, selected) = peers
             .iter()
             .enumerate()
             .find(|(_, peer)| {
-                let key = key_for(peer);
-                let Some(pool) = registry.get(&key) else {
+                let kref = PoolKeyRef::from_target_with_epoch(
+                    peer,
+                    self.identity_epoch,
+                    max,
+                    keep,
+                    connect,
+                );
+                let Some(pool) = registry.get(&kref) else {
                     return true;
                 };
                 if now.duration_since(pool.last_used) >= DYNAMIC_POOL_TTL && !pool.upstream_in_use()
                 {
                     // The selected key still observes its exact TTL between broad sweeps.
-                    registry.remove(&key);
+                    registry.remove(&kref);
                     return true;
                 }
-                pool.upstream
-                    .bad_until
-                    .lock()
-                    .as_ref()
-                    .is_none_or(|b| b.load(Ordering::Relaxed) <= now_ms)
+                pool.upstream.bad_until.load().load(Ordering::Relaxed) <= now_ms
             })
             .unwrap_or((0, &peers[0]));
         if index > 0 {
             self.failovers.fetch_add(1, Ordering::Relaxed);
         }
-        let key = key_for(selected);
-        if let Some(pool) = registry.get_mut(&key) {
+        let kref =
+            PoolKeyRef::from_target_with_epoch(selected, self.identity_epoch, max, keep, connect);
+        if let Some(pool) = registry.get_mut(&kref) {
             pool.last_used = now;
             return Ok(pool.upstream.clone());
+        }
+        let mut key = PoolKey::new(selected, max, keep, connect);
+        if key.has_configured_tls_files() {
+            key.identity_epoch = self.identity_epoch;
+        }
+        // One vhost's rules cannot fill the registry for the others.
+        let in_scope = |k: &PoolKey| k.scope == key.scope;
+        if key.scope.is_some()
+            && registry.keys().filter(|k| in_scope(k)).count() >= MAX_DYNAMIC_POOLS_PER_SCOPE
+        {
+            let oldest = registry
+                .iter()
+                .filter(|(k, p)| in_scope(k) && !p.upstream_in_use())
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(old) => {
+                    registry.remove(&old);
+                }
+                None => return Err(hj_core::HandlerError::ServiceUnavailable),
+            }
         }
         if registry.len() >= MAX_DYNAMIC_POOLS {
             let oldest = registry
@@ -1360,7 +1592,14 @@ impl UpstreamPool {
                 return Err(hj_core::HandlerError::ServiceUnavailable);
             }
         }
-        let upstream = Upstream::new(selected, max, keep, connect);
+        let upstream = Upstream::new_with_dials(
+            selected,
+            max,
+            keep,
+            connect,
+            dynamic_dial_share(selected.scope.as_deref()),
+            Some(DYNAMIC_DIALS.clone()),
+        );
         upstream.set_bad_until_handle(Arc::new(AtomicU64::new(0)));
         registry.insert(
             key,
@@ -1465,6 +1704,81 @@ impl UpstreamPool {
 mod tests {
     use super::*;
     use crate::Proxy;
+
+    /// Request-built upstreams draw their dials from their vhost's share: one
+    /// vhost holding all of its own leaves another's untouched.
+    #[test]
+    fn request_built_upstreams_dial_from_their_vhosts_share() {
+        let a = dynamic_dial_share(Some("dial-share-a.test"));
+        let held: Vec<_> = (0..DYNAMIC_DIALS_PER_SCOPE)
+            .map(|_| a.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert!(
+            dynamic_dial_share(Some("dial-share-a.test"))
+                .try_acquire()
+                .is_err(),
+            "one vhost past its share"
+        );
+        assert!(
+            dynamic_dial_share(Some("dial-share-b.test"))
+                .try_acquire()
+                .is_ok(),
+            "another vhost is not affected"
+        );
+        drop(held);
+        assert!(
+            DYNAMIC_DIALS_PER_SCOPE * 2 <= DYNAMIC_DIALS.available_permits()
+                && DYNAMIC_DIALS.available_permits() < MAX_DIALS,
+            "all request-built upstreams together stay under the global budget"
+        );
+    }
+
+    /// A stalled upstream holds at most its own share of dials: the rest of the
+    /// global budget stays available to other upstreams.
+    #[tokio::test]
+    async fn one_stalled_upstream_cannot_hold_every_dial() {
+        // Accepts TCP and never answers the TLS ClientHello.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = stalled.accept().await {
+                held.push(s);
+            }
+        });
+        let target = ProxyTarget::parse_url(&format!("https://{stalled_addr}")).unwrap();
+        let upstream = Upstream::new(
+            &target,
+            1000,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        );
+        let mut dials = Vec::new();
+        for _ in 0..MAX_DIALS_PER_UPSTREAM {
+            let up = upstream.clone();
+            dials.push(tokio::spawn(async move { up.dial_tracked().await.is_ok() }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        for _ in 0..CB_THRESHOLD + 1 {
+            assert!(
+                matches!(upstream.dial_tracked().await, Err(ProxyError::DialBusy)),
+                "past its share the upstream is refused at once"
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            matches!(upstream.breaker_gate(), BreakerGate::Closed),
+            "a busy dial share says nothing about the upstream's health"
+        );
+        assert!(
+            dial_budget().available_permits() >= MAX_DIALS - MAX_DIALS_PER_UPSTREAM,
+            "the rest of the global budget is free"
+        );
+        for d in dials {
+            d.abort();
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn dial_wait_is_bounded_cancellable_and_only_uses_returned_capacity() {
@@ -1574,6 +1888,28 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(pool.len(), 1);
+    }
+
+    /// One vhost's request-built pools stop at its part of the registry.
+    #[test]
+    fn one_vhost_keeps_a_bounded_part_of_the_dynamic_registry() {
+        let pool = UpstreamPool::new();
+        let get = |scope: &str, port: usize| {
+            let target = ProxyTarget::parse_url(&format!("http://192.0.2.9:{port}"))
+                .unwrap()
+                .in_scope(scope);
+            pool.get_or_create(&target, 1, Duration::from_secs(1), Duration::from_secs(1))
+        };
+        let held: Vec<_> = (1..=MAX_DYNAMIC_POOLS_PER_SCOPE)
+            .map(|port| get("a.test", port).unwrap())
+            .collect();
+        assert!(get("a.test", 9000).is_err(), "all of its pools are in use");
+        assert!(get("b.test", 9000).is_ok(), "another vhost still has room");
+        drop(held);
+        assert!(
+            get("a.test", 9000).is_ok(),
+            "an idle pool of its own gives way"
+        );
     }
 
     #[tokio::test]

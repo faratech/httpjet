@@ -652,6 +652,15 @@ fn build_sni_with_default_retaining(
 /// once at process startup, before constructing any [`rustls::ServerConfig`]
 /// or [`rustls::ClientConfig`]; key loading in this crate relies on a provider
 /// being present.
+static CLASSICAL_KX_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opt-in classical-only key exchange (X25519 / P-256 / P-384, excluding hybrid
+/// PQ ML-KEM) for benchmarks or deployments that explicitly trade PQ hybrid KX
+/// for lower TLS 1.3 handshake CPU. Must be called before `install_crypto_provider`.
+pub fn configure_classical_kx(classical: bool) {
+    CLASSICAL_KX_ONLY.store(classical, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn install_crypto_provider() -> Result<()> {
     if rustls::crypto::CryptoProvider::get_default().is_some() {
         return Ok(());
@@ -679,6 +688,16 @@ pub fn install_crypto_provider() -> Result<()> {
         !matches!(s, rustls::SupportedCipherSuite::Tls13(_))
             || s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
     });
+    if CLASSICAL_KX_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        provider.kx_groups.retain(|g| {
+            matches!(
+                g.name(),
+                rustls::NamedGroup::X25519
+                    | rustls::NamedGroup::secp256r1
+                    | rustls::NamedGroup::secp384r1
+            )
+        });
+    }
     let _ = provider.install_default();
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         return Err(anyhow!(
@@ -1464,7 +1483,7 @@ const TLS_SESSION_CACHE_SIZE: usize = 1 << 15;
 /// Session cache size with TLS 1.3 tickets off: only TLS 1.2 session IDs are stored then.
 const TLS12_SESSION_CACHE_SIZE: usize = 256;
 
-static SESSION_TICKETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+static SESSION_TICKETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// TLS 1.3 tickets issued per full handshake by configs built after this call (rustls'
 /// default is 2). 0 stops minting them: a peer that never resumes (Cloudflare origin pull)
@@ -1500,7 +1519,7 @@ fn new_session_storage() -> Arc<dyn rustls::server::StoresServerSessions + Send 
     session_storage_for(session_tickets())
 }
 
-const SESSION_CACHE_SHARDS: usize = 64;
+const SESSION_CACHE_SHARDS: usize = 256;
 
 #[derive(Debug)]
 struct ShardedSessionCache([Arc<ServerSessionMemoryCache>; SESSION_CACHE_SHARDS]);

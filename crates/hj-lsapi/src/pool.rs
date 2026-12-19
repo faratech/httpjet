@@ -537,12 +537,84 @@ struct WorkerRetirement {
     pidfd: OwnedFd,
 }
 
+static KNOWN_LSPHP_PIDS: std::sync::LazyLock<Mutex<VecDeque<u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(VecDeque::with_capacity(256)));
+
+/// Record an observed lsphp worker PID so reload attribution checks live workers
+/// newest-first before falling back to a full `/proc` scan.
+pub fn record_known_lsphp_pid(pid: u32) {
+    let mut pids = KNOWN_LSPHP_PIDS.lock();
+    if let Some(pos) = pids.iter().position(|&p| p == pid) {
+        if pos + 1 < pids.len() {
+            pids.remove(pos);
+            pids.push_back(pid);
+        }
+        return;
+    }
+    if pids.len() >= 256 {
+        pids.pop_front();
+    }
+    pids.push_back(pid);
+}
+
 impl WorkerRetirement {
     fn capture_for_stream(stream: &UnixStream, hint: Option<u32>) -> io::Result<Self> {
         let peer_inode = unix_diag_peer_inode(stream.as_raw_fd())?;
         if let Some(pid) = hint
-            && process_holds_socket_inode(pid, peer_inode)?
+            && process_holds_socket_inode(pid, peer_inode).unwrap_or(false)
         {
+            record_known_lsphp_pid(pid);
+            return Self::capture(pid, peer_inode);
+        }
+        // Check recently observed lsphp PIDs newest-first without heap allocation,
+        // pruning any dead/non-lsphp PIDs encountered along the way.
+        let mut snapshot = [0u32; 256];
+        let mut snap_len = 0usize;
+        {
+            let pids = KNOWN_LSPHP_PIDS.lock();
+            for &pid in pids.iter().rev() {
+                if snap_len >= snapshot.len() {
+                    break;
+                }
+                snapshot[snap_len] = pid;
+                snap_len += 1;
+            }
+        }
+        let mut dead_pids = [0u32; 64];
+        let mut dead_len = 0usize;
+        let mut found = None;
+        for &pid in &snapshot[..snap_len] {
+            if Some(pid) == hint {
+                continue;
+            }
+            match process_is_lsphp(pid) {
+                Ok(true) => {
+                    if process_holds_socket_inode(pid, peer_inode).unwrap_or(false) {
+                        found = Some(pid);
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    if dead_len < dead_pids.len() {
+                        dead_pids[dead_len] = pid;
+                        dead_len += 1;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if dead_len < dead_pids.len() {
+                        dead_pids[dead_len] = pid;
+                        dead_len += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if dead_len > 0 {
+            let mut pids = KNOWN_LSPHP_PIDS.lock();
+            let dead = &dead_pids[..dead_len];
+            pids.retain(|p| !dead.contains(p));
+        }
+        if let Some(pid) = found {
             return Self::capture(pid, peer_inode);
         }
         for entry in std::fs::read_dir("/proc")? {
@@ -557,6 +629,7 @@ impl WorkerRetirement {
             if process_is_lsphp(pid).unwrap_or(false)
                 && process_holds_socket_inode(pid, peer_inode).unwrap_or(false)
             {
+                record_known_lsphp_pid(pid);
                 return Self::capture(pid, peer_inode);
             }
         }
@@ -2042,11 +2115,63 @@ fn repool_if_current(
     counters: &Arc<PoolCounters>,
     acquire_gen: u64,
     stream: UnixStream,
+    worker: Option<WorkerRetirement>,
+    worker_pid_hint: Option<u32>,
+    permit: Option<PoolPermit>,
+) {
+    // Attribution can walk /proc on this (response) path, so when unhinted and a
+    // Tokio runtime is active, offload it to `spawn_blocking` so worker threads
+    // never block in `/proc` (#1019). Keep `permit` alive until the socket is
+    // actually returned to `idle` or closed so `max_conns` cannot over-dial or
+    // deadlock against keep-alive children.
+    if worker.is_none()
+        && worker_pid_hint.is_none()
+        && external_generation.is_some_and(|external| external.worker_identity_matters())
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        let idle = Arc::clone(idle);
+        let generation = Arc::clone(generation);
+        let external_generation = external_generation.cloned();
+        let counters = Arc::clone(counters);
+        handle.spawn_blocking(move || {
+            repool_if_current_sync(
+                &idle,
+                &generation,
+                external_generation.as_ref(),
+                &counters,
+                acquire_gen,
+                stream,
+                None,
+                None,
+            );
+            drop(permit);
+        });
+        return;
+    }
+    repool_if_current_sync(
+        idle,
+        generation,
+        external_generation,
+        counters,
+        acquire_gen,
+        stream,
+        worker,
+        worker_pid_hint,
+    );
+    drop(permit);
+}
+
+fn repool_if_current_sync(
+    idle: &Arc<Mutex<VecDeque<IdleEntry>>>,
+    generation: &Arc<AtomicU64>,
+    external_generation: Option<&Arc<ExternalGeneration>>,
+    counters: &Arc<PoolCounters>,
+    acquire_gen: u64,
+    stream: UnixStream,
     mut worker: Option<WorkerRetirement>,
     worker_pid_hint: Option<u32>,
 ) {
-    // Attribution can walk all of /proc on this (response) path, so it runs
-    // only while a worker could be stale (#1019).
     if worker.is_none()
         && external_generation.is_some_and(|external| external.worker_identity_matters())
     {
@@ -2139,6 +2264,7 @@ impl PooledConn {
     /// Record the lsphp worker PID hint advertised in the initial STDERR packet.
     pub fn record_worker_pid(&mut self, pid: u32) {
         self.worker_pid_hint = Some(pid);
+        record_known_lsphp_pid(pid);
     }
 
     /// Mark this connection unusable; it will be dropped, not pooled, on release.
@@ -2218,6 +2344,7 @@ impl Drop for PooledConn {
                     stream,
                     self.worker.take(),
                     self.worker_pid_hint.take(),
+                    self._permit.take(),
                 );
             }
             // else: dropping `stream` closes the fd; the permit drop frees the slot.
@@ -2279,6 +2406,7 @@ impl ReturnGuard {
             );
         } else {
             slot.worker_pid_hint = Some(pid);
+            record_known_lsphp_pid(pid);
         }
     }
 
@@ -2424,6 +2552,7 @@ impl Drop for ReturnGuard {
                     stream,
                     worker,
                     worker_pid_hint,
+                    self._permit.take(),
                 )
             }
         }

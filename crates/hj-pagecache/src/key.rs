@@ -326,9 +326,15 @@ pub fn compute_vary_value_with_defaults<S: AsRef<str>>(
     if vary_cookies.is_empty() {
         return String::new();
     }
-    // Single-pass scan over `cookies.split(';')` (instead of rescanning the full Cookie
-    // header once per configured vary cookie). Zero allocations when no vary cookie matches.
-    let mut matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>> = Vec::new();
+    // Single-pass scan over `cookies.split(';')` using a fixed stack array when
+    // `vary_cookies.len() <= 8` (all real configs), avoiding any heap `Vec`
+    // allocation even when vary cookies match their default value.
+    const STACK_MAX: usize = 8;
+    let use_stack = vary_cookies.len() <= STACK_MAX;
+    let mut stack_matched: [Option<(PhpCookieName<'_>, &str, &str)>; STACK_MAX] =
+        [const { None }; STACK_MAX];
+    let mut heap_matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>> = Vec::new();
+    let mut any_matched = false;
     for pair in cookies.split(';') {
         let pair = pair.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
         let (raw_name, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -341,10 +347,16 @@ pub fn compute_vary_value_with_defaults<S: AsRef<str>>(
             if configured.as_ref() != parsed_name {
                 continue;
             }
-            if matched.is_empty() {
-                matched.resize_with(vary_cookies.len(), || None);
-            }
-            if let Some(slot) = matched.get_mut(idx) {
+            any_matched = true;
+            let slot = if use_stack {
+                stack_matched.get_mut(idx)
+            } else {
+                if heap_matched.is_empty() {
+                    heap_matched.resize_with(vary_cookies.len(), || None);
+                }
+                heap_matched.get_mut(idx)
+            };
+            if let Some(slot) = slot {
                 match slot {
                     // Array-form overrides a scalar (first array wins, matching php_cookie_lookup).
                     Some((PhpCookieName::Array(_), _, _)) => {}
@@ -359,7 +371,15 @@ pub fn compute_vary_value_with_defaults<S: AsRef<str>>(
             }
         }
     }
-    format_vary_matches(vary_cookies, matched, defaults)
+    if !any_matched {
+        return String::new();
+    }
+    let slice: &[Option<(PhpCookieName<'_>, &str, &str)>] = if use_stack {
+        &stack_matched[..vary_cookies.len()]
+    } else {
+        &heap_matched
+    };
+    format_vary_matches_slice(vary_cookies, slice, defaults)
 }
 
 /// Single-pass guest cookie validator + vary extractor: scans `cookies` once,
@@ -374,17 +394,51 @@ pub fn compute_guest_vary_value_with_defaults<S1: AsRef<str>, S2: AsRef<str>>(
     vary_cookies: &[S2],
     defaults: &[(String, String)],
 ) -> Option<String> {
+    compute_guest_vary_value_with_defaults_tiered(
+        cookies,
+        private_session,
+        private_user,
+        private_cookies,
+        vary_cookies,
+        defaults,
+        true,
+    )
+}
+
+/// Tier-aware counterpart to [`compute_guest_vary_value_with_defaults`].
+/// When `private_tier_active` is `false` (neither `--page-cache-private` nor
+/// `--xf-capsule` is enabled), `private_session` (even if also listed in
+/// `private_cookies`, which defaults to `xf_session,xf_user` as a store-side
+/// `Set-Cookie` guard) does not disqualify the public memo, matching
+/// `private_route` returning `PrivateRoute::Public`. `private_user` and any
+/// other `private_cookies` entries remain disqualifying.
+pub fn compute_guest_vary_value_with_defaults_tiered<S1: AsRef<str>, S2: AsRef<str>>(
+    cookies: &str,
+    private_session: &str,
+    private_user: &str,
+    private_cookies: &[S1],
+    vary_cookies: &[S2],
+    defaults: &[(String, String)],
+    private_tier_active: bool,
+) -> Option<String> {
     let sess = private_session.trim();
     let user = private_user.trim();
     let is_private_name = |name: &str| -> bool {
-        (!sess.is_empty() && name.eq_ignore_ascii_case(sess))
+        (private_tier_active && !sess.is_empty() && name.eq_ignore_ascii_case(sess))
             || (!user.is_empty() && name.eq_ignore_ascii_case(user))
             || private_cookies.iter().any(|p| {
                 let p = p.as_ref().trim();
-                !p.is_empty() && name.eq_ignore_ascii_case(p)
+                !p.is_empty()
+                    && (private_tier_active || sess.is_empty() || !p.eq_ignore_ascii_case(sess))
+                    && name.eq_ignore_ascii_case(p)
             })
     };
-    let mut matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>> = Vec::new();
+    const STACK_CAP: usize = 8;
+    let use_stack = vary_cookies.len() <= STACK_CAP;
+    let mut stack_matched: [Option<(PhpCookieName<'_>, &str, &str)>; STACK_CAP] =
+        [const { None }; STACK_CAP];
+    let mut any_stack = false;
+    let mut heap_matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>> = Vec::new();
     for pair in cookies.split(';') {
         let pair_php = pair.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
         let (raw_name, value) = pair_php.split_once('=').unwrap_or((pair_php, ""));
@@ -411,10 +465,16 @@ pub fn compute_guest_vary_value_with_defaults<S1: AsRef<str>, S2: AsRef<str>>(
             if configured.as_ref() != parsed_name {
                 continue;
             }
-            if matched.is_empty() {
-                matched.resize_with(vary_cookies.len(), || None);
-            }
-            if let Some(slot) = matched.get_mut(idx) {
+            let slot = if use_stack {
+                any_stack = true;
+                stack_matched.get_mut(idx)
+            } else {
+                if heap_matched.is_empty() {
+                    heap_matched.resize_with(vary_cookies.len(), || None);
+                }
+                heap_matched.get_mut(idx)
+            };
+            if let Some(slot) = slot {
                 match slot {
                     Some((PhpCookieName::Array(_), _, _)) => {}
                     Some((PhpCookieName::Scalar(_), _, _)) if is_array => {
@@ -428,46 +488,116 @@ pub fn compute_guest_vary_value_with_defaults<S1: AsRef<str>, S2: AsRef<str>>(
             }
         }
     }
-    Some(format_vary_matches(vary_cookies, matched, defaults))
+    if use_stack {
+        if !any_stack {
+            return Some(String::new());
+        }
+        Some(format_vary_matches_slice(
+            vary_cookies,
+            stack_matched.get(..vary_cookies.len()).unwrap_or(&[]),
+            defaults,
+        ))
+    } else {
+        if heap_matched.is_empty() {
+            return Some(String::new());
+        }
+        Some(format_vary_matches_slice(
+            vary_cookies,
+            &heap_matched,
+            defaults,
+        ))
+    }
 }
 
-fn format_vary_matches<S: AsRef<str>>(
+fn format_vary_matches_slice<S: AsRef<str>>(
     vary_cookies: &[S],
-    matched: Vec<Option<(PhpCookieName<'_>, &str, &str)>>,
+    matched: &[Option<(PhpCookieName<'_>, &str, &str)>],
     defaults: &[(String, String)],
 ) -> String {
-    if matched.is_empty() {
-        return String::new();
-    }
-    let mut found: Vec<(&str, String)> = Vec::new();
-    for (configured, slot) in vary_cookies.iter().zip(matched.into_iter()) {
-        let Some((parsed, raw_name, value)) = slot else {
+    let mut indices: [usize; 8] = [0; 8];
+    let mut heap_indices: Vec<usize> = Vec::new();
+    let mut count = 0usize;
+    let use_stack = vary_cookies.len() <= 8;
+    for (idx, (configured, slot)) in vary_cookies.iter().zip(matched.iter()).enumerate() {
+        let Some((parsed, _, value)) = slot else {
             continue;
         };
         let configured_name = configured.as_ref();
         let is_default = matches!(parsed, PhpCookieName::Scalar(_))
             && defaults
                 .iter()
-                .any(|(n, v)| n == configured_name && v == value);
+                .any(|(n, v)| n == configured_name && v == *value);
         if !is_default {
-            found.push((configured_name, cookie_vary_token(&parsed, raw_name, value)));
+            if use_stack {
+                if let Some(dst) = indices.get_mut(count) {
+                    *dst = idx;
+                }
+                count += 1;
+            } else {
+                heap_indices.push(idx);
+            }
         }
     }
-    if found.is_empty() {
-        return String::new();
-    }
-    found.sort_by(|a, b| a.0.cmp(b.0));
-    let cap = found.iter().map(|(n, v)| n.len() + v.len() + 2).sum();
-    let mut out = String::with_capacity(cap);
-    for (i, (n, v)) in found.iter().enumerate() {
+    let active: &mut [usize] = if use_stack {
+        if count == 0 {
+            return String::new();
+        }
+        indices.get_mut(..count).unwrap_or(&mut [])
+    } else {
+        if heap_indices.is_empty() {
+            return String::new();
+        }
+        &mut heap_indices
+    };
+    active.sort_by(|&a, &b| {
+        let na = vary_cookies.get(a).map_or("", AsRef::as_ref);
+        let nb = vary_cookies.get(b).map_or("", AsRef::as_ref);
+        na.cmp(nb)
+    });
+    let mut out = String::with_capacity(active.len().saturating_mul(24));
+    for (i, &idx) in active.iter().enumerate() {
+        let Some(configured) = vary_cookies.get(idx) else {
+            continue;
+        };
+        let Some(Some((parsed, raw_name, value))) = matched.get(idx) else {
+            continue;
+        };
         if i > 0 {
             out.push(';');
         }
-        out.push_str(n);
+        out.push_str(configured.as_ref());
         out.push('=');
-        out.push_str(v);
+        write_cookie_vary_token_into(&mut out, parsed, raw_name, value);
     }
     out
+}
+
+fn write_cookie_vary_token_into(
+    out: &mut String,
+    parsed: &PhpCookieName<'_>,
+    raw_name: &str,
+    value: &str,
+) {
+    use std::fmt::Write as _;
+    use std::hash::{Hash, Hasher};
+    match parsed {
+        PhpCookieName::Scalar(_) => {
+            if value.len() <= 62 {
+                out.push_str("v:");
+                out.push_str(value);
+            } else {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                value.hash(&mut h);
+                let _ = write!(out, "h:{:016x}", h.finish());
+            }
+        }
+        PhpCookieName::Array(_) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            raw_name.hash(&mut h);
+            value.hash(&mut h);
+            let _ = write!(out, "a:{:016x}", h.finish());
+        }
+    }
 }
 
 /// Build a public key carrying a vary discriminant.

@@ -45,8 +45,8 @@ pub use key::{
 };
 pub use proto::esi_requested;
 pub use proto::{
-    LsCacheControl, Purge, StdCacheControl, parse_lscache_control, parse_purge,
-    parse_std_cache_control, parse_tags, parse_vary,
+    LsCacheControl, Purge, ScopedPurge, StdCacheControl, parse_lscache_control, parse_purge,
+    parse_purge_scoped, parse_std_cache_control, parse_tags, parse_vary,
 };
 pub use shared_paths::{SharedPathMatcher, parse_shared_paths, path_has_segment_prefix};
 pub use store::{

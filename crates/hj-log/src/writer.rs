@@ -186,10 +186,13 @@ impl Writer {
     /// Re-open the live path (used after the file was renamed away, e.g. by
     /// `logrotate`, or on an explicit [`Msg::Reopen`]).
     fn reopen(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+        let flush_err = self.file.flush().err();
         let next = Writer::open_with_archiver(self.cfg.clone(), self.archiver.clone())?;
         self.file = next.file;
         self.size = next.size;
+        if let Some(err) = flush_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -528,7 +531,12 @@ fn run_with_archiver(
                     Some(Cow::Owned(line))
                 }
                 Some(Msg::Chunk(bytes, lines)) => {
-                    coalesce_until = None;
+                    if writer
+                        .as_ref()
+                        .is_some_and(|w| w.file.buffer().len() >= 64 * 1024)
+                    {
+                        coalesce_until = None;
+                    }
                     saw_chunk = true;
                     depth.fetch_sub(u64::from(lines), Ordering::Relaxed);
                     raw_chunk = Some(bytes);

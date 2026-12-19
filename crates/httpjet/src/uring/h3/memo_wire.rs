@@ -99,6 +99,143 @@ pub(super) fn write_h3_memo_hit_direct(
     shared_headers: &Arc<http::HeaderMap>,
     body: &Bytes,
 ) -> bool {
+    if st.control_setup
+        && st.qpack_dyn.is_enabled()
+        && shared_headers.len() >= qpack_dyn::MIN_DYNAMIC_HEADERS
+    {
+        let stream_u64 = u64::from(stream);
+        let head =
+            st.qpack_dyn
+                .encode_shared_200_with_body_len(stream_u64, shared_headers, body.len());
+        let _ = flush_qpack_encoder_stream(conn, st);
+        if body.is_empty() {
+            let mut ss = conn.send_stream(stream);
+            let mut chunk = [head];
+            let res = ss.write_chunks(&mut chunk);
+            let [rem] = chunk;
+            match res {
+                Ok(_) if rem.is_empty() => {
+                    let _ = ss.finish();
+                    st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                    return true;
+                }
+                Ok(written) => {
+                    let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
+                        if written.bytes > 0 {
+                            let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                            cancel_dispatched_request(st, stream);
+                            return true;
+                        }
+                        st.qpack_dyn.rollback_stream_ric(stream_u64);
+                        return false;
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::contiguous(rem, lease),
+                        None,
+                        None,
+                    );
+                    return true;
+                }
+                Err(WriteError::Blocked) => {
+                    let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
+                        st.qpack_dyn.rollback_stream_ric(stream_u64);
+                        return false;
+                    };
+                    write_direct_or_queue(
+                        conn,
+                        st,
+                        stream,
+                        PendingPart::contiguous(rem, lease),
+                        None,
+                        None,
+                    );
+                    return true;
+                }
+                Err(WriteError::Stopped(_)) => {
+                    st.qpack_dyn.rollback_stream_ric(stream_u64);
+                    return true;
+                }
+                Err(_) => {
+                    st.qpack_dyn.rollback_stream_ric(stream_u64);
+                    cancel_dispatched_request(st, stream);
+                    return true;
+                }
+            }
+        }
+        let mut ss = conn.send_stream(stream);
+        let mut chunks = [head, body.clone()];
+        match ss.write_chunks(&mut chunks) {
+            Ok(_) if chunks.iter().all(Bytes::is_empty) => {
+                let _ = ss.finish();
+                st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                return true;
+            }
+            res @ (Ok(_) | Err(WriteError::Blocked)) => {
+                let wrote_any = matches!(res, Ok(w) if w.bytes > 0);
+                let [h_rem, b_rem] = chunks;
+                let mut parts = std::collections::VecDeque::with_capacity(2);
+                if !h_rem.is_empty() {
+                    let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), h_rem.len())
+                    else {
+                        if wrote_any {
+                            let _ = ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                            cancel_dispatched_request(st, stream);
+                            return true;
+                        }
+                        st.qpack_dyn.rollback_stream_ric(stream_u64);
+                        return false;
+                    };
+                    parts.push_back(PendingPart::contiguous(h_rem, lease));
+                }
+                if !b_rem.is_empty() {
+                    let lease = match st.egress_budget.as_ref() {
+                        Some(budget) => match budget.reserve_with_shared(0, b_rem.len()) {
+                            Some(l) => Some(l),
+                            None => {
+                                if wrote_any {
+                                    let _ =
+                                        ss.reset(quinn_proto::VarInt::from_u32(H3_INTERNAL_ERROR));
+                                    cancel_dispatched_request(st, stream);
+                                    return true;
+                                }
+                                st.qpack_dyn.rollback_stream_ric(stream_u64);
+                                return false;
+                            }
+                        },
+                        None => None,
+                    };
+                    parts.push_back(PendingPart::contiguous(b_rem, lease));
+                }
+                if parts.is_empty() {
+                    let _ = ss.finish();
+                    st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                } else {
+                    st.pending.insert(
+                        stream,
+                        PendingSend {
+                            completion: None,
+                            parts,
+                            fin: true,
+                            stall: advance_send_stall(None, 0, true, Instant::now()),
+                        },
+                    );
+                }
+                return true;
+            }
+            Err(WriteError::Stopped(_)) => {
+                st.qpack_dyn.rollback_stream_ric(stream_u64);
+                return true;
+            }
+            Err(_) => {
+                st.qpack_dyn.rollback_stream_ric(stream_u64);
+                cancel_dispatched_request(st, stream);
+                return true;
+            }
+        }
+    }
     const H3_COALESCE_BODY_MAX: usize = 4096;
     if body.len() <= H3_COALESCE_BODY_MAX {
         enum SmallWrite {
@@ -135,7 +272,11 @@ pub(super) fn write_h3_memo_hit_direct(
             }
         };
         match outcome {
-            SmallWrite::Done | SmallWrite::Stopped => true,
+            SmallWrite::Done => {
+                st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                true
+            }
+            SmallWrite::Stopped => true,
             SmallWrite::Partial { rem, wrote_any } => {
                 let Ok(lease) = reserve_h3_egress(st.egress_budget.as_ref(), rem.len()) else {
                     if wrote_any {
@@ -220,7 +361,11 @@ pub(super) fn write_h3_memo_hit_direct(
         });
 
         match outcome {
-            LargeWrite::Done | LargeWrite::Stopped => true,
+            LargeWrite::Done => {
+                st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                true
+            }
+            LargeWrite::Stopped => true,
             LargeWrite::Error => {
                 cancel_dispatched_request(st, stream);
                 true

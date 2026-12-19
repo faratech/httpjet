@@ -273,11 +273,12 @@ fn vary_same(a: &[VaryItem], b: &[VaryItem]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(super) struct ReplayOptions {
     pub inm_synthesizable: bool,
     pub precompressed_sibling: bool,
     pub promoted_file: bool,
+    pub compact_body: bool,
 }
 
 struct MemoEntry {
@@ -324,18 +325,34 @@ struct Memo {
     bytes: usize,
     /// Number of variants across `map` (the [`MAX_ENTRIES`] cap).
     count: usize,
-    /// `(expires, base-key hash)` per store, in store order. A record can
-    /// outlive its entry (replaced, drained, probed away); reclaiming it then
-    /// only drops whatever in that bucket has expired.
-    expiry: VecDeque<(Instant, u64)>,
+    /// `(expires, base-key hash)` per store, split by TTL class so long-lived
+    /// (<= 30 s) page entries never head-of-line block reclamation of 1 s static
+    /// entries behind them.
+    expiry_short: VecDeque<(Instant, u64)>,
+    expiry_long: VecDeque<(Instant, u64)>,
 }
+
+const SHORT_EXPIRY_CUTOFF: Duration = Duration::from_secs(2);
 
 impl Memo {
     fn clear(&mut self) {
         self.map.clear();
-        self.expiry.clear();
+        self.expiry_short.clear();
+        self.expiry_long.clear();
         self.bytes = 0;
         self.count = 0;
+    }
+
+    fn queued_len(&self) -> usize {
+        self.expiry_short.len() + self.expiry_long.len()
+    }
+
+    fn push_expiry(&mut self, now: Instant, expires: Instant, h: u64) {
+        if expires.saturating_duration_since(now) <= SHORT_EXPIRY_CUTOFF {
+            self.expiry_short.push_back((expires, h));
+        } else {
+            self.expiry_long.push_back((expires, h));
+        }
     }
 
     /// Drop bucket `h`'s expired variants; `true` while any variant is left.
@@ -363,44 +380,92 @@ impl Memo {
 
     fn reclaim_expired(&mut self, now: Instant) {
         for _ in 0..RECLAIM_BATCH {
-            match self.expiry.front() {
-                Some(&(expires, h)) if expires <= now => {
-                    self.expiry.pop_front();
-                    self.drop_expired(h, now);
-                }
-                _ => return,
+            let short_due = self
+                .expiry_short
+                .front()
+                .is_some_and(|&(expires, _)| expires <= now);
+            if short_due && let Some((_, h)) = self.expiry_short.pop_front() {
+                self.drop_expired(h, now);
+                continue;
             }
+            let long_due = self
+                .expiry_long
+                .front()
+                .is_some_and(|&(expires, _)| expires <= now);
+            if long_due && let Some((_, h)) = self.expiry_long.pop_front() {
+                self.drop_expired(h, now);
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn pop_oldest_expiry(&mut self) -> Option<(Instant, u64)> {
+        match (self.expiry_short.front(), self.expiry_long.front()) {
+            (Some(&(se, _)), Some(&(le, _))) => {
+                if se <= le {
+                    self.expiry_short.pop_front()
+                } else {
+                    self.expiry_long.pop_front()
+                }
+            }
+            (Some(_), None) => self.expiry_short.pop_front(),
+            (None, Some(_)) => self.expiry_long.pop_front(),
+            (None, None) => None,
         }
     }
 
     fn evict_for_capacity(&mut self, incoming_bytes: usize, now: Instant) {
-        if self.expiry.len() >= MAX_QUEUED {
-            self.clear();
-            return;
-        }
-        // First drain all expired entries from the front of the expiry queue.
-        while let Some(&(expires, h)) = self.expiry.front() {
+        // First drain all expired entries from the fronts of both TTL queues.
+        while let Some(&(expires, h)) = self.expiry_short.front() {
             if expires > now {
                 break;
             }
-            self.expiry.pop_front();
+            self.expiry_short.pop_front();
             self.drop_expired(h, now);
         }
-        // If still over budget, evict oldest buckets incrementally instead of
+        while let Some(&(expires, h)) = self.expiry_long.front() {
+            if expires > now {
+                break;
+            }
+            self.expiry_long.pop_front();
+            self.drop_expired(h, now);
+        }
+        if self.queued_len() >= MAX_QUEUED {
+            self.clear();
+            return;
+        }
+        // If still over budget, evict oldest entries incrementally instead of
         // wiping the entire 2,048-entry hot working set via `self.clear()`.
         while (self.count >= MAX_ENTRIES || self.bytes + incoming_bytes > MAX_BYTES)
-            && let Some((_, h)) = self.expiry.pop_front()
+            && let Some((record_expires, h)) = self.pop_oldest_expiry()
         {
-            if let Some(bucket) = self.map.remove(&h) {
-                for e in bucket {
-                    self.bytes -= e.body.len();
-                    self.count -= 1;
+            self.drop_expired(h, now);
+            if self.count < MAX_ENTRIES && self.bytes + incoming_bytes <= MAX_BYTES {
+                break;
+            }
+            let Memo {
+                map, bytes, count, ..
+            } = self;
+            if let Some(bucket) = map.get_mut(&h) {
+                // Only evict variants at or older than this queue record so a stale
+                // earlier record does not discard an in-place refreshed entry.
+                bucket.retain(|e| {
+                    let keep = e.expires > record_expires;
+                    if !keep {
+                        *bytes -= e.body.len();
+                        *count -= 1;
+                    }
+                    keep
+                });
+                if bucket.is_empty() {
+                    map.remove(&h);
                 }
             }
         }
         if self.count >= MAX_ENTRIES
             || self.bytes + incoming_bytes > MAX_BYTES
-            || self.expiry.len() >= MAX_QUEUED
+            || self.queued_len() >= MAX_QUEUED
         {
             self.clear();
         }
@@ -1202,7 +1267,7 @@ pub(super) fn store_until_opts(
         // Held for the memo's TTL. A pooled egress buffer (marked `FreshBody` by its producer)
         // or a page-cache body (which may slice a larger backing allocation) is copied out so
         // the memo entry cannot pin a multi-MiB parent buffer beyond its accounted length.
-        body: if is_page
+        body: if (is_page && !replay.compact_body)
             || resp
                 .extensions()
                 .get::<hj_core::FreshBody>()
@@ -1219,11 +1284,11 @@ pub(super) fn store_until_opts(
         m.reclaim_expired(now);
         if m.count >= MAX_ENTRIES
             || m.bytes + entry.body.len() > MAX_BYTES
-            || m.expiry.len() >= MAX_QUEUED
+            || m.queued_len() >= MAX_QUEUED
         {
             m.evict_for_capacity(entry.body.len(), now);
         }
-        m.expiry.push_back((expires, h));
+        m.push_expiry(now, expires, h);
         let Memo {
             map, bytes, count, ..
         } = &mut *m;
@@ -2155,7 +2220,7 @@ mod tests {
     fn accounting() -> (usize, usize, usize, usize) {
         MEMO.with(|m| {
             let m = m.borrow();
-            (m.count, m.bytes, m.map.len(), m.expiry.len())
+            (m.count, m.bytes, m.map.len(), m.queued_len())
         })
     }
 
@@ -2381,5 +2446,68 @@ mod tests {
             hit.headers()[http::header::LOCATION],
             "https://canon.test/new-route"
         );
+    }
+
+    #[test]
+    fn long_lived_page_entry_does_not_block_short_static_reclamation() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let (_store, _page_key, lease) = page_lease();
+        let t0 = Instant::now();
+        let mut k_page = key("/long-page", b"");
+        k_page.allow_page_responses = true;
+        let mut r_page = http::Response::new(Body::Full(Bytes::from_static(b"<html>page</html>")));
+        r_page
+            .headers_mut()
+            .insert(http::header::AGE, http::HeaderValue::from_static("0"));
+        r_page
+            .extensions_mut()
+            .insert(crate::lscache::PublicResponseMemo {
+                key_hash: 999,
+                purge_epoch: 0,
+                stored_at: t0,
+                fresh_until: t0 + Duration::from_secs(30),
+                initial_age_secs: 0,
+                deadline: t0 + Duration::from_secs(30),
+                lease,
+            });
+        assert!(store_until(
+            &k_page,
+            Vec::new(),
+            &r_page,
+            t0,
+            t0 + Duration::from_secs(30)
+        ));
+
+        let r_static = http::Response::new(Body::Full(Bytes::from_static(b"static")));
+        for step in 0..4_200u64 {
+            let now = t0 + Duration::from_millis(step * 4);
+            let path = format!("/asset-{}.js", step % 256);
+            let k_static = key(&path, b"");
+            assert!(store_until(
+                &k_static,
+                Vec::new(),
+                &r_static,
+                now,
+                now + TTL
+            ));
+        }
+
+        let t_check = t0 + Duration::from_millis(4_200 * 4);
+        let client_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let probed = probe_serve(
+            &k_page,
+            &req(&[]),
+            &ua_cache(),
+            t_check,
+            false,
+            || Ok::<_, ()>(client_ip),
+            |_| true,
+            (),
+        );
+        assert!(
+            probed.is_some(),
+            "live 30s page entry must survive >MAX_QUEUED 1s static refreshes without triggering clear()"
+        );
+        MEMO.with(|m| m.borrow_mut().clear());
     }
 }

@@ -396,8 +396,8 @@ impl IoUringDriver {
                 // Submit and Wait without timeout
                 submit_event_wait(inner, None)?;
             }
-        } else {
-            // Submit only
+        } else if !inner.uring.submission().is_empty() {
+            // Submit only when there are actually staged SQEs.
             inner.uring.submit()?;
         }
 
@@ -411,12 +411,12 @@ impl IoUringDriver {
         // Process CQ
         inner.tick()?;
 
-        // A foreign waker that arrived while this thread was blocked is queued, with the eventfd
-        // completion that woke us. Draining it now runs its task in this pass; left for the next
-        // park it costs an `io_uring_enter` with nothing to submit before the task can run.
+        // A foreign waker that arrived while this thread was blocked or busy is queued,
+        // with the eventfd completion that woke us. Draining it now runs its task in this
+        // pass; left for the next park it costs an `io_uring_enter` before the task can run.
         // `HJ_MONOIO_WAKE_DRAIN=0` restores the old behaviour.
         #[cfg(feature = "sync")]
-        if need_wait && wake_drain_enabled() {
+        if wake_drain_enabled() {
             while let Ok(w) = inner.waker_receiver.try_recv() {
                 w.wake();
             }
@@ -458,8 +458,16 @@ impl Driver for IoUringDriver {
 
     fn submit(&self) -> io::Result<()> {
         let inner = unsafe { &mut *self.inner.get() };
-        inner.submit()?;
+        if !inner.uring.submission().is_empty() {
+            inner.submit()?;
+        }
         inner.tick()?;
+        #[cfg(feature = "sync")]
+        if wake_drain_enabled() {
+            while let Ok(w) = inner.waker_receiver.try_recv() {
+                w.wake();
+            }
+        }
         Ok(())
     }
 
@@ -509,11 +517,51 @@ impl UringInner {
     /// operation keeps its handle in the slab until its completion), so clearing it here
     /// can never redirect a queued entry, and the pool may hand the slot out again.
     fn clear_retired_fixed(&mut self) {
-        while let Some((slot, release)) = self.fixed.next_retired() {
-            let _ = self.uring.submitter().register_files_update(slot, &[-1]);
-            self.fixed.unregistered(slot);
-            if let Some(release) = release {
-                release(slot);
+        let mut batch: [(u32, Option<fn(u32)>); 16] = [(0, None); 16];
+        const UNSET: [RawFd; 16] = [-1; 16];
+        loop {
+            let mut n = 0usize;
+            while n < batch.len() {
+                let Some(item) = self.fixed.next_retired() else {
+                    break;
+                };
+                batch[n] = item;
+                n += 1;
+            }
+            if n == 0 {
+                break;
+            }
+            if n > 1 {
+                batch[..n].sort_unstable_by_key(|(slot, _)| *slot);
+            }
+            let mut i = 0usize;
+            while i < n {
+                let start = batch[i].0;
+                let mut run = 1usize;
+                while i + run < n && batch[i + run].0 == start + run as u32 {
+                    run += 1;
+                }
+                loop {
+                    match self
+                        .uring
+                        .submitter()
+                        .register_files_update(start, &UNSET[..run])
+                    {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        _ => break,
+                    }
+                }
+                for j in i..i + run {
+                    let slot = batch[j].0;
+                    self.fixed.unregistered(slot);
+                    if let Some(release) = batch[j].1.take() {
+                        release(slot);
+                    }
+                }
+                i += run;
+            }
+            if n < batch.len() {
+                break;
             }
         }
     }

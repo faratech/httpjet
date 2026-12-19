@@ -109,15 +109,14 @@ pub(crate) fn probe_borrowed_h2_memo(
     headers: &http::HeaderMap,
     batch_now: Option<std::time::Instant>,
     visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes, bool) -> bool,
-) -> bool {
+) -> BorrowedMemoOutcome {
     if proto != Proto::Http2 {
-        return false;
+        return BorrowedMemoOutcome::Bypassed;
     }
     if template_id != 0
         && !state.request_id_header
         && state.waf.is_none()
         && state.extensions.is_empty()
-        && (is_tls || state.mtls_required_vhosts.is_empty())
     {
         #[cfg(feature = "otel")]
         let otel_on = crate::otel::enabled();
@@ -132,31 +131,42 @@ pub(crate) fn probe_borrowed_h2_memo(
             let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
             let fast_hit = H2_MEMO_HINTS.with(|cell| {
                 let mut table = cell.borrow_mut();
-                let Some(hint) = table.get_mut(slot_idx).and_then(Option::as_mut) else {
+                let Some(slot) = table.get_mut(slot_idx) else {
+                    return false;
+                };
+                let Some(hint) = slot.as_mut() else {
                     return false;
                 };
                 if hint.template_id != template_id
-                    || hint.state_ptr != state_ptr
-                    || hint.generation != state.generation
                     || hint.peer_ip != peer_ip
                     || hint.is_tls != is_tls
                     || hint.client_auth_requested != client_auth_requested
                     || hint.peer_unix != peer_unix
-                    || hint.purge_epoch != purge_epoch
-                    || hint.response_epoch.as_deref() != state.response_cache_epoch.as_deref()
                 {
                     return false;
                 }
                 let now = batch_now.unwrap_or_else(std::time::Instant::now);
-                if now >= hint.expires {
+                // A stale hint can never hit again: drop it so its body does not
+                // outlive the memo budget that admitted it.
+                if hint.state_ptr != state_ptr
+                    || hint.generation != state.generation
+                    || hint.purge_epoch != purge_epoch
+                    || hint.response_epoch.as_deref() != state.response_cache_epoch.as_deref()
+                    || now >= hint.expires
+                    || hint
+                        .page
+                        .as_ref()
+                        .is_some_and(|page| now >= page.deadline || !page.lease.is_current())
+                {
+                    *slot = None;
                     return false;
                 }
-                if let Some(page) = hint.page.as_mut() {
-                    if now >= page.deadline || !page.lease.is_current() {
-                        return false;
-                    }
-                    refresh_page_age_in_place(page, &mut hint.headers, now);
-                }
+                let Some(hint) = slot.as_mut() else {
+                    return false;
+                };
+                // Phase-align `Age` and `Date` header updates onto the same 1-second
+                // `date_sec` tick so `Arc::make_mut` (which invalidates all 32 H2
+                // connections' HPACK caches) fires at most 1x/sec instead of 2x/sec.
                 let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
                 if let Some(new_date) = changed {
                     if !refresh_date_and_expires_in_place(
@@ -166,6 +176,9 @@ pub(crate) fn probe_borrowed_h2_memo(
                         hint.expires_delta_secs,
                     ) {
                         return false;
+                    }
+                    if let Some(page) = hint.page.as_mut() {
+                        refresh_page_age_in_place(page, &mut hint.headers, now);
                     }
                     hint.date_sec = date_sec;
                 }
@@ -232,10 +245,11 @@ pub(crate) fn probe_borrowed_h2_memo(
                 true
             });
             if fast_hit {
-                return true;
+                return BorrowedMemoOutcome::Hit;
             }
         }
     }
+    let mut probed_miss = false;
     if let Some((hdrs, body)) = probe_borrowed_memo_inner(
         state,
         listener,
@@ -251,12 +265,14 @@ pub(crate) fn probe_borrowed_h2_memo(
         headers,
         None,
         None,
-        None,
+        Some(&mut probed_miss),
     ) {
         visit(&hdrs, &body, false);
-        true
+        BorrowedMemoOutcome::Hit
+    } else if probed_miss {
+        BorrowedMemoOutcome::Missed
     } else {
-        false
+        BorrowedMemoOutcome::Bypassed
     }
 }
 
@@ -694,6 +710,25 @@ fn flush_h3_raw_memo_hint(state: &ServerState, hint: &mut H3RawMemoHint) {
     }
 }
 
+/// Flush all pending batched hits from `H3_RAW_MEMO_HINTS` on the calling worker
+/// thread (called on H3 shutdown and periodic maintenance so idle connections
+/// never lose buffered access logs or metrics).
+pub(crate) fn flush_all_h3_raw_memo_hints(state: &ServerState) {
+    let state_ptr = std::ptr::from_ref(state) as usize;
+    H3_RAW_MEMO_HINTS.with(|cell| {
+        if let Ok(mut table) = cell.try_borrow_mut() {
+            for slot in table.iter_mut() {
+                if let Some(hint) = slot.as_mut()
+                    && hint.state_ptr == state_ptr
+                    && hint.pending_hits > 0
+                {
+                    flush_h3_raw_memo_hint(state, hint);
+                }
+            }
+        }
+    });
+}
+
 thread_local! {
     static H3_RAW_MEMO_HINTS: std::cell::RefCell<[Option<H3RawMemoHint>; H3_RAW_MEMO_SLOTS]> =
         const { std::cell::RefCell::new([const { None }; H3_RAW_MEMO_SLOTS]) };
@@ -987,15 +1022,14 @@ fn probe_borrowed_memo_inner(
                 Arc::clone(&entry.vhost_name),
                 entry.vhost_idx,
                 entry.trusted_proxy,
-                entry.log.clone(),
             ))
         } else {
             None
         }
     });
-    let (vhost_name_owned, cached_vhost_idx, trusted_proxy, cached_log) =
+    let (vhost_name_owned, cached_vhost_idx, trusted_proxy, mut cached_log) =
         if let Some(hit) = cached_route {
-            (hit.0, Some(hit.1), hit.2, Some(hit.3))
+            (hit.0, Some(hit.1), hit.2, None)
         } else {
             let (vhost_name, vhost_cfg, _) =
                 state.router.resolve_ref_with_exact(listener, Some(host))?;
@@ -1052,10 +1086,11 @@ fn probe_borrowed_memo_inner(
     let key = fast_memo::MemoKey {
         generation: state.generation,
         allow_file_replay: fast_memo::allow_file_replay(proto, 0),
-        allow_page_responses: state
-            .page_cache
-            .as_ref()
-            .is_some_and(|store| store.config().response_memo)
+        allow_page_responses: (!has_cookie || guest_cookie_vary.is_some())
+            && state
+                .page_cache
+                .as_ref()
+                .is_some_and(|store| store.config().response_memo)
             && !facts.has_cc_or_pragma,
         response_epoch: state.response_cache_epoch.as_deref(),
         purge_epoch,
@@ -1142,6 +1177,24 @@ fn probe_borrowed_memo_inner(
     } else {
         record_fast_memo_hit(state, vhost_name, peer_ip, page.clone())
     };
+    // Defer cloning `Option<Arc<AccessLogger>>` from `BORROWED_ROUTE_CACHE` until
+    // after `MEMO` hits so misses pay zero atomic `Arc` RMWs.
+    if cached_log.is_none() {
+        cached_log = BORROWED_ROUTE_CACHE.with(|cell| {
+            let borrow = cell.borrow();
+            let entry = borrow.get(route_slot).and_then(Option::as_ref)?;
+            if entry.state_ptr == state_ptr
+                && entry.generation == state.generation
+                && entry.peer_ip == peer_ip
+                && entry.host == host
+                && entry.listener == listener
+            {
+                Some(entry.log.clone())
+            } else {
+                None
+            }
+        });
+    }
     let log_owned = cached_log.flatten();
     let log = log_owned.as_ref();
     let req_id = if log.is_some() {

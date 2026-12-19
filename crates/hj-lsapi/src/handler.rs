@@ -82,9 +82,11 @@ use crate::body_writer::{BodyWriteError, ScannedBodyWriter};
 use crate::cgi::CgiEnvBuilder;
 use crate::monitor::{InFlightGuard, Monitor};
 use crate::pool::{DialAdmission, LsapiPool, ResponseBodyPath, ReturnGuard, TrialGuard};
+#[cfg(test)]
+use crate::proto::WireHeader;
 use crate::proto::{
     ENDIAN_BIT, HOST_LSAPI_ENDIAN, LsapiFrame, PACKET_HEADER_LEN, PacketType, RespHeader,
-    SpecialEnvType, VERSION_B0, VERSION_B1, WireHeader,
+    SpecialEnvType, VERSION_B0, VERSION_B1,
 };
 use crate::supervisor::WorkerState;
 
@@ -841,7 +843,7 @@ pub fn parse_inline_response_head_raw(
                 i32::from_be_bytes(arr)
             };
             if (0..=64).contains(&n) {
-                (n as usize) + 2
+                (n as usize) + 2 + RESPONSE_HEADER_SLACK
             } else {
                 16 + RESPONSE_HEADER_SLACK
             }
@@ -3556,7 +3558,7 @@ fn log_stderr(body: &[u8]) {
     }
 }
 
-fn lsapi_worker_pid(body: &[u8]) -> Option<u32> {
+pub fn lsapi_worker_pid(body: &[u8]) -> Option<u32> {
     if body.len() != 8 || &body[..4] != b"\0PID" {
         return None;
     }

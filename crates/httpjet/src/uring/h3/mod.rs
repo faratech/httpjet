@@ -19,8 +19,414 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::collections::HashMap;
 
-type FxConnMap<V> = FxHashMap<ConnectionHandle, V>;
-type FxConnSet = FxHashSet<ConnectionHandle>;
+const CONN_SLAB_CAP: usize = 65_536;
+
+/// Dense slab-indexed map keyed by `quinn_proto::ConnectionHandle(usize)`.
+/// Replaces `FxHashMap<ConnectionHandle, V>` with O(1) direct indexing and zero hashing,
+/// falling back to a side map only for handles `>= CONN_SLAB_CAP`.
+struct ConnMap<V> {
+    slots: Vec<Option<(ConnectionHandle, V)>>,
+    overflow: Option<Box<FxHashMap<ConnectionHandle, V>>>,
+    len: usize,
+}
+
+impl<V> Default for ConnMap<V> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            overflow: None,
+            len: 0,
+        }
+    }
+}
+
+impl<V> ConnMap<V> {
+    #[inline]
+    fn get(&self, key: &ConnectionHandle) -> Option<&V> {
+        if key.0 < CONN_SLAB_CAP {
+            self.slots
+                .get(key.0)
+                .and_then(Option::as_ref)
+                .map(|(_, v)| v)
+        } else {
+            self.overflow.as_ref().and_then(|m| m.get(key))
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &ConnectionHandle) -> Option<&mut V> {
+        if key.0 < CONN_SLAB_CAP {
+            self.slots
+                .get_mut(key.0)
+                .and_then(Option::as_mut)
+                .map(|(_, v)| v)
+        } else {
+            self.overflow.as_mut().and_then(|m| m.get_mut(key))
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &ConnectionHandle) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: ConnectionHandle, value: V) -> Option<V> {
+        if key.0 < CONN_SLAB_CAP {
+            if key.0 >= self.slots.len() {
+                self.slots.resize_with(key.0 + 1, || None);
+            }
+            let Some(slot) = self.slots.get_mut(key.0) else {
+                return None;
+            };
+            let prev = slot.replace((key, value)).map(|(_, v)| v);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        } else {
+            let map = self
+                .overflow
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            let prev = map.insert(key, value);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &ConnectionHandle) -> Option<V> {
+        let prev = if key.0 < CONN_SLAB_CAP {
+            self.slots
+                .get_mut(key.0)
+                .and_then(Option::take)
+                .map(|(_, v)| v)
+        } else {
+            self.overflow.as_mut().and_then(|m| m.remove(key))
+        };
+        if prev.is_some() {
+            self.len -= 1;
+            if key.0 < CONN_SLAB_CAP {
+                while self.slots.last().is_some_and(Option::is_none) {
+                    self.slots.pop();
+                }
+                if self.slots.capacity() > 256 && self.slots.len() * 4 < self.slots.capacity() {
+                    self.slots.shrink_to(self.slots.len().max(64));
+                }
+            }
+        }
+        prev
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots.clear();
+        if let Some(m) = self.overflow.as_mut() {
+            m.clear();
+        }
+        self.len = 0;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn keys(&self) -> impl Iterator<Item = &ConnectionHandle> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|(k, _)| k))
+            .chain(self.overflow.iter().flat_map(|m| m.keys()))
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|(_, v)| v))
+            .chain(self.overflow.iter().flat_map(|m| m.values()))
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
+        self.slots
+            .iter_mut()
+            .filter_map(|s| s.as_mut().map(|(_, v)| v))
+            .chain(self.overflow.iter_mut().flat_map(|m| m.values_mut()))
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&ConnectionHandle, &V)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
+            .chain(self.overflow.iter().flat_map(|m| m.iter()))
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&ConnectionHandle, &mut V)> + '_ {
+        self.slots
+            .iter_mut()
+            .filter_map(|s| s.as_mut().map(|(k, v)| (&*k, v)))
+            .chain(self.overflow.iter_mut().flat_map(|m| m.iter_mut()))
+    }
+}
+
+impl<V> FromIterator<(ConnectionHandle, V)> for ConnMap<V> {
+    fn from_iter<T: IntoIterator<Item = (ConnectionHandle, V)>>(iter: T) -> Self {
+        let mut map = Self::default();
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
+impl<V> IntoIterator for ConnMap<V> {
+    type Item = (ConnectionHandle, V);
+    type IntoIter = std::iter::Chain<
+        std::iter::Flatten<std::vec::IntoIter<Option<(ConnectionHandle, V)>>>,
+        std::iter::FlatMap<
+            std::option::IntoIter<Box<FxHashMap<ConnectionHandle, V>>>,
+            std::collections::hash_map::IntoIter<ConnectionHandle, V>,
+            fn(
+                Box<FxHashMap<ConnectionHandle, V>>,
+            ) -> std::collections::hash_map::IntoIter<ConnectionHandle, V>,
+        >,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn into_map_iter<V>(
+            b: Box<FxHashMap<ConnectionHandle, V>>,
+        ) -> std::collections::hash_map::IntoIter<ConnectionHandle, V> {
+            (*b).into_iter()
+        }
+        let to_iter: fn(
+            Box<FxHashMap<ConnectionHandle, V>>,
+        ) -> std::collections::hash_map::IntoIter<ConnectionHandle, V> = into_map_iter;
+        self.slots
+            .into_iter()
+            .flatten()
+            .chain(self.overflow.into_iter().flat_map(to_iter))
+    }
+}
+
+impl<V> Extend<(ConnectionHandle, V)> for ConnMap<V> {
+    fn extend<T: IntoIterator<Item = (ConnectionHandle, V)>>(&mut self, iter: T) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+#[cfg(test)]
+struct ConnMapEntry<'a, V> {
+    map: &'a mut ConnMap<V>,
+    key: ConnectionHandle,
+}
+
+#[cfg(test)]
+impl<'a, V: Default> ConnMapEntry<'a, V> {
+    fn or_default(self) -> &'a mut V {
+        if !self.map.contains_key(&self.key) {
+            self.map.insert(self.key, V::default());
+        }
+        self.map.get_mut(&self.key).expect("just inserted")
+    }
+}
+
+#[cfg(test)]
+impl<V> ConnMap<V> {
+    fn entry(&mut self, key: ConnectionHandle) -> ConnMapEntry<'_, V> {
+        ConnMapEntry { map: self, key }
+    }
+}
+
+#[cfg(test)]
+impl<V> std::ops::Index<&ConnectionHandle> for ConnMap<V> {
+    type Output = V;
+    fn index(&self, key: &ConnectionHandle) -> &Self::Output {
+        self.get(key).expect("ConnectionHandle not in ConnMap")
+    }
+}
+
+#[cfg(test)]
+impl<V> std::ops::IndexMut<&ConnectionHandle> for ConnMap<V> {
+    fn index_mut(&mut self, key: &ConnectionHandle) -> &mut Self::Output {
+        self.get_mut(key).expect("ConnectionHandle not in ConnMap")
+    }
+}
+
+const RUNQ_ABSENT: u8 = 0;
+const RUNQ_TOMBSTONE: u8 = 1;
+const RUNQ_LIVE: u8 = 2;
+
+/// Deduplicated strict-FIFO round-robin run-queue for `ConnectionHandle`.
+/// Uses a 3-state slab (`Absent`/`Tombstone`/`Live`) + `live_len` for O(1)
+/// `len()`/`is_empty()` and strictly bounded deque length under `remove()`/`insert()`.
+#[derive(Default, Debug)]
+struct ConnRunQueue {
+    queue: std::collections::VecDeque<ConnectionHandle>,
+    state: Vec<u8>,
+    overflow: Option<Box<FxHashSet<ConnectionHandle>>>,
+    live_len: usize,
+}
+
+impl ConnRunQueue {
+    #[inline]
+    fn insert(&mut self, hd: ConnectionHandle) -> bool {
+        if hd.0 < CONN_SLAB_CAP {
+            if hd.0 >= self.state.len() {
+                self.state.resize(hd.0 + 1, RUNQ_ABSENT);
+            }
+            let Some(slot) = self.state.get_mut(hd.0) else {
+                return false;
+            };
+            match *slot {
+                RUNQ_LIVE => false,
+                RUNQ_TOMBSTONE => {
+                    // Already present in `self.queue`; revive in place without pushing a duplicate.
+                    *slot = RUNQ_LIVE;
+                    self.live_len += 1;
+                    true
+                }
+                _ => {
+                    *slot = RUNQ_LIVE;
+                    self.live_len += 1;
+                    self.queue.push_back(hd);
+                    true
+                }
+            }
+        } else {
+            let set = self
+                .overflow
+                .get_or_insert_with(|| Box::new(FxHashSet::default()));
+            if !set.insert(hd) {
+                return false;
+            }
+            self.live_len += 1;
+            self.queue.push_back(hd);
+            true
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<ConnectionHandle> {
+        while let Some(hd) = self.queue.pop_front() {
+            if hd.0 < CONN_SLAB_CAP {
+                if let Some(slot) = self.state.get_mut(hd.0) {
+                    let prev = *slot;
+                    *slot = RUNQ_ABSENT;
+                    if prev == RUNQ_LIVE {
+                        self.live_len -= 1;
+                        return Some(hd);
+                    }
+                }
+            } else if let Some(set) = self.overflow.as_mut()
+                && set.remove(&hd)
+            {
+                self.live_len -= 1;
+                return Some(hd);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn contains(&self, hd: &ConnectionHandle) -> bool {
+        if hd.0 < CONN_SLAB_CAP {
+            self.state.get(hd.0).copied() == Some(RUNQ_LIVE)
+        } else {
+            self.overflow.as_ref().is_some_and(|s| s.contains(hd))
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, hd: &ConnectionHandle) -> bool {
+        if hd.0 < CONN_SLAB_CAP {
+            if let Some(slot) = self.state.get_mut(hd.0)
+                && *slot == RUNQ_LIVE
+            {
+                *slot = RUNQ_TOMBSTONE;
+                self.live_len -= 1;
+                return true;
+            }
+            false
+        } else if self.overflow.as_mut().is_some_and(|s| s.remove(hd)) {
+            self.live_len -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.live_len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.live_len
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for hd in self.queue.drain(..) {
+            if hd.0 < CONN_SLAB_CAP {
+                if let Some(slot) = self.state.get_mut(hd.0) {
+                    *slot = RUNQ_ABSENT;
+                }
+            } else if let Some(set) = self.overflow.as_mut() {
+                set.remove(&hd);
+            }
+        }
+        self.live_len = 0;
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &ConnectionHandle> + '_ {
+        self.queue.iter().filter(|hd| self.contains(hd))
+    }
+
+    #[inline]
+    fn extend<I: IntoIterator<Item = ConnectionHandle>>(&mut self, iter: I) {
+        for hd in iter {
+            self.insert(hd);
+        }
+    }
+}
+
+impl FromIterator<ConnectionHandle> for ConnRunQueue {
+    fn from_iter<T: IntoIterator<Item = ConnectionHandle>>(iter: T) -> Self {
+        let mut q = Self::default();
+        q.extend(iter);
+        q
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for ConnRunQueue {
+    fn eq(&self, other: &Self) -> bool {
+        let a: FxHashSet<ConnectionHandle> = self.iter().copied().collect();
+        let b: FxHashSet<ConnectionHandle> = other.iter().copied().collect();
+        a == b
+    }
+}
+
+#[cfg(test)]
+impl Eq for ConnRunQueue {}
+
+type FxConnMap<V> = ConnMap<V>;
+type FxConnSet = ConnRunQueue;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +450,7 @@ use quinn_udp::Transmit as UdpTransmit;
 use quinn_udp::{UdpSockRef, UdpSocketState};
 
 mod datagram;
+mod qpack_dyn;
 pub(crate) use datagram::{GsoSegments, SendBatch, configure_gso_segments, configure_send_batch};
 use datagram::{IoUringDatagram, SendOutcome};
 
@@ -103,16 +510,22 @@ thread_local! {
     /// Slots of handshakes that failed before completing, with their release time.
     /// Per core, and bounded by [`H3_HANDSHAKING_CAP_PER_CORE`]: every slot here was
     /// acquired under that cap.
-    static ABORTED_HANDSHAKE_SLOTS: std::cell::RefCell<std::collections::VecDeque<(Instant, super::ConnectionPermit)>> =
+    static ABORTED_HANDSHAKE_SLOTS: std::cell::RefCell<std::collections::VecDeque<(Instant, super::ConnectionPermit, Option<SourceHandshake>)>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Keep `slot` counted until [`H3_ABORTED_HANDSHAKE_HOLD`] after `now`.
-fn hold_aborted_handshake_slot(slot: super::ConnectionPermit, now: Instant) {
+/// Its source's count is held with it: released at once, a validated source that
+/// aborts each handshake would never reach its own cap while filling the core's.
+fn hold_aborted_handshake_slot(
+    slot: super::ConnectionPermit,
+    source: Option<SourceHandshake>,
+    now: Instant,
+) {
     ABORTED_HANDSHAKE_SLOTS.with(|slots| {
         slots
             .borrow_mut()
-            .push_back((now + H3_ABORTED_HANDSHAKE_HOLD, slot))
+            .push_back((now + H3_ABORTED_HANDSHAKE_HOLD, slot, source))
     });
 }
 
@@ -120,10 +533,60 @@ fn hold_aborted_handshake_slot(slot: super::ConnectionPermit, now: Instant) {
 fn release_aborted_handshake_slots(now: Instant) {
     ABORTED_HANDSHAKE_SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
-        while slots.front().is_some_and(|(until, _)| *until <= now) {
+        while slots.front().is_some_and(|(until, ..)| *until <= now) {
             slots.pop_front();
         }
     });
+}
+
+/// Address-validated handshakes one source (an IPv4 address, an IPv6 /64) may
+/// hold at once on a core. A validated peer that goes silent holds a slot for the
+/// handshake timeout; without a per-source bound a few of them a second held all
+/// of a core's slots. Unvalidated Initials (spoofable) are never counted here.
+const H3_HANDSHAKES_PER_SOURCE: u32 = 32;
+
+thread_local! {
+    static SOURCE_HANDSHAKES: std::cell::RefCell<rustc_hash::FxHashMap<u128, u32>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+fn handshake_source_key(ip: std::net::IpAddr) -> u128 {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => u128::from(u32::from(v4)) | (1u128 << 127),
+        std::net::IpAddr::V6(v6) => u128::from(v6) & !((1u128 << 64) - 1),
+    }
+}
+
+/// One validated handshake counted against its source until dropped.
+pub(super) struct SourceHandshake(u128);
+
+impl SourceHandshake {
+    fn try_acquire(ip: std::net::IpAddr) -> Option<Self> {
+        let key = handshake_source_key(ip);
+        SOURCE_HANDSHAKES.with(|map| {
+            let mut map = map.borrow_mut();
+            let count = map.entry(key).or_insert(0);
+            if *count >= H3_HANDSHAKES_PER_SOURCE {
+                return None;
+            }
+            *count += 1;
+            Some(Self(key))
+        })
+    }
+}
+
+impl Drop for SourceHandshake {
+    fn drop(&mut self) {
+        let _ = SOURCE_HANDSHAKES.try_with(|map| {
+            let mut map = map.borrow_mut();
+            if let Some(count) = map.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        });
+    }
 }
 
 static H3_RETRIES_SENT: AtomicU64 = AtomicU64::new(0);
@@ -186,6 +649,7 @@ enum Admission {
         ConnectionHandle,
         quinn_proto::Connection,
         super::ConnectionPermit,
+        Option<SourceHandshake>,
     ),
     /// A Retry, refusal or accept-error response is staged in `scratch`.
     Transmit(quinn_proto::Transmit),
@@ -214,8 +678,15 @@ fn admit_incoming(
         incoming.may_retry(),
         handshakes.load(Relaxed),
     );
+    let validated = incoming.remote_address_validated();
+    let mut source = None;
     let slot = (decision == IncomingDecision::Accept)
         .then(|| {
+            if validated {
+                source = Some(SourceHandshake::try_acquire(
+                    incoming.remote_address().ip(),
+                )?);
+            }
             super::ConnectionPermit::try_acquire(handshakes.clone(), H3_HANDSHAKING_CAP_PER_CORE)
         })
         .flatten();
@@ -238,7 +709,7 @@ fn admit_incoming(
         return Admission::Transmit(endpoint.refuse(incoming, scratch));
     };
     match endpoint.accept(incoming, now, scratch, replacement_config) {
-        Ok((handle, conn)) => Admission::Accepted(handle, conn, slot),
+        Ok((handle, conn)) => Admission::Accepted(handle, conn, slot, source),
         Err(error) => {
             tracing::debug!(error = ?error.cause, "uring h3: accept rejected");
             error
@@ -1000,6 +1471,8 @@ struct H3State {
     /// Released when the handshake completes or the connection is rejected; the
     /// per-core count of these is the Retry/refuse pressure signal.
     handshake_slot: Option<super::ConnectionPermit>,
+    /// This handshake's count against its source, released with `handshake_slot`.
+    source_handshake: Option<SourceHandshake>,
     accepted_at: Option<Instant>,
     serving_view: Option<crate::serving_generation::ServingView>,
     request_engine: Option<H3RequestEngine>,
@@ -1009,6 +1482,7 @@ struct H3State {
     control_stream_off: usize,
     qpack_encoder_stream: Option<StreamId>,
     qpack_encoder_stream_off: usize,
+    qpack_dyn: qpack_dyn::QpackDynamicEncoder,
     qpack_decoder_stream: Option<StreamId>,
     qpack_decoder_stream_off: usize,
     goaway_sent: bool,
@@ -1080,7 +1554,15 @@ struct H3State {
     /// can leave a whole buffered response queued inside the transport. Only
     /// client-initiated bidi streams belong here, never permanent H3 control or
     /// QPACK streams. The peer's MAX_STREAMS bound also bounds these live sends.
-    response_fins: rustc_hash::FxHashSet<StreamId>,
+    /// Responses whose FIN quinn accepted, by when: quinn still holds their data
+    /// until the peer acknowledges it ([`StreamEvent::Finished`]).
+    response_fins: rustc_hash::FxHashMap<StreamId, ResponseFin>,
+    /// Earliest quantized `ResponseFin::at` currently in `response_fins`, cached so
+    /// `reclaim_stalled_sends` and `next_send_stall_deadline` stay O(1) per drive.
+    /// `min_fin_dirty` defers O(N) recomputation after removing the oldest FIN until
+    /// `next_send_stall_deadline` or `reclaim_stalled_sends` actually inspects it.
+    min_fin_at: Option<Instant>,
+    min_fin_dirty: bool,
     /// Live `header_read_timeout`, refreshed per drive: how long a response may wait
     /// on the peer's flow-control credit without [`SEND_STALL_MIN_PROGRESS`] progress.
     send_stall_timeout: Option<Duration>,
@@ -1230,12 +1712,59 @@ impl H3State {
         }
     }
 
+    #[inline]
+    fn insert_response_fin(&mut self, id: StreamId, fin: ResponseFin) {
+        let at = fin.at;
+        self.response_fins.insert(id, fin);
+        if !self.min_fin_dirty {
+            self.min_fin_at = Some(match self.min_fin_at {
+                Some(cur) => cur.min(at),
+                None => at,
+            });
+        }
+    }
+
+    #[inline]
+    fn remove_response_fin(&mut self, id: StreamId) {
+        if let Some(removed) = self.response_fins.remove(&id) {
+            if self.response_fins.is_empty() {
+                self.min_fin_at = None;
+                self.min_fin_dirty = false;
+            } else if !self.min_fin_dirty && self.min_fin_at == Some(removed.at) {
+                self.min_fin_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_response_fins(&mut self) {
+        self.response_fins.clear();
+        self.min_fin_at = None;
+        self.min_fin_dirty = false;
+    }
+
+    #[inline]
+    fn resolved_min_fin_at(&self) -> Option<Instant> {
+        if self.min_fin_dirty {
+            self.response_fins.values().map(|f| f.at).min()
+        } else {
+            self.min_fin_at
+        }
+    }
+
     fn next_send_stall_deadline(&self) -> Option<Instant> {
         let timeout = self.send_stall_timeout?;
-        self.pending
+        let fin_wait = timeout.saturating_mul(FIN_ACK_WINDOWS);
+        let pending_min = self
+            .pending
             .values()
             .filter_map(|p| p.stall.map(|s| s.since + timeout))
-            .min()
+            .min();
+        let fin_min = self.resolved_min_fin_at().map(|at| at + fin_wait);
+        match (pending_min, fin_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The earliest instant the driver must revisit this connection on its own.
@@ -1289,24 +1818,22 @@ impl ConnectionDeadlineIndex {
             return;
         };
         let sequence = self.next_sequence;
-        match self.by_connection.entry(handle) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().when == when {
-                    return;
-                }
-                self.ordered.remove(entry.get());
-                let key = entry.get_mut();
-                key.when = when;
-                key.sequence = sequence;
-                self.ordered.insert(*key);
+        if let Some(key) = self.by_connection.get_mut(&handle) {
+            if key.when == when {
+                return;
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                self.ordered.insert(*entry.insert(DeadlineKey {
-                    when,
-                    sequence,
-                    id: handle,
-                }));
-            }
+            self.ordered.remove(key);
+            key.when = when;
+            key.sequence = sequence;
+            self.ordered.insert(*key);
+        } else {
+            let key = DeadlineKey {
+                when,
+                sequence,
+                id: handle,
+            };
+            self.by_connection.insert(handle, key);
+            self.ordered.insert(key);
         }
         self.next_sequence = sequence.wrapping_add(1);
     }
@@ -1388,6 +1915,20 @@ struct Completion {
     kind: CompletionKind,
 }
 
+enum H3DynHeaders {
+    Shared(Arc<http::HeaderMap>),
+    Owned(http::HeaderMap),
+}
+
+impl H3DynHeaders {
+    fn as_ref(&self) -> &http::HeaderMap {
+        match self {
+            H3DynHeaders::Shared(s) => s.as_ref(),
+            H3DynHeaders::Owned(h) => h,
+        }
+    }
+}
+
 /// What a [`Completion`] carries. A small/HIT/buffered response is one `Full`; a large
 /// (bridge-streamed) response is a `Head` (HEADERS frame) then a sequence of `Chunk`s, so
 /// the body flows out as the backend produces it instead of being buffered whole.
@@ -1406,6 +1947,16 @@ enum CompletionKind {
         completion: Option<hj_core::ResponseCompletion>,
         lease: Option<H3EgressLease>,
     },
+    /// Buffered body with deferred QPACK header encoding on the monoio H3 core so
+    /// `st.qpack_dyn` compresses responses with `>= MIN_DYNAMIC_HEADERS` headers
+    /// across PHP, private cache, cold static, and redirect paths.
+    DynamicBuffered {
+        status: http::StatusCode,
+        headers: H3DynHeaders,
+        body: Bytes,
+        egress_budget: Option<H3EgressBudget>,
+        completion: Option<hj_core::ResponseCompletion>,
+    },
     /// HEADERS frame only; DATA `Chunk`s follow. The stream stays open until `Chunk{fin}`.
     Head(
         Vec<u8>,
@@ -1417,18 +1968,80 @@ enum CompletionKind {
     Chunk {
         data: Bytes,
         fin: bool,
-        ack: Option<flume::Sender<()>>,
+        ack: Option<LocalChunkAckTx>,
         lease: Option<H3EgressLease>,
     },
     /// An encoded trailing HEADERS section, emitted without DATA framing.
     Trailers {
         data: Bytes,
-        ack: flume::Sender<()>,
+        ack: LocalChunkAckTx,
         lease: Option<H3EgressLease>,
     },
     /// Reset the send stream with this RFC 9114 code: a mid-stream upstream abort, or a
     /// body left idle on its backend through the shutdown grace (#1034).
     Abort(u32),
+}
+
+/// Intra-core chunk acknowledgement replacing per-chunk `flume::bounded(1)`.
+struct LocalChunkAck {
+    state: std::cell::Cell<u8>,
+    waker: std::cell::Cell<Option<std::task::Waker>>,
+}
+
+impl LocalChunkAck {
+    fn new() -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            state: std::cell::Cell::new(0),
+            waker: std::cell::Cell::new(None),
+        })
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.state.set(0);
+        self.waker.set(None);
+    }
+
+    #[inline]
+    fn tx(self: &std::rc::Rc<Self>) -> LocalChunkAckTx {
+        self.reset();
+        LocalChunkAckTx(self.clone())
+    }
+
+    async fn wait(&self) -> Result<(), ()> {
+        std::future::poll_fn(|cx| match self.state.get() {
+            1 => std::task::Poll::Ready(Ok(())),
+            2 => std::task::Poll::Ready(Err(())),
+            _ => {
+                self.waker.set(Some(cx.waker().clone()));
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+struct LocalChunkAckTx(std::rc::Rc<LocalChunkAck>);
+
+impl LocalChunkAckTx {
+    #[inline]
+    fn acknowledge(self) {
+        self.0.state.set(1);
+        if let Some(w) = self.0.waker.take() {
+            w.wake();
+        }
+    }
+}
+
+impl Drop for LocalChunkAckTx {
+    fn drop(&mut self) {
+        if self.0.state.get() == 0 {
+            self.0.state.set(2);
+            if let Some(w) = self.0.waker.take() {
+                w.wake();
+            }
+        }
+    }
 }
 
 /// A response buffered in the driver awaiting the QUIC flow-control window. Parts advance
@@ -1534,14 +2147,14 @@ impl PendingSend {
 enum PendingPart {
     Contiguous {
         data: Bytes,
-        ack: Option<flume::Sender<()>>,
+        ack: Option<LocalChunkAckTx>,
     },
     DataFrame {
         header: [u8; 16],
         header_len: usize,
         header_off: usize,
         data: Bytes,
-        ack: Option<flume::Sender<()>>,
+        ack: Option<LocalChunkAckTx>,
     },
 }
 
@@ -1553,11 +2166,7 @@ impl PendingPart {
         }
     }
 
-    fn data_frame(
-        data: Bytes,
-        ack: Option<flume::Sender<()>>,
-        lease: Option<H3EgressLease>,
-    ) -> Self {
+    fn data_frame(data: Bytes, ack: Option<LocalChunkAckTx>, lease: Option<H3EgressLease>) -> Self {
         let mut header = [0u8; 16];
         let mut header_len = 0;
         write_varint_fixed(&mut header, &mut header_len, 0x00);
@@ -1576,7 +2185,7 @@ impl PendingPart {
             Self::Contiguous { ack, .. } | Self::DataFrame { ack, .. } => ack.take(),
         };
         if let Some(ack) = ack {
-            let _ = ack.try_send(());
+            ack.acknowledge();
         }
     }
 
@@ -1722,7 +2331,7 @@ fn cancel_dispatched_request(st: &mut H3State, id: StreamId) {
         token.cancel();
     }
     st.pending.remove(&id);
-    st.response_fins.remove(&id);
+    st.remove_response_fin(id);
 }
 
 fn cancel_all_dispatched_requests(st: &mut H3State) {
@@ -1730,7 +2339,7 @@ fn cancel_all_dispatched_requests(st: &mut H3State) {
         token.cancel();
     }
     st.pending.clear();
-    st.response_fins.clear();
+    st.clear_response_fins();
 }
 
 fn reject_stopped_local_critical_stream(
@@ -2452,8 +3061,16 @@ fn consume_peer_uni(
             state
                 .peer_max_field_section_size
                 .set(settings.max_field_section_size);
+            state
+                .qpack_dyn
+                .configure_peer_capacity(settings.qpack_max_table_capacity.unwrap_or(0));
             state.peer_settings = Some(settings);
         }
+    } else if stream.kind == PeerUniKind::QpackDecoder {
+        state
+            .qpack_dyn
+            .consume_decoder_bytes(input.get(pos..).unwrap_or_default())
+            .map_err(|code| H3ConnectionError::new(code, b"QPACK decoder stream error"))?;
     }
     Ok(())
 }
@@ -2572,9 +3189,31 @@ fn pump_local_uni_prefix<I: LocalUniIo>(
     Ok(true)
 }
 
+fn flush_qpack_encoder_stream<I: LocalUniIo>(
+    io: &mut I,
+    st: &mut H3State,
+) -> Result<(), WriteError> {
+    if !st.control_setup || !st.qpack_dyn.has_pending_encoder_bytes() {
+        return Ok(());
+    }
+    let Some(id) = st.qpack_encoder_stream else {
+        return Ok(());
+    };
+    while st.qpack_dyn.has_pending_encoder_bytes() {
+        let pending = st.qpack_dyn.pending_encoder_bytes();
+        match io.write_uni(id, pending) {
+            Ok(0) | Err(WriteError::Blocked) => break,
+            Err(err @ WriteError::Stopped(_)) => return Err(err),
+            Err(_) => break,
+            Ok(written) => st.qpack_dyn.advance_encoder_bytes(written),
+        }
+    }
+    Ok(())
+}
+
 fn pump_local_h3_setup<I: LocalUniIo>(io: &mut I, st: &mut H3State) -> Result<(), WriteError> {
     if st.control_setup {
-        return Ok(());
+        return flush_qpack_encoder_stream(io, st);
     }
     if !pump_local_uni_prefix(
         io,
@@ -2719,7 +3358,7 @@ fn service_conn(
             Event::Stream(StreamEvent::Readable { id }) => readable.push(id),
             Event::Stream(StreamEvent::Stopped { id, .. }) => stopped.push(id),
             Event::Stream(StreamEvent::Finished { id }) => {
-                st.response_fins.remove(&id);
+                st.remove_response_fin(id);
             }
             Event::ConnectionLost { .. } => connection_lost = true,
             _ => {}
@@ -2735,6 +3374,7 @@ fn service_conn(
             st.discard = true;
         } else {
             st.handshake_slot = None;
+            st.source_handshake = None;
         }
         st.rejected = true;
         return;
@@ -2755,6 +3395,9 @@ fn service_conn(
     // the reap; its slot must still be there for the reap to hold.
     if (st.connected || st.rejected) && !st.discard {
         st.handshake_slot = None;
+    }
+    if (st.connected || st.rejected) && !st.discard {
+        st.source_handshake = None;
     }
     for id in readable {
         if st.queue_readable_request(id) || !st.request_cancellations.contains_key(&id) {
@@ -3413,7 +4056,7 @@ fn pump_stream_capped(
     } else if done {
         st.pending.remove(&id);
         if fin_accepted && id.dir() == Dir::Bi && id.initiator() == quinn_proto::Side::Client {
-            st.response_fins.insert(id);
+            st.insert_response_fin(id, ResponseFin::new(fin_coarse_now(), None));
         }
         false
     } else {
@@ -3439,7 +4082,71 @@ fn reclaim_stalled_sends(st: &mut H3State, now: Instant) -> Vec<StreamId> {
         H3_SEND_STALL_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cancel_dispatched_request(st, *id);
     }
+    // A finished response whose data the peer never acknowledges stays in quinn's
+    // send buffer (and its egress leases stay charged) until the connection ends;
+    // a peer PINGing without ACKing stream data could hold it indefinitely.
+    let fin_wait = timeout.saturating_mul(FIN_ACK_WINDOWS);
+    let mut expired = expired;
+    if st.min_fin_dirty {
+        st.min_fin_at = st.response_fins.values().map(|f| f.at).min();
+        st.min_fin_dirty = false;
+    }
+    if st.min_fin_at.is_some_and(|at| at + fin_wait <= now) {
+        let unacked: Vec<StreamId> = st
+            .response_fins
+            .iter()
+            .filter(|(_, fin)| fin.at + fin_wait <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &unacked {
+            H3_SEND_STALL_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            st.remove_response_fin(*id);
+        }
+        expired.extend(unacked);
+    }
     expired
+}
+
+thread_local! {
+    static FIN_COARSE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn set_fin_coarse_now(now: Instant) {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| now);
+    let secs = now.saturating_duration_since(base).as_secs();
+    FIN_COARSE_NOW.with(|c| c.set(Some(base + Duration::from_secs(secs))));
+}
+
+#[inline]
+fn fin_coarse_now() -> Instant {
+    if let Some(cached) = FIN_COARSE_NOW.with(std::cell::Cell::get) {
+        return cached;
+    }
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(Instant::now);
+    let secs = base.elapsed().as_secs();
+    base + Duration::from_secs(secs)
+}
+
+/// Send-stall windows a finished response's data may wait for the peer's ACK. quinn
+/// may hold a whole send window (16 MiB) of an accepted body: with the 60 s default
+/// a live client must drain that at about 9 KB/s, and the wait is still finite. The
+/// clock does not restart on partial ACKs (quinn reports none per stream).
+const FIN_ACK_WINDOWS: u32 = 32;
+
+/// A response whose FIN quinn accepted: when, and the egress lease for body bytes
+/// quinn still holds that are not leased through their own `Bytes` owner.
+pub(super) struct ResponseFin {
+    pub(super) at: Instant,
+    _lease: Option<H3EgressLease>,
+}
+
+impl ResponseFin {
+    fn new(at: Instant, lease: Option<H3EgressLease>) -> Self {
+        Self { at, _lease: lease }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3534,7 +4241,7 @@ fn write_direct_or_queue(
         });
     }
     if fin_accepted && stream.dir() == Dir::Bi && stream.initiator() == quinn_proto::Side::Client {
-        st.response_fins.insert(stream);
+        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
     }
 }
 
@@ -3651,11 +4358,203 @@ fn write_completion(
                         && stream.dir() == Dir::Bi
                         && stream.initiator() == quinn_proto::Side::Client
                     {
-                        st.response_fins.insert(stream);
+                        // quinn holds `body` until the peer acknowledges it: keep its
+                        // egress lease charged until then.
+                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), lease));
                     }
                 } else if stopped {
                     count_sent(&completion, sent);
                 } else if err_cancel {
+                    count_sent(&completion, sent);
+                    cancel_dispatched_request(st, stream);
+                } else {
+                    count_sent(&completion, sent);
+                    let [head_rem, hdr_rem, body_rem] = chunks;
+                    let non_empty = usize::from(!head_rem.is_empty())
+                        + usize::from(!hdr_rem.is_empty())
+                        + usize::from(!body_rem.is_empty());
+                    let mut parts = std::collections::VecDeque::with_capacity(non_empty);
+                    let mut single_lease = lease;
+                    let shared_lease = if non_empty > 1 {
+                        single_lease.take().map(Arc::new)
+                    } else {
+                        None
+                    };
+                    for chunk in [head_rem, hdr_rem, body_rem] {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let data = if let Some(shared) = shared_lease.as_ref() {
+                            h3_bytes_with_lease(chunk, shared.clone())
+                        } else {
+                            leased_h3_bytes(chunk, single_lease.take())
+                        };
+                        parts.push_back(PendingPart::Contiguous { data, ack: None });
+                    }
+                    st.pending.insert(
+                        stream,
+                        PendingSend {
+                            completion,
+                            parts,
+                            fin: true,
+                            stall: advance_send_stall(None, sent, true, Instant::now()),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        CompletionKind::DynamicBuffered {
+            status,
+            headers,
+            body,
+            egress_budget,
+            mut completion,
+        } => {
+            st.request_cancellations.remove(&stream);
+            let mut used_qpack_dyn = false;
+            let (head, has_data_hdr) = if st.qpack_dyn.is_enabled() {
+                used_qpack_dyn = true;
+                if status == http::StatusCode::OK
+                    && let H3DynHeaders::Shared(ref shared) = headers
+                {
+                    let body_len = body.len();
+                    let h = st.qpack_dyn.encode_shared_200_with_body_len(
+                        stream.index(),
+                        shared,
+                        body_len,
+                    );
+                    let _ = flush_qpack_encoder_stream(conn, st);
+                    (h, body_len > 0)
+                } else {
+                    let h = st
+                        .qpack_dyn
+                        .encode_response(stream.index(), status, headers.as_ref());
+                    let _ = flush_qpack_encoder_stream(conn, st);
+                    (h, false)
+                }
+            } else {
+                let h = if status == http::StatusCode::OK
+                    && let H3DynHeaders::Shared(ref shared) = headers
+                {
+                    encode_cached_h3_shared_headers_bytes(shared)
+                } else {
+                    Bytes::from(encode_h3_headers_frame(status, headers.as_ref()))
+                };
+                (h, false)
+            };
+            let framed_body = if body.is_empty() {
+                0
+            } else if has_data_hdr {
+                body.len()
+            } else {
+                body.len().saturating_add(16)
+            };
+            let (owned, shared) = if body.is_unique() {
+                (head.len().saturating_add(framed_body), 0)
+            } else {
+                (head.len(), framed_body)
+            };
+            let lease = match egress_budget.as_ref() {
+                Some(budget) => match budget.reserve_with_shared(owned, shared) {
+                    Some(lease) => Some(lease),
+                    None => {
+                        if used_qpack_dyn {
+                            st.qpack_dyn.rollback_stream_ric(stream.index());
+                        }
+                        if let Some(c) = completion.take() {
+                            c.finish(hj_core::ResponseEnd::Cancelled);
+                        }
+                        write_direct_or_queue(
+                            conn,
+                            st,
+                            stream,
+                            PendingPart::contiguous(
+                                h3_error(http::StatusCode::SERVICE_UNAVAILABLE),
+                                None,
+                            ),
+                            None,
+                            None,
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            if body.is_empty() {
+                write_direct_or_queue(
+                    conn,
+                    st,
+                    stream,
+                    PendingPart::contiguous(head, lease),
+                    None,
+                    completion,
+                );
+            } else {
+                let data_hdr = if has_data_hdr {
+                    Bytes::new()
+                } else {
+                    let mut hdr = [0u8; 16];
+                    let mut hdr_len = 0;
+                    write_varint_fixed(&mut hdr, &mut hdr_len, 0x00);
+                    write_varint_fixed(&mut hdr, &mut hdr_len, body.len() as u64);
+                    Bytes::copy_from_slice(&hdr[..hdr_len])
+                };
+                let mut chunks = [head, data_hdr, body];
+                let mut ss = conn.send_stream(stream);
+                let mut sent = 0u64;
+                let mut done = false;
+                let mut stopped = false;
+                let mut err_cancel = false;
+                loop {
+                    match ss.write_chunks(&mut chunks) {
+                        Ok(written) => {
+                            sent += written.bytes as u64;
+                            if chunks[0].is_empty() && chunks[1].is_empty() && chunks[2].is_empty()
+                            {
+                                done = true;
+                                break;
+                            }
+                            if written.bytes == 0 {
+                                break;
+                            }
+                        }
+                        Err(WriteError::Blocked) => break,
+                        Err(WriteError::Stopped(_)) => {
+                            stopped = true;
+                            break;
+                        }
+                        Err(_) => {
+                            err_cancel = true;
+                            break;
+                        }
+                    }
+                }
+                if done {
+                    let fin_accepted = ss.finish().is_ok();
+                    count_sent(&completion, sent);
+                    if let Some(completion) = completion {
+                        completion.finish(if fin_accepted {
+                            hj_core::ResponseEnd::Complete
+                        } else {
+                            hj_core::ResponseEnd::Cancelled
+                        });
+                    }
+                    if fin_accepted
+                        && stream.dir() == Dir::Bi
+                        && stream.initiator() == quinn_proto::Side::Client
+                    {
+                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), lease));
+                    }
+                } else if stopped {
+                    if used_qpack_dyn && sent == 0 {
+                        st.qpack_dyn.rollback_stream_ric(stream.index());
+                    }
+                    count_sent(&completion, sent);
+                } else if err_cancel {
+                    if used_qpack_dyn && sent == 0 {
+                        st.qpack_dyn.rollback_stream_ric(stream.index());
+                    }
                     count_sent(&completion, sent);
                     cancel_dispatched_request(st, stream);
                 } else {
@@ -3742,7 +4641,7 @@ fn write_completion(
         // peer sees the body was truncated (mirrors the H1 path).
         CompletionKind::Abort(code) => {
             st.request_cancellations.remove(&stream);
-            st.response_fins.remove(&stream);
+            st.remove_response_fin(stream);
             if let Some(mut pending) = st.pending.remove(&stream) {
                 if let Some(completion) = pending.completion.take() {
                     completion.finish(hj_core::ResponseEnd::Error);
@@ -4032,7 +4931,12 @@ async fn drive_one_conn(
     let Some(conn) = conns.get_mut(&hd) else {
         return false;
     };
-    let st = h3.entry(hd).or_default();
+    if !h3.contains_key(&hd) {
+        h3.insert(hd, H3State::default());
+    }
+    let Some(st) = h3.get_mut(&hd) else {
+        return false;
+    };
     let previous_index = st.next_request_stream_index;
     service_conn(
         endpoint,
@@ -4231,6 +5135,22 @@ async fn drive_one_conn(
                         .await
                         .map_err(|_| ())?;
                     }
+                    H3Body::DynamicBuffered {
+                        status,
+                        headers,
+                        body,
+                        egress_budget,
+                    } => {
+                        send(CompletionKind::DynamicBuffered {
+                            status,
+                            headers,
+                            body,
+                            egress_budget,
+                            completion,
+                        })
+                        .await
+                        .map_err(|_| ())?;
+                    }
                     H3Body::Frames(frames) => {
                         let H3FramesBody {
                             head,
@@ -4241,6 +5161,7 @@ async fn drive_one_conn(
                         send(CompletionKind::Head(head, completion, head_lease))
                             .await
                             .map_err(|_| ())?;
+                        let chunk_ack = LocalChunkAck::new();
                         let mut stopping = false;
                         loop {
                             let next = match &shutdown {
@@ -4269,7 +5190,7 @@ async fn drive_one_conn(
                                     break;
                                 }
                             };
-                            let (ack, acknowledged) = flume::bounded(1);
+                            let ack = chunk_ack.tx();
                             let terminal = envelope.frame.is_trailers();
                             let (data, trailers) = match envelope.frame.into_data() {
                                 Ok(data) => (data, false),
@@ -4317,7 +5238,7 @@ async fn drive_one_conn(
                                 }
                             };
                             send(item).await.map_err(|_| ())?;
-                            acknowledged.recv_async().await.map_err(|_| ())?;
+                            chunk_ack.wait().await?;
                             if terminal {
                                 break;
                             }
@@ -4333,6 +5254,7 @@ async fn drive_one_conn(
                         send(CompletionKind::Head(head, completion, head_lease))
                             .await
                             .map_err(|_| ())?;
+                        let chunk_ack = LocalChunkAck::new();
                         let mut stopping = false;
                         loop {
                             let next = match &shutdown {
@@ -4352,7 +5274,7 @@ async fn drive_one_conn(
                                     if chunk.is_empty() {
                                         continue;
                                     }
-                                    let (ack_tx, ack_rx) = flume::bounded(1);
+                                    let ack_tx = chunk_ack.tx();
                                     let lease = match egress_budget.as_ref() {
                                         Some(budget) => {
                                             let Some(lease) =
@@ -4375,7 +5297,7 @@ async fn drive_one_conn(
                                     })
                                     .await
                                     .map_err(|_| ())?;
-                                    ack_rx.recv_async().await.map_err(|_| ())?;
+                                    chunk_ack.wait().await?;
                                 }
                                 Some(Err(())) => {
                                     send(CompletionKind::Abort(H3_INTERNAL_ERROR))
@@ -4464,33 +5386,76 @@ fn received_segments(message: &[u8], stride: usize) -> impl Iterator<Item = Byte
 ///   `false`), our tail handle is immediately dropped so that retained packet is
 ///   the sole owner of its bounded allocation (never sharing across packets and
 ///   never pinning a 64 KiB `RecvSlots` or GRO buffer).
-#[derive(Default)]
+const RX_RING_SLOTS: usize = 32;
+
 struct RxPacketArena {
     b128: BytesMut,
-    b256: BytesMut,
+    b256: [BytesMut; RX_RING_SLOTS],
+    b256_next: usize,
+    b256_dirty: u32,
     b512: BytesMut,
     b1024: BytesMut,
-    b1536: BytesMut,
-    /// Bitmask of buckets staged since the last `reclaim_dirty()` pass.
+    b1536: [BytesMut; RX_RING_SLOTS],
+    b1536_next: usize,
+    b1536_dirty: u32,
+    /// Bitmask of single-slot buckets staged since the last `reclaim_dirty()` pass.
     dirty_mask: u8,
+}
+
+impl Default for RxPacketArena {
+    fn default() -> Self {
+        Self {
+            b128: BytesMut::new(),
+            b256: std::array::from_fn(|_| BytesMut::new()),
+            b256_next: 0,
+            b256_dirty: 0,
+            b512: BytesMut::new(),
+            b1024: BytesMut::new(),
+            b1536: std::array::from_fn(|_| BytesMut::new()),
+            b1536_next: 0,
+            b1536_dirty: 0,
+            dirty_mask: 0,
+        }
+    }
 }
 
 impl RxPacketArena {
     #[inline]
     fn stage(&mut self, seg: &[u8]) -> BytesMut {
         let len = seg.len();
-        let (slot, cap, bit) = if len == 0 {
+        if len == 0 {
             return BytesMut::new();
-        } else if len <= 128 {
+        }
+        if len <= 256 && len > 128 {
+            let idx = self.b256_next & (RX_RING_SLOTS - 1);
+            self.b256_next = self.b256_next.wrapping_add(1);
+            let slot = &mut self.b256[idx];
+            if slot.capacity() < len && !slot.try_reclaim(256) {
+                *slot = BytesMut::with_capacity(256);
+            }
+            self.b256_dirty |= 1u32 << idx;
+            slot.clear();
+            slot.extend_from_slice(seg);
+            return slot.split_to(len);
+        }
+        if len > 1024 && len <= 1536 {
+            let idx = self.b1536_next & (RX_RING_SLOTS - 1);
+            self.b1536_next = self.b1536_next.wrapping_add(1);
+            let slot = &mut self.b1536[idx];
+            if slot.capacity() < len && !slot.try_reclaim(1536) {
+                *slot = BytesMut::with_capacity(1536);
+            }
+            self.b1536_dirty |= 1u32 << idx;
+            slot.clear();
+            slot.extend_from_slice(seg);
+            return slot.split_to(len);
+        }
+        let (slot, cap, bit) = if len <= 128 {
             (&mut self.b128, 128usize, 1u8 << 0)
-        } else if len <= 256 {
-            (&mut self.b256, 256usize, 1u8 << 1)
         } else if len <= 512 {
             (&mut self.b512, 512usize, 1u8 << 2)
         } else if len <= 1024 {
             (&mut self.b1024, 1024usize, 1u8 << 3)
-        } else if len <= 1536 {
-            (&mut self.b1536, 1536usize, 1u8 << 4)
         } else {
             return BytesMut::from(seg);
         };
@@ -4506,20 +5471,39 @@ impl RxPacketArena {
     #[inline]
     fn reclaim_dirty(&mut self) {
         let mask = self.dirty_mask;
-        if mask == 0 {
-            return;
+        if mask != 0 {
+            self.dirty_mask = 0;
+            let check = |bit: u8, slot: &mut BytesMut, cap: usize| {
+                if mask & bit != 0 && !slot.try_reclaim(cap) {
+                    *slot = BytesMut::new();
+                }
+            };
+            check(1 << 0, &mut self.b128, 128);
+            check(1 << 2, &mut self.b512, 512);
+            check(1 << 3, &mut self.b1024, 1024);
         }
-        self.dirty_mask = 0;
-        let check = |bit: u8, slot: &mut BytesMut, cap: usize| {
-            if mask & bit != 0 && !slot.try_reclaim(cap) {
-                *slot = BytesMut::new();
+        let mut d256 = self.b256_dirty;
+        if d256 != 0 {
+            self.b256_dirty = 0;
+            while d256 != 0 {
+                let idx = d256.trailing_zeros() as usize;
+                d256 &= d256 - 1;
+                if !self.b256[idx].try_reclaim(256) {
+                    self.b256[idx] = BytesMut::new();
+                }
             }
-        };
-        check(1 << 0, &mut self.b128, 128);
-        check(1 << 1, &mut self.b256, 256);
-        check(1 << 2, &mut self.b512, 512);
-        check(1 << 3, &mut self.b1024, 1024);
-        check(1 << 4, &mut self.b1536, 1536);
+        }
+        let mut d1536 = self.b1536_dirty;
+        if d1536 != 0 {
+            self.b1536_dirty = 0;
+            while d1536 != 0 {
+                let idx = d1536.trailing_zeros() as usize;
+                d1536 &= d1536 - 1;
+                if !self.b1536[idx].try_reclaim(1536) {
+                    self.b1536[idx] = BytesMut::new();
+                }
+            }
+        }
     }
 }
 
@@ -4606,12 +5590,13 @@ async fn handle_received_datagram(
                         handshakes,
                         replacement_config,
                     ) {
-                        Admission::Accepted(handle, conn, slot) => {
+                        Admission::Accepted(handle, conn, slot, source) => {
                             *epoch_ctr += 1;
                             let peer = conn.remote_address();
                             conns.insert(handle, conn);
                             let mut state =
                                 runtime.accepted_state_with_policy(slot, now, *epoch_ctr, policy);
+                            state.source_handshake = source;
                             state.handshake_peer = Some(peer);
                             state.last_checked_peer_ip = Some(peer.ip());
                             h3.insert(handle, state);
@@ -4888,10 +5873,15 @@ async fn pump<const ROUND_LIMIT: usize>(
         rounds += 1;
         next.clear();
         let round_now = batch_enabled.then(Instant::now);
+        if let Some(rn) = round_now {
+            set_fin_coarse_now(rn);
+        }
         let mut budget_exceeded = false;
         let mut driven_in_round = 0usize;
-        let mut drain = to_drive.drain();
-        for hd in &mut drain {
+        let round_budget = to_drive.len();
+        while driven_in_round < round_budget
+            && let Some(hd) = to_drive.pop_front()
+        {
             touched.push(hd);
             // Batched sends enqueue synchronously without awaiting UDP writability,
             // so one timestamp per round suffices; scalar sends refresh per handle.
@@ -4915,11 +5905,6 @@ async fn pump<const ROUND_LIMIT: usize>(
                 budget_exceeded = true;
                 break;
             }
-        }
-        if budget_exceeded {
-            next.extend(drain);
-        } else {
-            drop(drain);
         }
         // Flush any coalesced cross-connection sendmmsg tail once per pump round
         // before draining incoming ACKs.
@@ -4964,7 +5949,11 @@ async fn pump<const ROUND_LIMIT: usize>(
             )
             .await;
         }
-        std::mem::swap(to_drive, &mut next);
+        // Keep undriven handles at the front of `to_drive` and append newly
+        // woken / `more_to_send` handles at the back for strict FIFO fairness.
+        while let Some(hd) = next.pop_front() {
+            to_drive.insert(hd);
+        }
         if udp.send_blocked() {
             // Pending work and payloads survive until the socket-writable arm;
             // the endpoint can still process RX, shutdown and absolute timers.
@@ -4995,7 +5984,7 @@ async fn pump<const ROUND_LIMIT: usize>(
     let mut touched = reap_connections(endpoint, conns, h3, deadlines, to_drive, touched);
     touched.clear();
     next.clear();
-    if touched.capacity() <= 1024 && next.capacity() <= 1024 {
+    if touched.capacity() <= 1024 && next.queue.capacity() <= 1024 {
         PUMP_SCRATCH.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 guard.0 = touched;
@@ -5072,11 +6061,11 @@ fn reap_connections(
                 let _ = endpoint.handle_event(hd, quinn_proto::EndpointEvent::drained());
             }
         }
-        if let Some(slot) = state
-            .filter(|st| st.discard)
-            .and_then(|mut st| st.handshake_slot.take())
-        {
-            hold_aborted_handshake_slot(slot, now);
+        if let Some((slot, source)) = state.filter(|st| st.discard).and_then(|mut st| {
+            let source = st.source_handshake.take();
+            st.handshake_slot.take().map(|slot| (slot, source))
+        }) {
+            hold_aborted_handshake_slot(slot, source, now);
         }
         deadlines.remove(hd);
         to_drive.remove(&hd);
@@ -5102,9 +6091,17 @@ async fn pending_work_wait(has_pending: bool, has_inflight: bool) {
 }
 
 async fn yield_to_queued_tasks() {
-    // A self-wake puts a running Monoio task at the queue's front. Awaiting a
-    // queued marker lets earlier request tasks run before waking this endpoint.
-    monoio::spawn(async {}).await;
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// An overdue pump can complete synchronously and leave another deadline due. Yield
@@ -5220,6 +6217,8 @@ async fn endpoint_loop_concurrent(
         Precise(std::pin::Pin<Box<monoio::buf_ring::PreciseSleep>>),
     }
     const PRECISE_TIMEOUT_MAX: Duration = Duration::from_millis(2);
+    const MAX_OVERDUE_STREAK: u32 = 16;
+    let mut overdue_streak: u32 = 0;
     let mut timeout_sleep: Option<(Instant, H3Timer)> = None;
     // Socket capability probing and driver allocations belong to preparation,
     // not the published serving lifetime. No packet is consumed before release.
@@ -5251,7 +6250,12 @@ async fn endpoint_loop_concurrent(
         // The select is intentionally biased toward completions and socket input.
         // Service overdue connections before re-entering it so traffic on unrelated
         // connections cannot starve a QUIC timer or absolute deadline indefinitely.
-        if deadlines.next().is_some_and(|deadline| deadline <= now) {
+        // Overdue deadlines are serviced at once, but never so long in a row that
+        // the select below (completions, shutdown, socket readiness) starves.
+        if overdue_streak < MAX_OVERDUE_STREAK
+            && deadlines.next().is_some_and(|deadline| deadline <= now)
+        {
+            overdue_streak += 1;
             deadlines.extend_due(&mut pending_work, now);
             complete_overdue_pump(
                 pump::<MAX_PUMP_ROUNDS>(
@@ -5283,11 +6287,19 @@ async fn endpoint_loop_concurrent(
             .await;
             continue;
         }
+        overdue_streak = 0;
+        let has_pending_work = !pending_work.is_empty() && !udp.send_blocked();
         let next_timeout = deadlines.next().into_iter().chain(drain_deadline).min();
-        if let Some(target_dl) = next_timeout {
+        if !has_pending_work && let Some(target_dl) = next_timeout {
+            const PRECISE_COALESCE_HYSTERESIS: Duration = Duration::from_micros(40);
             let needs_rearm = match &timeout_sleep {
                 None => true,
-                Some((armed_dl, _)) => target_dl < *armed_dl,
+                Some((armed_dl, H3Timer::Precise(_))) => {
+                    *armed_dl <= now
+                        || armed_dl.saturating_duration_since(target_dl)
+                            > PRECISE_COALESCE_HYSTERESIS
+                }
+                Some((armed_dl, H3Timer::Wheel(_))) => target_dl < *armed_dl,
             };
             if needs_rearm {
                 let wait = target_dl.saturating_duration_since(now);
@@ -5312,7 +6324,6 @@ async fn endpoint_loop_concurrent(
                 }
             }
         }
-        let has_pending_work = !pending_work.is_empty() && !udp.send_blocked();
         monoio::select! {
             biased;
             // (0) Stop new admissions, send GOAWAY, and keep driving established streams
@@ -5854,6 +6865,12 @@ enum H3Body {
         body: Bytes,
         lease: Option<H3EgressLease>,
     },
+    DynamicBuffered {
+        status: http::StatusCode,
+        headers: H3DynHeaders,
+        body: Bytes,
+        egress_budget: Option<H3EgressBudget>,
+    },
     Stream {
         head: Vec<u8>,
         head_lease: Option<H3EgressLease>,
@@ -6315,6 +7332,7 @@ async fn handle_h3_request(
         sni,
         tls,
         request_generation,
+        prepared_prefix: None,
         response_budget: egress_budget
             .as_ref()
             .map_or_else(crate::uring::bridge::connection_response_budget, |budget| {
@@ -6405,7 +7423,21 @@ async fn handle_h3_request(
                 crate::uring::bridge::BridgeBody::Full(b) => {
                     const H3_COALESCE_BODY_MAX: usize = 4096;
                     let body = buffered_h3_body(status, body_forbidden, b);
-                    if !body.is_empty() && body.len() <= H3_COALESCE_BODY_MAX {
+                    if headers_ref.len() >= qpack_dyn::MIN_DYNAMIC_HEADERS {
+                        let dyn_headers = match shared_200 {
+                            Some(shared) => H3DynHeaders::Shared(Arc::clone(shared)),
+                            None => H3DynHeaders::Owned(headers),
+                        };
+                        H3Outcome {
+                            body: H3Body::DynamicBuffered {
+                                status,
+                                headers: dyn_headers,
+                                body,
+                                egress_budget,
+                            },
+                            completion,
+                        }
+                    } else if !body.is_empty() && body.len() <= H3_COALESCE_BODY_MAX {
                         // Small-body coalescing: append DATA frame directly onto `head`
                         // and emit `H3Body::Full` — eliminates Arc<H3EgressLease>, a
                         // second `Bytes::from_owner`, and 2 extra quinn SendStream writes.
@@ -6684,7 +7716,7 @@ fn per_core_h3_pipeline(
     let _pinned_h3_burst = crate::memtrim::pin_burst_pages(64, 8192, 8);
     let _pinned_h3_burst_large = crate::memtrim::pin_burst_pages(16384, 32768, 8);
     let initial_policy = policy_handle.load_full();
-    let mut rt = match super::build_core_runtime() {
+    let mut rt = match super::build_h3_core_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = ready.send(Err(format!("build monoio runtime: {error}")));
@@ -6715,6 +7747,7 @@ fn per_core_h3_pipeline(
         if !H3_CHUNK_TICKER.with(|started| started.replace(true)) {
             monoio::spawn(super::access_chunk_flush_ticker(shutdown.clone()));
         }
+        let shutdown_view = runtime.serving_view.clone();
         if let Err(e) = endpoint_loop_concurrent(
             udp,
             endpoint,
@@ -6734,8 +7767,11 @@ fn per_core_h3_pipeline(
             tracing::error!(core, error = %e, "uring h3-pipeline: endpoint loop ended");
         }
         // The ticker can stop at the shutdown signal while established streams
-        // continue draining. Ship their final chunks on this same worker before
-        // it joins and main sends the access writers' shutdown barriers.
+        // continue draining. Flush pending batched H3 memo hints and ship final
+        // access-log chunks on this same worker before it joins.
+        if let Some(view) = shutdown_view.as_ref() {
+            crate::pipeline::flush_all_h3_raw_memo_hints(&view.load());
+        }
         crate::pipeline::flush_access_chunks();
     });
 }

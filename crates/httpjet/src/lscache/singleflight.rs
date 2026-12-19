@@ -10,11 +10,12 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 struct InflightState {
     completed: AtomicBool,
+    waiters: AtomicU32,
     notify: tokio::sync::Notify,
     /// [`identity_tag`] of the leader's request: the registry is keyed by the page-cache
     /// key hash, which is unkeyed FNV, so a crafted URL can share a victim page's hash.
@@ -25,6 +26,7 @@ impl InflightState {
     fn new(tag: u64) -> Self {
         Self {
             completed: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
             notify: tokio::sync::Notify::new(),
             tag,
         }
@@ -67,6 +69,12 @@ pub struct InflightFollower {
 }
 
 impl InflightFollower {
+    /// True once the leader has dropped and released its registry slot.
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.state.completed.load(Ordering::Acquire)
+    }
+
     /// Wait until the leader finishes. The atomic completion bit closes both
     /// Notify races: completion before this future exists, and completion
     /// between the initial check and waiter registration.
@@ -95,6 +103,14 @@ pub struct InflightLeader {
     registered: bool,
 }
 
+impl InflightLeader {
+    /// Number of followers that joined this flight.
+    #[inline]
+    pub fn waiter_count(&self) -> u32 {
+        self.state.waiters.load(Ordering::Relaxed)
+    }
+}
+
 impl InflightRegistry {
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -107,9 +123,12 @@ impl InflightRegistry {
     pub fn enter(self: &Arc<Self>, key_hash: u64, tag: u64) -> Enter {
         use dashmap::mapref::entry::Entry;
         match self.map.entry(key_hash) {
-            Entry::Occupied(e) if e.get().tag == tag => Enter::Follower(InflightFollower {
-                state: e.get().clone(),
-            }),
+            Entry::Occupied(e) if e.get().tag == tag => {
+                e.get().waiters.fetch_add(1, Ordering::Relaxed);
+                Enter::Follower(InflightFollower {
+                    state: e.get().clone(),
+                })
+            }
             Entry::Occupied(_) => Enter::Leader(InflightLeader {
                 registry: self.clone(),
                 key_hash,

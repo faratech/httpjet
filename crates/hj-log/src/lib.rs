@@ -115,12 +115,23 @@ const CHUNK_POOL_SLOTS: usize = 128;
 /// the writer task disappears. Stored per-logger (not process-wide) so that two
 /// independent loggers each track their own liveness independently — a dead
 /// error-log writer does not suppress the gone warning for the access-log writer.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub(crate) struct LoggerStateInner {
-    pub depth: AtomicU64,
+    pub depth: CachePadded<AtomicU64>,
     /// Owned bytes of the queued messages ([`Msg::queued_bytes`]).
-    pub queued_bytes: AtomicU64,
+    pub queued_bytes: CachePadded<AtomicU64>,
     pub gone: AtomicBool,
-    pub dropped: AtomicU64,
+    pub dropped: CachePadded<AtomicU64>,
     pub chunk_tx: flume::Sender<Vec<u8>>,
     pub chunk_rx: flume::Receiver<Vec<u8>>,
 }
@@ -129,10 +140,10 @@ impl LoggerStateInner {
     pub(crate) fn new() -> Self {
         let (chunk_tx, chunk_rx) = flume::bounded(CHUNK_POOL_SLOTS);
         LoggerStateInner {
-            depth: AtomicU64::new(0),
-            queued_bytes: AtomicU64::new(0),
+            depth: CachePadded(AtomicU64::new(0)),
+            queued_bytes: CachePadded(AtomicU64::new(0)),
             gone: AtomicBool::new(false),
-            dropped: AtomicU64::new(0),
+            dropped: CachePadded(AtomicU64::new(0)),
             chunk_tx,
             chunk_rx,
         }
@@ -141,8 +152,13 @@ impl LoggerStateInner {
     /// Admit `lines` lines holding `bytes` owned bytes, or shed them (counted
     /// in `dropped`) when either budget would be exceeded.
     fn admit(&self, lines: u64, bytes: u64) -> bool {
-        if self.depth.load(Ordering::Relaxed) + lines > MAX_QUEUED_LINES
-            || self.queued_bytes.load(Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES
+        if self.gone.load(Ordering::Relaxed)
+            || self.depth.load(Ordering::Relaxed).saturating_add(lines) > MAX_QUEUED_LINES
+            || self
+                .queued_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(bytes)
+                > MAX_QUEUED_BYTES
         {
             self.dropped.fetch_add(lines, Ordering::Relaxed);
             return false;
@@ -164,8 +180,16 @@ impl LoggerStateInner {
     /// Undo an [`admit`](Self::admit) whose send failed because the writer is
     /// gone; warns once.
     fn writer_gone(&self, lines: u64, bytes: u64, what: &str) {
-        self.depth.fetch_sub(lines, Ordering::Relaxed);
-        self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = self
+            .depth
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(lines))
+            });
+        let _ = self
+            .queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
         self.dropped.fetch_add(lines, Ordering::Relaxed);
         if !self.gone.swap(true, Ordering::Relaxed) {
             // The writer will never drain again, so any lines that were still queued

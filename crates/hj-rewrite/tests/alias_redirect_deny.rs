@@ -114,6 +114,42 @@ fn a_redirect_inside_a_section_applies_inside_that_section_only() {
 }
 
 #[test]
+fn mixed_options_lists_keep_their_withdrawals() {
+    let parse = |text: &str| Htaccess::parse(text).unwrap();
+    let h = parse("Options All -Indexes\n");
+    assert_eq!(h.indexes, Some(false));
+    assert_eq!(h.follow_symlinks, Some(true));
+    let h = parse("Options All -FollowSymLinks\n");
+    assert_eq!(h.follow_symlinks, Some(false));
+    assert_eq!(h.indexes, Some(true));
+    let h = parse("Options Indexes FollowSymLinks\n");
+    assert_eq!((h.indexes, h.follow_symlinks), (Some(true), Some(true)));
+    for line in ["Options -All\n", "Options Indexes FollowSymLinks -All\n"] {
+        let h = parse(line);
+        assert_eq!(
+            (h.indexes, h.follow_symlinks),
+            (Some(false), Some(false)),
+            "{line}"
+        );
+    }
+    let many: String = (0..500).map(|i| format!("IndexIgnore p{i}*\n")).collect();
+    let h = parse(&many);
+    assert!(
+        h.index_ignores("p1.txt") && h.index_ignores("unlisted.txt"),
+        "past the cap everything is hidden"
+    );
+    let h = parse("IndexIgnore *.bak README*\n");
+    assert!(h.index_ignores("notes.bak"));
+    assert!(h.index_ignores("README.md"));
+    assert!(!h.index_ignores("notes.txt"));
+    let h = parse("IndexIgnore a*\n");
+    assert!(
+        h.index_ignores("a*b"),
+        "a literal '*' in a name is matched by the wildcard"
+    );
+}
+
+#[test]
 fn options_record_whether_symlinks_are_followed() {
     let follow = |text: &str| Htaccess::parse(text).unwrap().follow_symlinks;
     assert_eq!(follow("Options -Indexes\n"), None);

@@ -5,7 +5,7 @@ use hj_rewrite::AuthRealm;
 
 // Bound work before spawn_blocking. The owned permit stays in the closure even
 // if the requesting future is cancelled, so queued/running verification counts.
-const AUTH_CONCURRENCY: usize = 4;
+const AUTH_CONCURRENCY: usize = 8;
 /// Roots beyond the docroot where an `AuthUserFile` may live (`--auth-user-file-roots`),
 /// set once at startup.
 static EXTRA_AUTH_USER_FILE_ROOTS: std::sync::OnceLock<Vec<std::path::PathBuf>> =
@@ -27,6 +27,30 @@ static AUTH_QUEUE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 async fn auth_permit() -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
     auth_permit_from(&AUTH_WORK, &AUTH_QUEUE).await
+}
+
+/// Verification workers one vhost may hold at once: a tenant realm with costly
+/// hashes (bcrypt cost 14 takes about a second) must leave workers for the rest.
+const AUTH_PER_VHOST: usize = AUTH_CONCURRENCY / 2;
+static AUTH_BY_VHOST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Wait (as briefly as for a worker) for one of `vhost`'s verification shares.
+async fn vhost_auth_share(vhost: &str) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    let shares = AUTH_BY_VHOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(vhost.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(AUTH_PER_VHOST)))
+        .clone();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        shares.acquire_owned(),
+    )
+    .await
+    .map_err(|_| auth_busy())?
+    .map_err(|_| auth_busy())
 }
 async fn auth_permit_from(
     work: &Arc<tokio::sync::Semaphore>,
@@ -269,13 +293,14 @@ where
             return Err(auth_busy());
         };
         let slot = attempt.client_slot().await?;
+        let share = vhost_auth_share(&ctx.vhost_name).await?;
         let permit = auth_permit().await?;
         let user_file = realm.user_file.clone();
         let doc_root = ctx.vhost.doc_root.clone();
         let roots = auth_user_file_roots();
         let checked_user = user.clone();
         let verdict = tokio::task::spawn_blocking(move || {
-            let _permits = (permit, slot);
+            let _permits = (permit, slot, share);
             let verdict =
                 hj_rewrite::auth::open_user_file(&user_file, &doc_root, &roots).and_then(|file| {
                     hj_rewrite::auth::verify_credentials(&user_file, file, &checked_user, &password)
@@ -900,6 +925,20 @@ mod admission_tests {
     use super::*;
     fn ip(text: &str) -> std::net::IpAddr {
         text.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_vhost_leaves_a_verification_worker_for_the_others() {
+        let mut held = Vec::new();
+        for _ in 0..AUTH_PER_VHOST {
+            held.push(vhost_auth_share("costly.example").await.ok().unwrap());
+        }
+        let started = std::time::Instant::now();
+        assert!(vhost_auth_share("costly.example").await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(vhost_auth_share("other.example").await.is_ok());
+        held.pop();
+        assert!(vhost_auth_share("costly.example").await.is_ok());
     }
 
     #[test]

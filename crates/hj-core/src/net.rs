@@ -342,6 +342,62 @@ pub fn is_forwarding_authority_header(name: &str) -> bool {
             && IDENTITY_SUFFIXES.iter().any(|s| folded_ends(n, s)))
 }
 
+/// Two header names a CGI-style backend would read as the same variable:
+/// equal after ASCII lowercasing with `_` and `.` taken as `-`.
+pub fn header_names_equivalent(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| fold(x) == fold(y))
+}
+
+/// Remove, before the server injects identity or `RequestHeader` fields, every
+/// field the client nominated in `Connection` (they are hop-by-hop and never
+/// reach a backend), and drop those tokens from `Connection`, so a later
+/// hop-by-hop strip cannot remove a field the server itself set.
+pub fn drop_connection_nominated(headers: &mut http::HeaderMap) {
+    let Some(_) = headers.get(http::header::CONNECTION) else {
+        return;
+    };
+    let mut keep: Vec<&'static str> = Vec::new();
+    let mut nominated: Vec<http::HeaderName> = Vec::new();
+    for value in headers.get_all(http::header::CONNECTION) {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let kept = ["close", "keep-alive", "upgrade", "te"]
+                .into_iter()
+                .find(|k| token.eq_ignore_ascii_case(k));
+            match kept {
+                Some(k) => {
+                    if !keep.contains(&k) {
+                        keep.push(k);
+                    }
+                }
+                None => {
+                    if token.eq_ignore_ascii_case("host")
+                        || token.eq_ignore_ascii_case("content-length")
+                    {
+                        continue;
+                    }
+                    if let Ok(name) = http::HeaderName::from_bytes(token.as_bytes()) {
+                        nominated.push(name);
+                    }
+                }
+            }
+        }
+    }
+    if nominated.is_empty() {
+        return;
+    }
+    for name in nominated {
+        headers.remove(&name);
+    }
+    headers.remove(http::header::CONNECTION);
+    if !keep.is_empty() {
+        let joined = keep.join(", ");
+        if let Ok(value) = http::HeaderValue::from_str(&joined) {
+            headers.insert(http::header::CONNECTION, value);
+        }
+    }
+}
+
 fn fold(b: u8) -> u8 {
     if b == b'_' || b == b'.' {
         b'-'

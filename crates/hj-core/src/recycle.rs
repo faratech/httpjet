@@ -327,12 +327,12 @@ thread_local! {
 
 /// Capacity of the shared response-body assembly buffers ([`BODY_BUFS`]); a body
 /// that grew its buffer past this frees it instead of pooling it.
-pub const BODY_BUF_CAP: usize = 256 * 1024;
+pub const BODY_BUF_CAP: usize = 512 * 1024;
 
 /// Assembly buffers for transient response bodies (a PHP body joined from
 /// several frames, a streamed body collected for the page cache or the bridge).
 /// Freeze them with [`TieredPool::freeze`] and [`BODY_BUF_CAP`].
-pub static BODY_BUFS: TieredPool<Vec<u8>> = TieredPool::new(&BODY_LOCAL, 2, 16);
+pub static BODY_BUFS: TieredPool<Vec<u8>> = TieredPool::new(&BODY_LOCAL, 2, 64);
 
 /// An owned value in a recycled heap slot: `Box`-like (stable address, so a pinned
 /// future stays sound), but its memory is reused by the next `Recycled` of the

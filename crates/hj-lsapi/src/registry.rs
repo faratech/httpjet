@@ -21,7 +21,7 @@
 //!   separate socket, the server user/group, no chroot.
 //! - Per-instance sockets only ever exist when suEXEC is **on + root + multiple
 //!   distinct credentials**. Every generated socket path lives under `/tmp`
-//!   (`/tmp/php-httpjet-<sanitized-key>.sock`); we **assert** no generated path is
+//!   (`/tmp/php-httpjet-XXXXXX/<sanitized-key>.sock`, a private directory); we **assert** no generated path is
 //!   ever under `/usr/local/lsws` or `/web` (the production trees).
 //!
 //! # Concurrency
@@ -327,6 +327,8 @@ pub struct LsapiRegistry {
     /// Lock-free cache of the started default pool's monoio fast-path target,
     /// populated once when `PoolKey::default()` finishes starting.
     default_monoio_cache: std::sync::OnceLock<Arc<MonoioPoolTarget>>,
+    /// Private directory holding the sockets of jailed pools, made on first use.
+    jail_socket_dir: Mutex<Option<PathBuf>>,
 }
 
 /// Per-key slot guarding lazy async start. The map's write lock inserts the slot
@@ -396,6 +398,7 @@ impl LsapiRegistry {
             default_promotion_hook: RwLock::new(None),
             listen_fd: Mutex::new(None),
             default_monoio_cache: std::sync::OnceLock::new(),
+            jail_socket_dir: Mutex::new(None),
         })
     }
 
@@ -662,13 +665,26 @@ impl LsapiRegistry {
 
     /// Compute the socket path for a key. The default key reuses the template's
     /// socket verbatim (the `--php-socket` default); jailed keys get a unique
-    /// `/tmp/php-httpjet-<sanitized>.sock`. ASSERTS the path is never under a
+    /// socket in a private `/tmp/php-httpjet-XXXXXX/` directory. ASSERTS the path is never under a
     /// production tree.
     fn socket_for(&self, key: &PoolKey) -> PathBuf {
         let path = if key.is_default() {
             self.template.socket_path.clone()
         } else {
-            PathBuf::from(format!("/tmp/php-httpjet-{}.sock", key.sanitized()))
+            // In a directory only this process can enter: a predictable name in
+            // `/tmp` could be created first by any local user (a tenant's PHP),
+            // refusing the pool its bind or receiving its requests. Without the
+            // directory the bind fails and the vhost answers 503.
+            let dir = {
+                let mut held = self.jail_socket_dir.lock();
+                // Made again when a tmp cleaner removed it while it was empty.
+                if !held.as_deref().is_some_and(is_private_dir) {
+                    *held = private_socket_dir();
+                }
+                held.clone()
+                    .unwrap_or_else(|| PathBuf::from("/nonexistent/php-httpjet"))
+            };
+            dir.join(format!("{}.sock", key.sanitized()))
         };
         // DEV-SAFETY: a *generated* per-instance socket must never live under the
         // production trees. The default socket comes from the operator (--php-socket,
@@ -1008,6 +1024,42 @@ impl LsapiRegistry {
     }
 }
 
+/// A fresh `/tmp/php-httpjet-XXXXXX` directory, mode 0700 and owned by this process.
+fn private_socket_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut template = *b"/tmp/php-httpjet-XXXXXX\0";
+    // SAFETY: `template` is a writable, NUL-terminated buffer that outlives the
+    // call; mkdtemp rewrites its trailing `XXXXXX` in place and keeps the NUL.
+    let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+    if made.is_null() {
+        tracing::error!(
+            error = %std::io::Error::last_os_error(),
+            "cannot create a private directory for jailed lsphp sockets"
+        );
+        return None;
+    }
+    let path = &template[..template.len() - 1];
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// Still a real directory (not a link put in its place) that is ours alone.
+fn is_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir()
+            && meta.mode() & 0o077 == 0
+            && meta.uid() == rustix::process::geteuid().as_raw()
+    })
+}
+
+impl Drop for LsapiRegistry {
+    fn drop(&mut self) {
+        if let Some(dir) = self.jail_socket_dir.lock().take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Assert a generated socket path is not under a production tree. Panics in R&D
 /// if the invariant is violated — a generated path must always be under `/tmp`.
 fn assert_socket_safe(path: &Path) {
@@ -1192,10 +1244,18 @@ mod tests {
             ..Default::default()
         };
         let key = PoolKey::from_jail(&cmd(), &jail);
-        let sock = PathBuf::from(format!("/tmp/php-httpjet-{}.sock", key.sanitized()));
+        let dir = private_socket_dir().expect("a private socket directory");
+        let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&dir).unwrap());
+        assert_eq!(mode & 0o777, 0o700, "only this process may enter it");
+        let again = private_socket_dir().unwrap();
+        assert_ne!(dir, again, "the directory name is not predictable");
+        let sock = dir.join(format!("{}.sock", key.sanitized()));
         assert!(sock.starts_with("/tmp"));
         // Must not panic — this is the production-tree guard.
         assert_socket_safe(&sock);
+        for made in [dir, again] {
+            std::fs::remove_dir(made).unwrap();
+        }
     }
 
     #[test]

@@ -46,7 +46,7 @@ const DICT_HASH_LOG: u32 = 18;
 /// Encode contexts kept per dictionary. Matches the page cache's dict-fill concurrency, so
 /// steady state never builds a context; it is a global pool (not thread-local) because the
 /// encode runs on tokio's blocking pool, whose threads come and go.
-const ENCODE_POOL_CAP: usize = 2;
+const ENCODE_POOL_CAP: usize = 4;
 
 /// Generation id of the dictionary-less codec ([`PageDict::plain`]): a stored body carrying it is
 /// standard zstd, decodable without any dictionary. Real dictionaries never take this id.

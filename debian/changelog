@@ -1,3 +1,51 @@
+httpjet (0.3.6-1) stable; urgency=medium
+
+  * HTTP/3, QUIC and io_uring performance:
+    - Vendor quinn-proto 0.11.19 with an O(1) SentPacketQueue and pooled Send
+      streams, 64-way sharded on-core HTTP/3 response state with lazy expiry
+      tracking, universal dynamic QPACK, a 32-slot RxPacketArena, and
+      IORING_SQ_TASKRUN completion reaping (+5.57% to +11.97% HTTP/3 RPS and
+      -13.70% to -15.25% server CPU/request across core serving workloads).
+  * HTTP/1.1, HTTP/2 and TLS 1.3 performance:
+    - Coalesce TLS 1.3 NewSessionTicket and close_notify writes, add a turn-1
+      nonblocking sendmsg fast path, raise H2 direct-emit to 48 KiB and
+      browser RequestHeadTemplate to 6 KiB, and switch HPACK dynamic-table
+      lookup to length pre-check + linear memcmp.
+  * Page cache, .htaccess, LSAPI and Wave 7 fixes:
+    - Add routed .htaccess prefix memoization with pure-suffix cookie
+      SetEnvIf replay, single-pass cookie joining, PublicPageHit shared H2
+      headers on public cookied hits, tier-aware guest cookie memo gating,
+      and VerifiedFileId duplicate-fstat removal.
+    - Remediate Wave 7 audit findings (B1-B19) and fix an on-core LSAPI
+      concurrency bounce that could stall PHP requests behind exhausted
+      keep-alive children.
+  * Security review of 0.3.5:
+    - HTTP/1.1: a reused connection can no longer replay an earlier PHP
+      response body of the same length.
+    - HTTP/2: an :authority with userinfo is refused for every scheme; a
+      stalled flush ends the connection after a bounded wait; header-only
+      responses queued in one read turn are capped.
+    - HTTP/3: overdue connections are driven fairly, unacknowledged finished
+      responses are reset after a bounded wait, and validated handshakes are
+      capped per source address (aborted ones included).
+    - Proxy: identity headers are stripped in every spelling and survive
+      Connection nomination; dials and [P] lookups are budgeted per upstream
+      and per vhost; a request-chosen [P] host gets no operator exemption or
+      credentials; WebSocket relays end when idle.
+    - On-core paths: the script route and page memos honour symlinked
+      targets' and sources' own access rules.
+    - Page cache: a 'private, *' purge clears only the requesting session,
+      also on generated pages; a POST logout ends the session's private
+      pages; per-encoding header tables count against the memory cap.
+    - .htaccess and listings: files are capped at 1 MiB and 20,000 lines;
+      mixed Options lists and -All withdraw; IndexIgnore is honoured and
+      capped; listings hide refused entries and subdirectories.
+    - Basic auth and lookups no longer let one vhost take every worker;
+      jailed lsphp sockets live in a private directory; expires rules never
+      mark a cookie-setting response public; metrics writes are bounded.
+
+ -- httpjet <mjfara@gmail.com>  Sat, 19 Dec 2026 10:22:00 +0000
+
 httpjet (0.3.5-1) stable; urgency=medium
 
   * Improve delivery of static files, cached pages and PHP responses.

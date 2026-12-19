@@ -60,7 +60,16 @@ pub fn strip_incoming_trailers(
             match Pin::new(&mut self.body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(mut frame))) => {
                     if let Some(trailers) = frame.trailers_mut() {
-                        for name in &self.strip {
+                        let doomed: Vec<http::header::HeaderName> = trailers
+                            .keys()
+                            .filter(|k| {
+                                self.strip.iter().any(|s| {
+                                    crate::net::header_names_equivalent(k.as_str(), s.as_str())
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        for name in doomed {
                             trailers.remove(name);
                         }
                     }

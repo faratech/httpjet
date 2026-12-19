@@ -1,7 +1,8 @@
 //! Bounded Apache header substitutions, compiled when an access file is loaded.
 
-use fancy_regex::{Regex, RegexBuilder};
+use fancy_regex::RegexBuilder;
 use http::{HeaderMap, HeaderName, HeaderValue};
+use regex_automata::meta;
 
 use crate::RewriteError;
 
@@ -9,13 +10,20 @@ pub const HEADER_MUTATION_MAX_BYTES: usize = 64 * 1024;
 const MAX_REPLACEMENTS: usize = 1024;
 
 #[derive(Debug, Clone)]
+enum HeaderRegex {
+    Fast(meta::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+#[derive(Debug, Clone)]
 pub struct HeaderEdit {
-    regex: Regex,
+    pattern: Box<str>,
+    regex: HeaderRegex,
 }
 
 impl PartialEq for HeaderEdit {
     fn eq(&self, other: &Self) -> bool {
-        self.regex.as_str() == other.regex.as_str()
+        self.pattern == other.pattern
     }
 }
 
@@ -112,12 +120,15 @@ pub fn apply_header_mutation(
 
 impl HeaderEdit {
     pub fn matches(&self, name: &str) -> bool {
-        match self.regex.is_match(name) {
-            Ok(matched) => matched,
-            Err(error) => {
-                tracing::warn!(%error, header = name, "header match regex skipped");
-                false
-            }
+        match &self.regex {
+            HeaderRegex::Fast(re) => re.is_match(name),
+            HeaderRegex::Fancy(re) => match re.is_match(name) {
+                Ok(matched) => matched,
+                Err(error) => {
+                    tracing::warn!(%error, header = name, "header match regex skipped");
+                    false
+                }
+            },
         }
     }
 
@@ -129,19 +140,28 @@ impl HeaderEdit {
             });
         }
         let pattern = crate::rules::pcre_literal_escapes(pattern);
-        let regex = RegexBuilder::new(pattern.as_ref())
-            .backtrack_limit(10_000)
-            .build()
-            .map_err(|source| RewriteError::BadRegex {
-                line,
-                pattern: pattern.to_string(),
-                source: Box::new(source),
-            })?;
-        Ok(Self { regex })
+        let regex = match meta::Regex::new(pattern.as_ref()) {
+            Ok(re) => HeaderRegex::Fast(re),
+            Err(_) => {
+                let re = RegexBuilder::new(pattern.as_ref())
+                    .backtrack_limit(10_000)
+                    .build()
+                    .map_err(|source| RewriteError::BadRegex {
+                        line,
+                        pattern: pattern.to_string(),
+                        source: Box::new(source),
+                    })?;
+                HeaderRegex::Fancy(re)
+            }
+        };
+        Ok(Self {
+            pattern: pattern.into_owned().into_boxed_str(),
+            regex,
+        })
     }
 
     pub fn pattern(&self) -> &str {
-        self.regex.as_str()
+        &self.pattern
     }
 
     /// Build every replacement before modifying any of this field's lines.
@@ -189,42 +209,97 @@ impl HeaderEdit {
         }
         let mut output = String::with_capacity(input.len());
         let mut offset = 0;
-        for (index, captures) in self.regex.captures_iter(input).enumerate() {
-            if index >= MAX_REPLACEMENTS {
-                return Err(HeaderMutationError::Limit);
+        match &self.regex {
+            HeaderRegex::Fast(re) => {
+                let has_refs = replacement
+                    .as_bytes()
+                    .windows(2)
+                    .any(|w| (w[0] == b'$' || w[0] == b'\\') && w[1].is_ascii_digit());
+                if !has_refs {
+                    for (index, matched) in re.find_iter(input).enumerate() {
+                        if index >= MAX_REPLACEMENTS {
+                            return Err(HeaderMutationError::Limit);
+                        }
+                        append_bounded(&mut output, &input[offset..matched.start()])?;
+                        append_bounded(&mut output, replacement)?;
+                        offset = matched.end();
+                        if !all {
+                            break;
+                        }
+                    }
+                } else {
+                    for (index, captures) in re.captures_iter(input).enumerate() {
+                        if index >= MAX_REPLACEMENTS {
+                            return Err(HeaderMutationError::Limit);
+                        }
+                        let matched = captures.get_match().ok_or(HeaderMutationError::Regex)?;
+                        append_bounded(&mut output, &input[offset..matched.start()])?;
+                        let mut chars = replacement.char_indices().peekable();
+                        let mut literal_start = 0;
+                        while let Some((position, character)) = chars.next() {
+                            if character != '$' && character != '\\' {
+                                continue;
+                            }
+                            let Some(&(next_position, next)) = chars.peek() else {
+                                continue;
+                            };
+                            if !next.is_ascii_digit() {
+                                continue;
+                            }
+                            append_bounded(&mut output, &replacement[literal_start..position])?;
+                            chars.next();
+                            if let Some(span) = captures.get_group((next as u8 - b'0') as usize) {
+                                append_bounded(&mut output, &input[span.start..span.end])?;
+                            }
+                            literal_start = next_position + next.len_utf8();
+                        }
+                        append_bounded(&mut output, &replacement[literal_start..])?;
+                        offset = matched.end();
+                        if !all {
+                            break;
+                        }
+                    }
+                }
             }
-            let captures = captures.map_err(|err| match err {
-                fancy_regex::Error::RuntimeError(
-                    fancy_regex::RuntimeError::BacktrackLimitExceeded
-                    | fancy_regex::RuntimeError::StackOverflow,
-                ) => HeaderMutationError::BacktrackLimit,
-                _ => HeaderMutationError::Regex,
-            })?;
-            let matched = captures.get(0).ok_or(HeaderMutationError::Regex)?;
-            append_bounded(&mut output, &input[offset..matched.start()])?;
-            let mut chars = replacement.char_indices().peekable();
-            let mut literal_start = 0;
-            while let Some((position, character)) = chars.next() {
-                if character != '$' && character != '\\' {
-                    continue;
+            HeaderRegex::Fancy(re) => {
+                for (index, captures) in re.captures_iter(input).enumerate() {
+                    if index >= MAX_REPLACEMENTS {
+                        return Err(HeaderMutationError::Limit);
+                    }
+                    let captures = captures.map_err(|err| match err {
+                        fancy_regex::Error::RuntimeError(
+                            fancy_regex::RuntimeError::BacktrackLimitExceeded
+                            | fancy_regex::RuntimeError::StackOverflow,
+                        ) => HeaderMutationError::BacktrackLimit,
+                        _ => HeaderMutationError::Regex,
+                    })?;
+                    let matched = captures.get(0).ok_or(HeaderMutationError::Regex)?;
+                    append_bounded(&mut output, &input[offset..matched.start()])?;
+                    let mut chars = replacement.char_indices().peekable();
+                    let mut literal_start = 0;
+                    while let Some((position, character)) = chars.next() {
+                        if character != '$' && character != '\\' {
+                            continue;
+                        }
+                        let Some(&(next_position, next)) = chars.peek() else {
+                            continue;
+                        };
+                        if !next.is_ascii_digit() {
+                            continue;
+                        }
+                        append_bounded(&mut output, &replacement[literal_start..position])?;
+                        chars.next();
+                        if let Some(group) = captures.get((next as u8 - b'0') as usize) {
+                            append_bounded(&mut output, group.as_str())?;
+                        }
+                        literal_start = next_position + next.len_utf8();
+                    }
+                    append_bounded(&mut output, &replacement[literal_start..])?;
+                    offset = matched.end();
+                    if !all {
+                        break;
+                    }
                 }
-                let Some(&(next_position, next)) = chars.peek() else {
-                    continue;
-                };
-                if !next.is_ascii_digit() {
-                    continue;
-                }
-                append_bounded(&mut output, &replacement[literal_start..position])?;
-                chars.next();
-                if let Some(group) = captures.get((next as u8 - b'0') as usize) {
-                    append_bounded(&mut output, group.as_str())?;
-                }
-                literal_start = next_position + next.len_utf8();
-            }
-            append_bounded(&mut output, &replacement[literal_start..])?;
-            offset = matched.end();
-            if !all {
-                break;
             }
         }
         append_bounded(&mut output, &input[offset..])?;

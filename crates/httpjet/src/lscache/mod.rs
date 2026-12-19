@@ -36,8 +36,8 @@ use hj_core::budget::{BodyBufferBudget, BodyBufferLease};
 use hj_core::{Body, FileBody, ReqCtx, Request, Response};
 use hj_pagecache::{
     CachedResponse, Disposition, PageBody, PageScope, Purge, QsStrip, classify_response,
-    compute_vary_value_with_defaults, normalize_query, parse_purge, parse_std_cache_control,
-    parse_tags, parse_vary, public_with_vary,
+    compute_vary_value_with_defaults, normalize_query, parse_std_cache_control, parse_tags,
+    parse_vary, public_with_vary,
 };
 use hj_rewrite::{CacheKeyModifier, Htaccess, chain_cacheable_for_default};
 
@@ -58,7 +58,7 @@ const HDR_VARY: &str = "x-litespeed-vary";
 const HDR_PURGE: &str = "x-litespeed-purge";
 const HDR_XF_CAPSULE: &str = "x-wf-capsule";
 const HDR_XF_CAPSULE_TAGS: &str = "x-wf-capsule-tags";
-const HN_PURGE: HeaderName = HeaderName::from_static(HDR_PURGE);
+pub(crate) const HN_PURGE: HeaderName = HeaderName::from_static(HDR_PURGE);
 const CONTROL_HEADER_NAMES: [HeaderName; 6] = hj_core::CACHE_CONTROL_HEADER_NAMES;
 const CAPSULE_HYDRATE_TOKEN: &str = "account-nav-v1";
 const CAPSULE_KEY_PREFIX: &str = "/__hj_xf_capsule/account-nav-v1";
@@ -455,13 +455,35 @@ fn entry_tags(
 }
 
 /// Execute every `X-LiteSpeed-Purge` directive a response of `vhost_name` carries.
+#[cfg(test)]
 fn execute_purges(store: &hj_pagecache::PageStore, vhost_name: &str, headers: &HeaderMap) {
+    execute_purges_for(store, vhost_name, headers, None);
+}
+
+/// [`execute_purges`] for a response to a known session: a `private`-scoped group
+/// that asks for everything purges that session's private pages (OpenLiteSpeed's
+/// private cache), never the whole store. Without a session it purges nothing.
+fn execute_purges_for(
+    store: &hj_pagecache::PageStore,
+    vhost_name: &str,
+    headers: &HeaderMap,
+    session_owner: Option<u64>,
+) {
     for p in headers
         .get_all(HDR_PURGE)
         .iter()
         .filter_map(|v| v.to_str().ok())
     {
-        execute_vhost_purge(store, vhost_name, parse_purge(p));
+        let scoped = hj_pagecache::parse_purge_scoped(p);
+        if scoped.private_all
+            && let Some(owner) = session_owner
+        {
+            let tag = owner_tag(owner);
+            if store.tag_entry_count(&tag) > 0 {
+                store.purge_tags(&[&tag]);
+            }
+        }
+        execute_vhost_purge(store, vhost_name, scoped.purge);
     }
 }
 
@@ -506,7 +528,48 @@ pub(crate) fn strip_static_control_headers(headers: &mut HeaderMap) {
 /// purge takes the store's commit lock and unlinks files, which must not happen on
 /// an io_uring serving core. Before the pipeline runtime exists they are left in place
 /// for [`settle_control_headers`] to run inline.
+#[cfg(test)]
 pub(crate) fn defer_purges(state: &Arc<ServerState>, vhost_name: &str, headers: &mut HeaderMap) {
+    defer_purges_for(state, vhost_name, headers, None);
+}
+
+/// The private-tier owner of the session `request_headers` name, for scoping a
+/// `private` purge group to it.
+pub(crate) fn request_session_owner(
+    state: &ServerState,
+    request_headers: &HeaderMap,
+) -> Option<u64> {
+    let store = state.page_cache.as_ref()?;
+    let cfg = store.config();
+    if !cfg.private_enabled {
+        return None;
+    }
+    let joined = crate::pipeline::cookie_header_joined(request_headers);
+    cookie_value(joined.as_deref(), &cfg.private_session_cookie)
+        .filter(|s| !s.is_empty())
+        .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A))
+}
+
+/// [`request_session_owner`] from one retained `Cookie` header line, for a
+/// terminal that no longer has the request.
+pub(crate) fn cookie_session_owner(state: &ServerState, cookie: &http::HeaderValue) -> Option<u64> {
+    let cfg = state.page_cache.as_ref()?.config();
+    if !cfg.private_enabled {
+        return None;
+    }
+    let cookie = hj_core::header_value_lossy(cookie);
+    cookie_value(Some(&cookie), &cfg.private_session_cookie)
+        .filter(|s| !s.is_empty())
+        .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A))
+}
+
+/// [`defer_purges`] for a response to the session `session_owner`.
+pub(crate) fn defer_purges_for(
+    state: &Arc<ServerState>,
+    vhost_name: &str,
+    headers: &mut HeaderMap,
+    session_owner: Option<u64>,
+) {
     if !headers.contains_key(&HN_PURGE) || state.page_cache.is_none() {
         return;
     }
@@ -525,7 +588,7 @@ pub(crate) fn defer_purges(state: &Arc<ServerState>, vhost_name: &str, headers: 
     let vhost_name = vhost_name.to_owned();
     runtime.spawn_blocking(move || {
         if let Some(store) = state.page_cache.as_ref() {
-            execute_purges(store, &vhost_name, &purges);
+            execute_purges_for(store, &vhost_name, &purges, session_owner);
         }
     });
 }
@@ -535,11 +598,21 @@ pub(crate) fn settle_control_headers(
     vhost_name: &str,
     headers: &mut HeaderMap,
 ) {
+    settle_control_headers_for(state, vhost_name, headers, None);
+}
+
+/// [`settle_control_headers`] for a response to the session `session_owner`.
+pub(crate) fn settle_control_headers_for(
+    state: &ServerState,
+    vhost_name: &str,
+    headers: &mut HeaderMap,
+    session_owner: Option<u64>,
+) {
     if !has_control_header(headers) {
         return;
     }
     if let Some(store) = state.page_cache.as_ref() {
-        execute_purges(store, vhost_name, headers);
+        execute_purges_for(store, vhost_name, headers, session_owner);
     }
     // The capsule status marker shares the control header's name: a capsule hit's
     // `hit…` stamp is egress (the deploy capsule gate reads it), not a directive (#932).
@@ -756,10 +829,17 @@ impl LookupCounters {
     }
 }
 
-/// True when the raw `Cookie` header carries any configured private or member
-/// cookie (`private_session_cookie`, `private_user_cookie`, or any entry in
-/// `private_cookies`), using PHP's `$_COOKIE` name mangling (#616/#656).
-fn has_any_private_or_member_cookie(raw: &str, cfg: &hj_pagecache::StoreConfig) -> bool {
+/// True when the raw `Cookie` header carries any cookie that disqualifies the
+/// public response memo, using PHP's `$_COOKIE` name mangling (#616/#656).
+/// When `private_tier_active` is `false` (neither `--page-cache-private` nor
+/// `--xf-capsule` is enabled), `private_session_cookie` (even when also listed
+/// in `private_cookies`) does not disqualify the public memo, matching
+/// `private_route` returning `PrivateRoute::Public`.
+fn has_disqualifying_memo_cookie(
+    raw: &str,
+    cfg: &hj_pagecache::StoreConfig,
+    private_tier_active: bool,
+) -> bool {
     let sess = cfg.private_session_cookie.trim();
     let user = cfg.private_user_cookie.trim();
     raw.split(';').any(|kv| {
@@ -768,48 +848,62 @@ fn has_any_private_or_member_cookie(raw: &str, cfg: &hj_pagecache::StoreConfig) 
             return false;
         };
         let n = parsed.name();
-        (!sess.is_empty() && n.eq_ignore_ascii_case(sess))
+        (private_tier_active && !sess.is_empty() && n.eq_ignore_ascii_case(sess))
             || (!user.is_empty() && n.eq_ignore_ascii_case(user))
             || cfg.private_cookies.iter().any(|p| {
                 let p = p.trim();
-                !p.is_empty() && n.eq_ignore_ascii_case(p)
+                !p.is_empty()
+                    && (private_tier_active || sess.is_empty() || !p.eq_ignore_ascii_case(sess))
+                    && n.eq_ignore_ascii_case(p)
             })
     })
 }
 
-/// Compute the public `cookie_vary` dimension for a cookied GUEST request so
-/// `fast_memo`, `H2_MEMO_HINTS`, and `H3_RAW_MEMO_HINTS` can safely serve warm
-/// public page-cache hits for guests carrying benign/style/analytics cookies.
-/// Returns `None` unless `response_memo` is active and the `Cookie` header is
-/// valid UTF-8 (`<= 1024 B`) containing no `private_session_cookie`,
-/// `private_user_cookie`, or `private_cookies` entry.
-pub(crate) fn guest_cookie_vary_for_memo(
-    state: &ServerState,
-    cookie: &http::HeaderValue,
-) -> Option<String> {
+/// True when the raw `Cookie` header carries any configured private or member
+/// cookie (`private_session_cookie`, `private_user_cookie`, or any entry in
+/// `private_cookies`), using PHP's `$_COOKIE` name mangling (#616/#656).
+#[cfg(test)]
+fn has_any_private_or_member_cookie(raw: &str, cfg: &hj_pagecache::StoreConfig) -> bool {
+    has_disqualifying_memo_cookie(raw, cfg, true)
+}
+
+/// Compute the public `cookie_vary` dimension from an already-validated/joined
+/// `Cookie` string slice so callers avoid re-joining or re-scanning `HeaderMap`.
+pub(crate) fn guest_cookie_vary_for_memo_str(state: &ServerState, raw: &str) -> Option<String> {
     let store = state.page_cache.as_ref()?;
     let cfg = store.config();
-    if !cfg.response_memo {
+    if !cfg.response_memo || raw.len() > 1024 {
         return None;
     }
-    let raw = cookie.to_str().ok()?;
-    if raw.len() > 1024 {
-        return None;
-    }
-    hj_pagecache::key::compute_guest_vary_value_with_defaults(
+    let private_tier_active = cfg.private_enabled || state.xf_capsule.enabled;
+    hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
         raw,
         &cfg.private_session_cookie,
         &cfg.private_user_cookie,
         &cfg.private_cookies,
         &cfg.vary_cookies,
         &cfg.vary_defaults,
+        private_tier_active,
     )
+}
+
+/// Compute the public `cookie_vary` dimension for a cookied GUEST request so
+/// `fast_memo`, `H2_MEMO_HINTS`, and `H3_RAW_MEMO_HINTS` can safely serve warm
+/// public page-cache hits for guests carrying benign/style/analytics cookies.
+/// Returns `None` unless `response_memo` is active and the `Cookie` header is
+/// valid UTF-8 (`<= 1024 B`) containing no disqualifying private/member cookie.
+pub(crate) fn guest_cookie_vary_for_memo(
+    state: &ServerState,
+    cookie: &http::HeaderValue,
+) -> Option<String> {
+    let raw = cookie.to_str().ok()?;
+    guest_cookie_vary_for_memo_str(state, raw)
 }
 
 /// Multi-header counterpart to [`guest_cookie_vary_for_memo`] for RFC 7540 §8.1.2.5 /
 /// RFC 9114 §4.2.1 split `Cookie:` fields (used by `nghttp2`/`h2load` and browsers).
 /// Fails closed (`None`) if any header is non-UTF-8, total length exceeds 1024 bytes,
-/// or *any* header contains a configured private or member cookie.
+/// or *any* header contains a disqualifying private or member cookie.
 pub(crate) fn guest_cookie_vary_for_memo_headers(
     state: &ServerState,
     headers: &http::HeaderMap,
@@ -819,6 +913,7 @@ pub(crate) fn guest_cookie_vary_for_memo_headers(
     if !cfg.response_memo {
         return None;
     }
+    let private_tier_active = cfg.private_enabled || state.xf_capsule.enabled;
     let mut iter = headers.get_all(http::header::COOKIE).iter();
     let first = iter.next()?.to_str().ok()?;
     if first.len() > 1024 {
@@ -827,13 +922,14 @@ pub(crate) fn guest_cookie_vary_for_memo_headers(
     // Single-header fast path (99%+ of requests): zero `joined` String allocation,
     // single scan over `first.split(';')`.
     let Some(second) = iter.next() else {
-        return hj_pagecache::key::compute_guest_vary_value_with_defaults(
+        return hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
             first,
             &cfg.private_session_cookie,
             &cfg.private_user_cookie,
             &cfg.private_cookies,
             &cfg.vary_cookies,
             &cfg.vary_defaults,
+            private_tier_active,
         );
     };
     let second_raw = second.to_str().ok()?;
@@ -857,13 +953,14 @@ pub(crate) fn guest_cookie_vary_for_memo_headers(
         joined.push_str("; ");
         joined.push_str(raw);
     }
-    hj_pagecache::key::compute_guest_vary_value_with_defaults(
+    hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
         &joined,
         &cfg.private_session_cookie,
         &cfg.private_user_cookie,
         &cfg.private_cookies,
         &cfg.vary_cookies,
         &cfg.vary_defaults,
+        private_tier_active,
     )
 }
 
@@ -922,6 +1019,12 @@ pub(crate) fn record_response_memo_hits_batch(
 /// `deadline` caps expiry at the next Age tick when header transforms override `Age`;
 /// when `Age` is untouched, `fast_memo` refreshes `Age` in place up to `fresh_until`
 /// while `lease.is_current()` and `purge_epoch` hold.
+/// Zero-sized response extension marking a hit served from a `PageScope::Public`
+/// entry so downstream H2 `SharedHeaders` promotion can reuse HPACK blocks for
+/// public-scope cookied hits while keeping private-tier hits strictly excluded.
+#[derive(Clone, Copy)]
+pub(crate) struct PublicPageHit;
+
 #[derive(Clone)]
 pub(crate) struct PublicResponseMemo {
     pub key_hash: u64,
@@ -1471,11 +1574,16 @@ fn lookup(
             // replace and unlink its pathname. The response keeps that inode alive.
             maybe_spawn_finalize(state, ctx, &key_ref, key_hash, &entry);
             record_fast_path_hit(state, store, mode, key_hash);
+            if matches!(entry.scope, hj_pagecache::PageScope::Public) {
+                resp.extensions_mut().insert(PublicPageHit);
+            }
+            let private_tier_active = store.config().private_enabled || state.xf_capsule.enabled;
             if let Some((purge_epoch, file_limit)) = memo
                 && method == Method::GET
                 && varied_base.is_none()
                 && cc.cookie.is_none_or(|raw| {
-                    raw.len() <= 1024 && !has_any_private_or_member_cookie(raw, store.config())
+                    raw.len() <= 1024
+                        && !has_disqualifying_memo_cookie(raw, store.config(), private_tier_active)
                 })
                 && matches!(route, PrivateRoute::Public)
                 && matches!(entry.scope, hj_pagecache::PageScope::Public)
@@ -1509,7 +1617,10 @@ fn lookup(
 }
 
 /// A fast-path hit ends the request, so it is the one lookup that counts: record the
-/// sighting and the hit the full lookup would have recorded.
+/// sighting and the hit the full lookup would have recorded. Sample admission 1-in-16
+/// per thread (mirroring `record_response_memo_hits_batch`): the entry is already
+/// admitted and fresh in the store, so per-request admission writes would only bounce
+/// shared frequency-table cache lines.
 fn record_fast_path_hit(
     state: &ServerState,
     store: &hj_pagecache::PageStore,
@@ -1518,7 +1629,17 @@ fn record_fast_path_hit(
 ) {
     if mode == LookupMode::FastPath {
         store.record_hit();
-        state.page_cache_admission.record(key_hash);
+        thread_local! {
+            static FAST_HIT_ADMIT_TICK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        let sample = FAST_HIT_ADMIT_TICK.with(|c| {
+            let prev = c.get();
+            c.set(prev.wrapping_add(1));
+            prev & 0x0f == 0
+        });
+        if sample {
+            state.page_cache_admission.record(key_hash);
+        }
     }
 }
 
@@ -4364,7 +4485,14 @@ pub async fn cache_store_leading(
     //    write request returns a purge directive for the content it changed).
     //    A backend may emit MORE THAN ONE `X-LiteSpeed-Purge`; execute every one
     //    so no invalidation is dropped.
-    execute_purges(store, &ctx.vhost_name, &parts.headers);
+    let session_owner = store
+        .config()
+        .private_enabled
+        .then(|| cookie_value(cc.cookie, &store.config().private_session_cookie))
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A));
+    execute_purges_for(store, &ctx.vhost_name, &parts.headers, session_owner);
     // A response that changes the login (a new session, a logout) ends the pages
     // cached for the session the request came with. Only a session that HAS pages:
     // the cookie is the client's to invent, and a purge is not free (commit lock,
@@ -4776,6 +4904,7 @@ pub async fn cache_store_leading(
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let queue = Arc::new(FillQueue {
             bytes: std::sync::atomic::AtomicU64::new(0),
+            blocked_writers: std::sync::atomic::AtomicUsize::new(0),
             lease: std::sync::Mutex::new(BodyBufferLease::new(state.body_budget.clone())),
             drained: tokio::sync::Notify::new(),
         });
@@ -5147,6 +5276,12 @@ pub async fn cache_store_leading(
                     _leader: leader.take(),
                 }));
             } else {
+                if let Some(l) = leader.as_ref() {
+                    let extra = l.waiter_count().min(4);
+                    for _ in 0..extra {
+                        state.page_cache_admission.record(entry.key_hash);
+                    }
+                }
                 finalize_targets.extend(store_admitted(
                     state,
                     store,
@@ -5860,8 +5995,14 @@ impl http_body::Body for FillTap {
 /// What a streamed fill has sent that its client has not read yet.
 struct FillQueue {
     bytes: std::sync::atomic::AtomicU64,
+    blocked_writers: std::sync::atomic::AtomicUsize,
     lease: std::sync::Mutex<BodyBufferLease>,
     drained: tokio::sync::Notify,
+}
+
+enum FillAddError {
+    ClientQueueFull,
+    GlobalBudgetFull,
 }
 
 impl FillQueue {
@@ -5871,20 +6012,33 @@ impl FillQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn try_add(&self, n: u64) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.bytes.load(Relaxed) + n > FILL_QUEUE_MAX || !self.lease().reserve(n) {
-            return false;
+    fn try_add(&self, n: u64) -> Result<(), FillAddError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Use SeqCst on `bytes` so the check pairs with `blocked_writers` and
+        // `took()` without AArch64 Relaxed-load reordering (lost wakeup).
+        if self.bytes.load(SeqCst).saturating_add(n) > FILL_QUEUE_MAX {
+            return Err(FillAddError::ClientQueueFull);
         }
-        self.bytes.fetch_add(n, Relaxed);
-        true
+        if !self.lease().reserve(n) {
+            return Err(FillAddError::GlobalBudgetFull);
+        }
+        self.bytes.fetch_add(n, SeqCst);
+        Ok(())
     }
 
     fn took(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
         self.lease().release(n);
-        self.bytes
-            .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-        self.drained.notify_one();
+        self.bytes.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .blocked_writers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.drained.notify_one();
+        }
     }
 }
 
@@ -5977,7 +6131,15 @@ impl FillPump {
                 copy.lease.take(),
             )
         };
-        commit.store(bytes, encoded.map(Bytes::from));
+        commit.store(
+            bytes,
+            encoded.map(|mut v| {
+                if v.capacity() > v.len().saturating_mul(2) {
+                    v.shrink_to_fit();
+                }
+                Bytes::from(v)
+            }),
+        );
         drop(lease);
     }
 
@@ -5987,30 +6149,61 @@ impl FillPump {
         let len = frame.data_ref().map_or(0, |data| data.len() as u64);
         let mut queued = 0;
         if !self.tx.is_closed() {
-            if self.queue.try_add(len) {
-                queued = len;
-            } else {
-                // The client is behind by the whole queue: stop holding the leader for it
-                // and follow its pace, as an unstored stream does.
-                self.abandon(FillEnd::ClientQueue);
-                loop {
-                    let drained = self.queue.drained.notified();
-                    if self.queue.try_add(len) {
-                        queued = len;
-                        break;
+            match self.queue.try_add(len) {
+                Ok(()) => {
+                    queued = len;
+                }
+                Err(FillAddError::GlobalBudgetFull) => {
+                    // Global body budget is exhausted by concurrent requests: abandon the
+                    // cache fill under `Budget` rather than misclassifying as `ClientQueue`
+                    // or parking indefinitely on `self.queue.drained`.
+                    self.abandon(FillEnd::Budget);
+                }
+                Err(FillAddError::ClientQueueFull) => {
+                    // The client is behind by the whole queue: stop holding the leader for it
+                    // and follow its pace, as an unstored stream does.
+                    self.abandon(FillEnd::ClientQueue);
+                    struct BlockedGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for BlockedGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
                     }
-                    if self.queue.bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = drained => {}
-                        _ = self.tx.closed() => break,
+                    self.queue
+                        .blocked_writers
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _blocked = BlockedGuard(&self.queue.blocked_writers);
+                    loop {
+                        let drained = self.queue.drained.notified();
+                        tokio::pin!(drained);
+                        // Register waiter BEFORE the SeqCst queue check so `took()`
+                        // can never miss this wakeup on AArch64.
+                        drained.as_mut().enable();
+                        match self.queue.try_add(len) {
+                            Ok(()) => {
+                                queued = len;
+                                break;
+                            }
+                            Err(FillAddError::GlobalBudgetFull) => {
+                                break;
+                            }
+                            Err(FillAddError::ClientQueueFull) => {}
+                        }
+                        if self.queue.bytes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = &mut drained => {}
+                            _ = self.tx.closed() => break,
+                        }
                     }
                 }
             }
         }
         if let Err(unsent) = self.tx.send((Ok(frame), queued)) {
-            self.queue.took(unsent.0.1);
+            if unsent.0.1 > 0 {
+                self.queue.took(unsent.0.1);
+            }
             // The client left. The render still completes for the store.
             return self.commit.is_some();
         }
@@ -6035,7 +6228,9 @@ impl http_body::Body for FillReader {
         let this = self.get_mut();
         this.rx.poll_recv(cx).map(|item| {
             item.map(|(frame, queued)| {
-                this.queue.took(queued);
+                if queued > 0 {
+                    this.queue.took(queued);
+                }
                 frame
             })
         })

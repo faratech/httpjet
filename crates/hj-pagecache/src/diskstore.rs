@@ -41,6 +41,55 @@ use crate::key::PageCacheKey;
 use crate::store::{CachedResponse, FileId, PageScope};
 
 const MAGIC: [u8; 4] = *b"HJPC";
+
+const READ_SCRATCH_MAX: usize = 256 * 1024;
+const READ_SCRATCH_SLOTS: usize = 4;
+
+thread_local! {
+    static READ_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_read_scratch(need: usize) -> Vec<u8> {
+    let mut buf = READ_SCRATCH_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    buf.clear();
+    if buf.capacity() < need {
+        buf.reserve(need - buf.len());
+    }
+    buf
+}
+
+fn return_read_scratch(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > READ_SCRATCH_MAX {
+        return;
+    }
+    buf.clear();
+    let _ = READ_SCRATCH_POOL.try_with(|pool| {
+        if let Ok(mut guard) = pool.try_borrow_mut()
+            && guard.len() < READ_SCRATCH_SLOTS
+        {
+            guard.push(buf);
+        }
+    });
+}
+
+struct PooledReadBuf(Vec<u8>);
+
+impl AsRef<[u8]> for PooledReadBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for PooledReadBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        return_read_scratch(buf);
+    }
+}
 // Version 3 is a security-policy epoch as well as a wire-format version. Older
 // files may contain static script-source responses admitted before exact opened
 // target classification. Boot scan must reject and unlink them on the first
@@ -159,7 +208,6 @@ pub struct StoredBodyFile {
 
 pub(crate) struct PreparedEntry {
     leaf: fs::File,
-    tmp_file: fs::File,
     tmp_name: String,
     tmp_path: PathBuf,
     live_tmp_files: Option<Arc<Mutex<HashSet<PathBuf>>>>,
@@ -168,7 +216,7 @@ pub(crate) struct PreparedEntry {
     hex: String,
     final_ext: &'static str,
     first_seq: u64,
-    logical_total: u64,
+    disk_total: u32,
 }
 
 impl Drop for PreparedEntry {
@@ -633,7 +681,7 @@ impl DiskStore {
         let first_seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("{hex}-{first_seq}{final_ext}.tmp");
         let tmp_path = dir.join(&tmp_name);
-        let (tmp_file, live_tmp_files) = if self.boot_scan_pending.load(Ordering::Acquire) {
+        let (mut tmp_file, live_tmp_files) = if self.boot_scan_pending.load(Ordering::Acquire) {
             let mut live_tmp_files = self.live_tmp_files.lock();
             let tmp_file = create_private_file_at(&leaf, &tmp_name)?;
             if self.boot_scan_pending.load(Ordering::Acquire) {
@@ -649,7 +697,6 @@ impl DiskStore {
         };
         let mut prepared = PreparedEntry {
             leaf,
-            tmp_file,
             tmp_name,
             tmp_path,
             live_tmp_files,
@@ -658,9 +705,14 @@ impl DiskStore {
             hex,
             final_ext,
             first_seq,
-            logical_total,
+            disk_total: 0,
         };
-        write(&mut prepared.tmp_file)?;
+        write(&mut tmp_file)?;
+        // Compute allocated disk bytes (`fstat`) and close the temp fd off-lock
+        // so `publish_entry` under `page_commit` + shard write only does `linkat`+`unlinkat`.
+        let metadata = tmp_file.metadata()?;
+        prepared.disk_total = allocated_bytes_from_metadata(&metadata, logical_total);
+        drop(tmp_file);
         Ok(prepared)
     }
 
@@ -806,8 +858,7 @@ impl DiskStore {
         // exists — so a published version file is never silently overwritten (the warm-window bug;
         // plain `rename` clobbers). Then drop the tmp name. `seq` is seeded past any prior run at
         // open(), so a collision (hence a retry) is effectively never hit; the loop is a backstop.
-        let metadata = prepared.tmp_file.metadata()?;
-        let disk_total = allocated_bytes_from_metadata(&metadata, prepared.logical_total);
+        let disk_total = prepared.disk_total;
         let mut seq = prepared.first_seq;
         loop {
             let final_name = format!("{}-{seq}{}", prepared.hex, prepared.final_ext);
@@ -972,6 +1023,22 @@ impl DiskStore {
     /// beats map+fault+TLB-shootdown at that size) but skip the zero-fill by
     /// appending into spare capacity.
     pub fn read_body(&self, path: &Path, expected_len: u32) -> Result<Bytes, ReadError> {
+        self.read_body_inner(path, expected_len, false)
+    }
+
+    /// Read a body intended for transient consumption (such as dictionary
+    /// decompression or background compression) using a thread-local pooled
+    /// buffer when small, avoiding per-read heap allocation and page faults.
+    pub fn read_body_pooled(&self, path: &Path, expected_len: u32) -> Result<Bytes, ReadError> {
+        self.read_body_inner(path, expected_len, true)
+    }
+
+    fn read_body_inner(
+        &self,
+        path: &Path,
+        expected_len: u32,
+        pooled: bool,
+    ) -> Result<Bytes, ReadError> {
         let (mut f, metadata) = self.open_path_with_metadata(path, false)?;
         let file_len = metadata.len();
         const SMALL_SINGLE_READ_MAX: u64 = MMAP_BODY_MIN + 4096;
@@ -982,26 +1049,66 @@ impl DiskStore {
             // Single read(2) syscall for small containers: validates header in memory
             // and slices the body out with zero `lseek` or second `read`.
             let total = file_len as usize;
-            let mut buf = Vec::with_capacity(total);
-            let read = f.take(file_len).read_to_end(&mut buf)?;
+            let need = total.saturating_add(1);
+            // +1 spare byte prevents std::io::default_read_to_end's post-fill EOF probe
+            // from hitting len == capacity and doubling the allocation via reserve(32).
+            let mut buf = if pooled && need <= READ_SCRATCH_MAX {
+                take_read_scratch(need)
+            } else {
+                Vec::with_capacity(need)
+            };
+            let read = match f.take(file_len).read_to_end(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    if pooled {
+                        return_read_scratch(buf);
+                    }
+                    return Err(e.into());
+                }
+            };
             if read != total {
+                if pooled {
+                    return_read_scratch(buf);
+                }
                 return Err(ReadError::Corrupt(
                     "container shorter than metadata declared",
                 ));
             }
             let Some(header) = buf.get(..HEADER_LEN as usize) else {
+                if pooled {
+                    return_read_scratch(buf);
+                }
                 return Err(ReadError::Corrupt("container header truncated"));
             };
-            let (meta_len, body_len) = validate_header(header, HEADER_LEN, file_len)?;
+            let (meta_len, body_len) = match validate_header(header, HEADER_LEN, file_len) {
+                Ok(v) => v,
+                Err(e) => {
+                    if pooled {
+                        return_read_scratch(buf);
+                    }
+                    return Err(e);
+                }
+            };
             if body_len != expected_len {
+                if pooled {
+                    return_read_scratch(buf);
+                }
                 return Err(ReadError::Corrupt("body length disagrees with index"));
             }
             let start = (HEADER_LEN + meta_len as u64) as usize;
             let end = start.saturating_add(body_len as usize);
             if end > buf.len() {
+                if pooled {
+                    return_read_scratch(buf);
+                }
                 return Err(ReadError::Corrupt("body shorter than header declared"));
             }
-            return Ok(Bytes::from(buf).slice(start..end));
+            let bytes = if pooled && buf.capacity() <= READ_SCRATCH_MAX {
+                Bytes::from_owner(PooledReadBuf(buf))
+            } else {
+                Bytes::from(buf)
+            };
+            return Ok(bytes.slice(start..end));
         }
         let mut header = [0u8; HEADER_LEN as usize];
         f.read_exact(&mut header)?;
@@ -2192,8 +2299,10 @@ mod tests {
                     file.write_all(b"live")
                 })
                 .unwrap();
-            prepared
-                .tmp_file
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&prepared.tmp_path)
+                .unwrap()
                 .set_modified(SystemTime::UNIX_EPOCH)
                 .unwrap();
             assert_eq!(store.scan(|_| true).tmp_removed, 0);

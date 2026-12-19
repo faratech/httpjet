@@ -932,6 +932,38 @@ pub(crate) fn merge_phase(matchers: &[AccessMatcher]) -> u8 {
         .unwrap_or(0)
 }
 
+/// Shell-wildcard match (`*`, `?`) of `IndexIgnore`, byte-wise.
+fn index_ignore_match(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
+}
+
+impl Htaccess {
+    /// Whether a top-level `IndexIgnore` pattern of this file names `name`.
+    pub fn index_ignores(&self, name: &str) -> bool {
+        self.index_ignore
+            .iter()
+            .any(|pattern| index_ignore_match(pattern.as_bytes(), name.as_bytes()))
+    }
+}
+
 /// A parsed `.htaccess`: the rewrite engine plus recognized side directives.
 #[derive(Debug, Default)]
 pub struct Htaccess {
@@ -955,6 +987,9 @@ pub struct Htaccess {
     /// `-Indexes` (or a replacing list without `Indexes`) forbids directory
     /// listings, `Some(true)` when `+Indexes`/`Indexes` permits them.
     pub indexes: Option<bool>,
+    /// Top-level `IndexIgnore` patterns (shell wildcards): names a directory
+    /// listing leaves out.
+    pub index_ignore: Vec<String>,
     /// mod_alias `Redirect` / `RedirectMatch` directives that send the client to a
     /// URL, in source order. See [`Htaccess::alias_redirect`].
     pub(crate) alias_redirects: Vec<AliasRedirect>,
@@ -984,6 +1019,11 @@ pub struct Htaccess {
     /// `eval_cookie_env(None)`: a pure function of the parsed rules, computed
     /// once (`None` = not computed, evaluate live).
     pub(crate) cookie_env_absent: Option<Result<Vec<(String, String)>, &'static str>>,
+    /// True iff every `SetEnvIf` reading `Cookie` is unscoped and no subsequent
+    /// non-`Cookie` `SetEnvIf` in this file assigns or reads any variable assigned
+    /// by an earlier `Cookie` `SetEnvIf` — so evaluating non-`Cookie` `SetEnvIf`s
+    /// once and overlaying `cookie_env(cookie)` per request is byte-identical.
+    pub(crate) cookie_env_pure_suffix: bool,
     /// `CacheLookup [public|private] on|off` — `Some(true/false)` if present in
     /// this directory's file (last one wins). Drives the origin page cache.
     pub(crate) cache_lookup: Option<bool>,

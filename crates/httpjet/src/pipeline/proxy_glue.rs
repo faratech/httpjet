@@ -292,6 +292,11 @@ impl http_body::Body for ExtendedWebSocketBody {
 /// maxConns permit — forever.
 pub(crate) const UPGRADE_HALF_CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// An upgraded relay that moves no byte in either direction for this long ends, so
+/// silent upgrades cannot hold a map's relay slots indefinitely. WebSocket
+/// applications ping well inside it.
+pub(crate) const UPGRADE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn start_uring_upgrade_relay<U>(
     upstream: U,
     reservation: Option<hj_proxy::RequestReservation>,
@@ -312,7 +317,38 @@ fn start_uring_upgrade_relay_with_drain<U>(
 where
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    start_uring_upgrade_relay_with_limits(
+        upstream,
+        reservation,
+        permit,
+        drain,
+        UPGRADE_IDLE_TIMEOUT,
+    )
+}
+
+fn start_uring_upgrade_relay_with_limits<U>(
+    upstream: U,
+    reservation: Option<hj_proxy::RequestReservation>,
+    permit: impl Send + 'static,
+    drain: std::time::Duration,
+    idle: std::time::Duration,
+) -> UringUpgradeIo
+where
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let started = tokio::time::Instant::now();
+    let last_moved = std::sync::Arc::new(AtomicU64::new(0));
+    let moved = {
+        let last_moved = std::sync::Arc::clone(&last_moved);
+        move || {
+            let ms = started.elapsed().as_millis() as u64;
+            last_moved.store(ms, Ordering::Relaxed);
+        }
+    };
+    let moved_down = moved.clone();
 
     let (to_upstream, mut downstream_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
     let (upstream_tx, from_upstream) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, ()>>(8);
@@ -325,6 +361,7 @@ where
         // lets the other direction run on; an error ends the whole relay.
         let downstream_to_upstream = async move {
             while let Some(bytes) = downstream_rx.recv().await {
+                moved_down();
                 if writer.write_all(&bytes).await.is_err() {
                     return false;
                 }
@@ -342,6 +379,7 @@ where
                 match read {
                     Ok(0) => break true,
                     Ok(n) => {
+                        moved();
                         if upstream_tx
                             .send(Ok(bytes::Bytes::copy_from_slice(&buf[..n])))
                             .await
@@ -362,6 +400,16 @@ where
         };
         let mut downstream_to_upstream = std::pin::pin!(downstream_to_upstream);
         let mut upstream_to_downstream = std::pin::pin!(upstream_to_downstream);
+        let idle_ended = async {
+            loop {
+                let since = std::time::Duration::from_millis(last_moved.load(Ordering::Relaxed));
+                let quiet = started.elapsed().saturating_sub(since);
+                if quiet >= idle {
+                    return;
+                }
+                tokio::time::sleep(idle - quiet).await;
+            }
+        };
         tokio::select! {
             clean = &mut downstream_to_upstream => {
                 if clean {
@@ -373,6 +421,7 @@ where
                     let _ = tokio::time::timeout(drain, downstream_to_upstream).await;
                 }
             }
+            () = idle_ended => {}
         }
     });
     UringUpgradeIo {
@@ -531,6 +580,48 @@ mod tests {
             .await
             .expect("upstream EOF ends the relay");
         assert!(end.is_none(), "upstream EOF closes the client direction");
+    }
+
+    /// A relay that moves nothing in either direction ends after its idle bound and
+    /// releases its permit; traffic in either direction keeps it open.
+    #[tokio::test]
+    async fn uring_upgrade_relay_ends_when_idle() {
+        let (client, mut upstream_peer) = tokio::io::duplex(1024);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let idle = std::time::Duration::from_millis(200);
+        let UringUpgradeIo {
+            to_upstream,
+            mut from_upstream,
+        } = start_uring_upgrade_relay_with_limits(
+            client,
+            None,
+            permit,
+            UPGRADE_HALF_CLOSE_DRAIN,
+            idle,
+        );
+        // Activity every 100 ms for 600 ms keeps it alive.
+        for _ in 0..6 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            to_upstream
+                .send(bytes::Bytes::from_static(b"p"))
+                .await
+                .unwrap();
+            let mut b = [0u8; 1];
+            upstream_peer.read_exact(&mut b).await.unwrap();
+        }
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "active relay keeps its permit"
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(3), from_upstream.recv())
+            .await
+            .expect("an idle relay ends");
+        assert!(end.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(semaphore.available_permits(), 1, "the permit is released");
+        drop(to_upstream);
     }
 
     /// The drain after a half-close is bounded: an upstream that never closes its half

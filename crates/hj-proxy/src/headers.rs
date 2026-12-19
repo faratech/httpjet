@@ -37,8 +37,10 @@ pub(crate) const HOP_BY_HOP: [HeaderName; 8] = [
 /// `Connection: upgrade` token are left intact so a WebSocket/h2c upgrade can
 /// be replayed to the upstream.
 pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
-    // Collect connection-token-named headers first.
-    let mut conn_named: Vec<HeaderName> = Vec::new();
+    // Collect connection-token-named headers first (stack array for common <= 8 tokens).
+    let mut stack: [Option<HeaderName>; 8] = [const { None }; 8];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<HeaderName> = Vec::new();
     for v in headers.get_all(CONNECTION).iter() {
         if let Ok(s) = v.to_str() {
             for tok in s.split(',') {
@@ -55,12 +57,20 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
                     continue;
                 }
                 if let Ok(name) = HeaderName::from_bytes(tok.as_bytes()) {
-                    conn_named.push(name);
+                    if stack_len < stack.len() {
+                        stack[stack_len] = Some(name);
+                        stack_len += 1;
+                    } else {
+                        overflow.push(name);
+                    }
                 }
             }
         }
     }
-    for name in conn_named {
+    for name in stack[..stack_len].iter_mut().filter_map(Option::take) {
+        headers.remove(&name);
+    }
+    for name in overflow {
         headers.remove(&name);
     }
 
@@ -76,15 +86,24 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
 
     // Strip any Proxy-* headers (Proxy-Connection and friends are non-standard
     // hop-by-hop leftovers we never want to forward).
-    let proxy_named: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| {
-            let n = k.as_str();
-            n.len() >= 6 && n[..6].eq_ignore_ascii_case("proxy-")
-        })
-        .cloned()
-        .collect();
-    for name in proxy_named {
+    let mut proxy_stack: [Option<HeaderName>; 8] = [const { None }; 8];
+    let mut proxy_len = 0usize;
+    let mut proxy_overflow: Vec<HeaderName> = Vec::new();
+    for k in headers.keys() {
+        let n = k.as_str();
+        if n.len() >= 6 && n[..6].eq_ignore_ascii_case("proxy-") {
+            if proxy_len < proxy_stack.len() {
+                proxy_stack[proxy_len] = Some(k.clone());
+                proxy_len += 1;
+            } else {
+                proxy_overflow.push(k.clone());
+            }
+        }
+    }
+    for name in proxy_stack[..proxy_len].iter_mut().filter_map(Option::take) {
+        headers.remove(&name);
+    }
+    for name in proxy_overflow {
         headers.remove(&name);
     }
 }
@@ -116,12 +135,23 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 fn strip_forwarding_authority(headers: &mut HeaderMap) {
     // Single pass over present keys (eliminates ~10 blind remove probes + a second key scan;
     // `is_forwarding_authority_header` already covers `FORWARDING_AUTHORITY_HEADERS`).
-    let synonyms: Vec<HeaderName> = headers
-        .keys()
-        .filter(|name| hj_core::is_forwarding_authority_header(name.as_str()))
-        .cloned()
-        .collect();
-    for name in synonyms {
+    let mut stack: [Option<HeaderName>; 8] = [const { None }; 8];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<HeaderName> = Vec::new();
+    for name in headers.keys() {
+        if hj_core::is_forwarding_authority_header(name.as_str()) {
+            if stack_len < stack.len() {
+                stack[stack_len] = Some(name.clone());
+                stack_len += 1;
+            } else {
+                overflow.push(name.clone());
+            }
+        }
+    }
+    for name in stack[..stack_len].iter_mut().filter_map(Option::take) {
+        headers.remove(name);
+    }
+    for name in overflow {
         headers.remove(name);
     }
 }

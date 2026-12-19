@@ -1928,6 +1928,7 @@ fn h1_memo_hint_never_served_without_matching_slot() {
                 .body(hj_core::empty_incoming())
                 .unwrap();
             let mut resume = None;
+            let mut prefix = None;
             let res = super::fast_serve_uring_local(
                 &state,
                 "Default",
@@ -1940,6 +1941,7 @@ fn h1_memo_hint_never_served_without_matching_slot() {
                 false,
                 0,
                 &mut resume,
+                &mut prefix,
             )
             .await;
             assert!(res.is_some());

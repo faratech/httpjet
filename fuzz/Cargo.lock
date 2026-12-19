@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "hj-config"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ipnet",
  "quick-xml",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "hj-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -274,6 +274,7 @@ dependencies = [
  "hj-lsapi",
  "http",
  "http-body-util",
+ "libc",
  "thiserror",
  "tokio",
  "tracing",
@@ -281,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "hj-h2"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytes",
  "futures-util",
@@ -298,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -318,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytes",
  "dashmap",
@@ -506,9 +507,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.5"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi",
@@ -725,9 +726,9 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
@@ -777,9 +778,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",

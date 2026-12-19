@@ -152,14 +152,18 @@ impl Slot {
         window: Duration,
         waker: &Waker,
     ) -> bool {
+        let desired = idle_started + window;
+        // A shorter window (a reload, or the trusted-proxy idle fallback) must
+        // not keep a deadline armed under the longer one.
         if self.active
             && let Some(armed_dl) = self.armed_deadline
             && coarse_now() < armed_dl
+            && armed_dl <= desired
         {
             return false;
         }
         if !self.active {
-            self.arm(idle_started + window, waker);
+            self.arm(desired, waker);
             return false;
         }
         let now = Instant::now();
@@ -167,7 +171,7 @@ impl Slot {
             self.disarm();
             true
         } else {
-            self.arm(idle_started + window, waker);
+            self.arm(desired, waker);
             false
         }
     }
@@ -444,6 +448,34 @@ mod tests {
                 assert!(t.entries.len() <= 32);
                 assert_eq!(t.free.len(), t.entries.len());
             });
+        });
+    }
+
+    #[test]
+    fn lazy_idle_slot_honours_a_shorter_window() {
+        let mut runtime = super::super::build_core_runtime().unwrap();
+        runtime.block_on(async {
+            let mut slot = Slot::default();
+            let t0 = Instant::now();
+            std::future::poll_fn(|cx| {
+                assert!(!slot.poll_idle_timeout(t0, Duration::from_secs(10), cx.waker()));
+                Poll::Ready(())
+            })
+            .await;
+            let short = Duration::from_millis(150);
+            let expired = std::future::poll_fn(|cx| {
+                if slot.poll_idle_timeout(t0, short, cx.waker()) {
+                    Poll::Ready(true)
+                } else if t0.elapsed() >= Duration::from_secs(2) {
+                    Poll::Ready(false)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert!(expired, "a shortened window kept the old 10 s deadline");
+            assert!(t0.elapsed() < Duration::from_millis(150) + 4 * SWEEP_EVERY);
+            drop(slot);
         });
     }
 

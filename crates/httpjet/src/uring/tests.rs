@@ -4665,3 +4665,20 @@ mod uds_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[test]
+fn loopback_skips_cpu_steering() {
+    assert!(should_skip_steering_for_addr(
+        "127.0.0.1:18443".parse().unwrap()
+    ));
+    assert!(should_skip_steering_for_addr(
+        "[::1]:18443".parse().unwrap()
+    ));
+    assert!(!should_skip_steering_for_addr(
+        "0.0.0.0:443".parse().unwrap()
+    ));
+    assert!(!should_skip_steering_for_addr("[::]:443".parse().unwrap()));
+    assert!(!should_skip_steering_for_addr(
+        "10.10.0.3:443".parse().unwrap()
+    ));
+}

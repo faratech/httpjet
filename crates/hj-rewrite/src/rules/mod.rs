@@ -1337,6 +1337,7 @@ pub fn evaluate_with_engine(rs: &RuleSet, input: &RewriteInput, engine_on: bool)
         last_cond_caps: std::array::from_fn(|_| None),
         prefilter_valid: true,
         pending_absolute: false,
+        uri_authority_substituted: false,
         pending_redirect: None,
         uri_escaped: false,
         last_cond_escaped: None,

@@ -82,7 +82,7 @@ flume = { version = "0.12" }
 # io_uring UDP loop for H3 (quinn's high-level AsyncUdpSocket can't — its try_send
 # is synchronous). Reuses all QUIC logic; no fork. Pinned to the 0.11 line.
 # aws-lc-rs to match the process-wide provider.
-quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "log"] }
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "log"] }
 # Zero-copy HTTP/1.1 request-head parser for the custom monoio H1 codec.
 httparse = { version = "1" }
 # SIMD substring search (already in the lock via the regex stack).

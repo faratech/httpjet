@@ -236,31 +236,39 @@ impl SyslogTap {
 }
 
 /// Replace CR/LF/NUL with spaces so MSG stays one syslog record.
-fn sanitize_msg(msg: &str) -> String {
-    let needs = msg.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0);
-    if !needs {
-        return msg.to_owned();
+fn sanitize_msg(msg: &str) -> std::borrow::Cow<'_, str> {
+    if !msg.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        return std::borrow::Cow::Borrowed(msg);
     }
-    msg.chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\0' => ' ',
-            c => c,
-        })
-        .collect()
+    std::borrow::Cow::Owned(
+        msg.chars()
+            .map(|c| match c {
+                '\n' | '\r' | '\0' => ' ',
+                c => c,
+            })
+            .collect(),
+    )
 }
 
 /// Replace characters that would break the HEADER fields (spaces and controls
 /// in PRINTASCII terms) so a hostile config value stays one token.
-fn sanitize_token(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "-_.:/@".contains(c) {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn sanitize_token(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.:/@".contains(c) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Render one syslog datagram. `MSG` = `msg` (an already-rendered access line).
@@ -269,22 +277,24 @@ fn sanitize_token(s: &str) -> String {
 /// NILVALUE `-` for PROCID/MSGID (no structured data in v1). RFC 3164:
 /// `<PRI>TIMESTAMP HOSTNAME APP-NAME: MSG`.
 pub fn render_frame(cfg: &SyslogConfig, ts: SystemTime, msg: &str) -> Vec<u8> {
+    use std::io::Write as _;
     let pri = cfg.facility.pri_base() * 8 + cfg.severity.pri();
     let host = sanitize_token(&cfg.hostname);
     let app = sanitize_token(&cfg.app_name);
     let msg = sanitize_msg(msg);
 
-    let header = if cfg.rfc5424 {
-        format!(
+    let mut out = Vec::with_capacity(64 + host.len() + app.len() + msg.len().min(MAX_DATAGRAM));
+    if cfg.rfc5424 {
+        let _ = write!(
+            out,
             "<{pri}>1 {} {host} {app} - - - ",
             crate::fmt::syslog_time(ts)
-        )
+        );
     } else {
-        format!("<{pri}>{} {host} {app}: ", crate::fmt::bsd_time(ts))
-    };
+        let _ = write!(out, "<{pri}>{} {host} {app}: ", crate::fmt::bsd_time(ts));
+    }
 
-    let budget = MAX_DATAGRAM.saturating_sub(header.len());
-    let mut out = header.into_bytes();
+    let budget = MAX_DATAGRAM.saturating_sub(out.len());
     if msg.len() <= budget {
         out.extend_from_slice(msg.as_bytes());
     } else {

@@ -41,9 +41,9 @@ pub use http_util::{
     strip_hop_by_hop_response,
 };
 pub use net::{
-    FORWARDING_AUTHORITY_HEADERS, host_without_port, host_without_port_cow,
-    is_forwarding_authority_header, is_trusted_internal_peer, valid_http_authority,
-    valid_uri_authority, valid_uri_scheme,
+    FORWARDING_AUTHORITY_HEADERS, drop_connection_nominated, header_names_equivalent,
+    host_without_port, host_without_port_cow, is_forwarding_authority_header,
+    is_trusted_internal_peer, valid_http_authority, valid_uri_authority, valid_uri_scheme,
 };
 pub use recycle::{BODY_BUF_CAP, BODY_BUFS, FreshBody, Recycled, TieredPool};
 pub use reqid::ReqId;

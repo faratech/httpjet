@@ -116,16 +116,7 @@ pub fn parse_cgi_head(
 /// `X-LiteSpeed-Purge: *` would wipe the shared store, and the opt-in headers would cache
 /// arbitrary responses for every vhost visitor. `.htaccess` `Header set` still applies.
 fn is_origin_cache_control(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "x-litespeed-purge"
-            | "x-litespeed-cache-control"
-            | "x-litespeed-tag"
-            | "x-litespeed-vary"
-            | "x-wf-capsule"
-            | "x-wf-capsule-tags"
-            | "x-cache-optimizer"
-    )
+    hj_core::is_control_header(name)
 }
 
 /// Return the application status from a successful END_REQUEST record. The

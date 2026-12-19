@@ -68,7 +68,7 @@ impl TlsAcceptor {
         };
         #[cfg(not(feature = "unsafe_io"))]
         let mut stream = Stream::new(stream, session);
-        stream.handshake().await?;
+        stream.handshake(true).await?;
         Ok(stream)
     }
 }

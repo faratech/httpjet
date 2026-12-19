@@ -1809,6 +1809,101 @@ async fn a_session_change_is_never_stored_and_ends_the_old_sessions_pages() {
     ));
 }
 
+/// `X-LiteSpeed-Purge: private, *` from a member's response clears that member's
+/// private pages (OpenLiteSpeed's private cache), never the public store.
+#[tokio::test]
+async fn a_private_scope_wildcard_purge_clears_only_the_requesting_session() {
+    let (state, mut ctx, store) =
+        cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+            cfg.private_enabled = true;
+        });
+    ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+        cache_policy: Some(hj_core::config::VhostCachePolicy {
+            enable_cache: true,
+            enable_public: true,
+            enable_private: true,
+        }),
+        ..Default::default()
+    });
+    let get = Method::GET;
+    let guest = page_cc(
+        &get,
+        "/forums/",
+        "https\nforum.example\n/forums/",
+        store.purge_epoch(),
+    );
+    let public = || {
+        http::Response::builder()
+            .status(200)
+            .header(CONTENT_TYPE, "text/html")
+            .header(HDR_CACHE_CONTROL, "public,max-age=60")
+            .body(Body::Full(Bytes::from_static(b"<p>guest</p>")))
+            .unwrap()
+    };
+    for _ in 0..3 {
+        if matches!(
+            cache_lookup(&state, &ctx, &guest, None, false, None),
+            CacheOutcome::Hit(_)
+        ) {
+            break;
+        }
+        let _ = cache_store(&state, &ctx, &guest, public()).await;
+    }
+    let member = CacheCtx {
+        cookie: Some("xf_user=1; xf_session=member-a"),
+        ..page_cc(
+            &get,
+            "/watched/",
+            "https\nforum.example\n/watched/",
+            store.purge_epoch(),
+        )
+    };
+    let private = http::Response::builder()
+        .status(200)
+        .header(CONTENT_TYPE, "text/html")
+        .header(HDR_CACHE_CONTROL, "private,max-age=60")
+        .body(Body::Full(Bytes::from_static(b"<p>member</p>")))
+        .unwrap();
+    let _ = cache_store(&state, &ctx, &member, private).await;
+    assert!(matches!(
+        cache_lookup(&state, &ctx, &guest, None, false, None),
+        CacheOutcome::Hit(_)
+    ));
+    assert!(matches!(
+        cache_lookup(&state, &ctx, &member, None, false, None),
+        CacheOutcome::Hit(_)
+    ));
+
+    let post = Method::POST;
+    let action = CacheCtx {
+        method: &post,
+        cookie: Some("xf_user=1; xf_session=member-a"),
+        ..page_cc(
+            &post,
+            "/react/",
+            "https\nforum.example\n/react/",
+            store.purge_epoch(),
+        )
+    };
+    let purging = http::Response::builder()
+        .status(200)
+        .header(HDR_PURGE, "private, *")
+        .body(Body::Empty)
+        .unwrap();
+    let _ = cache_store(&state, &ctx, &action, purging).await;
+    assert!(
+        matches!(
+            cache_lookup(&state, &ctx, &guest, None, false, None),
+            CacheOutcome::Hit(_)
+        ),
+        "a private-scope purge flushed the public store"
+    );
+    assert!(matches!(
+        cache_lookup(&state, &ctx, &member, None, false, None),
+        CacheOutcome::Miss(_)
+    ));
+}
+
 /// A logout that finds nothing cached must still stop a page of that session that
 /// was rendering at the time from being stored when it finishes.
 #[tokio::test]
@@ -6717,17 +6812,75 @@ fn guest_cookie_vary_allows_benign_cookies_without_private_enabled_and_rejects_p
     cfg.response_memo = true;
     cfg.private_session_cookie = "xf_session".into();
     cfg.private_user_cookie = "xf_user".into();
-    cfg.private_cookies = vec!["custom_auth".into()];
+    cfg.private_cookies = vec!["xf_session".into(), "xf_user".into(), "custom_auth".into()];
     cfg.vary_cookies = vec!["xf_style_id".into()];
-    assert!(!has_any_private_or_member_cookie(
+    // When private_tier_active == false, benign cookies and xf_session are allowed
+    // (matching private_route returning Public), while xf_user and custom_auth stay rejected.
+    assert!(!has_disqualifying_memo_cookie(
         "xf_style_id=3; _ga=GA1.2.123; consent=1",
-        &cfg
+        &cfg,
+        false
     ));
+    assert!(!has_disqualifying_memo_cookie(
+        "xf_session=abc",
+        &cfg,
+        false
+    ));
+    assert!(has_disqualifying_memo_cookie("xf_user=1", &cfg, false));
+    assert!(has_disqualifying_memo_cookie("xf.user=1", &cfg, false));
+    assert!(has_disqualifying_memo_cookie(
+        "custom_auth=tok",
+        &cfg,
+        false
+    ));
+    assert!(has_disqualifying_memo_cookie(
+        "custom.auth=tok",
+        &cfg,
+        false
+    ));
+    // When private_tier_active == true, xf_session (and PHP-mangled/space variants) MUST be rejected.
     assert!(has_any_private_or_member_cookie("xf_user=1", &cfg));
     assert!(has_any_private_or_member_cookie("xf.user=1", &cfg));
     assert!(has_any_private_or_member_cookie("xf_session=abc", &cfg));
+    assert!(has_any_private_or_member_cookie("xf.session=abc", &cfg));
     assert!(has_any_private_or_member_cookie("custom_auth=tok", &cfg));
     assert!(has_any_private_or_member_cookie("custom.auth=tok", &cfg));
+    assert_eq!(
+        hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
+            "xf_session=abc; xf_style_id=3",
+            &cfg.private_session_cookie,
+            &cfg.private_user_cookie,
+            &cfg.private_cookies,
+            &cfg.vary_cookies,
+            &cfg.vary_defaults,
+            false,
+        ),
+        Some("xf_style_id=v:3".to_string())
+    );
+    assert_eq!(
+        hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
+            "xf_session=abc; xf_style_id=3",
+            &cfg.private_session_cookie,
+            &cfg.private_user_cookie,
+            &cfg.private_cookies,
+            &cfg.vary_cookies,
+            &cfg.vary_defaults,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        hj_pagecache::key::compute_guest_vary_value_with_defaults_tiered(
+            "xf_session =abc",
+            &cfg.private_session_cookie,
+            &cfg.private_user_cookie,
+            &cfg.private_cookies,
+            &cfg.vary_cookies,
+            &cfg.vary_defaults,
+            true,
+        ),
+        None
+    );
 }
 
 #[test]

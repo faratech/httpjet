@@ -158,6 +158,15 @@ pub async fn serve_metrics(
     serve_metrics_with_limit(listener, holder, profile_token, METRICS_MAX_CONNS).await
 }
 
+/// A response write that gives up on a peer that stopped reading: each connection
+/// holds one of the listener's few slots until its task ends.
+async fn write_bounded(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), stream.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn serve_metrics_with_limit(
     listener: TcpListener,
     holder: Arc<arc_swap::ArcSwap<ServerState>>,
@@ -222,7 +231,7 @@ async fn serve_metrics_with_limit(
                     let head = format!(
                         "HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
-                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = write_bounded(&mut stream, head.as_bytes()).await;
                     let _ = stream.shutdown().await;
                     return;
                 }
@@ -231,8 +240,8 @@ async fn serve_metrics_with_limit(
             #[cfg(feature = "profiling")]
             if peer_loopback {
                 if let Some((head, body)) = profile::try_handle(target).await {
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(&body).await;
+                    let _ = write_bounded(&mut stream, head.as_bytes()).await;
+                    let _ = write_bounded(&mut stream, &body).await;
                     let _ = stream.shutdown().await;
                     return;
                 }
@@ -251,8 +260,8 @@ async fn serve_metrics_with_limit(
                         "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = write_bounded(&mut stream, head.as_bytes()).await;
+                    let _ = write_bounded(&mut stream, body.as_bytes()).await;
                     let _ = stream.shutdown().await;
                     return;
                 }
@@ -261,8 +270,8 @@ async fn serve_metrics_with_limit(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = write_bounded(&mut stream, head.as_bytes()).await;
+                let _ = write_bounded(&mut stream, body.as_bytes()).await;
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -283,8 +292,8 @@ async fn serve_metrics_with_limit(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = write_bounded(&mut stream, head.as_bytes()).await;
+                let _ = write_bounded(&mut stream, body.as_bytes()).await;
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -298,19 +307,20 @@ async fn serve_metrics_with_limit(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = write_bounded(&mut stream, head.as_bytes()).await;
+                let _ = write_bounded(&mut stream, body.as_bytes()).await;
                 let _ = stream.shutdown().await;
                 return;
             }
 
+            let _ = stream.set_nodelay(true);
             let body = render(&state);
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(head.as_bytes()).await;
-            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = write_bounded(&mut stream, head.as_bytes()).await;
+            let _ = write_bounded(&mut stream, body.as_bytes()).await;
             let _ = stream.shutdown().await;
         });
     }
@@ -423,6 +433,12 @@ fn render(state: &ServerState) -> String {
         state.metrics.fast_memo_hits.load(Ordering::Relaxed),
         state.metrics.fast_memo_stores.load(Ordering::Relaxed),
         state.metrics.fast_memo_ineligible.load(Ordering::Relaxed),
+        state.metrics.prefix_memo_hits.load(Ordering::Relaxed),
+        state.metrics.prefix_memo_stores.load(Ordering::Relaxed),
+        state
+            .metrics
+            .prefix_memo_shadow_diff
+            .load(Ordering::Relaxed),
         state.metrics.fast_cookie_none.load(Ordering::Relaxed),
         state
             .metrics
@@ -1694,6 +1710,9 @@ fn render_metrics(
     fast_memo_hits: u64,
     fast_memo_stores: u64,
     fast_memo_ineligible: u64,
+    prefix_memo_hits: u64,
+    prefix_memo_stores: u64,
+    prefix_memo_shadow_diff: u64,
     fast_cookie_none: u64,
     fast_cookie_member_session: u64,
     fast_cookie_benign_only: u64,
@@ -1701,11 +1720,13 @@ fn render_metrics(
     tls_handshakes_resumed: u64,
     cache: Option<CacheStats>,
 ) -> String {
-    let mut out = String::with_capacity(768);
+    let mut out = String::with_capacity(128 * 1024);
     let mut metric = |name: &str, kind: &str, help: &str, value: String| {
-        out.push_str(&format!(
-            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
-        ));
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
     };
     metric(
         "httpjet_requests_total",
@@ -1754,6 +1775,24 @@ fn render_metrics(
         "counter",
         "Memo-eligible static requests whose .htaccess chain refused the store (see `httpjet check`).",
         fast_memo_ineligible.to_string(),
+    );
+    metric(
+        "httpjet_prefix_memo_hits_total",
+        "counter",
+        "Per-thread routed-prefix memo hits for cookied page-cache requests.",
+        prefix_memo_hits.to_string(),
+    );
+    metric(
+        "httpjet_prefix_memo_stores_total",
+        "counter",
+        "Per-thread routed-prefix memo stores for cookied page-cache requests.",
+        prefix_memo_stores.to_string(),
+    );
+    metric(
+        "httpjet_prefix_memo_shadow_diff_total",
+        "counter",
+        "Shadow-mode parity mismatches detected by HJ_PREFIX_MEMO=shadow.",
+        prefix_memo_shadow_diff.to_string(),
     );
     metric(
         "httpjet_fast_cookie_none_total",
@@ -2167,6 +2206,9 @@ mod tests {
             0,
             0,
             0,
+            0,
+            0,
+            0,
             7,
             2,
             1,
@@ -2209,6 +2251,9 @@ mod tests {
             2,
             0,
             PurgeCounters::default(),
+            0,
+            0,
+            0,
             0,
             0,
             0,
@@ -2293,6 +2338,9 @@ mod tests {
             0,
             0,
             PurgeCounters::default(),
+            0,
+            0,
+            0,
             0,
             0,
             0,

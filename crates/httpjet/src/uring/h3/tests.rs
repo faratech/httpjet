@@ -2034,17 +2034,17 @@ mod h3_codec_tests {
 
     #[test]
     fn streamed_chunk_ack_waits_until_driver_buffer_is_drained() {
-        let (ack_tx, ack_rx) = flume::bounded(1);
-        let part = PendingPart::data_frame(Bytes::from_static(b"abc"), Some(ack_tx), None);
+        let ack = LocalChunkAck::new();
+        let part = PendingPart::data_frame(Bytes::from_static(b"abc"), Some(ack.tx()), None);
         let mut pending = PendingSend {
             completion: None,
             parts: std::iter::once(part).collect(),
             fin: false,
             stall: None,
         };
-        assert!(matches!(ack_rx.try_recv(), Err(flume::TryRecvError::Empty)));
+        assert_eq!(ack.state.get(), 0);
         assert!(acknowledge_front_part(&mut pending));
-        assert_eq!(ack_rx.try_recv(), Ok(()));
+        assert_eq!(ack.state.get(), 1);
     }
 
     #[test]
@@ -2108,8 +2108,8 @@ mod h3_codec_tests {
 
     #[test]
     fn dropping_reset_stream_disconnects_chunk_acknowledgement() {
-        let (ack_tx, ack_rx) = flume::bounded(1);
-        let part = PendingPart::data_frame(Bytes::from_static(b"abc"), Some(ack_tx), None);
+        let ack = LocalChunkAck::new();
+        let part = PendingPart::data_frame(Bytes::from_static(b"abc"), Some(ack.tx()), None);
         let pending = PendingSend {
             completion: None,
             parts: std::iter::once(part).collect(),
@@ -2117,10 +2117,7 @@ mod h3_codec_tests {
             stall: None,
         };
         drop(pending);
-        assert!(matches!(
-            ack_rx.try_recv(),
-            Err(flume::TryRecvError::Disconnected)
-        ));
+        assert_eq!(ack.state.get(), 2);
     }
 
     #[test]
@@ -2201,7 +2198,7 @@ mod h3_codec_tests {
         let copy = events.clone();
         let id = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
         let token = CancellationToken::new();
-        let (ack_tx, ack_rx) = flume::bounded(1);
+        let ack = LocalChunkAck::new();
         let mut state = H3State::default();
         state.request_cancellations.insert(id, Some(token.clone()));
         state.pending.insert(
@@ -2212,7 +2209,7 @@ mod h3_codec_tests {
                 })),
                 parts: std::iter::once(PendingPart::data_frame(
                     Bytes::from_static(b"backend chunk"),
-                    Some(ack_tx),
+                    Some(ack.tx()),
                     None,
                 ))
                 .collect(),
@@ -2230,10 +2227,7 @@ mod h3_codec_tests {
             *events.lock().unwrap(),
             vec![hj_core::ResponseEnd::Cancelled]
         );
-        assert!(matches!(
-            ack_rx.try_recv(),
-            Err(flume::TryRecvError::Disconnected)
-        ));
+        assert_eq!(ack.state.get(), 2);
     }
 
     #[test]
@@ -3157,7 +3151,7 @@ mod admission_tests {
             now: Instant,
         ) -> (ConnectionHandle, quinn_proto::Connection, H3State) {
             let incoming = self.incoming(from, datagram, now);
-            let Admission::Accepted(hd, conn, slot) = self.admit(incoming, now) else {
+            let Admission::Accepted(hd, conn, slot, _source) = self.admit(incoming, now) else {
                 panic!("the Initial must be accepted");
             };
             let state = self
@@ -3267,11 +3261,11 @@ mod admission_tests {
             let (client_handle, mut client) = self.connect(now);
             let initial = Self::first_datagram(&mut client, now);
             let incoming = self.incoming(client_addr, &initial, now);
-            let Admission::Accepted(hd, conn, slot) = self.admit(incoming, now) else {
+            let Admission::Accepted(hd, conn, slot, _source) = self.admit(incoming, now) else {
                 panic!("an idle server accepts the connection");
             };
             let mut conns: FxConnMap<_> = [(hd, conn)].into_iter().collect();
-            let mut h3: FxConnMap<_> = FxHashMap::from_iter([(
+            let mut h3: FxConnMap<_> = FxConnMap::from_iter([(
                 hd,
                 self.runtime
                     .accepted_state_with_policy(slot, now, 1, &policy),
@@ -3512,7 +3506,7 @@ mod admission_tests {
             &h.handshakes,
             None,
         ) {
-            Admission::Accepted(hd, conn, slot) => (hd, conn, slot),
+            Admission::Accepted(hd, conn, slot, _source) => (hd, conn, slot),
             _ => panic!("expected Accepted"),
         };
         let mut st = h.runtime.accepted_state_with_policy(slot, now, 1, &policy);
@@ -3631,7 +3625,7 @@ mod admission_tests {
             let datagram = Harness::first_datagram(&mut client, now);
             let incoming = h.incoming(spoofed(i), &datagram, now);
             match h.admit(incoming, now) {
-                Admission::Accepted(hd, conn, slot) => {
+                Admission::Accepted(hd, conn, slot, _source) => {
                     accepted += 1;
                     let state = h
                         .runtime
@@ -3862,7 +3856,8 @@ mod admission_tests {
                 let (_, mut client) = h.connect(accepted_at);
                 let initial = Harness::first_datagram(&mut client, accepted_at);
                 let incoming = h.incoming(peer, &initial, accepted_at);
-                let Admission::Accepted(hd, conn, slot) = h.admit(incoming, accepted_at) else {
+                let Admission::Accepted(hd, conn, slot, _source) = h.admit(incoming, accepted_at)
+                else {
                     panic!("fixture must admit the unfinished handshake");
                 };
                 conns.insert(hd, conn);
@@ -4778,8 +4773,12 @@ mod admission_tests {
         write_completion(&mut e.conns, &mut e.h3, completion);
         assert!(e.h3[&e.hd].pending.is_empty());
         assert_eq!(
-            e.h3[&e.hd].response_fins,
-            rustc_hash::FxHashSet::from_iter([id])
+            e.h3[&e.hd]
+                .response_fins
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![id]
         );
         (e, id, wire, global)
     }
@@ -4885,6 +4884,40 @@ mod admission_tests {
         assert!(e.h3[&e.hd].response_fins.is_empty());
         assert_eq!(global.in_flight(), 0);
         assert!(h3_drain_complete(&e.h3, 0, true));
+    }
+
+    /// A peer that never acknowledges a finished response's data (while keeping the
+    /// connection alive) must not hold quinn's copy, and its egress lease, forever.
+    #[test]
+    fn an_unacknowledged_finished_response_is_reset_after_its_window() {
+        let mut h = Harness::new(65_000);
+        let now = Instant::now();
+        let peer = spoofed(93);
+        let (mut e, id, _, global) = queued_response(&mut h, peer, now);
+        let window = Duration::from_millis(100);
+        e.h3.get_mut(&e.hd).unwrap().send_stall_timeout = Some(window);
+        assert!(
+            global.in_flight() > 0,
+            "quinn holds the unacknowledged body"
+        );
+        let early = super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), now + window);
+        assert!(early.is_empty(), "inside its window the response waits");
+        let late = now + window * (super::FIN_ACK_WINDOWS + 1);
+        assert_eq!(
+            e.h3[&e.hd].next_deadline().map(|d| d <= late),
+            Some(true),
+            "the driver revisits the connection by then"
+        );
+        let reset = super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), late);
+        assert_eq!(reset, vec![id]);
+        assert!(e.h3[&e.hd].response_fins.is_empty());
+        let _ = e
+            .conns
+            .get_mut(&e.hd)
+            .unwrap()
+            .send_stream(id)
+            .reset(quinn_proto::VarInt::from_u32(H3_REQUEST_CANCELLED));
+        assert_eq!(global.in_flight(), 0, "the reset released the egress lease");
     }
 
     #[test]
@@ -5357,7 +5390,7 @@ mod admission_tests {
             let initial = Harness::first_datagram(&mut conn, now);
             let incoming = h.incoming(spoofed(i), &initial, now);
             match h.admit(incoming, now) {
-                Admission::Accepted(handle, conn, slot) => held.push((handle, conn, slot)),
+                Admission::Accepted(handle, conn, slot, _source) => held.push((handle, conn, slot)),
                 _ => panic!("below the threshold every Initial is accepted"),
             }
         }
@@ -5421,7 +5454,7 @@ mod admission_tests {
             let (client_handle, mut client) = h.connect(now);
             let initial = Harness::first_datagram(&mut client, now);
             let incoming = h.incoming(spoofed(i), &initial, now);
-            let Admission::Accepted(handle, conn, slot) = h.admit(incoming, now) else {
+            let Admission::Accepted(handle, conn, slot, _source) = h.admit(incoming, now) else {
                 panic!("half-open connections below the threshold are accepted");
             };
             conns.insert(handle, conn);
@@ -5495,11 +5528,11 @@ mod admission_tests {
         let (_, mut client) = h.connect(now);
         let initial = Harness::first_datagram(&mut client, now);
         let incoming = h.incoming(spoofed(1), &initial, now);
-        let Admission::Accepted(hd, conn, slot) = h.admit(incoming, now) else {
+        let Admission::Accepted(hd, conn, slot, _source) = h.admit(incoming, now) else {
             panic!("accepted");
         };
         let mut conns: FxConnMap<_> = [(hd, conn)].into_iter().collect();
-        let mut h3: FxConnMap<_> = FxHashMap::from_iter([(
+        let mut h3: FxConnMap<_> = FxConnMap::from_iter([(
             hd,
             h.runtime.accepted_state_with_policy(slot, now, 1, &policy),
         )]);
@@ -5909,4 +5942,132 @@ mod admission_tests {
             "fair quantum should keep concurrent streams within 16 KiB of each other: rem1={rem1}, rem2={rem2}"
         );
     }
+}
+
+/// A handshake that fails before completing keeps its source's count for as long as
+/// its core slot is held: a source that aborts each handshake still meets its cap.
+#[test]
+fn an_aborted_handshake_keeps_its_source_counted() {
+    let a: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+    let active = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let now = Instant::now();
+    for _ in 0..H3_HANDSHAKES_PER_SOURCE {
+        let slot = crate::uring::ConnectionPermit::try_acquire(active.clone(), 1024).unwrap();
+        let source = SourceHandshake::try_acquire(a).expect("under the cap");
+        hold_aborted_handshake_slot(slot, Some(source), now);
+    }
+    assert!(
+        SourceHandshake::try_acquire(a).is_none(),
+        "aborted handshakes freed their source at once"
+    );
+    release_aborted_handshake_slots(now + H3_ABORTED_HANDSHAKE_HOLD);
+    assert!(SourceHandshake::try_acquire(a).is_some());
+}
+
+#[test]
+fn validated_handshakes_are_capped_per_source() {
+    let a: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    let held: Vec<_> = (0..H3_HANDSHAKES_PER_SOURCE)
+        .map(|_| SourceHandshake::try_acquire(a).expect("under the cap"))
+        .collect();
+    assert!(
+        SourceHandshake::try_acquire(a).is_none(),
+        "one source over its cap"
+    );
+    // Another source, and the same address seen as IPv4-mapped IPv6, are judged apart / together.
+    assert!(SourceHandshake::try_acquire("198.51.100.8".parse().unwrap()).is_some());
+    assert!(SourceHandshake::try_acquire("::ffff:198.51.100.7".parse().unwrap()).is_none());
+    drop(held);
+    assert!(
+        SourceHandshake::try_acquire(a).is_some(),
+        "released on drop"
+    );
+    // One IPv6 /64 is one source.
+    let held: Vec<_> = (0..H3_HANDSHAKES_PER_SOURCE)
+        .map(|i| {
+            SourceHandshake::try_acquire(format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert!(SourceHandshake::try_acquire("2001:db8:1:2:ffff::1".parse().unwrap()).is_none());
+    assert!(SourceHandshake::try_acquire("2001:db8:1:3::1".parse().unwrap()).is_some());
+    drop(held);
+}
+
+#[test]
+fn h3_dynamic_qpack_compresses_repeated_headers_with_zero_blocked_streams() {
+    use std::sync::Arc;
+    let mut st = H3State::default();
+    st.control_setup = true;
+    // Peer advertises SETTINGS_QPACK_MAX_TABLE_CAPACITY = 4096, BLOCKED_STREAMS = 0.
+    st.qpack_dyn.configure_peer_capacity(4096);
+    assert!(st.qpack_dyn.is_enabled());
+
+    let mut map = http::HeaderMap::new();
+    for (k, v) in [
+        ("content-type", "text/html; charset=utf-8"),
+        (
+            "cache-control",
+            "public, max-age=3600, stale-while-revalidate=60",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("permissions-policy", "interest-cohort=()"),
+        (
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        ),
+        ("x-litespeed-cache", "hit"),
+        ("vary", "Accept-Encoding"),
+        ("content-security-policy", "default-src 'self' https:"),
+        ("x-powered-by", "httpjet"),
+    ] {
+        map.insert(
+            http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    let shared = Arc::new(map);
+
+    // Request 1: emits dynamic inserts to encoder stream, encodes safely using static/literal
+    // because known_received_count == 0 (never blocks when SETTINGS_QPACK_BLOCKED_STREAMS == 0).
+    let first = st.qpack_dyn.encode_shared_200(0, &shared);
+    assert!(
+        !st.qpack_dyn.pending_encoder_bytes().is_empty(),
+        "first response should queue QPACK encoder stream inserts"
+    );
+    let inserted = st.qpack_dyn.insert_count();
+    assert!(
+        inserted >= 5,
+        "expected dynamic table inserts, got {inserted}"
+    );
+    let drained_len = st.qpack_dyn.pending_encoder_bytes().len();
+    st.qpack_dyn.advance_encoder_bytes(drained_len);
+
+    // Peer acknowledges all inserts via RFC 9204 §4.4.3 Insert Count Increment on decoder stream (0x03).
+    // 0b00xxxxxx with 6-bit prefix = inserted.
+    let mut dec_instr = Vec::new();
+    if inserted < 63 {
+        dec_instr.push(inserted as u8);
+    } else {
+        dec_instr.push(63);
+        let mut rem = inserted - 63;
+        while rem >= 128 {
+            dec_instr.push(((rem & 0x7f) as u8) | 0x80);
+            rem >>= 7;
+        }
+        dec_instr.push(rem as u8);
+    }
+    assert!(st.qpack_dyn.consume_decoder_bytes(&dec_instr).is_ok());
+
+    // Request 2: all inserted headers are now acknowledged (KRC >= inserted), so the response
+    // uses compact dynamic references and shrinks dramatically compared to Request 1.
+    let second = st.qpack_dyn.encode_shared_200(4, &shared);
+    assert!(
+        second.len() * 2 < first.len(),
+        "expected dynamic QPACK block ({}) to be <50% of literal block ({})",
+        second.len(),
+        first.len()
+    );
 }

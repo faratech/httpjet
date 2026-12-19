@@ -259,19 +259,26 @@ impl IoUringDatagram {
             if self.force_batch_would_block.replace(false) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            // `flush_with` only calls this with a non-empty queue of at most `limit`
-            // (<= SendBatch::Sixteen) transmits; unused array slots repeat the last one.
             const MAX_QUEUE_BATCH: usize = SendBatch::Sixteen as usize;
-            let Some(last) = pending.last() else {
-                return Ok(0);
-            };
             let count = pending.len().min(MAX_QUEUE_BATCH);
-            let transmits: [Transmit<'_>; MAX_QUEUE_BATCH] =
-                std::array::from_fn(|i| pending.get(i).unwrap_or(last).borrowed());
-            self.state.try_send_batch(
-                UdpSockRef::from(&fd),
-                transmits.get(..count).unwrap_or_default(),
-            )
+            if count == 0 {
+                return Ok(0);
+            }
+            let mut transmits =
+                [const { std::mem::MaybeUninit::<Transmit<'_>>::uninit() }; MAX_QUEUE_BATCH];
+            let mut written = 0usize;
+            for item in pending.iter().take(count) {
+                if let Some(slot) = transmits.get_mut(written) {
+                    slot.write(item.borrowed());
+                    written += 1;
+                }
+            }
+            // SAFETY: `transmits[..written]` were all initialized above, and `Transmit`
+            // contains no drop glue requiring cleanup beyond this borrowed slice.
+            let slice: &[Transmit<'_>] = unsafe {
+                std::slice::from_raw_parts(transmits.as_ptr().cast::<Transmit<'_>>(), written)
+            };
+            self.state.try_send_batch(UdpSockRef::from(&fd), slice)
         });
         self.send_blocked.set(!empty);
         empty

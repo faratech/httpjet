@@ -32,13 +32,25 @@ enum Stream {
 impl Stream {
     /// #629: an idle pooled socket whose peer already closed reads EOF (or
     /// errors / has unexpected bytes); a live one reports WouldBlock.
+    /// Probes the kernel socket directly with `MSG_PEEK | MSG_DONTWAIT` so we
+    /// never skip the syscall when Tokio's cached `READABLE` readiness bit is clear.
     fn is_healthy(&self) -> bool {
-        let mut probe = [0u8; 1];
-        let result = match self {
-            Self::Tcp(s) => s.try_read(&mut probe),
-            Self::Unix(s) => s.try_read(&mut probe),
+        use std::os::unix::io::AsRawFd;
+        let fd = match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
         };
-        matches!(result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        let mut probe = [0u8; 1];
+        // SAFETY: `fd` is owned by `self` for the duration of this call and `probe` is a 1-byte buffer.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                probe.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
     }
 }
 
@@ -220,12 +232,18 @@ impl FastCgiPool {
                     armed: true,
                 };
                 let stream = match &self.0.endpoint {
-                    Endpoint::Tcp(address) => tokio::net::TcpStream::connect(address)
-                        .await
-                        .map(Stream::Tcp),
-                    Endpoint::TcpHost(address) => tokio::net::TcpStream::connect(address)
-                        .await
-                        .map(Stream::Tcp),
+                    Endpoint::Tcp(address) => {
+                        tokio::net::TcpStream::connect(address).await.map(|s| {
+                            let _ = s.set_nodelay(true);
+                            Stream::Tcp(s)
+                        })
+                    }
+                    Endpoint::TcpHost(address) => {
+                        tokio::net::TcpStream::connect(address).await.map(|s| {
+                            let _ = s.set_nodelay(true);
+                            Stream::Tcp(s)
+                        })
+                    }
                     Endpoint::Unix(path) => tokio::net::UnixStream::connect(path)
                         .await
                         .map(Stream::Unix),

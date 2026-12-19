@@ -24,6 +24,25 @@ use hj_core::{Body, Proto, Request, Response};
 
 use crate::serving_generation::RequestGeneration;
 
+/// Pre-validated request prefix computed on the monoio serving core when
+/// `fast_serve` declines post-prefix (e.g. script miss, cache miss, or
+/// adaptive LSAPI shedding). Adopted by `pipeline::handle_inner` when
+/// `generation == state.generation` so Tokio skips redundant vhost resolution,
+/// ACL classification, client-IP resolution, and mTLS gate checks.
+#[derive(Clone)]
+pub(crate) struct PreparedPrefix {
+    pub generation: u64,
+    pub vhost_name: String,
+    pub vhost: Arc<hj_core::config::VHostConfig>,
+    pub route_kind: hj_core::RouteMatch,
+    pub trusted_proxy: bool,
+    pub effective_https: bool,
+    pub forwarding_trusted: bool,
+    pub client_ip: std::net::IpAddr,
+    pub req_host: String,
+    pub host_foreign: bool,
+}
+
 /// Per-request connection context the pipeline needs (peer/local addr, protocol,
 /// TLS + mTLS state, SNI, SSL_* params). Carried across the runtime boundary
 /// alongside the request. Its connection metadata is built once per handshake
@@ -54,6 +73,9 @@ pub(crate) struct BridgeCtx {
     /// normal bridged request does not allocate an extension map merely to pin
     /// its reload snapshot.
     pub request_generation: Option<RequestGeneration>,
+    /// Pre-validated routing + ACL + real-IP prefix carried from the monoio
+    /// fast path into Tokio `handle_inner` when declining post-prefix.
+    pub prepared_prefix: Option<Box<PreparedPrefix>>,
     /// This connection's share of the server-wide body budget for bridged
     /// response streams, shared by every request the connection carries
     /// (see [`CONNECTION_RESPONSE_MEM`]).
@@ -94,6 +116,7 @@ impl BridgeCtx {
             sni: None,
             tls: None,
             request_generation: None,
+            prepared_prefix: None,
             response_budget: connection_response_budget(),
         }
     }
@@ -115,6 +138,7 @@ impl BridgeCtx {
             sni: None,
             tls: None,
             request_generation: None,
+            prepared_prefix: None,
             response_budget: connection_response_budget(),
         }
     }
@@ -265,6 +289,7 @@ impl<T> std::ops::Deref for CachePadded<T> {
 struct AdmissionGate {
     active: CachePadded<AtomicUsize>,
     waiters: CachePadded<AtomicUsize>,
+    cached_limit: CachePadded<AtomicUsize>,
     limit: Arc<LimitProvider>,
     generation: AtomicU64,
     changed: Notify,
@@ -272,23 +297,26 @@ struct AdmissionGate {
 
 impl AdmissionGate {
     fn new(limit: Arc<LimitProvider>) -> Arc<Self> {
+        let initial = (limit)().clamp(1, MAX_IN_FLIGHT_REQUESTS);
         Arc::new(Self {
             active: CachePadded(AtomicUsize::new(0)),
             waiters: CachePadded(AtomicUsize::new(0)),
+            cached_limit: CachePadded(AtomicUsize::new(initial)),
             limit,
             generation: AtomicU64::new(0),
             changed: Notify::new(),
         })
     }
 
+    #[inline]
     fn current_limit(&self) -> usize {
-        (self.limit)().clamp(1, MAX_IN_FLIGHT_REQUESTS)
+        self.cached_limit.0.load(Ordering::Relaxed)
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<AdmissionPermit> {
         loop {
             let limit = self.current_limit();
-            let active = self.active.0.load(Ordering::SeqCst);
+            let active = self.active.0.load(Ordering::Acquire);
             if active >= limit {
                 return None;
             }
@@ -296,7 +324,7 @@ impl AdmissionGate {
             if self
                 .active
                 .0
-                .compare_exchange_weak(active, next, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange_weak(active, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
                 continue;
@@ -304,7 +332,7 @@ impl AdmissionGate {
             // A concurrent reload may lower the live limit between the first read and the
             // successful CAS. Confirm it before returning the permit; if this admission no
             // longer fits, roll back our own increment and wait under the new limit.
-            if next <= self.current_limit() {
+            if next <= self.cached_limit.0.load(Ordering::Acquire) {
                 return Some(AdmissionPermit { gate: self.clone() });
             }
             self.active.0.fetch_sub(1, Ordering::AcqRel);
@@ -345,6 +373,8 @@ impl AdmissionGate {
     }
 
     fn limit_changed(&self) {
+        let updated = (self.limit)().clamp(1, MAX_IN_FLIGHT_REQUESTS);
+        self.cached_limit.0.store(updated, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.changed.notify_waiters();
     }
@@ -405,11 +435,99 @@ impl Drop for AbortRequestOnDrop {
 
 type SpawnFn = dyn Fn(BridgeReq, &tokio::runtime::Handle) -> JoinHandle<()> + Send + Sync;
 
+thread_local! {
+    static BRIDGE_SHARD_RR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[repr(align(64))]
+struct WorkerShard {
+    tx: flume::Sender<BridgeReq>,
+    rx: flume::Receiver<BridgeReq>,
+    idle: AtomicUsize,
+    steal_wake: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 struct WorkerPool {
-    tx: flume::Sender<BridgeReq>,
+    shards: Arc<[WorkerShard]>,
     help_threshold: usize,
     check_backlog: mpsc::Sender<Option<std::time::Instant>>,
+}
+
+impl WorkerPool {
+    #[inline]
+    fn try_send(&self, req: BridgeReq) -> Result<(), BridgeReq> {
+        let len = self.shards.len();
+        if len == 0 {
+            return Err(req);
+        }
+        let start = BRIDGE_SHARD_RR.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1));
+            v % len
+        });
+        let mut pending = Some(req);
+        let mut target = None;
+        // Prefer a shard with a genuinely parked home worker and empty queue so
+        // requests never queue behind a busy shard while siblings sleep idle.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Some(shard) = self.shards.get(idx)
+                && shard.idle.load(Ordering::Relaxed) > 0
+                && shard.tx.is_empty()
+                && let Some(r) = pending.take()
+            {
+                match shard.tx.try_send(r) {
+                    Ok(()) => {
+                        target = Some(idx);
+                        break;
+                    }
+                    Err(flume::TrySendError::Full(r) | flume::TrySendError::Disconnected(r)) => {
+                        pending = Some(r);
+                    }
+                }
+            }
+        }
+        if target.is_none() {
+            for offset in 0..len.min(2) {
+                let idx = (start + offset) % len;
+                if let Some(shard) = self.shards.get(idx)
+                    && let Some(r) = pending.take()
+                {
+                    match shard.tx.try_send(r) {
+                        Ok(()) => {
+                            target = Some(idx);
+                            break;
+                        }
+                        Err(
+                            flume::TrySendError::Full(r) | flume::TrySendError::Disconnected(r),
+                        ) => {
+                            pending = Some(r);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(sent_idx) = target else {
+            return Err(pending.expect("pending request must remain when unsent"));
+        };
+        // Dekker cross-shard steal wakeup: if the target shard now has more
+        // queued items than parked home workers, wake an idle sibling worker.
+        if len > 1
+            && let Some(sent_shard) = self.shards.get(sent_idx)
+            && sent_shard.tx.len() > sent_shard.idle.load(Ordering::SeqCst)
+        {
+            for offset in 1..len {
+                if let Some(other) = self.shards.get((sent_idx + offset) % len)
+                    && other.idle.load(Ordering::Acquire) > 0
+                {
+                    other.steal_wake.notify_one();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Clonable handle the monoio cores use to dispatch a request to the side-runtime.
@@ -502,7 +620,7 @@ impl Bridge {
             body_budget: self.body_budget.clone(),
         };
         let bridge_req = if let Some(pool) = &self.workers {
-            match pool.tx.try_send(bridge_req) {
+            match pool.try_send(bridge_req) {
                 Ok(()) => {
                     // Check after enqueue so that concurrent senders cannot
                     // miss saturation by acquiring their permits out of order.
@@ -514,7 +632,7 @@ impl Bridge {
                     }
                     return rrx.await.ok();
                 }
-                Err(flume::TrySendError::Full(req) | flume::TrySendError::Disconnected(req)) => req,
+                Err(req) => req,
             }
         } else {
             bridge_req
@@ -1756,22 +1874,80 @@ where
         .gate
         .current_limit()
         .clamp(1, PERSISTENT_BRIDGE_WORKERS);
-    // Small bounded queue (64) absorbs micro-bursts into persistent Tokio workers
-    // instead of immediately falling back to `tokio::spawn` when workers are mid-poll.
-    let (tx, rx) = flume::bounded::<BridgeReq>(64);
+    // Per-shard bounded queues eliminate single-channel mutex contention across
+    // persistent Tokio workers while keeping total burst capacity >= 64.
+    let shard_count = worker_count.clamp(1, 8);
+    let per_shard_cap = (64usize / shard_count).clamp(8, 64);
+    let mut shard_vec = Vec::with_capacity(shard_count);
+    for _ in 0..shard_count {
+        let (tx, rx) = flume::bounded::<BridgeReq>(per_shard_cap);
+        shard_vec.push(WorkerShard {
+            tx,
+            rx,
+            idle: AtomicUsize::new(0),
+            steal_wake: tokio::sync::Notify::new(),
+        });
+    }
+    let shards: Arc<[WorkerShard]> = Arc::from(shard_vec);
     let timer = tokio::runtime::Handle::current();
-    for _ in 0..worker_count {
-        let rx = rx.clone();
+    for worker_idx in 0..worker_count {
+        let home = worker_idx % shard_count;
+        let shards = Arc::clone(&shards);
         let handler = Arc::clone(&handler);
         timer.spawn(async move {
-            while let Ok(BridgeReq {
-                req,
-                ctx,
-                mut resp,
-                permit,
-                body_budget,
-            }) = rx.recv_async().await
-            {
+            let Some(home_shard) = shards.get(home) else {
+                return;
+            };
+            let pop_home_or_steal = || {
+                if let Ok(job) = home_shard.rx.try_recv() {
+                    return Some(job);
+                }
+                if shards.len() > 1 {
+                    for offset in 1..shards.len() {
+                        if let Some(other) = shards.get((home + offset) % shards.len())
+                            && let Ok(job) = other.rx.try_recv()
+                        {
+                            return Some(job);
+                        }
+                    }
+                }
+                None
+            };
+            struct IdleGuard<'a>(&'a AtomicUsize);
+            impl Drop for IdleGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            loop {
+                let job = if let Some(job) = pop_home_or_steal() {
+                    job
+                } else {
+                    let notified = home_shard.steal_wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    home_shard.idle.fetch_add(1, Ordering::SeqCst);
+                    let _idle_guard = IdleGuard(&home_shard.idle);
+                    if let Some(job) = pop_home_or_steal() {
+                        job
+                    } else {
+                        tokio::select! {
+                            biased;
+                            res = home_shard.rx.recv_async() => match res {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            },
+                            () = &mut notified => continue,
+                        }
+                    }
+                };
+                let BridgeReq {
+                    req,
+                    ctx,
+                    mut resp,
+                    permit,
+                    body_budget,
+                } = job;
                 let direct_file = ctx.direct_file_egress;
                 let budget = ResponseBudget {
                     global: body_budget,
@@ -1824,6 +2000,7 @@ where
     // still cancels it. Each job keeps its admission and byte limits.
     let (check_backlog, mut checks) = mpsc::channel::<Option<std::time::Instant>>(1);
     let spill = spawn_req.clone();
+    let backlog_shards = Arc::clone(&shards);
     timer.spawn(async move {
         let rt = tokio::runtime::Handle::current();
         let mut reached = None;
@@ -1831,7 +2008,7 @@ where
             if signal.is_some() {
                 reached = signal;
             }
-            if rx.is_empty() {
+            if backlog_shards.iter().all(|s| s.rx.is_empty()) {
                 continue;
             }
             // If this burst itself left fewer than two workers free, let
@@ -1843,8 +2020,16 @@ where
                     tokio::time::sleep(remaining).await;
                 }
             }
+            let pop_any = || {
+                for shard in backlog_shards.iter() {
+                    if let Ok(job) = shard.rx.try_recv() {
+                        return Some(job);
+                    }
+                }
+                None
+            };
             let help = || async {
-                while let Ok(job) = rx.try_recv() {
+                while let Some(job) = pop_any() {
                     let _ = spill(job, &rt).await;
                 }
             };
@@ -1853,15 +2038,17 @@ where
                 .await
                 .is_err()
             {
-                for job in rx.drain() {
-                    drop(spill(job, &rt));
+                for shard in backlog_shards.iter() {
+                    for job in shard.rx.drain() {
+                        drop(spill(job, &rt));
+                    }
                 }
             }
         }
     });
     Bridge {
         workers: Some(WorkerPool {
-            tx,
+            shards,
             // Leave two jobs able to make progress while older replies stall.
             help_threshold: worker_count.saturating_sub(1).max(1),
             check_backlog,
@@ -2304,6 +2491,7 @@ mod tests {
                 sni: None,
                 tls: None,
                 request_generation: None,
+                prepared_prefix: None,
                 response_budget: connection_response_budget(),
             };
             let resp = bridge.dispatch(req, ctx).await.expect("bridged response");
@@ -4336,5 +4524,66 @@ mod tests {
         let _ = fut.await;
         wait_for_count(&active, 0).await;
         wait_for_count(&bridge.admission.active, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pooled_bridge_blocked_shard_does_not_starve_idle_siblings() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let bridge = spawn_pooled_on_current_with_budget(
+            BridgeAdmission::fixed(16),
+            Arc::new(hj_core::budget::BodyBufferBudget::new(
+                hj_core::budget::DEFAULT_BODY_BUFFER_MEM,
+            )),
+            {
+                let entered = entered.clone();
+                let release = release.clone();
+                move |req: Request, _ctx: BridgeCtx| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        if req.uri().path() == "/block" {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        hj_core::text_response(http::StatusCode::OK, "ok")
+                    }
+                }
+            },
+        );
+        tokio::task::yield_now().await;
+
+        // Block one worker on /block.
+        let block_req = http::Request::get("/block")
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        let blocked_fut = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.dispatch(block_req, test_ctx()).await }
+        });
+        entered.notified().await;
+
+        // Dispatch 8 independent requests while the first worker remains blocked:
+        // idle-aware routing + sibling steal must serve all 8 in well under 200ms.
+        let start = std::time::Instant::now();
+        for seq in 0..8 {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                bridge.dispatch(test_request(seq), test_ctx()),
+            )
+            .await
+            .expect("sibling worker starved behind blocked shard")
+            .unwrap();
+            assert_eq!(resp.status, http::StatusCode::OK);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "requests took {:?}",
+            start.elapsed()
+        );
+
+        release.notify_one();
+        let resp = blocked_fut.await.unwrap().unwrap();
+        assert_eq!(resp.status, http::StatusCode::OK);
     }
 }

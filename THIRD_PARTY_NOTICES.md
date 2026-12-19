@@ -9,6 +9,7 @@ Third-party components keep their own licenses:
 | monoio-rustls | MIT OR Apache-2.0 | `vendor/monoio-rustls/` |
 | rust-openssl | Apache-2.0 | `vendor/openssl/` |
 | pprof-rs | Apache-2.0 | `vendor/pprof/` |
+| quinn-proto | MIT OR Apache-2.0 | `vendor/quinn-proto/` |
 | quinn-udp | MIT OR Apache-2.0 | `vendor/quinn-udp/` |
 | rustls | Apache-2.0 OR ISC OR MIT | `vendor/rustls/` |
 | LSAPI reference material | BSD-3-Clause | `crates/hj-lsapi/vendor/` |

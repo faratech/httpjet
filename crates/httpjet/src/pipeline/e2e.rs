@@ -1500,8 +1500,10 @@ fn register_upstream(server: &mut ServerConfig, address: SocketAddr) {
     });
 }
 
-/// A `[P]` whose upstream host the request chose (a substitution in the authority)
-/// never receives the visitor's Cookie or Authorization; a literal upstream does.
+/// A literal `[P]` upstream receives the visitor's Cookie and Authorization. A
+/// `[P]` whose upstream host the request chose (a substitution in the authority)
+/// may not reach a loopback backend, even one the operator declared: that
+/// exemption is for a backend the rule's author named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn substituted_proxy_authority_withholds_credentials() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1544,7 +1546,13 @@ async fn substituted_proxy_authority_withholds_credentials() {
         register_upstream(server, address)
     });
     let upstream_host = address.to_string();
-    for (path, forwarded) in [("/lit", true), ("/dyn", false)] {
+    let dyn_request = get_with(CANON_HOST, "/dyn", &[("X-Up", &upstream_host)]);
+    assert_eq!(
+        run(&state, dyn_request).await.status(),
+        http::StatusCode::FORBIDDEN,
+        "a request-chosen authority reached a declared loopback backend"
+    );
+    for (path, forwarded) in [("/lit", true)] {
         let request = get_with(
             CANON_HOST,
             path,
@@ -3580,6 +3588,7 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
                 for peak in [1, 1, 1, 2, 4, 5, 8, 9, 32] {
                     let mut req = get(CANON_HOST, &path, None);
                     let mut resume = None;
+                    let mut prefix = None;
                     let resp = super::fast_serve_uring_local(
                         &state,
                         LISTENER,
@@ -3588,6 +3597,7 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
                         false,
                         peak,
                         &mut resume,
+                        &mut prefix,
                     )
                     .await
                     .unwrap();
@@ -4060,6 +4070,7 @@ async fn scripts_mode_bridges_a_cold_php_path_and_serves_its_resident_page() {
             false,
             false,
             Some(&mut script_slot),
+            None,
             super::fast_serve::PageFiles::Forward,
         )
         .await
@@ -5428,6 +5439,36 @@ async fn purge_endpoint_rejects_non_post_on_both_entry_paths() {
     let _ = std::fs::remove_dir_all(doc_root);
 }
 
+/// A browser on the host (a page fetching 127.0.0.1, DNS rebinding) sends `Origin`:
+/// the reserved endpoints must not exist for it, so nothing is purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_endpoint_ignores_browser_requests_with_origin() {
+    use crate::purge::{PURGE_PATH, READY_PATH};
+    let doc_root = temp_root("purge-origin");
+    let state = build_state_full(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        Some(crate::purge::PurgeEndpoint::new()),
+    );
+    let with_origin = |method: &str, path: &str| {
+        http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "rebound.example")
+            .header(header::ORIGIN, "http://rebound.example")
+            .header("x-litespeed-purge", "*")
+            .body(hj_core::empty_incoming())
+            .unwrap()
+    };
+    let purged = run(&state, with_origin("POST", PURGE_PATH)).await;
+    assert_ne!(purged.status(), 204, "a browser request purged the cache");
+    let ready = run(&state, with_origin("GET", READY_PATH)).await;
+    assert!(ready.headers().get("x-hj-cache-ready").is_none());
+    let _ = std::fs::remove_dir_all(doc_root);
+}
+
 /// Under vhost purge isolation the loopback endpoint does not exist: whatever Host
 /// a local caller names, the request is an ordinary 404 and nothing is purged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5987,7 +6028,7 @@ RewriteRule ^.*$ index.php [NC,L]
                 request.headers(),
                 None,
                 &mut |_, _, _| false,
-            )
+            ) == super::super::BorrowedMemoOutcome::Hit
         };
         assert!(
             probe(&state),
@@ -6980,6 +7021,41 @@ fn html_plan(max_body: u64) -> super::SubFilterPlan {
         max_body,
         ..hj_core::config::SubFilterConfig::default()
     }))
+}
+
+/// An expires rule stamps `Cache-Control: public`. A response that sets a cookie
+/// belongs to one visitor and must not get it.
+#[test]
+fn expires_by_type_never_marks_a_cookie_setting_response_public() {
+    let transform = crate::pipeline::ExpiresTransform {
+        expires: Arc::new(hj_compress::ExpiresRules::from_pairs([(
+            "text/html",
+            "A3600",
+        )])),
+        expires_enabled: true,
+        vhost_expires: Default::default(),
+        vhost_expires_enabled: Default::default(),
+    };
+    let ctx = ctx_for_transform();
+    let page = |cookie: bool| {
+        let mut builder = http::Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "text/html");
+        if cookie {
+            builder = builder.header(header::SET_COOKIE, "sid=1; Path=/");
+        }
+        builder.body(Body::Empty).unwrap()
+    };
+    let mut plain = page(false);
+    transform.apply(&ctx, &mut plain);
+    assert_eq!(
+        plain.headers()[header::CACHE_CONTROL],
+        "public, max-age=3600"
+    );
+    let mut personal = page(true);
+    transform.apply(&ctx, &mut personal);
+    assert!(!personal.headers().contains_key(header::CACHE_CONTROL));
+    assert!(!personal.headers().contains_key(header::EXPIRES));
 }
 
 fn ctx_for_transform() -> hj_core::ReqCtx {
@@ -10743,6 +10819,7 @@ async fn xml_autoindex_respects_directory_policy() {
         "context-off",
         "context-denied",
         "options-off",
+        "options-all-off",
         "acl-denied",
         "mapped",
         "with-index",
@@ -10759,11 +10836,25 @@ async fn xml_autoindex_respects_directory_policy() {
 ",
     )
     .unwrap();
+    std::fs::write(
+        root.join("html/options-all-off/.htaccess"),
+        "Options All -Indexes\n",
+    )
+    .unwrap();
     std::fs::write(root.join("html/public/hidden.txt"), "hidden file").unwrap();
+    std::fs::write(root.join("html/public/backup.sql"), "dump").unwrap();
+    std::fs::write(root.join("html/public/notes.bak"), "old").unwrap();
+    std::fs::create_dir(root.join("html/public/sealed")).unwrap();
+    std::fs::write(
+        root.join("html/public/sealed/.htaccess"),
+        "Require all denied\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("html/public/open")).unwrap();
 
     std::fs::write(
         root.join("html/public/.htaccess"),
-        "ErrorDocument 404 /missing-fallback.html\nHeader always set Cache-Control private,no-store\nHeader set X-Listing-Status ready \"expr=%{REQUEST_STATUS} == 200\"\n",
+        "ErrorDocument 404 /missing-fallback.html\nHeader always set Cache-Control private,no-store\nHeader set X-Listing-Status ready \"expr=%{REQUEST_STATUS} == 200\"\n<Files \"*.sql\">\nRequire all denied\n</Files>\nIndexIgnore *.bak\n",
     ).unwrap();
     std::fs::write(root.join("html/missing-fallback.html"), "missing fallback").unwrap();
 
@@ -10807,6 +10898,18 @@ async fn xml_autoindex_respects_directory_policy() {
     let listing = std::str::from_utf8(&body).unwrap();
     assert!(listing.contains("entry.txt"), "{listing}");
     assert!(!listing.contains("hidden.txt"), "{listing}");
+    assert!(
+        !listing.contains("backup.sql"),
+        "refused entry listed: {listing}"
+    );
+    assert!(
+        !listing.contains("sealed") && listing.contains("open/"),
+        "a subdirectory its own access file refuses is not listed: {listing}"
+    );
+    assert!(
+        !listing.contains("notes.bak"),
+        "IndexIgnore entry listed: {listing}"
+    );
 
     let missing = run(&state, get("stub.test", "/public/absent/", None)).await;
     assert_eq!(missing.status(), 404);
@@ -10819,6 +10922,8 @@ async fn xml_autoindex_respects_directory_policy() {
     for (path, status) in [
         ("/context-off/", http::StatusCode::NOT_FOUND),
         ("/options-off/", http::StatusCode::NOT_FOUND),
+        ("/options-all-off/", http::StatusCode::NOT_FOUND),
+        ("/public/backup.sql", http::StatusCode::FORBIDDEN),
         ("/mapped/", http::StatusCode::NOT_FOUND),
         ("/missing/", http::StatusCode::NOT_FOUND),
         ("/context-denied/", http::StatusCode::FORBIDDEN),
@@ -12531,4 +12636,167 @@ async fn fast_serve_handles_oncore_redirects_inm_304_and_virtual_prefix_cache_hi
     assert_eq!(&body_bytes(t2.into_body())[..], b"thread-two");
 
     std::fs::remove_dir_all(doc_root).ok();
+}
+
+/// A rewrite into an ancestor directory runs SetEnvIf again for the target URI;
+/// a `Deny from env=` it feeds must hold on every request, not only on the one
+/// that missed the rewrite outcome cache (Apache: 403 both times).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_rewrite_into_an_ancestor_reruns_env_fed_access() {
+    let root = temp_root("hop-env-access");
+    std::fs::write(root.join("index.html"), b"front").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/.htaccess"), "# present\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteRule ^ /index.html [L]\n\
+         SetEnvIf Request_URI \"^/index\\.html$\" front\n\
+         Order allow,deny\n\
+         Allow from all\n\
+         Deny from env=front\n",
+    )
+    .unwrap();
+    let state = build_state_htaccess(root.clone());
+    let first = run(&state, get(CANON_HOST, "/sub/x", None)).await.status();
+    for round in 0..3 {
+        let again = run(&state, get(CANON_HOST, "/sub/x", None)).await.status();
+        assert_eq!(
+            again, first,
+            "round {round}: verdict changed once the outcome was cached"
+        );
+    }
+    assert_eq!(first, http::StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn rewritten_target_symlink_verdict_fails_closed() {
+    let real = temp_root("target-plain");
+    std::fs::write(real.join("index.php"), b"<?php\n").unwrap();
+    std::fs::create_dir(real.join("dir")).unwrap();
+    std::fs::create_dir(real.join("elsewhere")).unwrap();
+    std::fs::write(real.join("elsewhere/t.php"), b"<?php\n").unwrap();
+    std::os::unix::fs::symlink(real.join("elsewhere/t.php"), real.join("alias.php")).unwrap();
+    std::os::unix::fs::symlink(real.join("nowhere.php"), real.join("dangling.php")).unwrap();
+    let linked_root = real.with_extension("link");
+    std::os::unix::fs::symlink(&real, &linked_root).unwrap();
+    let state = build_state_htaccess(real.clone());
+    let now = std::time::Instant::now();
+    for root in [&real, &linked_root] {
+        let index_files = [String::from("index.php")];
+        let check = |route: &str| {
+            crate::pipeline::fast_serve::rewritten_target_unaliased(
+                &state,
+                &format!("v-{}", root.display()),
+                root,
+                route,
+                &index_files,
+                now,
+            )
+        };
+        assert!(check("/index.php"), "{root:?}: plain file");
+        assert!(
+            check("/index.php/extra/path"),
+            "{root:?}: script before PATH_INFO"
+        );
+        assert!(!check("/alias.php"), "{root:?}: symlinked target");
+        assert!(
+            !check("/alias.php/x"),
+            "{root:?}: symlinked script before PATH_INFO"
+        );
+        assert!(
+            !check("/dir/"),
+            "{root:?}: a directory's index may be a link"
+        );
+        assert!(
+            !check("/missing.php"),
+            "{root:?}: a missing target is not judged"
+        );
+        assert!(
+            !check("/dangling.php"),
+            "{root:?}: a dangling link is not judged"
+        );
+    }
+    let _ = std::fs::remove_file(&linked_root);
+    let _ = std::fs::remove_dir_all(real);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_fast_serve_declines_do_not_cross_contaminate_prefix_out() {
+    let root = temp_root("b1-prefix-isolation");
+    std::fs::write(root.join("index.php"), b"<?php echo 1;\n").unwrap();
+    let state = build_state_htaccess(root.clone());
+    let local: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let ip_a: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+    let ip_b: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+
+    // POST to /index.php declines from fast_serve_inner after ACL + vhost resolution,
+    // populating `prefix_out` for the bridged full pipeline. Driving two tasks
+    // concurrently on a single thread proves no thread-local cross-contamination.
+    let req_a = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/index.php")
+        .header(http::header::HOST, CANON_HOST)
+        .body(hj_core::empty_incoming())
+        .unwrap();
+    let req_b = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/index.php")
+        .header(http::header::HOST, CANON_HOST)
+        .body(hj_core::empty_incoming())
+        .unwrap();
+
+    let mut prefix_a = None;
+    let mut prefix_b = None;
+    let (res_a, res_b) = tokio::join!(
+        crate::pipeline::fast_serve::fast_serve_inner(
+            &state,
+            "Default",
+            ip_a,
+            local,
+            40001,
+            false,
+            false,
+            false,
+            crate::pipeline::Proto::Http1,
+            None,
+            &req_a,
+            false,
+            false,
+            None,
+            Some(&mut prefix_a),
+            crate::pipeline::fast_serve::PageFiles::Forward,
+        ),
+        crate::pipeline::fast_serve::fast_serve_inner(
+            &state,
+            "Default",
+            ip_b,
+            local,
+            40002,
+            true,
+            false,
+            false,
+            crate::pipeline::Proto::Http2,
+            None,
+            &req_b,
+            false,
+            false,
+            None,
+            Some(&mut prefix_b),
+            crate::pipeline::fast_serve::PageFiles::Forward,
+        ),
+    );
+    assert!(res_a.is_none());
+    assert!(res_b.is_none());
+    if let Some(pa) = prefix_a {
+        assert_eq!(pa.client_ip, ip_a);
+        assert!(!pa.effective_https);
+    }
+    if let Some(pb) = prefix_b {
+        assert_eq!(pb.client_ip, ip_b);
+        assert!(pb.effective_https);
+    }
+    let _ = std::fs::remove_dir_all(root);
 }

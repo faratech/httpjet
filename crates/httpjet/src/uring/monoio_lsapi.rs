@@ -156,7 +156,7 @@ fn take_read_buf() -> Vec<u8> {
 }
 
 fn return_read_buf(mut buf: Vec<u8>) {
-    if buf.capacity() <= READ_BUF_SIZE * 2 {
+    if buf.capacity() <= MAX_BODY_CAP + 16 * 1024 {
         buf.clear();
         WORKER_LSAPI.with(|s| {
             let mut st = s.borrow_mut();
@@ -421,6 +421,20 @@ pub(crate) async fn dispatch_preread_post_reporting_sent(
     dispatch_inline(target, req, ctx, script, Some(body), Some(sent)).await
 }
 
+async fn connect_with_eagain_retry(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    let mut attempt = 0u8;
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < 2 => {
+                attempt += 1;
+                monoio::time::sleep(Duration::from_millis(u64::from(attempt))).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn dispatch_inline(
     target: &MonoioPoolTarget,
     req: &Request,
@@ -489,7 +503,7 @@ async fn dispatch_inline(
             {
                 (s, true)
             } else {
-                match UnixStream::connect(&target.socket_path).await {
+                match connect_with_eagain_retry(&target.socket_path).await {
                     Ok(s) => (s, false),
                     Err(_) => {
                         return_begin_buf(begin);
@@ -498,7 +512,7 @@ async fn dispatch_inline(
                 }
             }
         } else {
-            match UnixStream::connect(&target.socket_path).await {
+            match connect_with_eagain_retry(&target.socket_path).await {
                 Ok(s) => (s, false),
                 Err(_) => {
                     return_begin_buf(begin);
@@ -870,6 +884,7 @@ async fn run_once(
     }
 
     // 1. Read until RESP_HEADER and parse straight into `http::Response` head.
+    let mut accept_worker_pid = true;
     let ((mut response, enforced_len, unbuffered), head_at) = loop {
         head_from = pos;
         match try_parse_packet(&acc, pos) {
@@ -896,10 +911,19 @@ async fn run_once(
                         }
                     }
                     PacketType::StderrStream => {
+                        if accept_worker_pid {
+                            accept_worker_pid = false;
+                            if let Some(pid) = hj_lsapi::handler::lsapi_worker_pid(body_slice) {
+                                hj_lsapi::pool::record_known_lsphp_pid(pid);
+                                pos = next_pos;
+                                continue;
+                            }
+                        }
                         log_lsapi_stderr(body_slice);
                         pos = next_pos;
                     }
                     PacketType::ReqReceived => {
+                        accept_worker_pid = false;
                         pos = next_pos;
                     }
                     PacketType::InternalError => {
@@ -978,7 +1002,7 @@ async fn run_once(
         let consumed_body = match body_acc {
             BodyAcc::Empty => Bytes::new(),
             BodyAcc::One(bytes) => bytes,
-            BodyAcc::Multi(buf) => buf.freeze(),
+            BodyAcc::Multi(buf) => hj_core::BODY_BUFS.freeze(buf, hj_core::BODY_BUF_CAP),
         };
         let raw_fd = stream.into_raw_fd();
         // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
@@ -1011,7 +1035,7 @@ async fn run_once(
     enum BodyAcc {
         Empty,
         One(Bytes),
-        Multi(BytesMut),
+        Multi(Vec<u8>),
     }
     let mut body_acc = BodyAcc::Empty;
     let mut body_len: usize = 0;
@@ -1035,7 +1059,13 @@ async fn run_once(
                                         && (len as usize) > body_slice.len()
                                         && (len as usize) <= MAX_BODY_CAP
                                     {
-                                        let mut buf = BytesMut::with_capacity(len as usize);
+                                        let mut buf = hj_core::BODY_BUFS
+                                            .take_buf(len as usize, hj_core::BODY_BUF_CAP);
+                                        buf.extend_from_slice(body_slice);
+                                        body_acc = BodyAcc::Multi(buf);
+                                    } else if body_slice.len() > 2048 {
+                                        let mut buf = hj_core::BODY_BUFS
+                                            .take_buf(body_slice.len(), hj_core::BODY_BUF_CAP);
                                         buf.extend_from_slice(body_slice);
                                         body_acc = BodyAcc::Multi(buf);
                                     } else {
@@ -1047,7 +1077,8 @@ async fn run_once(
                                         .map(|l| (l as usize).min(MAX_BODY_CAP))
                                         .unwrap_or(0)
                                         .max(first.len() + body_slice.len());
-                                    let mut buf = BytesMut::with_capacity(cap);
+                                    let mut buf =
+                                        hj_core::BODY_BUFS.take_buf(cap, hj_core::BODY_BUF_CAP);
                                     buf.extend_from_slice(first);
                                     buf.extend_from_slice(body_slice);
                                     body_acc = BodyAcc::Multi(buf);
@@ -1138,7 +1169,7 @@ async fn run_once(
         }
         BodyAcc::Multi(mut buf) => {
             buf.truncate(final_len);
-            buf.freeze()
+            hj_core::BODY_BUFS.freeze(buf, hj_core::BODY_BUF_CAP)
         }
     };
 

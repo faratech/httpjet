@@ -190,9 +190,11 @@ impl AeadAlgorithm {
                 key.as_ref(),
             )
             .unwrap(),
-            gather: gather_enabled()
-                .then(|| hj_gcm::GatherGcm::new(key.as_ref()))
-                .flatten(),
+            gather: if gather_enabled() {
+                GatherState::Uninit(key)
+            } else {
+                GatherState::Disabled
+            },
             iv,
         })
     }
@@ -304,13 +306,40 @@ impl MessageDecrypter for AeadMessageDecrypter {
     }
 }
 
+enum GatherState {
+    Disabled,
+    Uninit(AeadKey),
+    Ready(hj_gcm::GatherGcm),
+}
+
+impl GatherState {
+    fn get_or_init(&mut self) -> Option<&mut hj_gcm::GatherGcm> {
+        match self {
+            Self::Ready(g) => Some(g),
+            Self::Disabled => None,
+            Self::Uninit(_) => {
+                let prev = core::mem::replace(self, Self::Disabled);
+                if let Self::Uninit(key) = prev {
+                    if let Some(g) = hj_gcm::GatherGcm::new(key.as_ref()) {
+                        *self = Self::Ready(g);
+                        if let Self::Ready(g) = self {
+                            return Some(g);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 struct GcmMessageEncrypter {
     enc_key: aead::TlsRecordSealingKey,
-    /// Multi-part AES-GCM over the same key, for records whose plaintext is several
-    /// chunks (an HTTP/2 frame header plus body): they are encrypted straight into the
-    /// record instead of being copied there first and sealed in place. Output is
-    /// identical (tested in hj-gcm against aws-lc-rs' own seal).
-    gather: Option<hj_gcm::GatherGcm>,
+    /// Multi-part AES-GCM over the same key, lazily initialized on the first
+    /// multi-slice record >= GATHER_MIN with seq != 0 so handshake and 1-shot
+    /// connections never pay `EVP_AEAD_CTX_init`. Output is identical (tested in
+    /// hj-gcm against aws-lc-rs' own seal).
+    gather: GatherState,
     iv: Iv,
 }
 
@@ -354,14 +383,13 @@ impl MessageEncrypter for GcmMessageEncrypter {
                 )
                 .map_err(|_| Error::EncryptError)?;
             payload
-        } else if let Some(sealed) = self
-            .gather
-            .as_mut()
+        } else if let Some(sealed) = (plain_len >= GATHER_MIN && seq != 0)
             // Never record 0: `TlsRecordSealingKey` derives its nonce mask from the first
             // record it seals, assuming sequence 0, and then refuses any nonce that does
             // not increase. It must see record 0 itself; the gaps the gather path leaves
             // after that are allowed.
-            .filter(|_| plain_len >= GATHER_MIN && seq != 0)
+            .then(|| self.gather.get_or_init())
+            .flatten()
             .and_then(|g| {
                 let nonce = Nonce::new(&self.iv, seq).0;
                 let aad = make_tls13_aad(total_len);

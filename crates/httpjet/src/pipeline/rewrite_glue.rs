@@ -343,11 +343,15 @@ impl RewriteOutcomeCache {
             return;
         }
         let sweeper = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("rewrite-outcome-prune".into())
-            .spawn(move || sweeper.prune_expired())
-            .map(|_| ())
-            .unwrap_or_else(|_| self.prune_expired());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || sweeper.prune_expired());
+        } else {
+            std::thread::Builder::new()
+                .name("rewrite-outcome-prune".into())
+                .spawn(move || sweeper.prune_expired())
+                .map(|_| ())
+                .unwrap_or_else(|_| self.prune_expired());
+        }
     }
 
     fn prune_expired(&self) {

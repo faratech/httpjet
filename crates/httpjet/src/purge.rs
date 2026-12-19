@@ -32,7 +32,7 @@ use std::sync::atomic::Ordering;
 use http::StatusCode;
 
 use hj_core::{Body, Request, Response};
-use hj_pagecache::{Purge, parse_purge};
+use hj_pagecache::Purge;
 
 use crate::state::ServerState;
 
@@ -75,6 +75,14 @@ impl PurgeEndpoint {
         state: &Arc<ServerState>,
     ) -> Option<Inbound> {
         let path = req.uri().path();
+        // A browser on this host (DNS rebinding, a page fetching 127.0.0.1) sends
+        // `Origin`; local ops tools do not. Such a request never reaches either
+        // endpoint, like the admin and metrics listeners.
+        if (path == READY_PATH || path == PURGE_PATH)
+            && req.headers().contains_key(http::header::ORIGIN)
+        {
+            return None;
+        }
         // Readiness probe: same loopback source gate as the purge endpoint, invisible to
         // anyone else. 200 once the boot warm-scan is done, 503 while warming.
         if path == READY_PATH {
@@ -92,7 +100,7 @@ impl PurgeEndpoint {
             return Some(Inbound::Respond(ready_ack(warm, loaded)));
         }
         // Honor every X-LiteSpeed-Purge line, not just the first (#589):
-        // HTTP list-headers combine with ',' and parse_purge splits on ',',
+        // Each line is a command group of its own (joined with ';'),
         // matching the backend-response path's get_all handling.
         let directive = combined_purge_directive(req.headers());
         match classify(req.method(), path, peer_ip, directive.as_deref()) {
@@ -182,7 +190,7 @@ fn classify(
         return Verdict::MethodNotAllowed;
     }
     match directive {
-        Some(d) if !d.trim().is_empty() => Verdict::Apply(parse_purge(d)),
+        Some(d) if !d.trim().is_empty() => Verdict::Apply(endpoint_purge(d)),
         _ => Verdict::BadRequest,
     }
 }
@@ -195,7 +203,19 @@ fn combined_purge_directive(headers: &http::HeaderMap) -> Option<String> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .collect();
-    (!parts.is_empty()).then(|| parts.join(","))
+    // Each line is its own command group, so one line's scope never covers another's.
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+/// The endpoint has no session to scope a `private` group to: an operator asking
+/// for everything there gets everything.
+fn endpoint_purge(directive: &str) -> Purge {
+    let scoped = hj_pagecache::parse_purge_scoped(directive);
+    if scoped.private_all {
+        Purge::All
+    } else {
+        scoped.purge
+    }
 }
 
 fn ready_method_allowed(method: &http::Method) -> bool {
@@ -242,6 +262,20 @@ mod tests {
 
     const OTHER_LAN: &str = "192.168.0.99"; // a private NON-loopback host (must be rejected)
     const PUBLIC: &str = "203.0.113.9"; // a public source (e.g. a CF edge / attacker)
+
+    #[test]
+    fn endpoint_lines_are_separate_groups_and_private_all_purges_all() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            PURGE_HEADER,
+            http::HeaderValue::from_static("private, tag=A"),
+        );
+        headers.append(PURGE_HEADER, http::HeaderValue::from_static("*"));
+        let joined = combined_purge_directive(&headers).unwrap();
+        assert_eq!(endpoint_purge(&joined), Purge::All);
+        assert_eq!(endpoint_purge("private, *"), Purge::All);
+        assert_eq!(endpoint_purge("tag=T1"), Purge::Tags(vec!["T1".into()]));
+    }
 
     #[test]
     fn purge_requires_post_from_loopback() {

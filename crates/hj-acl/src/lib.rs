@@ -374,17 +374,7 @@ impl AccessControl {
     /// wins). Trusted peers are the only ones whose forwarded client-IP headers
     /// are honored under `useIpInProxyHeader=2`.
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
-        if self.all_trusted {
-            return true;
-        }
-        // Canonicalize a v4-mapped v6 peer so family-strict CIDR matching works on a dual-stack
-        // listener (see `check_peer`) — else a trusted CF v4 range fails to match a mapped peer
-        // (fail-closed: real-IP resolution silently keeps the proxy IP).
-        let ip = ip.to_canonical();
-        self.rules
-            .iter()
-            .find(|rule| rule.matches(ip))
-            .is_some_and(|rule| rule.trusted)
+        self.classify_peer(ip).1
     }
 
     /// Resolve the real client IP, applying `useIpInProxyHeader` semantics and

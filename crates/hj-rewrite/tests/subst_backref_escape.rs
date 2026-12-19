@@ -206,3 +206,29 @@ fn proxy_host_on_a_non_proxy_rule_is_an_env_var() {
         other => panic!("expected Rewritten, got {other:?}"),
     }
 }
+
+/// A `- [P]` proxies the URL an earlier rule built: when that rule's substitution
+/// chose the host, the proxy outcome says so (the operator's loopback exemption
+/// and the client's credentials are withheld from a request-chosen upstream).
+#[test]
+fn a_bare_proxy_rule_inherits_a_substituted_authority() {
+    let substituted = |rules: &str, uri: &str| match run(rules, uri, "") {
+        RewriteOutcome::Proxy {
+            authority_substituted,
+            ..
+        } => authority_substituted,
+        other => panic!("expected Proxy, got {other:?}"),
+    };
+    assert!(substituted(
+        "RewriteEngine On\nRewriteRule ^go/(.*)$ http://$1\nRewriteRule ^ - [P]\n",
+        "/go/internal.example/x",
+    ));
+    assert!(!substituted(
+        "RewriteEngine On\nRewriteRule ^go/(.*)$ http://backend.example/$1\nRewriteRule ^ - [P]\n",
+        "/go/x",
+    ));
+    assert!(!substituted(
+        "RewriteEngine On\nRewriteRule ^go/(.*)$ http://backend.example/$1 [P]\n",
+        "/go/x",
+    ));
+}

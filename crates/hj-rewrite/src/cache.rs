@@ -2,9 +2,48 @@
 //! invalidation, plus chain assembly for a request path.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
+
+static CACHE_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn cache_epoch() -> Instant {
+    *CACHE_EPOCH.get_or_init(|| {
+        let now = Instant::now();
+        for secs in [60u64, 30, 10, 2, 1] {
+            if let Some(t) = now.checked_sub(Duration::from_secs(secs)) {
+                return t;
+            }
+        }
+        now
+    })
+}
+
+/// Nanoseconds since `cache_epoch()`, biased by `+1` so `0` is reserved strictly
+/// as the "never validated" sentinel even on hosts/containers with `< 60s` uptime.
+#[inline]
+fn instant_to_ns(t: Instant) -> u64 {
+    t.saturating_duration_since(cache_epoch())
+        .as_nanos()
+        .min((u64::MAX - 1) as u128) as u64
+        + 1
+}
+
+#[inline]
+fn ns_to_instant(ns: u64) -> Instant {
+    cache_epoch() + Duration::from_nanos(ns.saturating_sub(1))
+}
+
+#[derive(Hash)]
+struct AbsentSegRef<'a>(&'a Path, &'a str);
+
+impl dashmap::Equivalent<(PathBuf, Box<str>)> for AbsentSegRef<'_> {
+    fn equivalent(&self, key: &(PathBuf, Box<str>)) -> bool {
+        key.0.as_path() == self.0 && key.1.as_ref() == self.1
+    }
+}
 
 use dashmap::DashMap;
 
@@ -34,8 +73,12 @@ const NEGATIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Upper bound for one `.htaccess` file (#620). A tenant-writable access file
 /// must not be buffered whole (OOM) or block a worker (FIFO): read via
-/// O_NONBLOCK regular-file open under this cap, failing closed beyond it.
-const MAX_HTACCESS_BYTES: u64 = 16 << 20;
+/// O_NONBLOCK regular-file open under this cap, failing closed beyond it. A file
+/// is parsed on the thread that needs it, so the caps also bound how long one
+/// tenant's file can hold that thread (the largest production file is ~50 KB).
+const MAX_HTACCESS_BYTES: u64 = 1 << 20;
+/// Most lines one access file may hold; past it the file fails closed.
+const MAX_HTACCESS_LINES: usize = 20_000;
 
 fn read_htaccess_capped(file: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -63,6 +106,17 @@ fn read_htaccess_capped(file: &Path) -> std::io::Result<Vec<u8>> {
             ".htaccess exceeds size cap",
         ));
     }
+    if bytes
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .nth(MAX_HTACCESS_LINES)
+        .is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            ".htaccess exceeds line cap",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -73,6 +127,24 @@ fn read_htaccess_capped(file: &Path) -> std::io::Result<Vec<u8>> {
 /// a few levels deep. An over-deep path yields the deny-all sentinel (fail
 /// CLOSED: truncating the walk would skip a deeper ancestor's deny and serve).
 const MAX_CHAIN_DEPTH: usize = 64;
+
+/// A path whose directory chain is deeper than the loader walks: it gets the
+/// deny-all chain, so a cached shallower chain must not stand in for it.
+pub fn exceeds_chain_depth(request_path: &str) -> bool {
+    chain_dir_count(request_path) >= MAX_CHAIN_DEPTH
+}
+
+/// Directories below the docroot on the way to `request_path`'s resource.
+fn chain_dir_count(request_path: &str) -> usize {
+    let rel = request_path.trim_start_matches('/');
+    let ends_with_slash = request_path.ends_with('/') || rel.is_empty();
+    let seg_count = rel.split('/').filter(|s| !s.is_empty()).count();
+    if ends_with_slash {
+        seg_count
+    } else {
+        seg_count.saturating_sub(1)
+    }
+}
 
 /// What tells one version of an access file from the next. The modification time
 /// alone survives a content change made by `cp -p`, `rsync -t` or a deploy tree with
@@ -104,7 +176,13 @@ struct Entry {
     /// `None` means "we checked and there is no `.htaccess` in this dir".
     parsed: Option<Arc<Htaccess>>,
     stamp: Option<FileStamp>,
-    checked_at: Instant,
+    /// Nanoseconds since `CACHE_EPOCH` when this entry was last validated.
+    /// Atomic so `revalidated()` refreshes unchanged files under a shared DashMap
+    /// read lock instead of an exclusive write lock.
+    checked_at_ns: AtomicU64,
+    /// Single-flight revalidation flag: prevents concurrent threads from
+    /// stampeding `stat(2)` when `REVALIDATE_TTL` ticks.
+    revalidating: AtomicBool,
     /// The file exists but could not be read, so `parsed` is the deny-all
     /// sentinel standing in for rules we could not see. Re-read on every
     /// revalidation instead of trusting an unchanged stamp: recovering from a
@@ -231,6 +309,10 @@ pub struct HtaccessCache {
     id: u64,
     /// Invalidated on `clear()` so worker TLS micro-caches never serve cleared entries.
     epoch: AtomicU64,
+    /// Bounded negative cache of absent first-level directories under a docroot
+    /// (`(docroot, first_seg) -> expires_ns`), accelerating virtual front-controller
+    /// routes across both `fast_serve` and bridged `dispatch()`.
+    absent_first_seg: DashMap<(PathBuf, Box<str>), u64, rustc_hash::FxBuildHasher>,
 }
 
 /// Stripes of [`HtaccessCache::parse_locks`].
@@ -349,6 +431,7 @@ impl HtaccessCache {
             parses: AtomicU64::new(0),
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
+            absent_first_seg: DashMap::with_hasher(rustc_hash::FxBuildHasher),
         }
     }
 
@@ -358,11 +441,7 @@ impl HtaccessCache {
     /// the reload still applies); absent files and failed reads are not carried over.
     pub fn seeded_from(previous: &HtaccessCache) -> Self {
         let cache = Self::with_revalidate_ttl(previous.revalidate_ttl);
-        let Some(expired) =
-            Instant::now().checked_sub(previous.revalidate_ttl + Duration::from_secs(1))
-        else {
-            return cache;
-        };
+        let _ = cache_epoch();
         for entry in previous.inner.iter() {
             if entry.parsed.is_none() || entry.read_failed || entry.stamp.is_none() {
                 continue;
@@ -372,7 +451,8 @@ impl HtaccessCache {
                 Entry {
                     parsed: entry.parsed.clone(),
                     stamp: entry.stamp,
-                    checked_at: expired,
+                    checked_at_ns: AtomicU64::new(0),
+                    revalidating: AtomicBool::new(false),
                     read_failed: false,
                     dir_missing: false,
                 },
@@ -388,21 +468,25 @@ impl HtaccessCache {
     }
 
     /// The cached entry for `file` if it is still the file at `cur_stamp`, with its
-    /// check time refreshed.
+    /// check time refreshed under a shared read lock (no DashMap write lock).
     fn revalidated(
         &self,
         file: &Path,
         dir: &Path,
         cur_stamp: Option<FileStamp>,
     ) -> Option<(Option<Arc<Htaccess>>, bool, Instant)> {
-        let mut entry = self.inner.get_mut(file)?;
+        let entry = self.inner.get(file)?;
         // A missing directory must still be missing: a newly created one may carry rules.
         if entry.stamp == cur_stamp && !entry.read_failed && (!entry.dir_missing || !is_dir(dir)) {
-            entry.checked_at = Instant::now();
+            let now = Instant::now();
+            entry
+                .checked_at_ns
+                .store(instant_to_ns(now), Ordering::Release);
+            entry.revalidating.store(false, Ordering::Release);
             return Some((
                 entry.parsed.clone(),
                 entry.dir_missing,
-                entry.checked_at + self.revalidate_ttl,
+                now + self.revalidate_ttl,
             ));
         }
         None
@@ -534,13 +618,7 @@ impl HtaccessCache {
         // to the prior list-then-loop form — load-bearing: a per-directory deny depends on every
         // intermediate directory being checked (see the M1 note in pipeline::dispatch).
         let rel = request_path.trim_start_matches('/');
-        let ends_with_slash = request_path.ends_with('/') || rel.is_empty();
-        let seg_count = rel.split('/').filter(|s| !s.is_empty()).count();
-        let dir_count = if ends_with_slash {
-            seg_count
-        } else {
-            seg_count.saturating_sub(1)
-        };
+        let dir_count = chain_dir_count(request_path);
         if dir_count >= MAX_CHAIN_DEPTH {
             return (
                 HtaccessChain::new(vec![(docroot.to_path_buf(), deny_all_sentinel())]),
@@ -563,19 +641,54 @@ impl HtaccessCache {
         });
         cur.clear();
         cur.push(docroot);
-        let segs = rel.split('/').filter(|s| !s.is_empty()).take(dir_count);
-        for seg in std::iter::once(None).chain(segs.map(Some)) {
-            if let Some(seg) = seg {
-                cur.push(seg);
-            }
-            let (parsed, dir_missing, checked_until) =
-                self.load_at(&mut cur, access_file_name, now);
-            deadline = deadline.min(checked_until);
+        let first_seg_opt = if dir_count >= 1 && !self.revalidate_ttl.is_zero() {
+            rel.split('/').find(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let now_ns = instant_to_ns(now);
+        let first_seg_absent_until = first_seg_opt.and_then(|seg| {
+            self.absent_first_seg
+                .get(&AbsentSegRef(docroot, seg))
+                .filter(|exp| now_ns < **exp)
+                .map(|exp| ns_to_instant(*exp))
+        });
+        if let Some(absent_until) = first_seg_absent_until {
+            let (parsed, _, checked_until) = self.load_at(&mut cur, access_file_name, now);
+            deadline = deadline.min(checked_until).min(absent_until);
             if let Some(h) = parsed {
                 chain.push((cur.clone(), h));
             }
-            if dir_missing {
-                break;
+        } else {
+            let segs = rel.split('/').filter(|s| !s.is_empty()).take(dir_count);
+            for (depth_idx, seg) in std::iter::once(None).chain(segs.map(Some)).enumerate() {
+                if let Some(seg) = seg {
+                    cur.push(seg);
+                }
+                let (parsed, dir_missing, checked_until) =
+                    self.load_at(&mut cur, access_file_name, now);
+                deadline = deadline.min(checked_until);
+                if let Some(h) = parsed {
+                    chain.push((cur.clone(), h));
+                }
+                if dir_missing {
+                    if depth_idx == 1
+                        && !self.revalidate_ttl.is_zero()
+                        && let Some(seg) = seg
+                        && seg.len() <= 256
+                    {
+                        if self.absent_first_seg.len() >= 4096 {
+                            self.absent_first_seg.retain(|_, exp| now_ns < *exp);
+                            if self.absent_first_seg.len() >= 4096 {
+                                self.absent_first_seg.clear();
+                            }
+                        }
+                        let exp_ns = instant_to_ns(checked_until);
+                        self.absent_first_seg
+                            .insert((docroot.to_path_buf(), Box::<str>::from(seg)), exp_ns);
+                    }
+                    break;
+                }
             }
         }
         if cur.capacity() <= 4096 {
@@ -655,10 +768,14 @@ impl HtaccessCache {
             }
         }
         if let Some(entry) = self.inner.get(cur.as_path()) {
+            let checked_ns = entry.checked_at_ns.load(Ordering::Acquire);
+            let ttl_ns = self.revalidate_ttl.as_nanos().min(u64::MAX as u128) as u64;
+            let now_ns = instant_to_ns(now);
             if !self.revalidate_ttl.is_zero()
-                && now.saturating_duration_since(entry.checked_at) < self.revalidate_ttl
+                && checked_ns != 0
+                && now_ns.saturating_sub(checked_ns) < ttl_ns
             {
-                let valid_until = entry.checked_at + self.revalidate_ttl;
+                let valid_until = ns_to_instant(checked_ns) + self.revalidate_ttl;
                 let parsed = entry.parsed.clone();
                 let dir_missing = entry.dir_missing;
                 drop(entry);
@@ -690,17 +807,58 @@ impl HtaccessCache {
         let file = dir.join(access_file_name);
 
         // Fast path: within the revalidation window, trust the cache — no stat.
-        // (`get` takes only a shard read lock; the guard is dropped before any
-        // insert below to avoid a same-shard deadlock.)
+        // Also coalesce concurrent 1 s revalidation ticks so only one thread runs
+        // `stat(2)` while siblings keep serving the cached entry briefly.
+        let mut claimed_reval = false;
         if let Some(entry) = self.inner.get(&file) {
-            if !self.revalidate_ttl.is_zero() && entry.checked_at.elapsed() < self.revalidate_ttl {
-                return (
-                    entry.parsed.clone(),
-                    entry.dir_missing,
-                    entry.checked_at + self.revalidate_ttl,
-                );
+            if !self.revalidate_ttl.is_zero() {
+                let checked_ns = entry.checked_at_ns.load(Ordering::Acquire);
+                let ttl_ns = self.revalidate_ttl.as_nanos().min(u64::MAX as u128) as u64;
+                let now = Instant::now();
+                let now_ns = instant_to_ns(now);
+                if checked_ns != 0 && now_ns.saturating_sub(checked_ns) < ttl_ns {
+                    return (
+                        entry.parsed.clone(),
+                        entry.dir_missing,
+                        ns_to_instant(checked_ns) + self.revalidate_ttl,
+                    );
+                }
+                if !entry.read_failed {
+                    if entry
+                        .revalidating
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        claimed_reval = true;
+                    } else if checked_ns != 0
+                        && now_ns.saturating_sub(checked_ns) <= ttl_ns.saturating_add(50_000_000)
+                    {
+                        // Return `now` as the deadline so TLS and response memos
+                        // never re-cache an unverified stale entry for +50ms.
+                        return (entry.parsed.clone(), entry.dir_missing, now);
+                    }
+                }
             }
         }
+        struct RevalReset<'a> {
+            cache: &'a HtaccessCache,
+            file: &'a Path,
+            armed: bool,
+        }
+        impl Drop for RevalReset<'_> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(entry) = self.cache.inner.get(self.file)
+                {
+                    entry.revalidating.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut reval_guard = RevalReset {
+            cache: self,
+            file: &file,
+            armed: claimed_reval,
+        };
 
         let cur_stamp = FileStamp::of(&file);
 
@@ -790,12 +948,16 @@ impl HtaccessCache {
             if let Some(parsed) = &parsed {
                 queue_prefilter_build(parsed);
             }
+            // Disarm before replacing the entry so `RevalReset::drop` cannot
+            // clobber the newly inserted entry's `revalidating` flag.
+            reval_guard.armed = false;
             let prev = self.inner.insert(
-                file,
+                file.clone(),
                 Entry {
                     parsed: parsed.clone(),
                     stamp: cur_stamp,
-                    checked_at,
+                    checked_at_ns: AtomicU64::new(instant_to_ns(checked_at).max(1)),
+                    revalidating: AtomicBool::new(false),
                     read_failed,
                     dir_missing,
                 },
@@ -861,6 +1023,7 @@ impl HtaccessCache {
     /// SIGHUP config reload).
     pub fn clear(&self) {
         self.inner.clear();
+        self.absent_first_seg.clear();
         self.count.store(0, Ordering::Relaxed);
         self.negative_count.store(0, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);
@@ -914,19 +1077,25 @@ mod deadline_tests {
         let checked_at = Instant::now() - Duration::from_millis(800);
         cache
             .inner
-            .get_mut(&root.join(".htaccess"))
+            .get(&root.join(".htaccess"))
             .unwrap()
-            .checked_at = checked_at;
+            .checked_at_ns
+            .store(instant_to_ns(checked_at), Ordering::Release);
         let (chain, deadline) =
             cache.load_chain_with_dirs_and_deadline(&root, "/child/file", ".htaccess");
         assert!(chain.is_empty());
         assert_eq!(deadline, checked_at + REVALIDATE_TTL);
         std::fs::write(root.join(".htaccess"), "Require all denied").unwrap();
+        let ttl_ns = REVALIDATE_TTL.as_nanos() as u64;
         cache
             .inner
-            .get_mut(&root.join(".htaccess"))
+            .get(&root.join(".htaccess"))
             .unwrap()
-            .checked_at -= REVALIDATE_TTL;
+            .checked_at_ns
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(ttl_ns))
+            })
+            .unwrap();
         HTACCESS_TLS_CACHE.with(|cell| {
             for slot in cell.borrow_mut().iter_mut() {
                 *slot = None;
@@ -958,6 +1127,16 @@ mod deadline_tests {
             read_htaccess_capped(&root.join(".htaccess")).unwrap(),
             b"Require all denied"
         );
+        // Past the byte or line cap a file fails closed instead of being parsed.
+        let rules = "RewriteRule ^a$ - [F]\n".repeat(MAX_HTACCESS_LINES + 1);
+        std::fs::write(root.join(".htaccess"), &rules).unwrap();
+        assert!(read_htaccess_capped(&root.join(".htaccess")).is_err());
+        let rules = "RewriteRule ^a$ - [F]\n".repeat(MAX_HTACCESS_LINES - 1);
+        std::fs::write(root.join(".htaccess"), &rules).unwrap();
+        assert!(read_htaccess_capped(&root.join(".htaccess")).is_ok());
+        let big = format!("# {}\n", "x".repeat(MAX_HTACCESS_BYTES as usize));
+        std::fs::write(root.join(".htaccess"), big).unwrap();
+        assert!(read_htaccess_capped(&root.join(".htaccess")).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -977,11 +1156,16 @@ mod deadline_tests {
         assert_eq!(first.files.len(), 1);
         std::fs::write(root.join("child/.htaccess"), "Require all denied").unwrap();
         // Age the backing entry too, without waiting for the wall clock.
+        let ttl_ns = REVALIDATE_TTL.as_nanos() as u64;
         cache
             .inner
-            .get_mut(&root.join("child/.htaccess"))
+            .get(&root.join("child/.htaccess"))
             .unwrap()
-            .checked_at -= REVALIDATE_TTL;
+            .checked_at_ns
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(ttl_ns))
+            })
+            .unwrap();
         let (changed, _) = load("/child/b", expiry);
         assert_eq!(changed.files.len(), 2);
         assert_eq!(changed.with_dirs[0].0, root);

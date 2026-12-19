@@ -62,7 +62,7 @@ mod input;
 mod rules;
 
 pub use auth::AuthRealm;
-pub use cache::{HtaccessCache, HtaccessChain, settle_prefilter_builds};
+pub use cache::{HtaccessCache, HtaccessChain, exceeds_chain_depth, settle_prefilter_builds};
 pub use directives::{
     AccessDecision, EnvAssignment, ErrorDoc, HeaderOp, ReqAttrs, chain_response_headers,
 };

@@ -72,7 +72,7 @@ impl TlsConnector {
         };
         #[cfg(not(feature = "unsafe_io"))]
         let mut stream = Stream::new(stream, session);
-        stream.handshake().await?;
+        stream.handshake(false).await?;
         Ok(stream)
     }
 }

@@ -93,6 +93,19 @@ pub trait AsyncWriteRent {
         ))
     }
 
+    /// Queue a protocol-level close alert (e.g. TLS `close_notify`) into the
+    /// staged write buffer so the next [`Self::flush_staged`] sends it in the
+    /// same `writev` as the final response. Default is a no-op.
+    #[inline]
+    fn stage_close_notify(&mut self) {}
+
+    /// Half-close only the underlying transport without emitting another
+    /// protocol-level close alert (used after [`Self::stage_close_notify`]).
+    #[inline]
+    fn shutdown_transport(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        self.shutdown()
+    }
+
     /// Flush bytes previously queued via [`Self::stage_borrowed_slices`] without
     /// retaining any reference to the caller's input slices.
     #[inline]
@@ -151,6 +164,16 @@ impl<A: ?Sized + AsyncWriteRent> AsyncWriteRent for &mut A {
     #[inline]
     fn stage_borrowed_slices(&mut self, slices: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         (**self).stage_borrowed_slices(slices)
+    }
+
+    #[inline]
+    fn stage_close_notify(&mut self) {
+        (**self).stage_close_notify();
+    }
+
+    #[inline]
+    fn shutdown_transport(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        (**self).shutdown_transport()
     }
 
     #[inline]
@@ -330,6 +353,16 @@ impl<T: ?Sized + AsyncWriteRent + Unpin> AsyncWriteRent for Box<T> {
     #[inline]
     fn stage_borrowed_slices(&mut self, slices: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         (**self).stage_borrowed_slices(slices)
+    }
+
+    #[inline]
+    fn stage_close_notify(&mut self) {
+        (**self).stage_close_notify();
+    }
+
+    #[inline]
+    fn shutdown_transport(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        (**self).shutdown_transport()
     }
 
     #[inline]

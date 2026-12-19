@@ -16,6 +16,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true, features = ["channel"] }
 async-trait = { workspace = true }
+libc = { version = "0.2" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

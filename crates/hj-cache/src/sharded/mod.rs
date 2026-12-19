@@ -667,6 +667,21 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         V: Clone,
     {
         let now = Instant::now();
+        // Fast read-lock path: cache misses and already-MRU-head hits avoid
+        // taking the exclusive shard write lock while preserving exact LRU order.
+        {
+            let s = self.shard_for(id).read();
+            let Some(&idx) = s.map.get(id) else {
+                return None;
+            };
+            if let Some(node) = s.node(idx)
+                && node.value.is_fresh(now)
+                && idx == s.ram_head
+                && (node.disk_weight == 0 || idx == s.disk_head)
+            {
+                return Some(node.value.clone());
+            }
+        }
         self.with_shard(id, |acc| {
             let idx = *acc.shard.map.get(id)?;
             let (fresh, value, disk) = {

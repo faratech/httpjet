@@ -663,10 +663,13 @@ fn tag_vec_ram_bytes(tags: &Vec<Arc<str>>) -> u64 {
 /// `body_ram_bytes`/`variants_ram_bytes` terms; this covers only the rebuilt response shell
 /// and its pre-built `HeaderMap` table).
 fn snapshot_heap_bytes(r: &CachedResponse) -> u64 {
-    let prebuilt = r
-        .prebuilt_headers
-        .as_ref()
-        .map_or(0, |_| size_of::<HeaderMap>() as u64);
+    // The prebuilt map's table, plus one per-encoding hit map for each stored
+    // variant (a hit fills the slot of the variant it serves). Names and values
+    // are shared with `headers` by reference count.
+    let prebuilt = r.prebuilt_headers.as_ref().map_or(0, |p| {
+        size_of::<HeaderMap>() as u64
+            + header_table_bytes(&p.map) * (1 + r.variants.len().min(3) as u64)
+    });
     size_of::<CachedResponse>() as u64
         + string_heap_bytes(&r.identity)
         + vec_heap_bytes(&r.headers)
@@ -678,6 +681,16 @@ fn snapshot_heap_bytes(r: &CachedResponse) -> u64 {
         + tag_vec_ram_bytes(&r.tags)
         + string_heap_bytes(&r.vary_cookie_name)
         + string_heap_bytes(&r.vary_value)
+}
+
+/// Heap of a `HeaderMap`'s own table: one entry slot (name, value, links) and one
+/// index per unit of capacity.
+fn header_table_bytes(map: &HeaderMap) -> u64 {
+    let per_slot = size_of::<http::HeaderName>()
+        + size_of::<http::HeaderValue>()
+        + 2 * size_of::<usize>()
+        + size_of::<u32>();
+    (map.capacity() * per_slot) as u64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1115,20 +1128,28 @@ impl HotTier {
 
     fn evict_idle(&self, now: Instant) {
         for sh in self.shards.iter() {
-            let mut s = sh.0.write();
-            let stale: Vec<u32> = s
-                .map
-                .values()
-                .copied()
-                .filter(|&idx| {
-                    s.node(idx)
+            // Fast read-only check on the LRU tail: if empty or the oldest node
+            // is still fresh, skip taking the write lock completely.
+            let tail_stale = {
+                let s = sh.0.read();
+                s.tail != HOT_NIL
+                    && s.node(s.tail)
                         .is_some_and(|n| now.duration_since(n.last) >= self.tti)
-                })
-                .collect();
-            for idx in stale {
-                let removed = s.remove_idx(idx);
-                self.release_weight(removed);
+            };
+            if !tail_stale {
+                continue;
             }
+            let mut s = sh.0.write();
+            let mut evicted = 0u64;
+            while s.tail != HOT_NIL
+                && s.node(s.tail)
+                    .is_some_and(|n| now.duration_since(n.last) >= self.tti)
+            {
+                let idx = s.tail;
+                evicted = evicted.saturating_add(s.remove_idx(idx));
+            }
+            drop(s);
+            self.release_weight(evicted);
         }
     }
 
@@ -1653,13 +1674,106 @@ struct ScanPurgeBuffer {
     swept: HashMap<CacheKeyId, u64>,
 }
 
+#[repr(align(128))]
+struct PaddedTagShard(Mutex<TagShard>);
+
 struct TagIndex {
-    shards: Box<[Mutex<TagShard>]>,
+    shards: Box<[PaddedTagShard]>,
+}
+
+/// Inline small-set for reverse tag memberships: 90%+ of XenForo thread/post
+/// tags map to 1–3 entries (guest + dark style), avoiding a secondary heap
+/// `HbHashSet` allocation and extra pointer chase per tag.
+enum TagMembers {
+    Inline { len: u8, ids: [CacheKeyId; 3] },
+    Set(HbHashSet<CacheKeyId>),
+}
+
+impl Default for TagMembers {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            ids: [CacheKeyId(0); 3],
+        }
+    }
+}
+
+impl TagMembers {
+    fn insert(&mut self, id: CacheKeyId) {
+        match self {
+            Self::Inline { len, ids } => {
+                let n = *len as usize;
+                if ids[..n].contains(&id) {
+                    return;
+                }
+                if n < 3 {
+                    ids[n] = id;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut set = HbHashSet::with_capacity(8);
+                    for &existing in ids.iter() {
+                        set.insert(existing);
+                    }
+                    set.insert(id);
+                    *self = Self::Set(set);
+                }
+            }
+            Self::Set(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &CacheKeyId) {
+        match self {
+            Self::Inline { len, ids } => {
+                let n = *len as usize;
+                if let Some(pos) = ids[..n].iter().position(|x| x == id) {
+                    ids[pos] = ids[n - 1];
+                    *len = (n - 1) as u8;
+                }
+            }
+            Self::Set(set) => {
+                set.remove(id);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Set(set) => set.len(),
+        }
+    }
+
+    fn allocation_size(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Set(set) => set.allocation_size(),
+        }
+    }
+
+    fn into_set(self) -> HbHashSet<CacheKeyId> {
+        match self {
+            Self::Inline { len, ids } => {
+                let mut set = HbHashSet::with_capacity(len as usize);
+                for &id in &ids[..len as usize] {
+                    set.insert(id);
+                }
+                set
+            }
+            Self::Set(set) => set,
+        }
+    }
 }
 
 #[derive(Default)]
 struct TagShard {
-    map: HbHashMap<Arc<str>, HbHashSet<CacheKeyId>>,
+    map: HbHashMap<Arc<str>, TagMembers>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1672,19 +1786,19 @@ struct TagIndexStats {
 impl TagIndex {
     fn new() -> Self {
         let shards = (0..SHARDS)
-            .map(|_| Mutex::new(TagShard::default()))
+            .map(|_| PaddedTagShard(Mutex::new(TagShard::default())))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         TagIndex { shards }
     }
 
     fn insert(&self, tag: Arc<str>, id: CacheKeyId) {
-        let mut shard = self.shards[tag_shard(&tag)].lock();
+        let mut shard = self.shards[tag_shard(&tag)].0.lock();
         shard.map.entry(tag).or_default().insert(id);
     }
 
     fn remove_membership(&self, tag: &Arc<str>, id: &CacheKeyId) {
-        let mut shard = self.shards[tag_shard(tag)].lock();
+        let mut shard = self.shards[tag_shard(tag)].0.lock();
         let empty = match shard.map.get_mut(tag) {
             Some(set) => {
                 set.remove(id);
@@ -1699,29 +1813,29 @@ impl TagIndex {
 
     fn members(&self, tag: &str) -> usize {
         self.shards.get(tag_shard(tag)).map_or(0, |shard| {
-            shard.lock().map.get(tag).map_or(0, HbHashSet::len)
+            shard.0.lock().map.get(tag).map_or(0, TagMembers::len)
         })
     }
 
     fn remove_tag(&self, tag: &str) -> Option<HbHashSet<CacheKeyId>> {
-        let mut shard = self.shards[tag_shard(tag)].lock();
-        shard.map.remove(&Arc::<str>::from(tag))
+        let mut shard = self.shards[tag_shard(tag)].0.lock();
+        shard.map.remove(tag).map(TagMembers::into_set)
     }
 
     fn clear(&self) {
         for shard in self.shards.iter() {
-            shard.lock().map.clear();
+            shard.0.lock().map.clear();
         }
     }
 
     fn stats(&self) -> TagIndexStats {
         let mut stats = TagIndexStats {
             bytes: size_of::<TagIndex>() as u64
-                + (self.shards.len() * size_of::<Mutex<TagShard>>()) as u64,
+                + (self.shards.len() * size_of::<PaddedTagShard>()) as u64,
             ..TagIndexStats::default()
         };
         for shard in self.shards.iter() {
-            let shard = shard.lock();
+            let shard = shard.0.lock();
             stats.keys += shard.map.len() as u64;
             stats.bytes += shard.map.allocation_size() as u64;
             for set in shard.map.values() {
@@ -2412,7 +2526,8 @@ impl PageStore {
     /// caller must fail closed (degrade to a miss and invalidate the key); the
     /// bytes are re-rendered, never partially served.
     pub fn body_bytes(&self, entry: &CachedResponse) -> Option<Bytes> {
-        self.body_bytes_inner(&entry.body, entry.dict_gen == 0, None)
+        let transient_read = entry.dict_gen != 0 && entry.dict_gen != u32::MAX;
+        self.body_bytes_inner(&entry.body, entry.dict_gen == 0, transient_read, None)
     }
 
     /// [`Self::body_bytes`] for a hit attempt that a concurrently swapped
@@ -2426,13 +2541,22 @@ impl PageStore {
         // Dict-compressed entries are immediately decoded into `hot_identity` by
         // `lscache::hit::identity_body`, so promoting raw dict-compressed bytes
         // into the hot tier would double-cache them and evict decoded entries.
-        self.body_bytes_inner(&entry.body, entry.dict_gen == 0, Some(failures))
+        // Only genuinely dict-compressed reads (not `PLAIN_GENERATION` at-rest
+        // zstd returned directly to outbound responses) may borrow a pooled
+        // scratch buffer.
+        let transient_read = entry.dict_gen != 0 && entry.dict_gen != u32::MAX;
+        self.body_bytes_inner(
+            &entry.body,
+            entry.dict_gen == 0,
+            transient_read,
+            Some(failures),
+        )
     }
 
     /// Resolve stored-form body bytes for background jobs that need the payload
     /// as compression input but must not populate the hot in-RAM body tier.
     pub fn body_bytes_cold(&self, entry: &CachedResponse) -> Option<Bytes> {
-        self.body_bytes_inner(&entry.body, false, None)
+        self.body_bytes_inner(&entry.body, false, true, None)
     }
 
     /// Resolve a file-backed body's immutable container path + byte range
@@ -2517,13 +2641,14 @@ impl PageStore {
     }
 
     pub fn static_body_bytes(&self, entry: &StaticNode) -> Option<Bytes> {
-        self.body_bytes_inner(&entry.body, true, None)
+        self.body_bytes_inner(&entry.body, true, false, None)
     }
 
     fn body_bytes_inner(
         &self,
         body: &PageBody,
         promote_hot: bool,
+        transient_read: bool,
         failures: Option<&BodyReadFailures>,
     ) -> Option<Bytes> {
         match body {
@@ -2544,7 +2669,12 @@ impl PageStore {
                 let Some(disk) = self.disk.as_ref() else {
                     return None;
                 };
-                match disk.read_body(path, *len) {
+                let read = if transient_read && !promote_hot {
+                    disk.read_body_pooled(path, *len)
+                } else {
+                    disk.read_body(path, *len)
+                };
+                match read {
                     Ok(b) => {
                         if promote_hot {
                             if let Some(hot) = &self.hot {
@@ -3410,6 +3540,7 @@ impl PageStore {
             }
             true
         });
+        drop(_page_commit);
         self.store_commit_hold_us.fetch_add(
             commit_hold_start.elapsed().as_micros() as u64,
             Ordering::Relaxed,
@@ -4646,7 +4777,7 @@ impl PageStore {
     ) -> Option<Bytes> {
         let body =
             self.with_fresh_static(vhost_id, path, fresh_id, |entry, _| entry.body.clone())?;
-        self.body_bytes_inner(&body, true, None)
+        self.body_bytes_inner(&body, true, false, None)
     }
 
     /// Return only a validated file body and its immutable encoding snapshot.
@@ -4661,7 +4792,7 @@ impl PageStore {
             self.with_fresh_static(vhost_id, path, fresh_id, |entry, encodings| {
                 (entry.body.clone(), encodings.clone())
             })?;
-        Some((self.body_bytes_inner(&body, true, None)?, encodings))
+        Some((self.body_bytes_inner(&body, true, false, None)?, encodings))
     }
 
     /// Publish at most one compact result per codec. The original static hit
@@ -5097,6 +5228,32 @@ mod tests {
             swr,
             sie,
         }
+    }
+
+    #[test]
+    fn snapshot_weight_charges_prebuilt_and_per_variant_header_tables() {
+        let mut map = HeaderMap::new();
+        for i in 0..40 {
+            map.insert(
+                http::HeaderName::from_bytes(format!("x-h{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        let table = header_table_bytes(&map);
+        assert!(table >= 40 * 32, "table estimate {table}");
+        let mut r = entry_id(b"body", &[], Duration::from_secs(60), "id");
+        r.prebuilt_headers = Some(Arc::new(PrebuiltHeaders::new(map)));
+        let base = snapshot_heap_bytes(&r);
+        r.variants.push(("zstd".into(), Bytes::from_static(b"z")));
+        assert_eq!(snapshot_heap_bytes(&r), base + table);
+        for codec in ["br", "gzip", "x-extra"] {
+            r.variants.push((codec.into(), Bytes::from_static(b"z")));
+        }
+        assert_eq!(
+            snapshot_heap_bytes(&r),
+            base + 3 * table,
+            "at most three slots"
+        );
     }
 
     // ---- tag_purge_epoch bound (behavioral) ----
@@ -7219,7 +7376,11 @@ mod tests {
 
     #[test]
     fn dictionary_attempt_is_one_shot_and_survives_variant_fill() {
-        let s = PageStore::new(cfg());
+        // Room for an entry whose snapshot also charges its header tables.
+        let s = PageStore::new(StoreConfig {
+            max_mem_bytes: 1 << 20,
+            ..cfg()
+        });
         let k = PageCacheKey::public(1, true, "h", "/dict-attempt", "");
         let e = entry(b"hello", &[], Duration::from_secs(60));
         let (identity, stored_at) = (e.identity.clone(), e.stored_at);

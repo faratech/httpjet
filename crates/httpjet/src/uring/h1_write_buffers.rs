@@ -36,16 +36,32 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Drop pooled H1 response buffers (and any `shared_wire` `Bytes` they retain)
+/// on the calling worker thread during mimalloc OS-trim collection.
+pub(crate) fn clear_pooled_response_buffers() {
+    POOLED_RESP_BUFS.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.clear();
+        }
+    });
+}
+
 #[derive(Default)]
 pub(super) struct ResponseBuffers {
     head: Vec<u8>,
     // Valid only for a rendered HTTP/1.1 keep-alive 200 GET header ending in `\r\n\r\n`.
     shared_head: Option<(Weak<http::HeaderMap>, usize)>,
     // Complete pre-assembled `[head][body]` wire buffer for repeated small responses
-    // whose shared `HeaderMap` and `Bytes` body backing `(ptr, len)` both match.
+    // whose shared `HeaderMap` and `Bytes` body backing both match. The body is held,
+    // not just its address: a freed body's allocation can come back for a different
+    // response of the same length under the same shared headers.
     wire: Vec<u8>,
-    shared_wire: Option<(Weak<http::HeaderMap>, usize, usize)>,
+    shared_wire: Option<(Weak<http::HeaderMap>, Bytes)>,
     date_offset: Option<usize>,
+    /// True once `head`/`wire`'s 29-byte `Date:` value was patched in place via
+    /// `date_override` (so a subsequent caller with `date_override == None`
+    /// restores `headers[DATE]` instead of serving a desynced timestamp).
+    date_patched: bool,
     iovecs: Option<Box<[libc::iovec; 2]>>,
     pub(super) send_slot: super::write_watch::Slot,
 }
@@ -59,22 +75,26 @@ impl ResponseBuffers {
             .unwrap_or_default()
     }
 
-    /// Return `self` to this monoio core's thread-local freelist, clearing
-    /// connection-specific pointers while retaining warm `head`/`wire`/`iovecs` backing.
+    /// Return `self` to this monoio core's thread-local freelist, retaining warm
+    /// `head`/`wire`/`iovecs` backing and small pre-formatted `shared_head`/`shared_wire`
+    /// templates so the next connection can hit on Request #1 without re-serializing.
     pub(super) fn return_to_pool(mut self) {
         self.send_slot.disarm();
-        self.shared_head = None;
-        self.shared_wire = None;
-        self.date_offset = None;
         if self.head.capacity() > RETAIN_HEAD_CAPACITY {
             self.head = Vec::new();
-        } else {
+            self.shared_head = None;
+        } else if self.shared_head.is_none() {
             self.head.clear();
         }
         if self.wire.capacity() > RETAIN_HEAD_CAPACITY {
             self.wire = Vec::new();
-        } else {
+            self.shared_wire = None;
+        } else if self.shared_wire.is_none() {
             self.wire.clear();
+        }
+        if self.shared_head.is_none() && self.shared_wire.is_none() {
+            self.date_offset = None;
+            self.date_patched = false;
         }
         POOLED_RESP_BUFS.with(|cell| {
             let mut pool = cell.borrow_mut();
@@ -87,7 +107,11 @@ impl ResponseBuffers {
     pub(super) fn take_head(&mut self) -> Vec<u8> {
         self.shared_head = None;
         self.shared_wire = None;
-        std::mem::take(&mut self.head)
+        self.date_offset = None;
+        self.date_patched = false;
+        let mut head = std::mem::take(&mut self.head);
+        head.clear();
+        head
     }
 
     /// Return a complete pre-assembled `[head][body]` wire buffer when both the
@@ -100,9 +124,9 @@ impl ResponseBuffers {
         body: &Bytes,
         date_override: Option<&[u8]>,
     ) -> Option<Vec<u8>> {
-        let (owner, previous_len, body_ptr) = self.shared_wire.as_ref()?;
-        if *previous_len == body.len()
-            && *body_ptr == body.as_ptr() as usize
+        let (owner, held) = self.shared_wire.as_ref()?;
+        if held.len() == body.len()
+            && held.as_ptr() == body.as_ptr()
             && owner.as_ptr() == Arc::as_ptr(headers)
             && !self.wire.is_empty()
         {
@@ -114,7 +138,19 @@ impl ResponseBuffers {
                 let slot = self.wire.get_mut(off..off.saturating_add(29))?;
                 if slot != new_date {
                     slot.copy_from_slice(new_date);
+                    self.date_patched = true;
                 }
+            } else if self.date_patched {
+                let off = self.date_offset?;
+                let orig = headers.get(http::header::DATE)?.as_bytes();
+                if orig.len() != 29 {
+                    return None;
+                }
+                let slot = self.wire.get_mut(off..off.saturating_add(29))?;
+                if slot != orig {
+                    slot.copy_from_slice(orig);
+                }
+                self.date_patched = false;
             }
             Some(std::mem::take(&mut self.wire))
         } else {
@@ -139,9 +175,9 @@ impl ResponseBuffers {
         body: &Bytes,
         date_override: Option<&[u8]>,
     ) -> Option<&[u8]> {
-        let (owner, previous_len, body_ptr) = self.shared_wire.as_ref()?;
-        if *previous_len == body.len()
-            && *body_ptr == body.as_ptr() as usize
+        let (owner, held) = self.shared_wire.as_ref()?;
+        if held.len() == body.len()
+            && held.as_ptr() == body.as_ptr()
             && owner.as_ptr() == Arc::as_ptr(headers)
             && !self.wire.is_empty()
         {
@@ -153,7 +189,19 @@ impl ResponseBuffers {
                 let slot = self.wire.get_mut(off..off.saturating_add(29))?;
                 if slot != new_date {
                     slot.copy_from_slice(new_date);
+                    self.date_patched = true;
                 }
+            } else if self.date_patched {
+                let off = self.date_offset?;
+                let orig = headers.get(http::header::DATE)?.as_bytes();
+                if orig.len() != 29 {
+                    return None;
+                }
+                let slot = self.wire.get_mut(off..off.saturating_add(29))?;
+                if slot != orig {
+                    slot.copy_from_slice(orig);
+                }
+                self.date_patched = false;
             }
             Some(&self.wire)
         } else {
@@ -182,7 +230,19 @@ impl ResponseBuffers {
                 let slot = self.head.get_mut(off..off.saturating_add(29))?;
                 if slot != new_date {
                     slot.copy_from_slice(new_date);
+                    self.date_patched = true;
                 }
+            } else if self.date_patched {
+                let off = self.date_offset?;
+                let orig = headers.get(http::header::DATE)?.as_bytes();
+                if orig.len() != 29 {
+                    return None;
+                }
+                let slot = self.head.get_mut(off..off.saturating_add(29))?;
+                if slot != orig {
+                    slot.copy_from_slice(orig);
+                }
+                self.date_patched = false;
             }
             Some(&self.head)
         } else {
@@ -258,7 +318,7 @@ impl ResponseBuffers {
         }
         self.date_offset = wire.get(..head_len).and_then(find_h1_date_value_offset);
         self.shared_head = Some((Arc::downgrade(headers), body.len()));
-        self.shared_wire = Some((Arc::downgrade(headers), body.len(), body.as_ptr() as usize));
+        self.shared_wire = Some((Arc::downgrade(headers), body.clone()));
         self.wire = wire;
     }
 
@@ -920,6 +980,27 @@ mod tests {
                 .take_shared_wire_with_date(&headers, &body, Some(b"short"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn shared_wire_never_replays_a_freed_body_at_a_reused_address() {
+        let mut cache = ResponseBuffers::default();
+        let headers = Arc::new(http::HeaderMap::new());
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 3000\r\n\r\n";
+        let first = Bytes::from(vec![b'a'; 3000]);
+        let mut wire = head.to_vec();
+        wire.extend_from_slice(&first);
+        cache.recycle_shared_wire(wire, head.len(), &headers, &first);
+
+        // A later response with the same shared headers and an equal-length body.
+        // With the first body freed, its allocation can come back for the second.
+        let mut reuse = Vec::from(first);
+        reuse.fill(b'b');
+        let second = Bytes::from(reuse);
+        match cache.take_shared_wire(&headers, &second) {
+            Some(wire) => assert!(wire[head.len()..] == second[..], "stale body replayed"),
+            None => {}
+        }
     }
 
     #[test]

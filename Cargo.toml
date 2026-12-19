@@ -7,6 +7,7 @@ exclude = [
     "vendor/monoio-rustls",
     "vendor/openssl",
     "vendor/pprof",
+    "vendor/quinn-proto",
     "vendor/quinn-udp",
     "vendor/rustls",
 ]
@@ -26,7 +27,7 @@ panic = "warn"
 unreachable = "warn"
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 publish = false
 rust-version = "1.100.0"
@@ -161,6 +162,7 @@ monoio = { path = "vendor/monoio" }
 monoio-rustls = { path = "vendor/monoio-rustls" }
 openssl = { path = "vendor/openssl" }
 pprof = { path = "vendor/pprof" }
+quinn-proto = { path = "vendor/quinn-proto" }
 quinn-udp = { path = "vendor/quinn-udp" }
 rustls = { path = "vendor/rustls" }
 

@@ -191,7 +191,10 @@ fn h3_udp_settings(
     use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
 
     let defaults = match (engine, std::env::consts::ARCH) {
-        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "x86_64" | "aarch64") => {
+        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "x86_64") => {
+            (GsoSegments::FortyEight, SendBatch::Sixteen)
+        }
+        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "aarch64") => {
             (GsoSegments::ThirtyTwo, SendBatch::Four)
         }
         _ => (GsoSegments::Ten, SendBatch::One),
@@ -204,7 +207,8 @@ fn h3_udp_settings_keep_legacy_and_independent_operator_overrides() {
     use uring::h3::{GsoSegments as G, H3EngineMode as Mode, SendBatch as B};
 
     let defaults = match std::env::consts::ARCH {
-        "x86_64" | "aarch64" => (G::ThirtyTwo, B::Four),
+        "x86_64" => (G::FortyEight, B::Sixteen),
+        "aarch64" => (G::ThirtyTwo, B::Four),
         _ => (G::Ten, B::One),
     };
     assert_eq!(h3_udp_settings(None, None, None), defaults);
@@ -285,16 +289,16 @@ struct ServeArgs {
     #[arg(long, value_enum)]
     h3_engine: Option<uring::h3::H3EngineMode>,
     /// HTTP/3 GSO segment cap. Explicit accelerated and auto modes default to
-    /// 20 on x86_64 and aarch64. All other configurations default to 10.
+    /// 48 on x86_64 and 20 on aarch64. All other configurations default to 10.
     #[arg(long, value_enum)]
     h3_gso_segments: Option<uring::h3::GsoSegments>,
     /// UDP messages per send syscall. Explicit accelerated and auto modes
-    /// default to 4 on x86_64 and aarch64. All other configurations use 1.
+    /// default to 16 on x86_64 and 4 on aarch64. All other configurations use 1.
     #[arg(long, value_enum)]
     h3_send_batch: Option<uring::h3::SendBatch>,
     /// Request an ACK from supporting HTTP/3 peers after more than N
-    /// ack-eliciting packets (2 requests an ACK on the third, matching standard QUIC). 0 disables the request.
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=255))]
+    /// ack-eliciting packets (8 requests an ACK on the ninth). 0 disables the request.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=255))]
     h3_ack_eliciting_threshold: u32,
     /// The max_ack_delay requested along with --h3-ack-eliciting-threshold.
     #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..=25_000))]
@@ -337,12 +341,16 @@ struct ServeArgs {
     /// floor (bounds idle state during a connection surge).
     #[arg(long, default_value_t = 6000)]
     trusted_proxy_idle_max_conns: u64,
-    /// TLS 1.3 session tickets issued per full handshake (rustls default 2). 0 stops minting
-    /// them and shrinks the session cache to TLS 1.2 session IDs: Cloudflare's origin pull
-    /// never resumes (httpjet_tls_handshakes_resumed_total stays 0), so the tickets only cost
-    /// two records per handshake plus a cached copy of its client-cert chain.
-    #[arg(long, default_value_t = 2)]
+    /// TLS 1.3 session tickets issued per full handshake (default 1 for non-mTLS;
+    /// mTLS listeners always emit 0). 0 stops minting them and shrinks the session
+    /// cache to TLS 1.2 session IDs.
+    #[arg(long, default_value_t = 1)]
     tls_session_tickets: usize,
+    /// Opt-in classical-only TLS key exchange (X25519 / P-256 / P-384), excluding
+    /// hybrid post-quantum ML-KEM groups for lower handshake CPU where PQ KX is not
+    /// required.
+    #[arg(long)]
+    tls_kx_classical: bool,
     /// (#330) io_uring ring setup for the per-core transport runtimes.
     /// `coop` (default) = COOP_TASKRUN + SUBMIT_ALL. With the default response memo
     /// it measured +28% RPS / -27% CPU per cookieless H2 cache hit on x86
@@ -1422,6 +1430,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         args.trusted_proxy_idle_max_conns,
     );
     hj_tls::configure_session_tickets(args.tls_session_tickets);
+    hj_tls::configure_classical_kx(args.tls_kx_classical);
 
     if args.no_core_pinning {
         uring::CORE_PINNING.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2292,12 +2301,24 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         // (mem) Periodic mimalloc OS-trim: return retained/cold arena memory so it
         // does not accumulate as swapped-out dirty pages on a memory-pressured box.
         if args.mimalloc_trim_secs > 0 {
-            memtrim::configure_connection_close_trim(
-                args.mimalloc_trim_threshold_mib.saturating_mul(1024 * 1024),
-            );
+            let effective_trim_mib = if args.page_cache.enabled
+                && args.mimalloc_trim_threshold_mib == 768
+            {
+                let floor_mib = args
+                    .page_cache
+                    .mem
+                    .saturating_add(args.page_cache.hot_mem)
+                    / (1024 * 1024)
+                    + 512;
+                args.mimalloc_trim_threshold_mib.max(floor_mib)
+            } else {
+                args.mimalloc_trim_threshold_mib
+            };
+            let threshold_bytes = effective_trim_mib.saturating_mul(1024 * 1024);
+            memtrim::configure_connection_close_trim(threshold_bytes);
             handles.push(tokio::spawn(memtrim::run_trim(
                 std::time::Duration::from_secs(args.mimalloc_trim_secs),
-                args.mimalloc_trim_threshold_mib.saturating_mul(1024 * 1024),
+                threshold_bytes,
                 state.shutdown.clone(),
             )));
         } else {
@@ -4878,7 +4899,8 @@ mod tests {
         use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
 
         let auto_defaults = match std::env::consts::ARCH {
-            "x86_64" | "aarch64" => (GsoSegments::ThirtyTwo, SendBatch::Four),
+            "x86_64" => (GsoSegments::FortyEight, SendBatch::Sixteen),
+            "aarch64" => (GsoSegments::ThirtyTwo, SendBatch::Four),
             _ => (GsoSegments::Ten, SendBatch::One),
         };
         for (flags, expected_mode, expected_udp) in [

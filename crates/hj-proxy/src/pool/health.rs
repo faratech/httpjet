@@ -93,7 +93,10 @@ async fn probe(up: &Upstream, config: &HealthCheckConfig) -> bool {
                     .await
                     .ok()?;
             let task = tokio::spawn(c);
-            (AnySender::H2(s), Driver(task.abort_handle()))
+            (
+                AnySender::H2 { id: 0, sender: s },
+                Driver(task.abort_handle()),
+            )
         } else {
             let (s, c) = hyper::client::conn::http1::Builder::new()
                 .max_buf_size(16 * 1024)

@@ -262,13 +262,18 @@ impl Proxy {
 
         // (audit) A pooled keep-alive connection can die between checkout()'s
         // `is_ready()` check and send(). For a BODYLESS IDEMPOTENT request the
-        // retry is safe (nothing reached the upstream — send_request only
-        // resolves on response headers) and turns the classic monit-vs-uvicorn
-        // idle-close race from a 502 into an invisible fresh-connection retry.
-        // Snapshot the PRE-rewrite head so the rebuild re-runs the full header
-        // rewrite exactly once more; proxy legs are low-volume internal backends,
-        // so the clones are noise. Bounded by the upstream's LiteSpeed
-        // `retryTimeout` when configured, else 5 s.
+        // (maxConns) Bound concurrent in-flight requests to this upstream. Acquire
+        // the permit and check out the connection BEFORE cloning `retry_head` so
+        // 503 sheds and checkout failures never pay a full `HeaderMap` clone.
+        let permit = match upstream.acquire().await {
+            Some(p) => p,
+            None => return Err(HandlerError::ServiceUnavailable),
+        };
+
+        let mut sender = upstream.checkout().await.map_err(HandlerError::from)?;
+
+        // Snapshot the PRE-rewrite head for a one-shot fresh-connection retry on
+        // idempotent bodyless requests.
         let retry_head = if !has_request_body && req.method().is_idempotent() {
             Some((
                 req.method().clone(),
@@ -282,17 +287,6 @@ impl Proxy {
         // Build the upstream request (URI/headers) from the inbound request.
         let out_req = build_forward_request(ctx, req, target, &upstream.authority)
             .map_err(|e| HandlerError::Other(e.to_string()))?;
-
-        // (maxConns) Bound concurrent in-flight requests to this upstream. The permit is held
-        // for the whole request+response+drain lifetime (moved into the drain task below), so
-        // this limits active concurrency — not merely idle-pool retention. A saturated
-        // upstream returns 503 instead of opening unbounded backend connections.
-        let permit = match upstream.acquire().await {
-            Some(p) => p,
-            None => return Err(HandlerError::ServiceUnavailable),
-        };
-
-        let mut sender = upstream.checkout().await.map_err(HandlerError::from)?;
 
         // (SEC3) Bound the wait for upstream response *headers*. Without this a
         // backend that accepts the connection then never replies pins this task and
@@ -323,6 +317,9 @@ impl Proxy {
                 r = sender.send_request(out_req2) => match r {
                     Ok(r) => r,
                     Err(e) => {
+                        if let Some(id) = sender.h2_id() {
+                            upstream.evict_h2(id);
+                        }
                         // Distinguish the upload-stall case so the caller gets a 504, not a 502.
                         if is_body_timeout(&e) {
                             return Err(ProxyError::BodyTimeout.into());
@@ -331,9 +328,15 @@ impl Proxy {
                     }
                 },
                 _ = async move { let _ = eof_rx.await; tokio::time::sleep(response_head_timeout).await; } => {
+                    if let Some(id) = sender.h2_id() {
+                        upstream.evict_h2(id);
+                    }
                     return Err(ProxyError::ResponseTimeout.into());
                 }
                 _ = progress.stalled_for(upload_stall) => {
+                    if let Some(id) = sender.h2_id() {
+                        upstream.evict_h2(id);
+                    }
                     return Err(ProxyError::BodyTimeout.into());
                 }
             }
@@ -347,6 +350,9 @@ impl Proxy {
             match tokio::time::timeout_at(head_deadline, sender.send_request(out_req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
+                    if let Some(id) = sender.h2_id() {
+                        upstream.evict_h2(id);
+                    }
                     let Some((m, u, h)) = retry_head else {
                         return Err(ProxyError::Request(e.to_string()).into());
                     };
@@ -383,7 +389,12 @@ impl Proxy {
                         Err(_) => return Err(ProxyError::ResponseTimeout.into()),
                     }
                 }
-                Err(_) => return Err(ProxyError::ResponseTimeout.into()),
+                Err(_) => {
+                    if let Some(id) = sender.h2_id() {
+                        upstream.evict_h2(id);
+                    }
+                    return Err(ProxyError::ResponseTimeout.into());
+                }
             }
         };
 
@@ -392,6 +403,9 @@ impl Proxy {
         // and H2/H3 cannot carry 101 at all. Fail as a bad gateway; the connection is
         // in an unknown protocol state, so it is dropped rather than pooled.
         if upstream_resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            if let Some(id) = sender.h2_id() {
+                upstream.evict_h2(id);
+            }
             drop(upstream_resp);
             drop(sender);
             return Err(HandlerError::BadGateway(
@@ -415,22 +429,11 @@ impl Proxy {
             upstream.release(sender);
             into_streaming_response(upstream_resp, Some((permit, reservation)))
         } else {
-            let resp = into_streaming_response(upstream_resp, None);
-            let up = upstream.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _reservation = reservation;
-                // (#70) Hold the h1 maxConns permit until the upstream connection is
-                // ACTUALLY free. `sender.ready()` resolves when the in-flight response is
-                // fully consumed, its body is dropped, or the upstream closes. There is no
-                // time cap: a genuinely busy connection holds its slot for its real lifetime,
-                // and TCP keepalive reaps a silently dead peer.
-                if sender.ready().await.is_ok() {
-                    up.release(sender);
-                }
-                // _permit drops here: the slot frees only after the connection is truly free.
-            });
-            resp
+            into_streaming_response_with_drain(
+                upstream_resp,
+                Some((permit, reservation)),
+                Some((sender, upstream.clone())),
+            )
         };
 
         Ok(downstream_response)
@@ -812,11 +815,9 @@ fn is_websocket_handshake_response(
 /// the URI we send upstream over HTTP/1.1 is origin-form (path only).
 fn upstream_uri(inbound: &Uri, target: &ProxyTarget) -> Result<Uri, HandlerError> {
     if target.path_and_query.is_empty()
-        && inbound.scheme().is_none()
-        && inbound.authority().is_none()
-        && inbound.path_and_query().is_some()
+        && let Some(pq) = inbound.path_and_query()
     {
-        return Ok(inbound.clone());
+        return Ok(Uri::from(pq.clone()));
     }
     let pq = if target.path_and_query.is_empty() {
         inbound
@@ -991,11 +992,42 @@ type H2PermitHold = (
     Option<pool::RequestReservation>,
 );
 
+type H1DrainHold = (pool::AnySender, std::sync::Arc<pool::Upstream>);
+
+fn release_or_spawn_h1(hold: Option<H2PermitHold>, h1_drain: Option<H1DrainHold>) {
+    let Some((mut sender, up)) = h1_drain else {
+        drop(hold);
+        return;
+    };
+    if sender.is_ready() {
+        up.release(sender);
+        drop(hold);
+        return;
+    }
+    tokio::spawn(async move {
+        let _hold = hold;
+        // (#70) Hold the h1 maxConns permit until the upstream connection is
+        // ACTUALLY free. `sender.ready()` resolves when the in-flight response is
+        // fully consumed, its body is dropped, or the upstream closes.
+        if sender.ready().await.is_ok() {
+            up.release(sender);
+        }
+    });
+}
+
 /// Convert a hyper upstream response into an [`hj_core::Response`] whose body is
 /// a pass-through [`Body::Stream`]. Hop-by-hop headers are stripped.
-fn into_streaming_response(
+pub(crate) fn into_streaming_response(
     resp: hyper::Response<Incoming>,
     hold: Option<H2PermitHold>,
+) -> Response {
+    into_streaming_response_with_drain(resp, hold, None)
+}
+
+fn into_streaming_response_with_drain(
+    resp: hyper::Response<Incoming>,
+    hold: Option<H2PermitHold>,
+    h1_drain: Option<H1DrainHold>,
 ) -> Response {
     let (mut parts, incoming) = resp.into_parts();
     // Judged before sanitize strips Transfer-Encoding: with neither framing an HTTP/1
@@ -1034,10 +1066,10 @@ fn into_streaming_response(
     }
     headers::sanitize_response_headers(&mut parts.headers, false);
     if incoming.is_end_stream() {
-        drop(hold);
+        release_or_spawn_h1(hold, h1_drain);
         return http::Response::from_parts(parts, Body::Empty);
     }
-    let stream: StreamBody = box_incoming(incoming, hold);
+    let stream: StreamBody = box_incoming(incoming, hold, h1_drain);
     http::Response::from_parts(parts, Body::Stream(stream))
 }
 
@@ -1055,11 +1087,16 @@ fn drop_stale_content_length_on_te(headers: &mut http::HeaderMap) {
 
 /// Box a hyper `Incoming` body into the workspace `StreamBody`
 /// (`BoxBody<Bytes, BoxError>`), mapping hyper's error into [`BoxError`].
-fn box_incoming(incoming: Incoming, hold: Option<H2PermitHold>) -> BoxBody<Bytes, BoxError> {
-    if let Some(hold) = hold {
+fn box_incoming(
+    incoming: Incoming,
+    hold: Option<H2PermitHold>,
+    h1_drain: Option<H1DrainHold>,
+) -> BoxBody<Bytes, BoxError> {
+    if hold.is_some() || h1_drain.is_some() {
         ResponseCompletionBody {
             incoming,
-            hold: Some(hold),
+            hold,
+            h1_drain,
         }
         .boxed()
     } else {
@@ -1069,18 +1106,20 @@ fn box_incoming(incoming: Incoming, hold: Option<H2PermitHold>) -> BoxBody<Bytes
 
 /// Holds an h2 response's `maxConns` permit and load-balancer reservation directly
 /// inside the streaming body until EOF, error, or drop (eliminating a per-request
-/// `oneshot` channel and `tokio::spawn` task).
+/// `oneshot` channel and `tokio::spawn` task). For h1, synchronously releases the
+/// upstream sender at EOF when `sender.is_ready()`, spawning a drain task only when
+/// the upstream connection is not yet ready (e.g., early downstream drop).
 struct ResponseCompletionBody {
     incoming: Incoming,
-    hold: Option<(
-        tokio::sync::OwnedSemaphorePermit,
-        Option<pool::RequestReservation>,
-    )>,
+    hold: Option<H2PermitHold>,
+    h1_drain: Option<H1DrainHold>,
 }
 
 impl ResponseCompletionBody {
     fn complete(&mut self) {
-        self.hold.take();
+        let hold = self.hold.take();
+        let h1_drain = self.h1_drain.take();
+        release_or_spawn_h1(hold, h1_drain);
     }
 }
 

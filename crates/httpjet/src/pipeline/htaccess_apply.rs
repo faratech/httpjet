@@ -92,7 +92,7 @@ pub(super) fn apply_set_env_scoped(
     query: &str,
     scope_basename: Option<&str>,
 ) -> Result<(), &'static str> {
-    apply_set_env_iter_with_headers(
+    apply_set_env_iter_with_headers_inner(
         ctx,
         chain.iter().map(AsRef::as_ref),
         req.method().as_str(),
@@ -100,7 +100,35 @@ pub(super) fn apply_set_env_scoped(
         path,
         query,
         scope_basename,
+        false,
     )
+}
+
+/// Evaluate only the cookie-independent `SetEnv`/`UnsetEnv` + non-`Cookie`
+/// `SetEnvIf` assignments for `prefix_memo::store` (runs at most once per 1 s TTL).
+pub(super) fn eval_non_cookie_set_env_scoped(
+    ctx_template: &ReqCtx,
+    chain: &[Arc<Htaccess>],
+    req: &Request,
+    path: &str,
+    query: &str,
+    scope_basename: Option<&str>,
+) -> Result<Vec<(String, String)>, &'static str> {
+    let mut scratch = ctx_template.clone();
+    scratch.env.clear();
+    super::seed_server_env(&mut scratch);
+    let base_len = scratch.env.len();
+    apply_set_env_iter_with_headers_inner(
+        &mut scratch,
+        chain.iter().map(AsRef::as_ref),
+        req.method().as_str(),
+        req.headers(),
+        path,
+        query,
+        scope_basename,
+        true,
+    )?;
+    Ok(scratch.env.split_off(base_len))
 }
 
 /// Merge the chain's `SetEnv`/`UnsetEnv` (mod_env) and then its `SetEnvIf`
@@ -114,6 +142,31 @@ pub(super) fn apply_set_env_iter_with_headers<'a, I>(
     path: &str,
     query: &str,
     scope_basename: Option<&str>,
+) -> Result<(), &'static str>
+where
+    I: Clone + Iterator<Item = &'a Htaccess>,
+{
+    apply_set_env_iter_with_headers_inner(
+        ctx,
+        chain,
+        method,
+        headers,
+        path,
+        query,
+        scope_basename,
+        false,
+    )
+}
+
+fn apply_set_env_iter_with_headers_inner<'a, I>(
+    ctx: &mut ReqCtx,
+    chain: I,
+    method: &str,
+    headers: &http::HeaderMap,
+    path: &str,
+    query: &str,
+    scope_basename: Option<&str>,
+    skip_cookie: bool,
 ) -> Result<(), &'static str>
 where
     I: Clone + Iterator<Item = &'a Htaccess>,
@@ -206,7 +259,11 @@ where
                 env_lookup: Some(HeaderLookup(&env_lookup)),
                 ..attrs
             };
-            ht.eval_set_env(&attrs)?
+            if skip_cookie {
+                ht.eval_set_env_non_cookie(&attrs)?
+            } else {
+                ht.eval_set_env(&attrs)?
+            }
         };
         for (k, v) in assignments {
             apply_env_assignment(ctx, k, v, "SetEnvIf");

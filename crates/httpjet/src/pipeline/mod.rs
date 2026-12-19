@@ -46,6 +46,7 @@ pub(crate) mod fast_memo;
 mod forward_auth;
 mod htaccess_apply;
 mod native_mw;
+pub(crate) mod prefix_memo;
 mod proxy_glue;
 mod response_util;
 mod rewrite_glue;
@@ -606,9 +607,9 @@ fn record_prefixed_access_lines_batch(
 
 mod borrowed_memo;
 pub(crate) use borrowed_memo::{
-    BorrowedMemoOutcome, H1MemoHint, commit_borrowed_h2_memo_batch, flush_h1_memo_hint,
-    h2_memo_batch_eligible, probe_borrowed_h1_memo_with_hint, probe_borrowed_h2_memo,
-    probe_borrowed_h3_memo, probe_borrowed_h3_raw_memo,
+    BorrowedMemoOutcome, H1MemoHint, commit_borrowed_h2_memo_batch, flush_all_h3_raw_memo_hints,
+    flush_h1_memo_hint, h2_memo_batch_eligible, probe_borrowed_h1_memo_with_hint,
+    probe_borrowed_h2_memo, probe_borrowed_h3_memo, probe_borrowed_h3_raw_memo,
 };
 mod fast_serve;
 #[cfg(test)]
@@ -814,13 +815,13 @@ fn memo_vary_set(
 /// non-ASCII byte is decoded lossily — the same view lsphp gets — never skipped:
 /// skipping it presented the request as cookieless (public route, default vary)
 /// while PHP still honored its `xf_*` crumbs.
-pub(crate) fn cookie_header_joined(headers: &http::HeaderMap) -> Option<String> {
+pub(crate) fn cookie_header_joined(headers: &http::HeaderMap) -> Option<Cow<'_, str>> {
     let mut lines = headers
         .get_all(http::header::COOKIE)
         .iter()
         .map(hj_core::header_value_lossy);
     match (lines.next(), lines.next()) {
-        (Some(first), None) => (!first.is_empty()).then(|| first.into_owned()),
+        (Some(first), None) => (!first.is_empty()).then_some(first),
         (None, _) => None,
         (Some(first), Some(second)) => {
             let mut joined = String::with_capacity(first.len() + second.len() + 16);
@@ -832,7 +833,7 @@ pub(crate) fn cookie_header_joined(headers: &http::HeaderMap) -> Option<String> 
                 joined.push_str("; ");
                 joined.push_str(&line);
             }
-            Some(joined)
+            Some(Cow::Owned(joined))
         }
     }
 }
@@ -1483,6 +1484,10 @@ fn buffer_static_file(
     connection: Option<&crate::uring::bridge::BridgeCtx>,
 ) -> Option<Response> {
     if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let verified_id = resp
+            .extensions()
+            .get::<hj_static::VerifiedFileId>()
+            .copied();
         let Body::File(file) = resp.body() else {
             return None;
         };
@@ -1496,8 +1501,10 @@ fn buffer_static_file(
         }
         let buffered = static_cached_bytes(
             &state.static_cache,
+            None,
             vhost_id,
             file,
+            verified_id,
             resp.headers(),
             StaticReadMode::CacheOnly,
             false,
@@ -1522,14 +1529,20 @@ fn buffer_static_file(
         }
         return None;
     }
+    let verified_id = resp
+        .extensions()
+        .get::<hj_static::VerifiedFileId>()
+        .copied();
     let selected = match resp.body() {
         Body::File(f) => f,
         _ => return Some(resp),
     };
     match static_cached_bytes(
         &state.static_cache,
+        Some(&state.static_cache),
         vhost_id,
         selected,
+        verified_id,
         resp.headers(),
         read_mode,
         track_encodings,
@@ -1863,6 +1876,40 @@ pub fn handle<'a>(
     sni: Option<&'a str>,
     req: Request,
 ) -> impl std::future::Future<Output = Response> + 'a {
+    handle_with_prefix(
+        state,
+        listener,
+        peer_ip,
+        local_addr,
+        peer_port,
+        is_tls,
+        peer_unix,
+        client_auth_requested,
+        tls,
+        proto,
+        sni,
+        req,
+        None,
+    )
+}
+
+#[cfg(not(feature = "otel"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_with_prefix<'a>(
+    state: Arc<ServerState>,
+    listener: &'a str,
+    peer_ip: IpAddr,
+    local_addr: std::net::SocketAddr,
+    peer_port: u16,
+    is_tls: bool,
+    peer_unix: bool,
+    client_auth_requested: bool,
+    tls: Option<hj_core::TlsParams>,
+    proto: Proto,
+    sni: Option<&'a str>,
+    req: Request,
+    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
+) -> impl std::future::Future<Output = Response> + 'a {
     handle_inner(
         state,
         listener,
@@ -1876,6 +1923,7 @@ pub fn handle<'a>(
         proto,
         sni,
         req,
+        prepared_prefix,
     )
 }
 
@@ -1894,6 +1942,41 @@ pub async fn handle(
     proto: Proto,
     sni: Option<&str>,
     req: Request,
+) -> Response {
+    handle_with_prefix(
+        state,
+        listener,
+        peer_ip,
+        local_addr,
+        peer_port,
+        is_tls,
+        peer_unix,
+        client_auth_requested,
+        tls,
+        proto,
+        sni,
+        req,
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "otel")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_with_prefix(
+    state: Arc<ServerState>,
+    listener: &str,
+    peer_ip: IpAddr,
+    local_addr: std::net::SocketAddr,
+    peer_port: u16,
+    is_tls: bool,
+    peer_unix: bool,
+    client_auth_requested: bool,
+    tls: Option<hj_core::TlsParams>,
+    proto: Proto,
+    sni: Option<&str>,
+    req: Request,
+    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
 ) -> Response {
     if crate::otel::enabled() {
         let mut req = req;
@@ -1923,6 +2006,7 @@ pub async fn handle(
             proto,
             sni,
             req,
+            prepared_prefix,
         );
         return match transport {
             Some(context) => crate::otel::in_context(context.0, future).await,
@@ -1945,6 +2029,7 @@ pub async fn handle(
         proto,
         sni,
         req,
+        prepared_prefix,
     )
     .await
 }
@@ -1978,9 +2063,11 @@ fn esi_subrequest<'a>(
         proto,
         sni,
         req,
+        None,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_inner(
     state: Arc<ServerState>,
     listener: &str,
@@ -1994,6 +2081,7 @@ async fn handle_inner(
     proto: Proto,
     sni: Option<&str>,
     mut req: Request,
+    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
 ) -> Response {
     let proto = effective_proto(proto, &req);
     // (OPS2) Count this request as in-flight for the duration of handle().
@@ -2094,109 +2182,117 @@ async fn handle_inner(
         return resp;
     }
 
-    let route_key = request_route_key(&req, sni);
+    let (
+        resolved_name,
+        resolved_config,
+        route_kind,
+        peer_acl_allowed,
+        trusted_proxy,
+        effective_https,
+        forwarding_trusted,
+        client_ip,
+        pre_req_host,
+        pre_host_foreign,
+        pre_acl_verified,
+    ) = if let Some(p) = prepared_prefix.filter(|p| p.generation == state.generation) {
+        (
+            p.vhost_name,
+            p.vhost,
+            p.route_kind,
+            true,
+            p.trusted_proxy,
+            p.effective_https,
+            p.forwarding_trusted,
+            p.client_ip,
+            Some(p.req_host),
+            Some(p.host_foreign),
+            true,
+        )
+    } else {
+        let route_key = request_route_key(&req, sni);
 
-    let (resolved, route_kind) = match state
-        .router
-        .resolve_with_match(listener, route_key.as_deref())
-    {
-        Some(r) => r,
-        None => {
-            // A host that resolves to a real vhost whose per-vhost config file failed to load is an
-            // operator misconfiguration, not a missing host — surface a loud 503 (not a silent 404
-            // that's easy to misattribute to "no such host"). check --strict + the SIGHUP guard
-            // should keep this from ever reaching prod, but if it does it must be diagnosable.
-            if state
-                .router
-                .host_known_but_unloaded(listener, route_key.as_deref())
-            {
-                tracing::error!(
-                    host = route_key.as_deref().unwrap_or("<none>"),
-                    listener,
-                    "vhost is mapped but its config file did not load — serving 503 (misconfigured), not 404"
-                );
-                let resp = error_page(StatusCode::SERVICE_UNAVAILABLE);
+        let (resolved, route_kind) = match state
+            .router
+            .resolve_with_match(listener, route_key.as_deref())
+        {
+            Some(r) => r,
+            None => {
+                // A host that resolves to a real vhost whose per-vhost config file failed to load is an
+                // operator misconfiguration, not a missing host — surface a loud 503 (not a silent 404
+                // that's easy to misattribute to "no such host"). check --strict + the SIGHUP guard
+                // should keep this from ever reaching prod, but if it does it must be diagnosable.
+                if state
+                    .router
+                    .host_known_but_unloaded(listener, route_key.as_deref())
+                {
+                    tracing::error!(
+                        host = route_key.as_deref().unwrap_or("<none>"),
+                        listener,
+                        "vhost is mapped but its config file did not load — serving 503 (misconfigured), not 404"
+                    );
+                    let resp = error_page(StatusCode::SERVICE_UNAVAILABLE);
+                    return record_unrouted(
+                        &state, proto, peer_ip, peer_unix, &req, req_start, resp,
+                    );
+                }
+                let resp = error_page(StatusCode::NOT_FOUND);
                 return record_unrouted(&state, proto, peer_ip, peer_unix, &req, req_start, resp);
             }
-            let resp = error_page(StatusCode::NOT_FOUND);
-            return record_unrouted(&state, proto, peer_ip, peer_unix, &req, req_start, resp);
+        };
+
+        let (peer_acl, trusted_proxy) = state.acl.classify_peer(peer_ip);
+        let effective_https = effective_request_https(is_tls, trusted_proxy, req.headers());
+
+        match mtls_gate(
+            &state,
+            proto,
+            peer_ip,
+            effective_https,
+            route_key.as_deref(),
+            &resolved.name,
+            &req,
+            req_start,
+            false,
+        ) {
+            MtlsGate::Pass => {}
+            MtlsGate::Redirect(resp) => return resp,
+            // The cleartext ACME exemption serves a token file and nothing else.
+            MtlsGate::AcmePlaintextOnly => {
+                req.extensions_mut().insert(AcmePlaintextOnly);
+            }
         }
+
+        let mtls_ok = mtls_ok(client_auth_requested, is_tls, tls.as_ref());
+        let forwarding_trusted =
+            forwarding_trusted(trusted_proxy, client_auth_requested, tls.as_ref());
+        let client_ip = state.acl.resolve_client_ip_with_trust(
+            peer_ip,
+            trusted_proxy,
+            req.headers(),
+            state.server.use_ip_in_proxy_header,
+            mtls_ok,
+        );
+        (
+            resolved.name,
+            resolved.config,
+            route_kind,
+            peer_acl.is_allowed(),
+            trusted_proxy,
+            effective_https,
+            forwarding_trusted,
+            client_ip,
+            None,
+            None,
+            false,
+        )
     };
-
-    // ---- mTLS trust-boundary enforcement (#2) ----------------------------
-    // The production origin only trusts traffic that arrived through Cloudflare,
-    // which presents a client cert to the `clientVerify>=2` :443 listener
-    // (fail-closed at the TLS handshake). The SAME vhosts are also mapped on the
-    // plain :80 listener, where no client cert is presented and `is_tls=false`.
-    // Without a gate here, a direct connection to the origin's port 80 would reach
-    // the DB-backed PHP apps / proxy backends with the mTLS check simply never on
-    // the code path. So: if this request is NOT on TLS and its resolved vhost is
-    // one that a secure listener requires a client cert for, force it to HTTPS
-    // BEFORE the rewrite engine / access checks / handlers run (so the
-    // unauthenticated backend is never touched).
-    //
-    // Exemptions (peers already inside the trust boundary, mirroring the :443
-    // app-layer client-cert exemption in `hj-tls`): loopback peers
-    // (`is_trusted_internal_peer`) reach plaintext :80 directly — on-box and
-    // internal callers (health checks, services that hit the vhost
-    // over `/etc/hosts`→127.0.0.1) must not be bounced to HTTPS. The other
-    // plaintext exception is the ACME http-01 challenge (handled in
-    // `mtls_https_redirect_target`), which must stay reachable for cert issuance.
-    // Effective request scheme. The CDN→origin hop may be cleartext (`:80`) while the
-    // real client is on HTTPS — honor the proxy's `X-Forwarded-Proto`/`CF-Visitor`, but
-    // ONLY when `peer_ip` is a trusted proxy, so an untrusted `:80` client cannot spoof
-    // `https` to slip past the mTLS gate below (or be treated as secure by the backend).
-    // `tls.is_some()` stays the test for a *physical* TLS handshake (client cert / SSL_*
-    // env / Alt-Svc). With the current CF→origin-over-HTTPS topology this is identical to
-    // `is_tls` for live traffic; it only engages if CF is switched to "Flexible" SSL.
-    let (peer_acl, trusted_proxy) = state.acl.classify_peer(peer_ip);
-    let effective_https = effective_request_https(is_tls, trusted_proxy, req.headers());
-
-    match mtls_gate(
-        &state,
-        proto,
-        peer_ip,
-        effective_https,
-        route_key.as_deref(),
-        &resolved.name,
-        &req,
-        req_start,
-        false,
-    ) {
-        MtlsGate::Pass => {}
-        MtlsGate::Redirect(resp) => return resp,
-        // The cleartext ACME exemption serves a token file and nothing else.
-        MtlsGate::AcmePlaintextOnly => {
-            req.extensions_mut().insert(AcmePlaintextOnly);
-        }
-    }
-
-    // ---- Access control + trusted-proxy client IP ------------------------
-    // (#16, corrected) Whether to treat this connection as mTLS-trusted for honoring forwarded
-    // client-IP headers (resolve_client_ip mode 2 honors them only when is_trusted(peer) && mtls_ok).
-    // When the listener REQUESTS client certs (`clientVerify >= 1`), require an actually-PRESENTED
-    // cert: a cert-less internal/loopback TLS peer must not be trusted should a private-LAN CIDR ever
-    // join trusted_nets. When the listener requests NO client cert (`--no-mtls` / `clientVerify=0`,
-    // now reserved for local testing or an explicit operator rollback), trust is established by the
-    // network boundary, so any completed TLS connection counts (the pre-#16 behavior).
-    // Requiring a cert UNCONDITIONALLY made mtls_ok false for 100% of --no-mtls traffic, silently
-    // disabling CF-Connecting-IP real-IP resolution (every visitor resolved to the CF edge IP).
-    let mtls_ok = mtls_ok(client_auth_requested, is_tls, tls.as_ref());
-    let forwarding_trusted = forwarding_trusted(trusted_proxy, client_auth_requested, tls.as_ref());
-    let client_ip = state.acl.resolve_client_ip_with_trust(
-        peer_ip,
-        trusted_proxy,
-        req.headers(),
-        state.server.use_ip_in_proxy_header,
-        mtls_ok,
-    );
 
     // Capture log fields before the request body is consumed downstream, gated on
     // whether an access logger is active and which headers its LogFormat renders.
-    let access_log = state.access_logger_for(&resolved.name);
+    let access_log = state.access_logger_for(&resolved_name);
     let log_mask = access_log.map_or(0, |l| l.format().header_mask());
     let log_method = method_static(req.method());
-    let log_uri = if access_log.is_some() || state.vhost_error_logger(&resolved.name).is_some() {
+    let log_uri = if access_log.is_some() || state.vhost_error_logger(&resolved_name).is_some() {
         req.uri()
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str)
@@ -2222,8 +2318,8 @@ async fn handle_inner(
 
     let mut ctx = ReqCtx {
         server: state.server.clone(),
-        vhost_name: resolved.name,
-        vhost: resolved.config,
+        vhost_name: resolved_name,
+        vhost: resolved_config,
         peer_ip,
         client_ip,
         is_tls: effective_https,
@@ -2242,18 +2338,10 @@ async fn handle_inner(
         redirect_guard: None,
     };
 
-    // A Host is FOREIGN to its resolved vhost when it reached the vhost only via the `*`
-    // wildcard or an iterative subdomain fallback (not an exact `<vhostMap>` domain) and is
-    // not the vhost's own canonical name — e.g. an unconfigured `www.publisher.example` landing
-    // on the `forum.example` default. Such a host must never serve, populate, or let
-    // Cloudflare edge-cache the vhost's content. Computed once here (independent of
-    // `--page-cache`): it gates BOTH the page-cache bypass (passed to `dispatch`) and the
-    // CF de-cache below. Uses the SAME `request_host` the cache keys by, so the two agree.
-    // Computed ONCE here (B4) and moved into `dispatch`, which reuses it as `cache_host` instead
-    // of recomputing the identical value — the comment below already requires the two to agree.
-    let req_host = lscache::request_host(&req, &ctx);
+    let req_host = pre_req_host.unwrap_or_else(|| lscache::request_host(&req, &ctx));
     let route_exact = route_kind == hj_core::RouteMatch::Exact;
-    let host_foreign = !route_exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name);
+    let host_foreign = pre_host_foreign
+        .unwrap_or_else(|| !route_exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name));
 
     // (Tier 2) Captured only when a context declares a bandwidthLimit — the per-request
     // path allocation stays off the hot path otherwise (the connection-wide tuning rate
@@ -2298,13 +2386,17 @@ async fn handle_inner(
     // request before any handler or the page cache runs (#1000).
     let esi_input =
         esi::enabled(&state, &ctx.vhost_name).then(|| Box::new(esi::Input::capture(&req)));
+    // Kept as an 8-byte session-owner hash for a `private` purge on a terminal
+    // that skips `cache_store`, avoiding cloning the Cookie header per request.
+    let purge_owner_pre = lscache::request_session_owner(&state, req.headers());
     let mut waf_check = None;
     let mut resp = if ctx.vhost.disabled {
         error_page(StatusCode::FORBIDDEN)
-    } else if !state
-        .acl
-        .check_client_after_peer(peer_ip, peer_acl.is_allowed(), client_ip)
-        .is_allowed()
+    } else if !pre_acl_verified
+        && !state
+            .acl
+            .check_client_after_peer(peer_ip, peer_acl_allowed, client_ip)
+            .is_allowed()
     {
         error_page(StatusCode::FORBIDDEN)
     } else if req
@@ -2329,7 +2421,7 @@ async fn handle_inner(
             r.headers_mut().insert(http::header::RETRY_AFTER, v);
         }
         r
-    } else if !state.geo.allows(client_ip) {
+    } else if !pre_acl_verified && !state.geo.allows(client_ip) {
         // (Tier 2) GeoIP/ASN ACL: judged by the resolved client IP, so a
         // CF-fronted visitor is evaluated by their real address.
         error_page(StatusCode::FORBIDDEN)
@@ -2338,6 +2430,7 @@ async fn handle_inner(
         if !effective_https
             && route_kind.is_configured()
             && let Some(location) = state.acme.as_ref().and_then(|acme| {
+                let route_key = request_route_key(&req, sni);
                 acme.https_location(
                     listener,
                     route_key.as_deref()?,
@@ -2483,13 +2576,18 @@ async fn handle_inner(
             })
             .await;
         } else {
-            return error_page(StatusCode::BAD_GATEWAY);
+            resp = error_page(StatusCode::BAD_GATEWAY);
         }
     }
 
     // Terminals that skip `cache_store` (generated error pages, redirects, extension
     // responses) still owe their purges and must never egress the control headers.
-    lscache::settle_control_headers(&state, &ctx.vhost_name, resp.headers_mut());
+    let purge_owner = resp
+        .headers()
+        .contains_key(&lscache::HN_PURGE)
+        .then_some(purge_owner_pre)
+        .flatten();
+    lscache::settle_control_headers_for(&state, &ctx.vhost_name, resp.headers_mut(), purge_owner);
     // After every store: a rewrite cookie belongs to this request's response only.
     emit_rewrite_cookies(&mut ctx, &mut resp);
 
@@ -2565,25 +2663,57 @@ async fn handle_inner(
     // (#248) A vhost declaring its own `<logging><accessLog>` records there;
     // everyone else rides the unified log.
     if let Some(log) = access_log {
-        let record = hj_log::AccessRecord {
-            client_ip,
-            // CLF `%t` is the time the request was RECEIVED — reuse the arrival stamp
-            // (also one fewer clock read per request than re-reading at log time).
-            ts: ctx.request_time,
-            method: log_method,
-            uri: log_uri,
-            protocol: proto.as_str(),
-            status: resp.status().as_u16(),
-            bytes: 0, // filled with the REAL bytes by log_access (see below)
-            referer,
-            user_agent,
-            host: host_hdr,
-            remote_user: log_remote_user(&ctx),
-            request_id: Some(ctx.request_id.to_string()),
-            peer_unix: ctx.peer_unix,
-        };
         let notes = htaccess_apply::access_log_notes(&ctx, &resp);
-        resp = log_access(log, resp, record, notes);
+        if notes.is_none()
+            && let Some(body_bytes) = resp
+                .body()
+                .content_length()
+                .filter(|len| !logs_at_completion(*len))
+        {
+            let (path, query) = match log_uri.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (log_uri.as_str(), None),
+            };
+            let mut buf = Vec::with_capacity(256);
+            hj_log::render_access_line_with_host_reqid_u64_into(
+                &mut buf,
+                log.format(),
+                client_ip,
+                ctx.request_time,
+                &log_method,
+                path,
+                query,
+                proto.as_str(),
+                resp.status().as_u16(),
+                body_bytes,
+                referer.as_deref(),
+                user_agent.as_deref(),
+                host_hdr.as_deref(),
+                ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
+                ctx.request_id.as_u64(),
+                ctx.peer_unix,
+            );
+            log.log_chunk(buf, 1);
+        } else {
+            let record = hj_log::AccessRecord {
+                client_ip,
+                // CLF `%t` is the time the request was RECEIVED — reuse the arrival stamp
+                // (also one fewer clock read per request than re-reading at log time).
+                ts: ctx.request_time,
+                method: log_method,
+                uri: log_uri,
+                protocol: proto.as_str(),
+                status: resp.status().as_u16(),
+                bytes: 0, // filled with the REAL bytes by log_access (see below)
+                referer,
+                user_agent,
+                host: host_hdr,
+                remote_user: log_remote_user(&ctx),
+                request_id: Some(ctx.request_id.to_string()),
+                peer_unix: ctx.peer_unix,
+            };
+            resp = log_access(log, resp, record, notes);
+        }
     }
 
     resp
@@ -3688,6 +3818,29 @@ static P_RESOLVE_WORK: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(P_RESOLVE_CONCURRENCY)));
 static P_RESOLVE_WAITING: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(P_RESOLVE_QUEUE)));
+/// Lookups one vhost may have in progress: slow DNS for one site's `[P]` names
+/// must leave lookup slots for every other site. Held with the global slot until
+/// the resolver returns, not until the request gives up.
+const P_RESOLVE_PER_VHOST: usize = P_RESOLVE_CONCURRENCY / 2;
+static P_RESOLVE_BY_VHOST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Wait as briefly as for a global slot for one of `vhost`'s lookup shares.
+async fn vhost_lookup_share(
+    vhost: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PTargetRefusal> {
+    let shares = P_RESOLVE_BY_VHOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(vhost.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(P_RESOLVE_PER_VHOST)))
+        .clone();
+    match tokio::time::timeout(P_RESOLVE_SLOT_WAIT, shares.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(PTargetRefusal::Busy),
+    }
+}
 
 /// Why a `[P]` authority gets no address to dial.
 #[derive(Debug, PartialEq, Eq)]
@@ -3702,6 +3855,7 @@ enum PTargetRefusal {
 /// A literal `ip:port` authority is parsed in place (no blocking-pool hop).
 async fn resolve_p_target_authority(
     authority: &str,
+    share: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Vec<std::net::SocketAddr>, PTargetRefusal> {
     if let Ok(addr) = authority.parse::<std::net::SocketAddr>() {
         return Ok(vec![addr]);
@@ -3712,6 +3866,7 @@ async fn resolve_p_target_authority(
         &P_RESOLVE_WAITING,
         P_RESOLVE_TIMEOUT,
         move || {
+            let _share = share;
             std::net::ToSocketAddrs::to_socket_addrs(&authority).map(|it| it.collect::<Vec<_>>())
         },
     )
@@ -3811,15 +3966,27 @@ async fn screen_p_target(
     state: &ServerState,
     ctx: &ReqCtx,
     authority: &str,
+    authority_substituted: bool,
 ) -> Result<std::net::SocketAddr, PTargetRefusal> {
-    let addrs = resolve_p_target_authority(authority).await?;
-    if let Some(addr) = operator_target_addr(
-        &state.ext_by_name,
-        &ctx.vhost.extra_ext_processors,
-        &ctx.vhost.websockets,
-        authority,
-        &addrs,
-    ) {
+    let addrs = match authority.parse::<std::net::SocketAddr>() {
+        Ok(addr) => vec![addr],
+        Err(_) => {
+            let share = vhost_lookup_share(&ctx.vhost_name).await?;
+            resolve_p_target_authority(authority, Some(share)).await?
+        }
+    };
+    // The exemption is for a backend the rule's author named. When the request
+    // chose the authority (a capture in the host part) it would let any client
+    // reach every declared loopback or private backend.
+    if !authority_substituted
+        && let Some(addr) = operator_target_addr(
+            &state.ext_by_name,
+            &ctx.vhost.extra_ext_processors,
+            &ctx.vhost.websockets,
+            authority,
+            &addrs,
+        )
+    {
         return Ok(addr);
     }
     if let Some(why) = banned_resolved_authority(&addrs) {
@@ -3834,6 +4001,25 @@ mod proxy_screen_tests {
 
     fn addr(ip: &str, port: u16) -> std::net::SocketAddr {
         std::net::SocketAddr::new(ip.parse().expect("test ip"), port)
+    }
+
+    #[tokio::test]
+    async fn one_vhost_holds_at_most_half_the_lookup_slots() {
+        let mut held = Vec::new();
+        for _ in 0..P_RESOLVE_PER_VHOST {
+            held.push(
+                vhost_lookup_share("slow.example")
+                    .await
+                    .expect("under the share"),
+            );
+        }
+        assert_eq!(
+            vhost_lookup_share("slow.example").await.err(),
+            Some(PTargetRefusal::Busy)
+        );
+        assert!(vhost_lookup_share("other.example").await.is_ok());
+        held.pop();
+        assert!(vhost_lookup_share("slow.example").await.is_ok());
     }
 
     #[test]
@@ -3862,7 +4048,7 @@ mod proxy_screen_tests {
     async fn localhost_authority_resolves_into_the_ban_list() {
         // `/etc/hosts` pins names to loopback on typical hosts; the literal screen
         // alone would miss exactly that bypass.
-        let addrs = resolve_p_target_authority("localhost:9090")
+        let addrs = resolve_p_target_authority("localhost:9090", None)
             .await
             .expect("localhost resolves");
         assert!(banned_resolved_authority(&addrs).is_some());
@@ -4102,11 +4288,11 @@ mod proxy_screen_tests {
     #[tokio::test]
     async fn literal_authorities_resolve_in_place() {
         assert_eq!(
-            resolve_p_target_authority("203.0.113.9:80").await,
+            resolve_p_target_authority("203.0.113.9:80", None).await,
             Ok(vec![addr("203.0.113.9", 80)])
         );
         assert_eq!(
-            resolve_p_target_authority("[::1]:8080").await,
+            resolve_p_target_authority("[::1]:8080", None).await,
             Ok(vec![addr("::1", 8080)])
         );
     }
@@ -5051,6 +5237,9 @@ async fn dispatch(
     // Late RequestHeader fixups run only after the final resource's access and
     // authentication decisions. The originating client identity remains pinned.
     if chain.iter().any(|ht| ht.has_request_headers()) {
+        // A field the client nominated in `Connection` would be dropped by the
+        // proxy hop after `RequestHeader` set it.
+        hj_core::drop_connection_nominated(req.headers_mut());
         let target_basename = script_split
             .as_ref()
             .and_then(|(path, _, _)| path.file_name())
@@ -5146,9 +5335,14 @@ async fn dispatch(
     // value; dropped unused when the cache is off (cache_host stays empty as before).
     let cache_host = if cache_on { req_host } else { String::new() };
     // A resumed GET is not looked up or stored (`cache_on` is off), but the store step still ends a
-    // private session on a response that replaces its cookie, which it reads from this value.
-    let cache_cookie = if cache_keyed || resumed_get {
-        cookie_header_joined(req.headers())
+    // private session on a response that replaces its cookie, which it reads from this value. So
+    // does any other method (a POST logout) whenever the private tier is on.
+    let private_tier = state
+        .page_cache
+        .as_ref()
+        .is_some_and(|store| store.config().private_enabled);
+    let cache_cookie = if cache_keyed || resumed_get || private_tier {
+        cookie_header_joined(req.headers()).map(Cow::into_owned)
     } else {
         None
     };
@@ -5363,7 +5557,7 @@ async fn dispatch(
                 error_page(StatusCode::FORBIDDEN)
             }
             Ok(mut target) => {
-                match screen_p_target(state, ctx, &target.authority).await {
+                match screen_p_target(state, ctx, &target.authority, authority_substituted).await {
                     Ok(addr) => target.pin_tcp_addr(addr),
                     Err(PTargetRefusal::Refused(why)) => {
                         tracing::warn!(request_id = %ctx.request_id, target = %target_url, why = %why, "[P] target refused");
@@ -5379,6 +5573,9 @@ async fn dispatch(
                         return resp;
                     }
                 }
+                // Its own pools and dial share: one vhost's rules cannot spend the
+                // dials of another's.
+                target.scope = Some(ctx.vhost_name.to_string());
                 // A host the request chose must not receive the visitor's credentials.
                 if authority_substituted {
                     for name in [
@@ -5593,8 +5790,9 @@ async fn dispatch(
                         // leader's lookup already recorded this request's sighting in the
                         // admission sketch and its miss in the counters; counting the followers'
                         // re-probes inflated both (one burst = N "accesses" of one page).
-                        if let lscache::CacheOutcome::Hit(hit) =
-                            lscache::cache_lookup_fast_path(state, ctx, &cc, inm)
+                        if follower.is_completed()
+                            && let lscache::CacheOutcome::Hit(hit) =
+                                lscache::cache_lookup_fast_path(state, ctx, &cc, inm)
                         {
                             // Follower served the leader's freshly-stored entry: a HIT, not a miss.
                             state
@@ -6285,6 +6483,7 @@ async fn dispatch(
             &orig_path,
             req.method() == http::Method::HEAD,
             &state.acl,
+            autoindex_hide(state, ctx, &chain, &cur_path, req.method()),
         )
         .await
     {
@@ -6352,6 +6551,50 @@ async fn dispatch(
             .remember_static_alias(state.generation, &ctx.vhost_name, &orig_path);
     }
     lscache::cache_store(state, ctx, &cc, resp).await
+}
+
+/// A listing leaves out what the directory's own rules refuse (a `<Files>` deny,
+/// say) and what its `IndexIgnore` names, as Apache does without `ShowForbidden`.
+fn autoindex_hide(
+    state: &Arc<ServerState>,
+    ctx: &ReqCtx,
+    chain: &[Arc<Htaccess>],
+    dir_path: &str,
+    method: &http::Method,
+) -> native_mw::AutoindexHide {
+    let state = Arc::clone(state);
+    let ctx = ctx.clone();
+    let chain: Vec<Arc<Htaccess>> = chain.to_vec();
+    let base = if dir_path.ends_with('/') {
+        dir_path.to_owned()
+    } else {
+        format!("{dir_path}/")
+    };
+    let method = method.as_str().to_owned();
+    Box::new(move |name, is_dir| {
+        if chain.iter().any(|h| h.index_ignores(name)) {
+            return true;
+        }
+        if !is_dir {
+            return access_denied(&chain, &format!("{base}{name}"), &method, &ctx);
+        }
+        // A subdirectory is judged with its own access file too: a request for it
+        // would be. A context with its own root keeps the listed chain.
+        let rel = format!("{base}{name}/");
+        if !ctx
+            .vhost
+            .overrides_enabled(ctx.vhost.rewrite.auto_load_htaccess)
+            || static_location_override(&ctx, &rel).is_some()
+        {
+            return access_denied(&chain, &rel, &method, &ctx);
+        }
+        let own = state.rewrite_cache.load_chain_named(
+            &ctx.vhost.doc_root,
+            &rel,
+            ctx.vhost.access_file_name_or_default(),
+        );
+        access_denied(&own, &rel, &method, &ctx)
+    })
 }
 
 fn mtls_ok(client_auth_requested: bool, is_tls: bool, tls: Option<&hj_core::TlsParams>) -> bool {
@@ -7971,14 +8214,20 @@ pub(super) fn maybe_cache_static(
     if len > static_cache.config().max_static_obj_bytes {
         return;
     }
+    let verified_id = resp
+        .extensions()
+        .get::<hj_static::VerifiedFileId>()
+        .copied();
     let selected = match resp.body() {
         Body::File(f) => f,
         _ => return,
     };
     if let Some(buffered) = static_cached_bytes(
         static_cache,
+        None,
         vhost_id,
         selected,
+        verified_id,
         resp.headers(),
         StaticReadMode::TokioBlocking,
         !ranged,
@@ -8029,8 +8278,10 @@ impl BufferedStatic {
 /// recorded with a stored entry.
 fn static_cached_bytes(
     cache: &hj_pagecache::PageStore,
+    async_store_cache: Option<&Arc<hj_pagecache::PageStore>>,
     vhost_id: u32,
     selected: &hj_core::FileBody,
+    verified_id: Option<hj_static::VerifiedFileId>,
     headers: &http::HeaderMap,
     read_mode: StaticReadMode,
     track_encodings: bool,
@@ -8058,12 +8309,20 @@ fn static_cached_bytes(
             &opened
         }
     };
-    let fresh_id = match file.metadata() {
-        Ok(meta) => hj_pagecache::FileId::from_metadata(&meta),
-        Err(_) => {
-            cache.invalidate_static(vhost_id, path);
-            return None;
-        }
+    let fresh_id = match (selected.file.is_some(), verified_id) {
+        (true, Some(id)) => hj_pagecache::FileId {
+            size: id.size,
+            mtime_secs: id.mtime_secs,
+            mtime_nanos: id.mtime_nanos,
+            inode: id.inode,
+        },
+        _ => match file.metadata() {
+            Ok(meta) => hj_pagecache::FileId::from_metadata(&meta),
+            Err(_) => {
+                cache.invalidate_static(vhost_id, path);
+                return None;
+            }
+        },
     };
     if fresh_id.size != len {
         cache.invalidate_static(vhost_id, path);
@@ -8110,19 +8369,44 @@ fn static_cached_bytes(
         return None;
     }
     let bytes = bytes::Bytes::from(bytes);
-    let content_type = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let _ = cache.store_static(
-        vhost_id,
-        path,
-        fresh_id,
-        bytes.clone(),
-        Arc::<str>::from(content_type),
-        header_value_string(headers, http::header::ETAG),
-        header_value_string(headers, http::header::LAST_MODIFIED),
+    let content_type = Arc::<str>::from(
+        headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream"),
     );
+    let etag = header_value_string(headers, http::header::ETAG);
+    let last_modified = header_value_string(headers, http::header::LAST_MODIFIED);
+    if matches!(read_mode, StaticReadMode::Direct)
+        && cache.has_disk()
+        && let Some(async_cache) = async_store_cache
+        && let Some(handle) = lscache::pipeline_handle()
+    {
+        let cache = Arc::clone(async_cache);
+        let path = path.to_path_buf();
+        let bytes_for_store = bytes.clone();
+        handle.spawn_blocking(move || {
+            let _ = cache.store_static(
+                vhost_id,
+                &path,
+                fresh_id,
+                bytes_for_store,
+                content_type,
+                etag,
+                last_modified,
+            );
+        });
+    } else {
+        let _ = cache.store_static(
+            vhost_id,
+            path,
+            fresh_id,
+            bytes.clone(),
+            content_type,
+            etag,
+            last_modified,
+        );
+    }
     Some(BufferedStatic {
         bytes,
         encodings: None,
@@ -8286,6 +8570,10 @@ impl ExpiresTransform {
         if resp.headers().contains_key(http::header::CACHE_CONTROL)
             || resp.headers().contains_key(http::header::EXPIRES)
         {
+            return;
+        }
+        // A response that sets a cookie is one visitor's: never mark it `public`.
+        if resp.headers().contains_key(http::header::SET_COOKIE) {
             return;
         }
         if resp.extensions().get::<AuthSensitiveResponse>().is_some() {

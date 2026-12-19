@@ -60,28 +60,7 @@ pub(crate) async fn enforce(
     // so an excluded or unprotected path cannot receive spoofed identity headers
     // or smuggled request trailers.
     if !ctx.vhost.identity_headers.is_empty() {
-        let mut strip_names = Vec::with_capacity(ctx.vhost.identity_headers.len());
-        for hdr in &ctx.vhost.identity_headers {
-            if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes()) {
-                req.headers_mut().remove(&name);
-                strip_names.push(name);
-            }
-        }
-        if !strip_names.is_empty() {
-            let had_trailers = if let Some(rt) = req
-                .extensions_mut()
-                .get_mut::<hj_core::body::RequestTrailers>()
-            {
-                rt.0.retain(|n| !strip_names.contains(n));
-                true
-            } else {
-                false
-            };
-            if had_trailers || http_body::Body::size_hint(req.body()).upper() != Some(0) {
-                let orig = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
-                *req.body_mut() = hj_core::body::strip_incoming_trailers(orig, strip_names);
-            }
-        }
+        strip_identity_headers(&ctx.vhost.identity_headers, req);
     }
 
     for rule in &ctx.vhost.jwt_auth {
@@ -837,6 +816,55 @@ fn extract_jwt_token<'a>(req: &'a Request, cfg: &JwtAuthConfig) -> Option<&'a st
     None
 }
 
+/// Remove client-supplied copies of the vhost's identity headers, in any
+/// `-`/`_` spelling and from trailers, before rules run.
+fn strip_identity_headers(identity_headers: &[String], req: &mut Request) {
+    // A client may nominate an identity field in `Connection`; the proxy hop
+    // would then drop the value set below. Settle that before injecting.
+    hj_core::drop_connection_nominated(req.headers_mut());
+    let mut strip_names = Vec::with_capacity(identity_headers.len());
+    for hdr in identity_headers {
+        if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes()) {
+            req.headers_mut().remove(&name);
+            strip_names.push(name);
+        }
+    }
+    // Mixed spellings (`x-auth_sub` for `X-Auth-Sub`) reach an HTTP backend
+    // that folds `_` and `-` into one variable.
+    let mixed: Vec<HeaderName> = req
+        .headers()
+        .keys()
+        .filter(|k| {
+            identity_headers
+                .iter()
+                .any(|id| hj_core::header_names_equivalent(k.as_str(), id))
+        })
+        .cloned()
+        .collect();
+    for name in mixed {
+        req.headers_mut().remove(&name);
+    }
+    if !strip_names.is_empty() {
+        let had_trailers = if let Some(rt) = req
+            .extensions_mut()
+            .get_mut::<hj_core::body::RequestTrailers>()
+        {
+            rt.0.retain(|n| {
+                !strip_names
+                    .iter()
+                    .any(|s| hj_core::header_names_equivalent(n.as_str(), s.as_str()))
+            });
+            true
+        } else {
+            false
+        };
+        if had_trailers || http_body::Body::size_hint(req.body()).upper() != Some(0) {
+            let orig = std::mem::replace(req.body_mut(), hj_core::empty_incoming());
+            *req.body_mut() = hj_core::body::strip_incoming_trailers(orig, strip_names);
+        }
+    }
+}
+
 async fn check_jwt_auth(req: &mut Request, cfg: &JwtAuthConfig) -> Result<(), Response> {
     // Strip any claim target headers up front to prevent client spoofing.
     for (_, hdr_name) in &cfg.claim_headers {
@@ -1438,6 +1466,43 @@ mod tests {
                 ("role".into(), "x-auth-role".into()),
             ],
         }
+    }
+
+    #[test]
+    fn identity_strip_covers_mixed_spellings_and_connection_nomination() {
+        let ids: Vec<String> = ["x-auth-sub", "x_auth_sub", "x-auth-role", "x_auth_role"]
+            .map(String::from)
+            .into();
+        let mut req = http::Request::builder()
+            .uri("/api/public/x")
+            .header("x-auth_sub", "admin")
+            .header("x_auth-role", "root")
+            .header("x-auth-sub", "spoofed")
+            .header("x-other_field", "kept")
+            .header(header::CONNECTION, "close, X-Auth-Role, x-trace")
+            .header("x-trace", "1")
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        strip_identity_headers(&ids, &mut req);
+        let h = req.headers();
+        assert!(h.get("x-auth_sub").is_none());
+        assert!(h.get("x_auth-role").is_none());
+        assert!(h.get("x-auth-sub").is_none());
+        assert_eq!(h.get("x-other_field").unwrap(), "kept");
+        assert!(h.get("x-trace").is_none(), "nominated hop-by-hop field");
+        assert_eq!(h.get(header::CONNECTION).unwrap(), "close");
+        // An identity value injected afterwards survives the proxy's hop-by-hop strip.
+        req.headers_mut()
+            .insert("x-auth-role", http::HeaderValue::from_static("admin"));
+        assert!(
+            !req.headers()
+                .get(header::CONNECTION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("x-auth-role")
+        );
     }
 
     #[tokio::test]

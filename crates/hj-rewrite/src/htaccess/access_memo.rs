@@ -11,6 +11,7 @@
 //! shard is cleared) and a key-length limit.
 
 use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -18,10 +19,62 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 const SHARDS: usize = 16;
 const SHARD_CAP: usize = 512;
 const MAX_KEY_BYTES: usize = 1024;
+const TLS_SLOTS: usize = 256;
 
-#[derive(Default)]
+static NEXT_MEMO_ID: AtomicU64 = AtomicU64::new(1);
+
+struct MemoShard {
+    active: FxHashMap<Box<[u8]>, Arc<[u16]>>,
+    previous: FxHashMap<Box<[u8]>, Arc<[u16]>>,
+}
+
+impl Default for MemoShard {
+    fn default() -> Self {
+        Self {
+            active: FxHashMap::default(),
+            previous: FxHashMap::default(),
+        }
+    }
+}
+
+impl MemoShard {
+    #[inline]
+    fn get(&self, key: &[u8]) -> Option<&Arc<[u16]>> {
+        self.active.get(key).or_else(|| self.previous.get(key))
+    }
+
+    fn insert(&mut self, key: Box<[u8]>, val: Arc<[u16]>) {
+        if self.active.len() >= SHARD_CAP / 2 {
+            self.previous = std::mem::take(&mut self.active);
+        }
+        self.active.insert(key, val);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.active.len() + self.previous.len()
+    }
+}
+
+struct TlsAccessEntry {
+    memo_id: u64,
+    hash: u64,
+    key: Box<[u8]>,
+    indices: Arc<[u16]>,
+}
+
 pub struct AccessMatchMemo {
-    shards: [RwLock<FxHashMap<Box<[u8]>, Arc<[u16]>>>; SHARDS],
+    id: u64,
+    shards: [RwLock<MemoShard>; SHARDS],
+}
+
+impl Default for AccessMatchMemo {
+    fn default() -> Self {
+        Self {
+            id: NEXT_MEMO_ID.fetch_add(1, Ordering::Relaxed),
+            shards: std::array::from_fn(|_| RwLock::new(MemoShard::default())),
+        }
+    }
 }
 
 impl std::fmt::Debug for AccessMatchMemo {
@@ -29,7 +82,7 @@ impl std::fmt::Debug for AccessMatchMemo {
         let entries: usize = self
             .shards
             .iter()
-            .map(|s| s.read().map_or(0, |m| m.len()))
+            .map(|s| s.read().map_or(0, |m| m.active.len() + m.previous.len()))
             .sum();
         f.debug_struct("AccessMatchMemo")
             .field("entries", &entries)
@@ -39,6 +92,8 @@ impl std::fmt::Debug for AccessMatchMemo {
 
 thread_local! {
     static KEY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_ACCESS_MEMO: std::cell::RefCell<[Option<TlsAccessEntry>; TLS_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; TLS_SLOTS]) };
 }
 
 impl AccessMatchMemo {
@@ -72,7 +127,27 @@ impl AccessMatchMemo {
             key.extend_from_slice(request_path.as_bytes());
             let mut h = FxBuildHasher.build_hasher();
             h.write(key.as_slice());
-            let Some(shard) = self.shards.get((h.finish() as usize) % SHARDS) else {
+            let hash = h.finish();
+            let tls_idx = (hash as usize ^ (self.id as usize)) & (TLS_SLOTS - 1);
+            let tls_hit = TLS_ACCESS_MEMO.with(|cell| {
+                let table = cell.borrow();
+                let entry = table.get(tls_idx)?.as_ref()?;
+                if entry.memo_id == self.id
+                    && entry.hash == hash
+                    && entry.key.as_ref() == key.as_slice()
+                {
+                    for &i in entry.indices.iter() {
+                        visit(usize::from(i));
+                    }
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if tls_hit.is_some() {
+                return true;
+            }
+            let Some(shard) = self.shards.get((hash as usize) % SHARDS) else {
                 return false;
             };
             if let Ok(guard) = shard.read()
@@ -81,6 +156,20 @@ impl AccessMatchMemo {
                 for &i in hit.iter() {
                     visit(usize::from(i));
                 }
+                let indices = Arc::clone(hit);
+                drop(guard);
+                TLS_ACCESS_MEMO.with(|cell| {
+                    if let Ok(mut table) = cell.try_borrow_mut()
+                        && let Some(dst) = table.get_mut(tls_idx)
+                    {
+                        *dst = Some(TlsAccessEntry {
+                            memo_id: self.id,
+                            hash,
+                            key: key.as_slice().into(),
+                            indices,
+                        });
+                    }
+                });
                 return true;
             }
             let indices: Arc<[u16]> = scan()
@@ -91,11 +180,20 @@ impl AccessMatchMemo {
                 visit(usize::from(i));
             }
             if let Ok(mut map) = shard.write() {
-                if map.len() >= SHARD_CAP {
-                    map.clear();
-                }
-                map.insert(key.as_slice().into(), indices);
+                map.insert(key.as_slice().into(), Arc::clone(&indices));
             }
+            TLS_ACCESS_MEMO.with(|cell| {
+                if let Ok(mut table) = cell.try_borrow_mut()
+                    && let Some(dst) = table.get_mut(tls_idx)
+                {
+                    *dst = Some(TlsAccessEntry {
+                        memo_id: self.id,
+                        hash,
+                        key: key.as_slice().into(),
+                        indices,
+                    });
+                }
+            });
             true
         })
     }
@@ -138,9 +236,6 @@ impl AccessMatchMemo {
                 .map(|i| u16::try_from(i).unwrap_or(u16::MAX))
                 .collect();
             let mut map = shard.write().ok()?;
-            if map.len() >= SHARD_CAP {
-                map.clear();
-            }
             map.insert(key.as_slice().into(), indices.clone());
             Some(indices)
         })
