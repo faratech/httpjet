@@ -5810,6 +5810,82 @@ mod admission_tests {
     }
 
     #[test]
+    fn dynamic_qpack_acks_use_wire_stream_ids() {
+        let mut h = Harness::new(65_000);
+        let now = Instant::now();
+        let peer = spoofed(22);
+        let mut e = h.establish(peer, now);
+        let request = super::h3_codec_tests::request_stream(&GET_HEAD, &[]);
+        let mut fields = http::HeaderMap::new();
+        for n in 0..qpack_dyn::MIN_DYNAMIC_HEADERS {
+            let name = http::HeaderName::from_bytes(format!("x-example-{n}").as_bytes()).unwrap();
+            fields.insert(name, http::HeaderValue::from_static("shared value"));
+        }
+        let shared = Arc::new(fields);
+
+        // Stream 0 seeds the table. Drive the actual response dispatch boundary on
+        // nonzero request streams for both shared and owned headers.
+        for wire_id in [0u8, 4, 8] {
+            let stream = e.client.streams().open(Dir::Bi).unwrap();
+            assert_eq!(u64::from(stream), u64::from(wire_id));
+            let mut send = e.client.send_stream(stream);
+            assert_eq!(send.write(&request).unwrap(), request.len());
+            send.finish().unwrap();
+            h.to_server(&mut e.conns, &mut e.client, peer, now);
+            assert_eq!(serve_pass(&mut h, &mut e, now), vec![stream]);
+            let st = e.h3.get_mut(&e.hd).unwrap();
+            drop(reclaim_request(st, stream));
+            st.request_cancellations.insert(stream, None);
+            if wire_id == 0 {
+                st.qpack_dyn.configure_peer_capacity(4096);
+            }
+            let epoch = st.epoch;
+            let headers = if wire_id == 8 {
+                H3DynHeaders::Owned((*shared).clone())
+            } else {
+                H3DynHeaders::Shared(Arc::clone(&shared))
+            };
+            write_completion(
+                &mut e.conns,
+                &mut e.h3,
+                Completion {
+                    conn: e.hd,
+                    stream,
+                    epoch,
+                    kind: CompletionKind::DynamicBuffered {
+                        status: http::StatusCode::OK,
+                        headers,
+                        body: Bytes::from_static(b"hello"),
+                        egress_budget: None,
+                        completion: None,
+                    },
+                },
+            );
+            let encoder = &mut e.h3.get_mut(&e.hd).unwrap().qpack_dyn;
+            if wire_id == 0 {
+                let inserted = encoder.insert_count();
+                assert!((1..63).contains(&inserted));
+                encoder.consume_decoder_bytes(&[inserted as u8]).unwrap();
+            } else {
+                let ack = [0x80 | wire_id];
+                assert_eq!(
+                    encoder.consume_decoder_bytes(&ack),
+                    Ok(()),
+                    "ack stream {wire_id}"
+                );
+            }
+        }
+        // The fix must still reject a duplicate acknowledgement.
+        assert_eq!(
+            e.h3.get_mut(&e.hd)
+                .unwrap()
+                .qpack_dyn
+                .consume_decoder_bytes(&[0x88]),
+            Err(qpack_dyn::QPACK_DECODER_STREAM_ERROR)
+        );
+    }
+
+    #[test]
     fn completion_buffered_three_chunk_immediate_and_partial_drain() {
         let mut h = Harness::new(65_000);
         let mut transport = quinn_proto::TransportConfig::default();

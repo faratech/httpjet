@@ -4412,6 +4412,9 @@ fn write_completion(
             mut completion,
         } => {
             st.request_cancellations.remove(&stream);
+            // QPACK feedback identifies the full QUIC stream (RFC 9204 §4.4).
+            // StreamId::index() drops the two low bits, so stream 4 would be filed as 1.
+            let stream_id = u64::from(stream);
             let mut used_qpack_dyn = false;
             let (head, has_data_hdr) = if st.qpack_dyn.is_enabled() {
                 used_qpack_dyn = true;
@@ -4419,17 +4422,15 @@ fn write_completion(
                     && let H3DynHeaders::Shared(ref shared) = headers
                 {
                     let body_len = body.len();
-                    let h = st.qpack_dyn.encode_shared_200_with_body_len(
-                        stream.index(),
-                        shared,
-                        body_len,
-                    );
+                    let h = st
+                        .qpack_dyn
+                        .encode_shared_200_with_body_len(stream_id, shared, body_len);
                     let _ = flush_qpack_encoder_stream(conn, st);
                     (h, body_len > 0)
                 } else {
                     let h = st
                         .qpack_dyn
-                        .encode_response(stream.index(), status, headers.as_ref());
+                        .encode_response(stream_id, status, headers.as_ref());
                     let _ = flush_qpack_encoder_stream(conn, st);
                     (h, false)
                 }
@@ -4460,7 +4461,7 @@ fn write_completion(
                     Some(lease) => Some(lease),
                     None => {
                         if used_qpack_dyn {
-                            st.qpack_dyn.rollback_stream_ric(stream.index());
+                            st.qpack_dyn.rollback_stream_ric(stream_id);
                         }
                         if let Some(c) = completion.take() {
                             c.finish(hj_core::ResponseEnd::Cancelled);
@@ -4548,12 +4549,12 @@ fn write_completion(
                     }
                 } else if stopped {
                     if used_qpack_dyn && sent == 0 {
-                        st.qpack_dyn.rollback_stream_ric(stream.index());
+                        st.qpack_dyn.rollback_stream_ric(stream_id);
                     }
                     count_sent(&completion, sent);
                 } else if err_cancel {
                     if used_qpack_dyn && sent == 0 {
-                        st.qpack_dyn.rollback_stream_ric(stream.index());
+                        st.qpack_dyn.rollback_stream_ric(stream_id);
                     }
                     count_sent(&completion, sent);
                     cancel_dispatched_request(st, stream);
