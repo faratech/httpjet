@@ -214,6 +214,91 @@ async fn a_refused_new_order_does_not_block_later_attempts() {
     server.abort();
 }
 
+/// An authority that serves its directory, then closes or holds every other connection:
+/// `path` names the request it takes no further. Reports the requests it saw.
+async fn stalling_authority(
+    path: &'static str,
+    hold: bool,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (origin, seen) = (base.clone(), Arc::new(Mutex::new(Vec::new())));
+    let report = seen.clone();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            let line = String::from_utf8_lossy(&request[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let stalls = line.split(' ').nth(1) == Some(path);
+            report.lock().unwrap().push(line.clone());
+            if stalls {
+                if hold {
+                    held.push(socket);
+                }
+                continue;
+            }
+            let body = if line.contains(" /dir ") {
+                format!(
+                    r#"{{"newNonce":"{origin}/nonce","newAccount":"{origin}/account","newOrder":"{origin}/new-order"}}"#
+                )
+            } else {
+                String::new()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nReplay-Nonce: nonce\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    (base, seen, server)
+}
+
+/// #1493: the marker is written before the driver asks for a nonce, and an authority that
+/// failed there left it behind: renewal stopped although no order had been requested.
+#[tokio::test]
+async fn an_order_that_was_never_sent_does_not_block_later_attempts() {
+    let f = Fixture::new();
+    let (base, seen, server) = stalling_authority("/nonce", false).await;
+    let mut manager = manager_for(&f, &base);
+    assert_eq!(manager.issue().await.err(), Some(ManagerError::Authority));
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|line| line.contains("/nonce")), "{seen:?}");
+    assert!(!seen.iter().any(|line| line.contains("/new-order")));
+    assert!(manager.state.order.is_none(), "no order was requested");
+    server.abort();
+
+    // The same when the process is told to stop while the authority holds the nonce.
+    let f = Fixture::new();
+    let (base, _, server) = stalling_authority("/nonce", true).await;
+    let mut manager = manager_for(&f, &base);
+    let attempt = tokio::time::timeout(Duration::from_secs(1), manager.issue()).await;
+    assert!(attempt.is_err());
+    assert!(manager.state.order.is_some());
+    manager.forget_unsent_order().unwrap();
+    assert!(manager.state.order.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_order_whose_answer_was_lost_stays_uncertain() {
+    let f = Fixture::new();
+    let (base, _, server) = stalling_authority("/new-order", false).await;
+    let mut manager = manager_for(&f, &base);
+    assert_eq!(manager.issue().await.err(), Some(ManagerError::Authority));
+    manager.state.next_attempt = 0;
+    assert_eq!(
+        manager.issue().await.err(),
+        Some(ManagerError::UncertainOrder)
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn an_order_with_a_failed_authorization_is_abandoned() {
     let f = Fixture::new();

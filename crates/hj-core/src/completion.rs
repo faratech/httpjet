@@ -1,6 +1,7 @@
 //! Optional response-lifetime notification, independent of any telemetry SDK.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseEnd {
@@ -16,6 +17,8 @@ const NOT_COUNTED: u64 = u64::MAX;
 struct Inner {
     callback: Mutex<Option<Callback>>,
     sent: AtomicU64,
+    first: Option<Arc<OnceLock<Instant>>>,
+    trace: Option<crate::timing::Trace>,
 }
 impl Inner {
     fn sent(&self) -> Option<u64> {
@@ -46,11 +49,53 @@ impl ResponseCompletion {
     /// wrote for the response before it ended: `None` when the transport that carried
     /// it does not count.
     pub fn counting(callback: impl FnOnce(ResponseEnd, Option<u64>) + Send + 'static) -> Self {
+        Self::with_clock(None, None, callback)
+    }
+    fn with_clock(
+        first: Option<Arc<OnceLock<Instant>>>,
+        trace: Option<crate::timing::Trace>,
+        callback: impl FnOnce(ResponseEnd, Option<u64>) + Send + 'static,
+    ) -> Self {
         Self(Arc::new(Inner {
             callback: Mutex::new(Some(Box::new(callback))),
             sent: AtomicU64::new(NOT_COUNTED),
+            first,
+            trace,
         }))
     }
+    /// Observe the first successful transport write without retaining the
+    /// response through cancellation. Attach after constructing the completion.
+    pub fn timed(callback: impl FnOnce(ResponseEnd, Option<Instant>) + Send + 'static) -> Self {
+        let time = Arc::new(OnceLock::new());
+        let read = time.clone();
+        Self::with_clock(Some(time), None, move |end, _| {
+            callback(end, read.get().copied())
+        })
+    }
+
+    pub(crate) fn traced(trace: crate::timing::Trace) -> Self {
+        let first = Arc::new(OnceLock::new());
+        Self::with_clock(Some(first.clone()), Some(trace.clone()), move |end, _| {
+            trace.finish(end, first.get().copied());
+        })
+    }
+
+    pub fn trace(&self) -> Option<&crate::timing::Trace> {
+        self.0.trace.as_ref()
+    }
+
+    #[inline]
+    pub fn first_write_clock(&self) -> Option<&Arc<OnceLock<Instant>>> {
+        self.0.first.as_ref()
+    }
+
+    #[inline]
+    pub fn mark_written(&self) {
+        if let Some(first) = &self.0.first {
+            first.get_or_init(Instant::now);
+        }
+    }
+
     /// A transport reports `bytes` more written for this response. One writer at a
     /// time (the connection that owns the response), so a load and a store suffice.
     pub fn add_sent(&self, bytes: u64) {
@@ -70,14 +115,23 @@ impl ResponseCompletion {
     pub fn attach(self, extensions: &mut http::Extensions) {
         let combined = match extensions.remove::<ResponseCompletion>() {
             None => self,
-            Some(earlier) => Self::counting(move |end, sent| {
-                if let Some(sent) = sent {
-                    earlier.add_sent(sent);
-                    self.add_sent(sent);
-                }
-                earlier.finish(end);
-                self.finish(end);
-            }),
+            Some(earlier) => {
+                let clock = earlier.0.first.as_ref().or(self.0.first.as_ref()).cloned();
+                let trace = earlier.trace().or(self.trace()).cloned();
+                Self::with_clock(clock, trace, move |end, sent| {
+                    if let Some(sent) = sent {
+                        earlier.add_sent(sent);
+                        self.add_sent(sent);
+                    }
+                    if let (Some(a), Some(b)) = (&earlier.0.first, &self.0.first)
+                        && let Some(at) = a.get()
+                    {
+                        let _ = b.set(*at);
+                    }
+                    earlier.finish(end);
+                    self.finish(end);
+                })
+            }
         };
         extensions.insert(combined);
     }
@@ -93,6 +147,38 @@ impl ResponseCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timing_keeps_existing_observers_and_reports_first_write_once() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ext = http::Extensions::new();
+        let log = events.clone();
+        ResponseCompletion::counting(move |end, bytes| {
+            assert_eq!(bytes, Some(3));
+            log.lock().unwrap().push((end, None));
+        })
+        .attach(&mut ext);
+        for _ in 0..2 {
+            let log = events.clone();
+            ResponseCompletion::timed(move |end, at| log.lock().unwrap().push((end, at)))
+                .attach(&mut ext);
+        }
+        let done = ext.remove::<ResponseCompletion>().unwrap();
+        done.mark_written();
+        let first = done.first_write_clock().unwrap().get().copied();
+        assert!(first.is_some());
+        done.mark_written();
+        done.add_sent(3);
+        done.finish(ResponseEnd::Complete);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (ResponseEnd::Complete, None),
+                (ResponseEnd::Complete, first),
+                (ResponseEnd::Complete, first)
+            ]
+        );
+    }
+
     #[test]
     fn clones_notify_exactly_once_and_last_drop_cancels() {
         for explicit in [false, true] {

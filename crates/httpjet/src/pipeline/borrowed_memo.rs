@@ -1,6 +1,11 @@
+use super::replay_batch::ReplayBatch;
 use super::*;
+use std::rc::Rc;
 
-/// Thread-local 64-slot direct-mapped H2 memo hint keyed by the monotonic
+/// Hints only borrow the worker memo's payload. The transport clones
+/// Bytes when it queues a write, so eviction never releases an in-flight
+/// buffer and an idle connection cannot retain an evicted body.
+/// Thread-local, bounded direct-mapped H2 memo hint keyed by the monotonic
 /// `RequestHeadTemplate::template_id` (unique per distinct repeated HPACK head
 /// on an H2 connection). Covers both static and page-cached H2 responses while
 /// keeping every security, purge, TTL, throttle, telemetry, and logging check
@@ -22,17 +27,77 @@ struct H2MemoHint {
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
-    body: bytes::Bytes,
+    body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
     log_prefix: Option<Box<[u8]>>,
 }
 
-const H2_MEMO_HINT_SLOTS: usize = 512;
+// Grow a worker's direct-mapped index only on *return* of an older
+// template displaced by a younger one. A monotonically increasing scan
+// pays for the small initial table. Table size never determines validity.
+const HINT_START: usize = 64;
+
+fn hint_limit() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| match std::env::var("HJ_H2_HINT_LIMIT").as_deref() {
+        Ok("512") => 512,
+        Ok("2048") => 2048,
+        _ => 4096,
+    })
+}
+
+#[inline]
+fn hint_bucket(id: u64, len: usize) -> usize {
+    // An empty table is always a miss through get/get_mut.
+    id as usize & len.wrapping_sub(1)
+}
+
+fn prepare_bucket<T>(
+    table: &mut Vec<Option<T>>,
+    id: u64,
+    limit: usize,
+    identity: impl Fn(&T) -> u64,
+    live: impl Fn(&T) -> bool,
+) -> usize {
+    let old = table.len();
+    if old == 0 {
+        table.resize_with(HINT_START, || None);
+    } else if old < limit
+        && let Some(previous) = table.get(hint_bucket(id, old)).and_then(Option::as_ref)
+        && identity(previous) > id
+        && hint_bucket(identity(previous), limit) != hint_bucket(id, limit)
+        && live(previous)
+    {
+        // Reserve address space once a real collision has been observed.
+        // Initialize only the next band. Sequential scans retain 64 slots.
+        static RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if old == HINT_START
+            && *RESERVE
+                .get_or_init(|| std::env::var_os("HJ_H2_HINT_SPACE").is_none_or(|v| v != "0"))
+        {
+            table.reserve_exact(limit - old);
+        }
+        // Old buckets have unique low bits. Each stays where it was or
+        // moves to the corresponding new bucket in the upper half.
+        table.resize_with(old * 2, || None);
+        if let Some((lower, upper)) = table.split_at_mut_checked(old) {
+            for (from, to) in lower.iter_mut().zip(upper) {
+                if from
+                    .as_ref()
+                    .is_some_and(|value| identity(value) as usize & old != 0)
+                {
+                    *to = from.take();
+                }
+            }
+        }
+    }
+    hint_bucket(id, table.len())
+}
 
 thread_local! {
-    static H2_MEMO_HINTS: std::cell::RefCell<[Option<H2MemoHint>; H2_MEMO_HINT_SLOTS]> =
-        const { std::cell::RefCell::new([const { None }; H2_MEMO_HINT_SLOTS]) };
+    static H2_MEMO_HINTS: std::cell::RefCell<Vec<Option<H2MemoHint>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -128,9 +193,9 @@ pub(crate) fn probe_borrowed_h2_memo(
                 .page_cache
                 .as_ref()
                 .map_or(0, |store| store.memo_epoch());
-            let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
             let fast_hit = H2_MEMO_HINTS.with(|cell| {
                 let mut table = cell.borrow_mut();
+                let slot_idx = hint_bucket(template_id, table.len());
                 let Some(slot) = table.get_mut(slot_idx) else {
                     return false;
                 };
@@ -164,11 +229,19 @@ pub(crate) fn probe_borrowed_h2_memo(
                 let Some(hint) = slot.as_mut() else {
                     return false;
                 };
+                let Some(body) = hint.body.upgrade() else {
+                    *slot = None;
+                    return false;
+                };
                 // Phase-align `Age` and `Date` header updates onto the same 1-second
                 // `date_sec` tick so `Arc::make_mut` (which invalidates all 32 H2
                 // connections' HPACK caches) fires at most 1x/sec instead of 2x/sec.
                 let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
                 if let Some(new_date) = changed {
+                    if hint.log_prefix.is_some() {
+                        *slot = None;
+                        return false;
+                    }
                     if !refresh_date_and_expires_in_place(
                         &mut hint.headers,
                         date_sec,
@@ -192,7 +265,7 @@ pub(crate) fn probe_borrowed_h2_memo(
                 }
                 let batch_eligible =
                     throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some());
-                let batch_seeded = visit(&hint.headers, &hint.body, batch_eligible);
+                let batch_seeded = visit(&hint.headers, &body, batch_eligible);
                 if !(batch_eligible && batch_seeded) {
                     state
                         .metrics
@@ -208,12 +281,9 @@ pub(crate) fn probe_borrowed_h2_memo(
                             page.variant_codec,
                         );
                     }
-                    state.telemetry.record_request(
-                        Proto::Http2,
-                        200,
-                        std::time::Duration::ZERO,
-                        hint.vhost_idx,
-                    );
+                    state
+                        .telemetry
+                        .record_replay(Proto::Http2, 200, hint.vhost_idx);
                     if let Some(log) = hint.log.as_ref() {
                         let req_id = hj_core::reqid::next().as_u64();
                         if let Some(prefix) = hint.log_prefix.as_deref() {
@@ -237,7 +307,7 @@ pub(crate) fn probe_borrowed_h2_memo(
                                 date_sec,
                                 req_id,
                                 200,
-                                hint.body.len() as u64,
+                                body.len() as u64,
                             );
                         }
                     }
@@ -289,9 +359,9 @@ pub(crate) fn commit_borrowed_h2_memo_batch(
     if count == 0 || template_id == 0 {
         return;
     }
-    let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
     H2_MEMO_HINTS.with(|cell| {
         let table = cell.borrow();
+        let slot_idx = hint_bucket(template_id, table.len());
         let Some(hint) = table.get(slot_idx).and_then(Option::as_ref) else {
             return;
         };
@@ -333,9 +403,9 @@ pub(crate) fn h2_memo_batch_eligible(state: &ServerState, template_id: u64) -> b
     if template_id == 0 || !state.client_throttle.is_disabled() {
         return false;
     }
-    let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
     H2_MEMO_HINTS.with(|cell| {
         let table = cell.borrow();
+        let slot_idx = hint_bucket(template_id, table.len());
         let Some(hint) = table.get(slot_idx).and_then(Option::as_ref) else {
             return false;
         };
@@ -362,57 +432,20 @@ pub(crate) struct H1MemoHint {
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
-    body: bytes::Bytes,
+    body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
-    log_prefix: Option<Box<[u8]>>,
-    pending_hits: u64,
-    batch_started: Option<std::time::Instant>,
-    last_now: Option<std::time::Instant>,
+    log_prefix: Option<Rc<[u8]>>,
+    batch: Option<Rc<ReplayBatch>>,
 }
 
-const H1_MEMO_BATCH_FLUSH: u64 = 64;
-const H1_MEMO_BATCH_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Flush any buffered H1 memo hits on `hint_slot` into metrics, telemetry, and
-/// access logs in one batched shot. Called on hint invalidation, 250ms batch
-/// age (#1291), and connection exit.
-pub(crate) fn flush_h1_memo_hint(state: &ServerState, hint_slot: &mut Option<H1MemoHint>) {
-    let Some(hint) = hint_slot.as_mut() else {
-        return;
-    };
-    let count = std::mem::take(&mut hint.pending_hits);
-    hint.batch_started = None;
-    if count == 0 {
-        return;
-    }
-    state
-        .metrics
-        .fast_memo_hits
-        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-    if let Some(page) = hint.page.as_ref() {
-        state
-            .telemetry
-            .record_cache_hits_batch_idx(hint.peer_is_loopback, hint.vhost_idx, count);
-        crate::lscache::record_response_memo_hits_batch(
-            state,
-            page.key_hash,
-            page.variant_codec,
-            count,
-        );
-    }
-    state
-        .telemetry
-        .record_requests_batch_200(Proto::Http1, hint.vhost_idx, count);
-    if let Some(log) = hint.log.as_ref()
-        && let Some(prefix) = hint.log_prefix.as_deref()
-    {
-        let now = hint.last_now.unwrap_or_else(std::time::Instant::now);
-        record_prefixed_access_lines_batch(log, hint.log_chunk_slot, now, prefix, count);
+pub(crate) fn flush_h1_memo_hint(hint_slot: &Option<H1MemoHint>) {
+    if let Some(batch) = hint_slot.as_ref().and_then(|hint| hint.batch.as_ref()) {
+        batch.flush();
     }
 }
 
-/// Thread-local 1-slot route/policy cache for `probe_borrowed_memo_inner`
+/// Thread-local 16-slot route/policy cache for `probe_borrowed_memo_inner`
 /// (shared by H2 and H1 on the same monoio core). Skips 6 hash/CIDR lookups
 /// (`router`, `acl`, `mtls`, `inline_rules`, `vhost_idx`, `access_logger`) on
 /// repeated requests to the same `(generation, listener, host, peer_ip)`.
@@ -478,6 +511,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                 .map_or(0, |store| store.memo_epoch())
         && hint.response_epoch.as_deref() == state.response_cache_epoch.as_deref()
         && now < hint.expires
+        && let Some(body) = hint.body.upgrade()
         && hint
             .page
             .as_ref()
@@ -488,7 +522,9 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         let date_ok = if let Some(new_date) = changed {
-            if hint.headers.contains_key(http::header::EXPIRES) {
+            if hint.log_prefix.is_some() {
+                false
+            } else if hint.headers.contains_key(http::header::EXPIRES) {
                 if refresh_date_and_expires_in_place(
                     &mut hint.headers,
                     date_sec,
@@ -517,50 +553,21 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     .allow_deferring_rejection_at(hint.client_ip, now))
         {
             if throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
-                if hint.pending_hits == 0 {
-                    hint.batch_started = Some(now);
-                }
-                hint.pending_hits += 1;
-                hint.last_now = Some(now);
-                if hint.pending_hits >= H1_MEMO_BATCH_FLUSH
-                    || hint
-                        .batch_started
-                        .is_some_and(|t| now.saturating_duration_since(t) >= H1_MEMO_BATCH_MAX_AGE)
-                {
-                    let count = std::mem::take(&mut hint.pending_hits);
-                    hint.batch_started = None;
-                    state
-                        .metrics
-                        .fast_memo_hits
-                        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(page) = hint.page.as_ref() {
-                        state.telemetry.record_cache_hits_batch_idx(
-                            hint.peer_is_loopback,
-                            hint.vhost_idx,
-                            count,
-                        );
-                        crate::lscache::record_response_memo_hits_batch(
+                hint.batch
+                    .get_or_insert_with(|| {
+                        ReplayBatch::new(
                             state,
-                            page.key_hash,
-                            page.variant_codec,
-                            count,
-                        );
-                    }
-                    state
-                        .telemetry
-                        .record_requests_batch_200(Proto::Http1, hint.vhost_idx, count);
-                    if let Some(log) = hint.log.as_ref()
-                        && let Some(prefix) = hint.log_prefix.as_deref()
-                    {
-                        record_prefixed_access_lines_batch(
-                            log,
+                            Proto::Http1,
+                            hint.vhost_idx,
+                            hint.peer_is_loopback,
+                            hint.page.as_ref(),
+                            hint.log.as_ref(),
                             hint.log_chunk_slot,
+                            hint.log_prefix.as_ref(),
                             now,
-                            prefix,
-                            count,
-                        );
-                    }
-                }
+                        )
+                    })
+                    .hit(now);
             } else {
                 state
                     .metrics
@@ -576,12 +583,9 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                         page.variant_codec,
                     );
                 }
-                state.telemetry.record_request(
-                    Proto::Http1,
-                    200,
-                    std::time::Duration::ZERO,
-                    hint.vhost_idx,
-                );
+                state
+                    .telemetry
+                    .record_replay(Proto::Http1, 200, hint.vhost_idx);
                 if let Some(log) = hint.log.as_ref() {
                     let req_id = hj_core::reqid::next().as_u64();
                     if let Some(prefix) = hint.log_prefix.as_deref() {
@@ -599,19 +603,19 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                             date_sec,
                             req_id,
                             200,
-                            hint.body.len() as u64,
+                            body.len() as u64,
                         );
                     }
                 }
             }
-            visit(&hint.headers, &hint.body, hint.date_override.as_ref());
+            visit(&hint.headers, &body, hint.date_override.as_ref());
             return BorrowedMemoOutcome::Hit;
         }
     }
     if let Some(slot) = hint_slot.as_deref_mut()
         && slot.is_some()
     {
-        flush_h1_memo_hint(state, slot);
+        flush_h1_memo_hint(slot);
         *slot = None;
     }
     let mut probed_miss = false;
@@ -644,7 +648,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
 const H3_RAW_MEMO_SLOTS: usize = 256;
 const H3_RAW_QPACK_MAX: usize = 3072;
 
-/// Thread-local 64-slot direct-mapped H3 memo hint keyed by exact validated raw
+/// Thread-local 512-slot direct-mapped H3 memo hint keyed by exact validated raw
 /// QPACK field-section bytes (`raw_qpack == field`). Populated only AFTER full
 /// RFC 9114 QPACK decode + authorized `probe_borrowed_h3_memo` hit, allowing
 /// `drive_one_conn` to serve repeated H3 static/page-cache GETs directly with
@@ -669,64 +673,11 @@ struct H3RawMemoHint {
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
     headers: Arc<http::HeaderMap>,
-    body: bytes::Bytes,
+    body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
-    log_prefix: Option<Box<[u8]>>,
-    pending_hits: u64,
-    batch_started: Option<std::time::Instant>,
-    last_now: Option<std::time::Instant>,
-}
-
-fn flush_h3_raw_memo_hint(state: &ServerState, hint: &mut H3RawMemoHint) {
-    let count = std::mem::take(&mut hint.pending_hits);
-    hint.batch_started = None;
-    if count == 0 {
-        return;
-    }
-    state
-        .metrics
-        .fast_memo_hits
-        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-    if let Some(page) = hint.page.as_ref() {
-        state
-            .telemetry
-            .record_cache_hits_batch_idx(hint.peer_is_loopback, hint.vhost_idx, count);
-        crate::lscache::record_response_memo_hits_batch(
-            state,
-            page.key_hash,
-            page.variant_codec,
-            count,
-        );
-    }
-    state
-        .telemetry
-        .record_requests_batch_200(Proto::Http3, hint.vhost_idx, count);
-    if let Some(log) = hint.log.as_ref()
-        && let Some(prefix) = hint.log_prefix.as_deref()
-    {
-        let now = hint.last_now.unwrap_or_else(std::time::Instant::now);
-        record_prefixed_access_lines_batch(log, hint.log_chunk_slot, now, prefix, count);
-    }
-}
-
-/// Flush all pending batched hits from `H3_RAW_MEMO_HINTS` on the calling worker
-/// thread (called on H3 shutdown and periodic maintenance so idle connections
-/// never lose buffered access logs or metrics).
-pub(crate) fn flush_all_h3_raw_memo_hints(state: &ServerState) {
-    let state_ptr = std::ptr::from_ref(state) as usize;
-    H3_RAW_MEMO_HINTS.with(|cell| {
-        if let Ok(mut table) = cell.try_borrow_mut() {
-            for slot in table.iter_mut() {
-                if let Some(hint) = slot.as_mut()
-                    && hint.state_ptr == state_ptr
-                    && hint.pending_hits > 0
-                {
-                    flush_h3_raw_memo_hint(state, hint);
-                }
-            }
-        }
-    });
+    log_prefix: Option<Rc<[u8]>>,
+    batch: Option<Rc<ReplayBatch>>,
 }
 
 thread_local! {
@@ -808,21 +759,21 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
             || hint.response_epoch.as_deref() != state.response_cache_epoch.as_deref()
             || &*hint.raw_qpack != raw_qpack
         {
-            if hint.state_ptr == state_ptr && hint.pending_hits > 0 {
-                flush_h3_raw_memo_hint(state, hint);
+            if let Some(batch) = &hint.batch {
+                batch.flush();
             }
             return false;
         }
         if now >= hint.expires {
-            if hint.pending_hits > 0 {
-                flush_h3_raw_memo_hint(state, hint);
+            if let Some(batch) = &hint.batch {
+                batch.flush();
             }
             return false;
         }
         if let Some(page) = hint.page.as_mut() {
             if now >= page.deadline || !page.lease.is_current() {
-                if hint.pending_hits > 0 {
-                    flush_h3_raw_memo_hint(state, hint);
+                if let Some(batch) = &hint.batch {
+                    batch.flush();
                 }
                 return false;
             }
@@ -830,14 +781,20 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         if let Some(new_date) = changed {
+            if hint.log_prefix.is_some() {
+                if let Some(batch) = &hint.batch {
+                    batch.flush();
+                }
+                return false;
+            }
             if !refresh_date_and_expires_in_place(
                 &mut hint.headers,
                 date_sec,
                 new_date,
                 hint.expires_delta_secs,
             ) {
-                if hint.pending_hits > 0 {
-                    flush_h3_raw_memo_hint(state, hint);
+                if let Some(batch) = &hint.batch {
+                    batch.flush();
                 }
                 return false;
             }
@@ -849,27 +806,33 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                 .client_throttle
                 .allow_deferring_rejection_at(hint.client_ip, now)
         {
-            if hint.pending_hits > 0 {
-                flush_h3_raw_memo_hint(state, hint);
+            if let Some(batch) = &hint.batch {
+                batch.flush();
             }
             return false;
         }
-        if !visit(&hint.headers, &hint.body) {
+        let Some(body) = hint.body.upgrade() else {
+            return false;
+        };
+        if !visit(&hint.headers, &body) {
             return false;
         }
         if throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
-            if hint.pending_hits == 0 {
-                hint.batch_started = Some(now);
-            }
-            hint.pending_hits += 1;
-            hint.last_now = Some(now);
-            if hint.pending_hits >= H1_MEMO_BATCH_FLUSH
-                || hint
-                    .batch_started
-                    .is_some_and(|t| now.saturating_duration_since(t) >= H1_MEMO_BATCH_MAX_AGE)
-            {
-                flush_h3_raw_memo_hint(state, hint);
-            }
+            hint.batch
+                .get_or_insert_with(|| {
+                    ReplayBatch::new(
+                        state,
+                        Proto::Http3,
+                        hint.vhost_idx,
+                        hint.peer_is_loopback,
+                        hint.page.as_ref(),
+                        hint.log.as_ref(),
+                        hint.log_chunk_slot,
+                        hint.log_prefix.as_ref(),
+                        now,
+                    )
+                })
+                .hit(now);
         } else {
             state
                 .metrics
@@ -885,12 +848,9 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                     page.variant_codec,
                 );
             }
-            state.telemetry.record_request(
-                Proto::Http3,
-                200,
-                std::time::Duration::ZERO,
-                hint.vhost_idx,
-            );
+            state
+                .telemetry
+                .record_replay(Proto::Http3, 200, hint.vhost_idx);
             if let Some(log) = hint.log.as_ref()
                 && let Some(prefix) = hint.log_prefix.as_deref()
             {
@@ -1250,13 +1210,11 @@ fn probe_borrowed_memo_inner(
             expires: hit.expires,
             page,
             headers: Arc::clone(&hit.headers),
-            body: hit.body.clone(),
+            body: Rc::downgrade(&hit.body),
             log: log_owned,
             log_chunk_slot,
-            log_prefix,
-            pending_hits: 0,
-            batch_started: None,
-            last_now: None,
+            log_prefix: log_prefix.map(Rc::from),
+            batch: None,
         });
     } else if proto == Proto::Http2 && template_id != 0 {
         let log_prefix = log_owned.as_deref().and_then(|logger| {
@@ -1276,9 +1234,15 @@ fn probe_borrowed_memo_inner(
         let log_chunk_slot = log_owned.as_ref().map_or(usize::MAX, |logger| {
             access_chunk_slot_for(logger, req_start)
         });
-        let slot_idx = (template_id as usize) & (H2_MEMO_HINT_SLOTS - 1);
         H2_MEMO_HINTS.with(|cell| {
             let mut table = cell.borrow_mut();
+            let slot_idx = prepare_bucket(
+                &mut table,
+                template_id,
+                hint_limit(),
+                |h| h.template_id,
+                |h| h.expires > req_start && h.body.strong_count() > 0,
+            );
             if let Some(slot) = table.get_mut(slot_idx) {
                 *slot = Some(H2MemoHint {
                     template_id,
@@ -1297,7 +1261,7 @@ fn probe_borrowed_memo_inner(
                     expires: hit.expires,
                     page,
                     headers: Arc::clone(&hit.headers),
-                    body: hit.body.clone(),
+                    body: Rc::downgrade(&hit.body),
                     log: log_owned,
                     log_chunk_slot,
                     log_prefix,
@@ -1335,11 +1299,8 @@ fn probe_borrowed_memo_inner(
             H3_RAW_MEMO_HINTS.with(|cell| {
                 let mut table = cell.borrow_mut();
                 if let Some(slot) = table.get_mut(slot_idx) {
-                    if let Some(prev) = slot.as_mut()
-                        && prev.state_ptr == state_ptr
-                        && prev.pending_hits > 0
-                    {
-                        flush_h3_raw_memo_hint(state, prev);
+                    if let Some(batch) = slot.as_ref().and_then(|h| h.batch.as_ref()) {
+                        batch.flush();
                     }
                     *slot = Some(H3RawMemoHint {
                         raw_hash,
@@ -1360,17 +1321,104 @@ fn probe_borrowed_memo_inner(
                         expires: hit.expires,
                         page,
                         headers: Arc::clone(&hit.headers),
-                        body: hit.body.clone(),
+                        body: Rc::downgrade(&hit.body),
                         log: log_owned,
                         log_chunk_slot,
-                        log_prefix,
-                        pending_hits: 0,
-                        batch_started: None,
-                        last_now: None,
+                        log_prefix: log_prefix.map(Rc::from),
+                        batch: None,
                     });
                 }
             });
         }
     }
-    Some((hit.headers, hit.body))
+    Some((hit.headers, (*hit.body).clone()))
+}
+
+pub(crate) async fn reclaim_idle_memos() {
+    let now = std::time::Instant::now();
+    if fast_memo::next_expiry().is_none_or(|at| now < at) {
+        return;
+    }
+    for _ in 0..64 {
+        if !fast_memo::reclaim_idle(now) {
+            break;
+        }
+        monoio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    H2_MEMO_HINTS.with(|hints| {
+        let mut table = hints.borrow_mut();
+        let mut busy = false;
+        for slot in table.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.expires <= now || h.body.strong_count() == 0)
+            {
+                *slot = None;
+            }
+            busy |= slot.is_some();
+        }
+        if !busy && table.len() > HINT_START {
+            *table = Vec::new();
+        }
+    });
+    H3_RAW_MEMO_HINTS.with(|hints| {
+        for slot in hints.borrow_mut().iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.expires <= now || h.body.strong_count() == 0)
+            {
+                *slot = None;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[test]
+    fn direct_index_ignores_stale_and_unresolvable_collisions() {
+        let mut table = vec![None; HINT_START];
+        for (previous, live) in [(65, false), (4097, true), (2, true)] {
+            table.fill(None);
+            table[hint_bucket(previous, HINT_START)] = Some(previous);
+            let i = prepare_bucket(&mut table, 1, 4096, |id| *id, |_| live);
+            assert_eq!(table.len(), HINT_START);
+            assert_eq!(i, 1);
+        }
+    }
+
+    #[test]
+    fn direct_index_grows_on_reuse_and_keeps_every_live_slot_reachable() {
+        let mut table = Vec::new();
+        const CAP: usize = 4096;
+        let put = |values: &mut Vec<Option<u64>>, id| {
+            let i = prepare_bucket(values, id, CAP, |v| *v, |_| true);
+            values[i] = Some(id);
+        };
+        for id in 1..=16384 {
+            put(&mut table, id);
+            assert_eq!(table.len(), HINT_START);
+        }
+        for _ in 0..8 {
+            for id in 1..=CAP as u64 {
+                put(&mut table, id);
+            }
+            assert!(table.len() <= CAP);
+            for (i, entry) in table.iter().enumerate() {
+                if let Some(id) = entry {
+                    assert_eq!(hint_bucket(*id, table.len()), i);
+                }
+            }
+        }
+        assert_eq!(table.len(), CAP);
+        for id in 1..=CAP as u64 {
+            assert_eq!(table[hint_bucket(id, CAP)], Some(id));
+        }
+        put(&mut table, u64::MAX);
+        put(&mut table, CAP as u64 - 1);
+        assert_eq!(table.len(), CAP);
+        assert_eq!(table[CAP - 1], Some(CAP as u64 - 1));
+    }
 }

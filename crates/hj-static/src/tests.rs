@@ -674,6 +674,7 @@ fn etag_format_with_all_components() {
         mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(0x69b4b394),
         inode: 0x4db0_94e9_ecec_531e,
         dev: 0,
+        ctime: (0, 0),
         resolved_path: PathBuf::from("/tmp/x"),
         file: None,
     };
@@ -691,6 +692,7 @@ fn etag_format_bitmask_variants() {
         mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(0x1234),
         inode: 0xabcd,
         dev: 0,
+        ctime: (0, 0),
         resolved_path: PathBuf::from("/tmp/x"),
         file: None,
     };
@@ -1226,6 +1228,36 @@ async fn resolve_cache_revalidates_atomic_file_replacement() {
     assert_eq!(read_file_body(third.body()), b"different-body!!");
 
     fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn resolve_memo_compares_the_descriptor_change_stamp() {
+    let root = temp_root("resolve-change");
+    let path = root.join("a.txt");
+    fs::write(&path, b"example").unwrap();
+    let dir = StaticFiles::new().open_root(&root).unwrap();
+    let Resolved::File(mut file) = resolve_file(
+        &dir,
+        &root,
+        Path::new("a.txt"),
+        false,
+        &[],
+        false,
+        false,
+        false,
+    )
+    .unwrap() else {
+        panic!("regular file expected");
+    };
+    let verified = VerifiedFileId::from_resolved(&file);
+    let md = file.file.as_ref().unwrap().metadata().unwrap();
+    assert_eq!(verified.device, md.dev());
+    assert_eq!(verified.ctime_secs, md.ctime());
+    assert_eq!(verified.ctime_nanos, md.ctime_nsec() as u32);
+    assert!(file.reopen_matching(&dir, &root, false).is_some());
+    file.ctime.0 -= 1;
+    assert!(file.reopen_matching(&dir, &root, false).is_none());
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]
@@ -2935,6 +2967,7 @@ fn full_header_caches_clear_and_keep_admitting() {
         mtime: UNIX_EPOCH,
         inode: 1,
         dev: 1,
+        ctime: (0, 0),
         resolved_path: PathBuf::from("/x"),
         file: None,
     };
@@ -2991,6 +3024,7 @@ async fn full_resolve_memo_makes_room_for_new_paths() {
                 mtime: UNIX_EPOCH,
                 inode: 0,
                 dev: 0,
+                ctime: (0, 0),
                 resolved_path: root.join("old"),
                 file: None,
             },

@@ -222,6 +222,8 @@ impl Htaccess {
         // Section parsing state: a stack of currently-open access sections.
         let mut section_stack: Vec<PendingSection> = Vec::new();
         let mut malformed_sections = false;
+        // Tag names open since a section that does not apply; empty outside one.
+        let mut skipped: Vec<String> = Vec::new();
         // The legacy mod_access block of each scope (keyed by the innermost open
         // scoping section's line, `None` = top level): its `Order`/`Allow`/`Deny`
         // lines accumulate into ONE `AccessRule` so they are judged together (#359).
@@ -234,6 +236,18 @@ impl Htaccess {
         for (lineno, raw) in logical_lines(text) {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+
+            if !skipped.is_empty() {
+                if line.starts_with("</") {
+                    let tag = closing_tag_name(line);
+                    malformed_sections |= !skipped
+                        .pop()
+                        .is_some_and(|open| open.eq_ignore_ascii_case(&tag));
+                } else if let Some(tag) = line.strip_prefix('<') {
+                    skipped.push(split_first(tag.trim_end_matches('>')).0.to_string());
+                }
                 continue;
             }
 
@@ -289,6 +303,10 @@ impl Htaccess {
                 malformed_sections |= auth_tokens(line).is_none();
                 let depth = section_stack.len();
                 let prior = if_chains.remove(&depth);
+                if negates_implemented_module(line) {
+                    skipped.push("IfModule".into());
+                    continue;
+                }
                 let pending = PendingSection::open(line, lineno, prior.as_deref())?;
                 if INSPECT
                     && pending.is_unmodelled()
@@ -828,7 +846,7 @@ impl Htaccess {
 
         // Unbalanced sections re-scope the rules after them (Apache answers 500),
         // so the cache's deny-all sentinel stands in for the whole file.
-        if malformed_sections || !section_stack.is_empty() {
+        if malformed_sections || !section_stack.is_empty() || !skipped.is_empty() {
             return Err(RewriteError::Malformed {
                 line: 1,
                 msg: "unbalanced or malformed section".into(),
@@ -862,6 +880,7 @@ impl Htaccess {
             && h.headers
                 .iter()
                 .any(|d| !d.scopes.is_empty() || !d.expr.is_empty());
+        h.header_memo_by_url = h.headers.iter().any(|d| !d.expr.is_empty());
         finish_set_env_if(&mut h);
 
         h.rules = if defer_prefilter {
@@ -870,6 +889,16 @@ impl Htaccess {
             RuleSet::parse(&rewrite_stream)?
         };
         classify_rules_for_memo(&mut h.memo, &h.rules);
+        h.sets_per_request_env = h.rules.sets_per_request_env
+            || h.set_env
+                .iter()
+                .map(|d| &d.name)
+                .chain(
+                    h.set_env_if
+                        .iter()
+                        .flat_map(|s| s.assigns.iter().map(|(n, _)| n)),
+                )
+                .any(|name| crate::rules::may_write_per_request_env(name));
         Ok(h)
     }
 
@@ -1714,6 +1743,46 @@ fn auth_section_matcher(kind: Option<SectionKind>, tag: &str, args: &str) -> Opt
             .map(AccessMatcher::IfUriExpr),
         None => None,
     }
+}
+
+/// Modules whose `.htaccess` directives httpjet applies, without `mod_`.
+const IMPLEMENTED_MODULES: &[&str] = &[
+    "access_compat",
+    "alias",
+    "auth_basic",
+    "authn_core",
+    "authn_file",
+    "authz_core",
+    "authz_host",
+    "authz_user",
+    "autoindex",
+    "deflate",
+    "dir",
+    "env",
+    "expires",
+    "headers",
+    "mime",
+    "rewrite",
+    "setenvif",
+];
+
+/// Whether `line` opens `<IfModule !mod_x.c>` (or `!x_module`) for a module httpjet
+/// implements: the fallback for servers without it, which must not apply next to the
+/// block for servers that have it. Any other condition counts as met.
+fn negates_implemented_module(line: &str) -> bool {
+    let (tag, args) = split_first(line.trim_start_matches('<').trim_end_matches('>'));
+    if !tag.eq_ignore_ascii_case("ifmodule") {
+        return false;
+    }
+    let Some(module) = args.trim().strip_prefix('!') else {
+        return false;
+    };
+    let module = module.to_ascii_lowercase();
+    let name = module
+        .strip_prefix("mod_")
+        .and_then(|rest| rest.strip_suffix(".c"))
+        .or_else(|| module.strip_suffix("_module"));
+    module == "litespeed" || name.is_some_and(|name| IMPLEMENTED_MODULES.contains(&name))
 }
 
 fn closing_tag_name(line: &str) -> String {
@@ -2574,35 +2643,48 @@ fn finish_set_env_if(h: &mut Htaccess) {
     h.cookie_env_pure_suffix = compute_cookie_env_pure_suffix(&h.set_env_if);
 }
 
+/// Whether two variable or attribute names can address the same environment entry: an
+/// attribute's env fallback folds case and `-`/`_`.
+fn same_env_name(a: &str, b: &str) -> bool {
+    let folded = |b: u8| match b {
+        b'_' => b'-',
+        b => b.to_ascii_lowercase(),
+    };
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(a, b)| folded(a) == folded(b))
+}
+
+/// [`Htaccess::cookie_env_is_pure_suffix`] for a whole chain: a nested file's rule may
+/// also overwrite or read a variable that a parent file's `Cookie` rule assigned.
+pub fn chain_cookie_env_is_pure_suffix<H: AsRef<Htaccess>>(chain: &[H]) -> bool {
+    match chain {
+        [only] => only.as_ref().cookie_env_pure_suffix,
+        _ => compute_cookie_env_pure_suffix(chain.iter().flat_map(|h| &h.as_ref().set_env_if)),
+    }
+}
+
 /// True iff every `SetEnvIf` reading `Cookie` has `scopes.is_empty()` and no
 /// subsequent non-`Cookie` `SetEnvIf` assigns or reads a variable assigned by an
-/// earlier `Cookie` `SetEnvIf`.
-fn compute_cookie_env_pure_suffix(rules: &[SetEnvIf]) -> bool {
+/// earlier `Cookie` `SetEnvIf`. `rules` is one file's, or a whole chain's in order.
+fn compute_cookie_env_pure_suffix<'a>(rules: impl IntoIterator<Item = &'a SetEnvIf>) -> bool {
     let mut cookie_vars: Vec<&str> = Vec::new();
+    let assigned = |s: &'a SetEnvIf| {
+        s.assigns
+            .iter()
+            .map(|(var, _)| var.strip_prefix('!').unwrap_or(var.as_str()))
+    };
     for s in rules {
         if s.attribute.eq_ignore_ascii_case("cookie") {
             if !s.scopes.is_empty() {
                 return false;
             }
-            for (var, _) in &s.assigns {
-                let name = var.strip_prefix('!').unwrap_or(var.as_str());
-                if !cookie_vars.iter().any(|v| v.eq_ignore_ascii_case(name)) {
-                    cookie_vars.push(name);
-                }
-            }
-        } else if !cookie_vars.is_empty() {
-            if cookie_vars
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case(&s.attribute))
-            {
-                return false;
-            }
-            for (var, _) in &s.assigns {
-                let name = var.strip_prefix('!').unwrap_or(var.as_str());
-                if cookie_vars.iter().any(|v| v.eq_ignore_ascii_case(name)) {
-                    return false;
-                }
-            }
+            cookie_vars.extend(assigned(s));
+        } else if cookie_vars.iter().any(|v| {
+            same_env_name(v, &s.attribute) || assigned(s).any(|name| same_env_name(v, name))
+        }) {
+            return false;
         }
     }
     true
@@ -2613,18 +2695,8 @@ fn compute_cookie_env_pure_suffix(rules: &[SetEnvIf]) -> bool {
 /// prefix and scopes, and `prev` assigns no variable the attribute's env
 /// fallback could then read. Only a test without captures can be reused.
 fn tests_same_subject(prev: &SetEnvIf, cur: &SetEnvIf) -> bool {
-    let folded = |b: u8| match b {
-        b'_' => b'-',
-        b => b.to_ascii_lowercase(),
-    };
-    let names_attribute = |var: &str| {
-        let var = var.strip_prefix('!').unwrap_or(var);
-        var.len() == cur.attribute.len()
-            && var
-                .bytes()
-                .zip(cur.attribute.bytes())
-                .all(|(a, b)| folded(a) == folded(b))
-    };
+    let names_attribute =
+        |var: &str| same_env_name(var.strip_prefix('!').unwrap_or(var), &cur.attribute);
     !cur.needs_caps
         && prev.attribute == cur.attribute
         && prev.regex_src == cur.regex_src

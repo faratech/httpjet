@@ -272,15 +272,17 @@ pub(super) fn begin_ready_response(
                 {
                     timing.short_ready();
                 }
-                if bytes.is_empty() {
-                    out.frames(|b| write_field_block(b, stream_id, flags::END_STREAM, wire, mf));
-                    return;
-                }
+                // Taken before the empty-body return: credit left behind would outlive its
+                // stream and keep this connection off the batched replay path.
                 let credit = if pending_window.is_empty() {
                     0
                 } else {
                     pending_window.remove(&stream_id).unwrap_or(0)
                 };
+                if bytes.is_empty() {
+                    out.frames(|b| write_field_block(b, stream_id, flags::END_STREAM, wire, mf));
+                    return;
+                }
                 let window = (peer.initial_window + credit).min(i32::MAX as i64);
                 let total = bytes.len();
                 if outstreams.is_empty()
@@ -351,15 +353,17 @@ pub(super) fn begin_ready_response(
                 {
                     timing.short_ready();
                 }
-                if bytes.is_empty() {
-                    out.frames(|b| write_field_block(b, stream_id, flags::END_STREAM, wire, mf));
-                    return;
-                }
+                // Taken before the empty-body return: credit left behind would outlive its
+                // stream and keep this connection off the batched replay path.
                 let credit = if pending_window.is_empty() {
                     0
                 } else {
                     pending_window.remove(&stream_id).unwrap_or(0)
                 };
+                if bytes.is_empty() {
+                    out.frames(|b| write_field_block(b, stream_id, flags::END_STREAM, wire, mf));
+                    return;
+                }
                 let window = (peer.initial_window + credit).min(i32::MAX as i64);
                 let total = bytes.len();
                 if outstreams.is_empty()
@@ -434,6 +438,15 @@ pub(super) fn begin_ready_response(
             head.extensions.remove::<hj_core::SharedHeaders>(),
         )
     };
+    if let Some(done) = completion.as_ref() {
+        out.observe_write(done);
+    }
+    if let Some(first) = completion
+        .as_ref()
+        .and_then(hj_core::ResponseCompletion::first_write_clock)
+    {
+        out.first_writes.push(first.clone());
+    }
     let streaming_unknown_len = match &body {
         // A stream keeps its Content-Length only when the body's exact size
         // hint confirms it (a bridged file of known length).
@@ -913,8 +926,18 @@ fn pump_one_frame(
         let frame_limit = max_frame.min(out.remaining_data()) as i64;
         let allow = (*send_conn).min(st.window).min(frame_limit);
         if allow <= 0 {
-            note_send_blocked(st, *send_conn <= 0);
+            if *send_conn <= 0 || st.window <= 0 {
+                note_send_blocked(st, *send_conn <= 0);
+            }
             return false;
+        }
+        if let Some(done) = &st.completion {
+            if st.send_blocked
+                && let Some(t) = done.trace()
+            {
+                t.credit(false);
+            }
+            out.observe_write(done);
         }
         st.send_blocked = false;
         let proposed = (allow as usize).min(rem);
@@ -1009,6 +1032,13 @@ fn note_send_blocked(st: &mut OutStream, conn_starved: bool) -> bool {
         return false;
     }
     st.send_blocked = true;
+    if let Some(t) = st
+        .completion
+        .as_ref()
+        .and_then(hj_core::ResponseCompletion::trace)
+    {
+        t.credit(true);
+    }
     let counter = if conn_starved {
         &super::SEND_BLOCKED_CONN
     } else {

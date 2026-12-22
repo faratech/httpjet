@@ -666,6 +666,11 @@ impl RuleSet {
         // attach the verbatim pre-decode target to the rewrite input.
         set.uses_the_request = rules_reference_the_request(&set.rules);
         set.uses_query_string = set.uses_the_request || rules_reference_query_string(&set.rules);
+        set.sets_per_request_env = set
+            .rules
+            .iter()
+            .flat_map(|r| &r.flags.env_sets)
+            .any(|(name, _)| super::may_write_per_request_env(name));
         // A backreference can expand to a query delimiter even if the rule
         // text has no '?'. Restrict reuse to literal, root-relative targets.
         set.literal_routes = set.path_cacheable

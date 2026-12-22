@@ -423,7 +423,11 @@ impl Htaccess {
         if self.header_memo_useful
             && self.header_memo[usize::from(success)].visit_matched(
                 rel_path,
-                request_path,
+                if self.header_memo_by_url {
+                    request_path
+                } else {
+                    ""
+                },
                 basename,
                 self.headers.len(),
                 || {

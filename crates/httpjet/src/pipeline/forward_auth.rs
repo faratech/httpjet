@@ -53,22 +53,91 @@ pub(crate) async fn enforce(
     canonical_path: &str,
     host_foreign: bool,
 ) -> Option<Response> {
-    let na = &state.metrics.native_auth;
-
     // Strip every identity header declared by ANY forward_auth / jwt_auth rule
     // on this vhost (including `_` spellings) BEFORE matching rules or exclusions,
     // so an excluded or unprotected path cannot receive spoofed identity headers
-    // or smuggled request trailers.
+    // or smuggled request trailers. Credentials stay until the rules have read them.
+    let mut unset = Vec::new();
     if !ctx.vhost.identity_headers.is_empty() {
         strip_identity_headers(&ctx.vhost.identity_headers, req);
+        unset.extend(CREDENTIAL_FIELDS.into_iter().filter(|field| {
+            ctx.vhost
+                .identity_headers
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(field.as_str()))
+        }));
     }
 
+    let refusal = enforce_rules(
+        state,
+        ctx,
+        req,
+        host_foreign,
+        &mut unset,
+        |rule| rule.matches_path(canonical_path),
+        |rule| rule.matches_path(canonical_path).then_some(canonical_path),
+    )
+    .await;
+    hold_credentials(req, unset);
+    refusal
+}
+
+/// The rules guarding `targets`, where a request for `requested` was led.
+/// Identity headers the rules of `requested` set stay in place. The fields in `unset`
+/// hold what the client sent; those a rule here answers for are taken off the list.
+pub(crate) async fn enforce_rewrite_target(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    req: &mut Request,
+    requested: &str,
+    targets: &[&str],
+    host_foreign: bool,
+    unset: &mut Vec<HeaderName>,
+) -> Option<Response> {
+    enforce_rules(
+        state,
+        ctx,
+        req,
+        host_foreign,
+        unset,
+        |rule| {
+            targets
+                .iter()
+                .any(|target| rule.entered_by_rewrite(requested, target))
+        },
+        |rule| {
+            targets
+                .iter()
+                .copied()
+                .find(|target| rule.entered_by_rewrite(requested, target))
+        },
+    )
+    .await
+}
+
+/// `forward_applies` gives the path to show the auth service.
+async fn enforce_rules<'a>(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    req: &mut Request,
+    host_foreign: bool,
+    unset: &mut Vec<HeaderName>,
+    jwt_applies: impl Fn(&JwtAuthConfig) -> bool,
+    forward_applies: impl Fn(&ForwardAuthConfig) -> Option<&'a str>,
+) -> Option<Response> {
+    let na = &state.metrics.native_auth;
     for rule in &ctx.vhost.jwt_auth {
-        if rule.matches_path(canonical_path) {
+        if jwt_applies(rule) {
             match check_jwt_auth(req, rule).await {
                 Ok(()) => {
                     na.jwt_auth_allow
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unset.retain(|field| {
+                        !rule
+                            .claim_headers
+                            .iter()
+                            .any(|(_, set)| set.eq_ignore_ascii_case(field.as_str()))
+                    });
                 }
                 Err(resp) => {
                     na.jwt_auth_deny
@@ -80,11 +149,17 @@ pub(crate) async fn enforce(
     }
 
     for rule in &ctx.vhost.forward_auth {
-        if rule.matches_path(canonical_path) {
-            match check_forward_auth(ctx, req, rule, canonical_path, host_foreign).await {
+        if let Some(path) = forward_applies(rule) {
+            match check_forward_auth(ctx, req, rule, path, host_foreign).await {
                 Ok(()) => {
                     na.forward_auth_allow
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unset.retain(|field| {
+                        !rule
+                            .copy_headers
+                            .iter()
+                            .any(|set| set.eq_ignore_ascii_case(field.as_str()))
+                    });
                 }
                 Err(resp) => {
                     match resp.status() {
@@ -122,11 +197,19 @@ async fn check_forward_auth(
     host_foreign: bool,
 ) -> Result<(), Response> {
     // Strip any copy_headers from the incoming request up front so a client
-    // cannot spoof identity headers if the auth service omits one.
+    // cannot spoof identity headers if the auth service omits one. Credentials go
+    // to the auth service first.
     for hdr in &cfg.copy_headers {
-        if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes()) {
+        if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes())
+            && !is_client_credential(&name)
+        {
             req.headers_mut().remove(&name);
         }
+    }
+
+    // The auth service is shown one `Authorization`; the backend must not see another.
+    if super::native_mw::repeated_field(req, header::AUTHORIZATION.as_str()) {
+        return Err(plain_error(StatusCode::BAD_REQUEST, "Bad Request"));
     }
 
     let timeout = Duration::from_millis(cfg.timeout_ms.max(100));
@@ -159,6 +242,7 @@ async fn check_forward_auth(
     if status.is_success() {
         for hdr in &cfg.copy_headers {
             if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes()) {
+                req.headers_mut().remove(&name);
                 for val in auth_resp.headers().get_all(&name) {
                     req.headers_mut().append(name.clone(), val.clone());
                 }
@@ -384,7 +468,7 @@ fn jwks_tls_connector() -> &'static tokio_rustls::TlsConnector {
     CONNECTOR.get_or_init(|| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = rustls::ClientConfig::builder()
+        let cfg = hj_proxy::client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
         tokio_rustls::TlsConnector::from(Arc::new(cfg))
@@ -816,8 +900,59 @@ fn extract_jwt_token<'a>(req: &'a Request, cfg: &JwtAuthConfig) -> Option<&'a st
     None
 }
 
+/// The fields a client logs in with, which say who it is only once they are checked.
+const CREDENTIAL_FIELDS: [HeaderName; 2] = [header::AUTHORIZATION, header::COOKIE];
+
+fn is_client_credential(name: &HeaderName) -> bool {
+    CREDENTIAL_FIELDS.contains(name)
+}
+
+/// What the client sent in credential fields that only a rule may set for this site.
+/// The login checks read it here. Left among the request's headers it would reach a
+/// backend, a rewrite rule or a variable as if a rule had set it.
+#[derive(Clone)]
+struct HeldCredentials {
+    fields: Vec<HeaderName>,
+    /// The request's headers, these fields included.
+    headers: http::HeaderMap,
+}
+
+/// The headers in which a login check finds the client's credentials.
+pub(crate) fn login_headers(req: &Request) -> &http::HeaderMap {
+    req.extensions()
+        .get::<HeldCredentials>()
+        .map_or_else(|| req.headers(), |held| &held.headers)
+}
+
+pub(crate) fn hold_credentials(req: &mut Request, mut fields: Vec<HeaderName>) {
+    fields.retain(|field| req.headers().contains_key(field));
+    if fields.is_empty() {
+        return;
+    }
+    let headers = req.headers().clone();
+    for field in &fields {
+        req.headers_mut().remove(field);
+    }
+    req.extensions_mut()
+        .insert(HeldCredentials { fields, headers });
+}
+
+/// Put held credentials back for further rules to read, and name their fields.
+pub(crate) fn release_credentials(req: &mut Request) -> Vec<HeaderName> {
+    let Some(held) = req.extensions_mut().remove::<HeldCredentials>() else {
+        return Vec::new();
+    };
+    for field in &held.fields {
+        for value in held.headers.get_all(field) {
+            req.headers_mut().append(field.clone(), value.clone());
+        }
+    }
+    held.fields
+}
+
 /// Remove client-supplied copies of the vhost's identity headers, in any
-/// `-`/`_` spelling and from trailers, before rules run.
+/// `-`/`_` spelling and from trailers, before rules run. Credentials are removed from
+/// the trailers only.
 fn strip_identity_headers(identity_headers: &[String], req: &mut Request) {
     // A client may nominate an identity field in `Connection`; the proxy hop
     // would then drop the value set below. Settle that before injecting.
@@ -825,7 +960,9 @@ fn strip_identity_headers(identity_headers: &[String], req: &mut Request) {
     let mut strip_names = Vec::with_capacity(identity_headers.len());
     for hdr in identity_headers {
         if let Ok(name) = HeaderName::from_bytes(hdr.as_bytes()) {
-            req.headers_mut().remove(&name);
+            if !is_client_credential(&name) {
+                req.headers_mut().remove(&name);
+            }
             strip_names.push(name);
         }
     }
@@ -835,9 +972,10 @@ fn strip_identity_headers(identity_headers: &[String], req: &mut Request) {
         .headers()
         .keys()
         .filter(|k| {
-            identity_headers
-                .iter()
-                .any(|id| hj_core::header_names_equivalent(k.as_str(), id))
+            !is_client_credential(k)
+                && identity_headers
+                    .iter()
+                    .any(|id| hj_core::header_names_equivalent(k.as_str(), id))
         })
         .cloned()
         .collect();
@@ -866,16 +1004,19 @@ fn strip_identity_headers(identity_headers: &[String], req: &mut Request) {
 }
 
 async fn check_jwt_auth(req: &mut Request, cfg: &JwtAuthConfig) -> Result<(), Response> {
-    // Strip any claim target headers up front to prevent client spoofing.
+    let token_field = cfg.header_name.as_deref().unwrap_or("authorization");
+    if super::native_mw::repeated_field(req, token_field) {
+        return Err(plain_error(StatusCode::BAD_REQUEST, "Bad Request"));
+    }
+    let token = extract_jwt_token(req, cfg)
+        .ok_or_else(|| jwt_unauthorized("missing bearer token"))?
+        .to_string();
+    // A client must not set a claim header itself. The token may have been in one.
     for (_, hdr_name) in &cfg.claim_headers {
         if let Ok(name) = HeaderName::from_bytes(hdr_name.as_bytes()) {
             req.headers_mut().remove(&name);
         }
     }
-
-    let token = extract_jwt_token(req, cfg)
-        .ok_or_else(|| jwt_unauthorized("missing bearer token"))?
-        .to_string();
     if token.len() > MAX_JWT_BYTES {
         return Err(jwt_unauthorized("token too large"));
     }
@@ -1531,6 +1672,69 @@ mod tests {
         assert!(check_jwt_auth(&mut req, &cfg).await.is_ok(), "valid jwt");
         assert_eq!(req.headers().get("x-auth-sub").unwrap(), "user-42");
         assert_eq!(req.headers().get("x-auth-role").unwrap(), "admin");
+    }
+
+    /// #1525: the token went with the client's own copy of the claim header, so every
+    /// request was refused.
+    #[tokio::test]
+    async fn a_claim_may_replace_the_field_that_carried_the_token() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let token = |subject: serde_json::Value| {
+            make_hs256_jwt(
+                secret,
+                &serde_json::json!({
+                    "sub": subject,
+                    "iss": "https://auth.example.com/",
+                    "aud": "my-api",
+                    "exp": 4_102_444_800_u64
+                }),
+            )
+        };
+        let named = token("user-42".into());
+        let unnamed = token(serde_json::Value::Null);
+        for (field, prefix) in [(header::AUTHORIZATION, "Bearer "), (header::COOKIE, "jwt=")] {
+            let mut cfg = base_jwt_cfg(secret);
+            cfg.claim_headers = vec![("sub".into(), field.to_string())];
+            for (token, forwarded) in [(&named, Some("user-42")), (&unnamed, None)] {
+                let mut req = http::Request::builder()
+                    .uri("/api/x")
+                    .header(&field, format!("{prefix}{token}"))
+                    .body(hj_core::empty_incoming())
+                    .unwrap();
+                assert!(check_jwt_auth(&mut req, &cfg).await.is_ok(), "{field}");
+                let seen = req.headers().get(&field).map(|v| v.to_str().unwrap());
+                assert_eq!(seen, forwarded, "{field}");
+            }
+        }
+    }
+
+    /// #1489: the token is read from the first field, but a backend may read the last.
+    #[tokio::test]
+    async fn repeated_credential_fields_are_refused() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let cfg = base_jwt_cfg(secret);
+        let token = make_hs256_jwt(
+            secret,
+            &serde_json::json!({
+                "sub": "u",
+                "iss": "https://auth.example.com/",
+                "aud": "my-api",
+                "exp": 4_102_444_800_u64
+            }),
+        );
+        let bearer = format!("Bearer {token}");
+        let request = |values: &[&str]| {
+            let mut builder = http::Request::builder().uri("/api/x");
+            for value in values {
+                builder = builder.header(header::AUTHORIZATION, *value);
+            }
+            builder.body(hj_core::empty_incoming()).unwrap()
+        };
+        assert!(check_jwt_auth(&mut request(&[&bearer]), &cfg).await.is_ok());
+        let refused = check_jwt_auth(&mut request(&[&bearer, "Basic YWRtaW46eA=="]), &cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -115,8 +115,11 @@ pub(super) fn write_h3_memo_hit_direct(
             let [rem] = chunk;
             match res {
                 Ok(_) if rem.is_empty() => {
-                    let _ = ss.finish();
-                    st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                    if ss.finish().is_ok() {
+                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                    } else {
+                        cancel_dispatched_request(st, stream);
+                    }
                     return true;
                 }
                 Ok(written) => {
@@ -169,8 +172,11 @@ pub(super) fn write_h3_memo_hit_direct(
         let mut chunks = [head, body.clone()];
         match ss.write_chunks(&mut chunks) {
             Ok(_) if chunks.iter().all(Bytes::is_empty) => {
-                let _ = ss.finish();
-                st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                if ss.finish().is_ok() {
+                    st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                } else {
+                    cancel_dispatched_request(st, stream);
+                }
                 return true;
             }
             res @ (Ok(_) | Err(WriteError::Blocked)) => {
@@ -210,8 +216,11 @@ pub(super) fn write_h3_memo_hit_direct(
                     parts.push_back(PendingPart::contiguous(b_rem, lease));
                 }
                 if parts.is_empty() {
-                    let _ = ss.finish();
-                    st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                    if ss.finish().is_ok() {
+                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
+                    } else {
+                        cancel_dispatched_request(st, stream);
+                    }
                 } else {
                     st.pending.insert(
                         stream,
@@ -253,8 +262,11 @@ pub(super) fn write_h3_memo_hit_direct(
                 let [rem] = chunk;
                 match res {
                     Ok(_) if rem.is_empty() => {
-                        let _ = ss.finish();
-                        SmallWrite::Done
+                        if ss.finish().is_ok() {
+                            SmallWrite::Done
+                        } else {
+                            SmallWrite::Error
+                        }
                     }
                     Ok(written) => SmallWrite::Partial {
                         rem,
@@ -342,8 +354,11 @@ pub(super) fn write_h3_memo_hit_direct(
             let [head_rem, body_rem] = chunks;
             match res {
                 Ok(_) if head_rem.is_empty() && body_rem.is_empty() => {
-                    let _ = ss.finish();
-                    LargeWrite::Done
+                    if ss.finish().is_ok() {
+                        LargeWrite::Done
+                    } else {
+                        LargeWrite::Error
+                    }
                 }
                 Ok(written) => LargeWrite::Remaining {
                     head_rem,

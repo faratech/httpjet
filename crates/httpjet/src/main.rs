@@ -320,9 +320,9 @@ struct ServeArgs {
     no_mtls: bool,
     /// (#296) Do not pin the per-core io_uring transport threads to their CPU
     /// cores. Pinning is automatic (and only) when the worker count equals the
-    /// number of CPUs the process may run on (its affinity mask); worker N then
-    /// owns the mask's Nth CPU. This flag is the kill switch if pinned placement
-    /// worsens tail latency.
+    /// number of CPUs allowed by the process affinity mask. A busy TLS worker
+    /// waiting for its CPU may temporarily use a sibling or small local cluster.
+    /// This flag disables both initial pinning and adaptive placement.
     #[arg(long)]
     no_core_pinning: bool,
     /// Kill switch for listener CPU steering. Pinned TCP workers normally ask the
@@ -538,6 +538,10 @@ struct ServeArgs {
     /// slices, yielding to other requests between them. Zero disables it.
     #[arg(long, default_value_t = 0)]
     buffered_work_min_bytes: u64,
+    /// Start sending a sized proxy GET when its first body bytes stall for 1 ms.
+    /// Repeat for each VHOST=/path prefix. Late upstream errors abort the stream.
+    #[arg(long = "proxy-first-byte-route", value_name = "VHOST=/path")]
+    proxy_first_byte_routes: Vec<pipeline::FirstByteRoute>,
     /// (mem) Interval (seconds) for the background mimalloc OS-trim that calls
     /// mi_collect(force) to hand retained/cold arena pages back to the OS (counters
     /// the swap retention seen in prod after a burst). 0 = disable.
@@ -1273,6 +1277,20 @@ const PAGE_CACHE_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
 const PLAIN_AT_REST_LEVEL: i32 = 3;
 pub(crate) const RUNTIME_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
+/// The runtime the request pipeline and its blocking work run on. Built before any serving
+/// thread is placed.
+pub(crate) fn pipeline_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    let defaults = uring::ThreadDefaults::of_this_thread();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
+        .on_thread_start(move || defaults.restore())
+        .on_thread_park(memtrim::collect_if_requested_on_thread)
+        .on_thread_stop(memtrim::force_collect)
+        .enable_all()
+        .build()
+}
+
 /// Resolve the file-tier root from the CLI value. Empty/`none`/`off`/`ram` keep the
 /// page cache RAM-only; `default`/`jetcache` select httpjet's own tmpfs root; any
 /// other value is taken verbatim. The LiteSpeed config's `cacheStorePath` is
@@ -1381,13 +1399,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     }
     let bridge_workers = args.bridge_workers.unwrap_or(workers).max(1);
     uring::set_h2_header_table_size(args.h2_header_table_size);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(bridge_workers)
-        .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
-        .on_thread_park(memtrim::collect_if_requested_on_thread)
-        .on_thread_stop(memtrim::force_collect)
-        .enable_all()
-        .build()?;
+    let rt = pipeline_runtime(bridge_workers)?;
     let signals = {
         let _enter = rt.enter();
         ControlSignals::install()?
@@ -1468,6 +1480,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         tracing::info!(mode = ?early_bridge_mode, "fast early bridge enabled (--fast-early-bridge)");
     }
 
+    if std::env::var_os("HJ_MEMO_ADMISSION").is_some_and(|v| v == "0") {
+        pipeline::fast_memo::PRESSURE_ADMISSION.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if args.no_fast_memo || std::env::var("HJ_FAST_MEMO").is_ok_and(|v| v == "0") {
         pipeline::fast_memo::ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
         tracing::info!("fast_memo disabled (--no-fast-memo / HJ_FAST_MEMO=0)");
@@ -1592,6 +1607,16 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 want_ktls,
             )?,
         );
+    }
+    // TCP and QUIC share the installed provider. Its first use of the OS
+    // random source can take tens of milliseconds on a cold process. Do
+    // that work before a handshake or its QUIC timers are in progress.
+    // Discard the probe. Handshakes obtain fresh randomness as usual.
+    if let Some(tls) = tls_configs.values().find_map(|bundle| bundle.tcp.as_ref()) {
+        tls.crypto_provider()
+            .secure_random
+            .fill(&mut [0u8; 1])
+            .map_err(|_| anyhow::anyhow!("TLS random source initialization failed"))?;
     }
     let alt_svc = https_addr
         .filter(|_| server.quic_enable)
@@ -2052,6 +2077,12 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             let boot = Arc::get_mut(&mut state).expect("startup state is unshared");
             Arc::get_mut(&mut boot.proxy).expect("startup proxy is unshared").set_shared_grpc(true);
         }
+        for entry in &args.proxy_first_byte_routes {
+            anyhow::ensure!(server.vhosts.contains_key(&entry.host), "proxy-first-byte-route vhost {:?} is not configured",entry.host);
+        }
+        Arc::get_mut(&mut state)
+            .ok_or_else(|| anyhow::anyhow!("boot state was shared before proxy route configuration"))?
+            .proxy_first_byte_routes = args.proxy_first_byte_routes.clone().into();
         state.buffered_work.set_threshold(args.buffered_work_min_bytes);
         let state = {
             let mut state = state;
@@ -2398,156 +2429,151 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     // sockets, lsphp pool) is logged and the current config kept —
                     // the reload can never take the edge down.
                     tracing::info!("SIGHUP: reloading config");
-                    match hj_config::load(root) {
-                        Ok(mut cfg) => {
-                            // Re-apply the same CLI overrides the boot config got, so
-                            // the comparison + the swapped generation stay consistent
-                            // with the already-built TLS acceptor (else --no-mtls would
-                            // make every reload look like a TLS change and get rejected).
-                            apply_no_mtls(&mut cfg, args.no_mtls);
-                            apply_php_bin(&mut cfg, args.php_bin.as_deref());
-                            if let Some(rate) = args.per_ip_rate {
-                                cfg.tuning.per_ip_rate = rate;
-                            }
-                            let new_server = Arc::new(cfg);
-                            // A finished generation can still occupy a retirement slot
-                            // until the periodic reaper's next tick.
-                            transactions.reap_retired();
-                            let Ok(transaction) = tokio::time::timeout(
-                                config_transaction::BEGIN_TIMEOUT,
-                                transactions.begin(),
-                            )
-                            .await
-                            else {
-                                tracing::warn!("SIGHUP: a configuration transaction is in progress; reload skipped — send SIGHUP again");
-                                continue;
-                            };
-                            let revision = transaction.revision();
-                            let cur = transaction.current.clone();
-                            let resource_change = listener_sig(&cur.server) != listener_sig(&new_server)
-                                || cur.server.quic_enable != new_server.quic_enable;
-                            let reload_resources = resource_change && listener_mode == listener_plan::ListenerMode::Xml;
-                            let restart = if reload_resources {
-                                (php_pool_sig(&cur.server) != php_pool_sig(&new_server)
-                                    || xml_reload_workers.is_none() && cur.server.quic_enable != new_server.quic_enable)
-                                    .then_some("lsphp pool or socket-activated QUIC mode changed")
-                            } else {
-                                hard_config_change(&cur.server, &new_server)
-                            };
-                            if let Some(reason) = restart {
-                                tracing::warn!(
-                                    reason,
-                                    "SIGHUP: change requires a restart — keeping current config (hot-reload covers vhost/rewrite/access/expires/tuning only)"
-                                );
-                                refresh_current_certificates(&transaction);
-                            } else if let Some(vhosts) = reload_would_brick_vhosts(&cur.server, &new_server) {
-                                // A per-vhost file that now fails to parse/read would regress a live
-                                // host to a silent 404 (config==None passes hard_config_change since
-                                // vhost content is the soft-reloadable half). Refuse the swap and
-                                // keep the working config rather than brick the host on a bad reload.
-                                tracing::error!(
-                                    vhosts = %vhosts,
-                                    "SIGHUP: reload would 404 mapped vhost(s) whose per-vhost config file failed to load — keeping current config"
-                                );
-                                refresh_current_certificates(&transaction);
-                            } else {
-                                // Complete fallible application-state construction
-                                // before touching independent certificate resolvers.
-                                // Multi-resource atomic publication is tracked in #428.
-                                #[cfg(feature = "acme")]
-                                let managed_update = match acme_control.as_ref().map(|control| control.prepare_reload(new_server.clone())).transpose() {
-                                    Ok(update) => update,
-                                    Err(error) => {
-                                        tracing::error!(%error, "SIGHUP: managed sites rejected, retaining current generation");
-                                        continue;
-                                    }
+                    let applied = 'reload: {
+                        match hj_config::load(root) {
+                            Ok(mut cfg) => {
+                                // Re-apply the same CLI overrides the boot config got, so
+                                // the comparison + the swapped generation stay consistent
+                                // with the already-built TLS acceptor (else --no-mtls would
+                                // make every reload look like a TLS change and get rejected).
+                                apply_no_mtls(&mut cfg, args.no_mtls);
+                                apply_php_bin(&mut cfg, args.php_bin.as_deref());
+                                if let Some(rate) = args.per_ip_rate {
+                                    cfg.tuning.per_ip_rate = rate;
+                                }
+                                let new_server = Arc::new(cfg);
+                                // A finished generation can still occupy a retirement slot
+                                // until the periodic reaper's next tick.
+                                transactions.reap_retired();
+                                let Ok(transaction) = tokio::time::timeout(
+                                    config_transaction::BEGIN_TIMEOUT,
+                                    transactions.begin(),
+                                )
+                                .await
+                                else {
+                                    tracing::warn!("SIGHUP: a configuration transaction is in progress; reload skipped — send SIGHUP again");
+                                    break 'reload false;
                                 };
-                                #[cfg(feature = "acme")]
-                                let candidate = ServerState::reload_managed(&cur, new_server.clone(), managed_update.as_ref().map(|update| update.routing()));
-                                #[cfg(not(feature = "acme"))]
-                                let candidate = ServerState::reload(&cur, new_server.clone());
-                                let next = match candidate {
-                                    Ok(next) => next,
-                                    Err(error) => {
-                                        tracing::error!(%error, "SIGHUP: reload rejected, keeping the current generation");
-                                        refresh_current_certificates(&transaction);
-                                        continue;
-                                    }
+                                let revision = transaction.revision();
+                                let cur = transaction.current.clone();
+                                let resource_change = listener_sig(&cur.server) != listener_sig(&new_server)
+                                    || cur.server.quic_enable != new_server.quic_enable;
+                                let reload_resources = resource_change && listener_mode == listener_plan::ListenerMode::Xml;
+                                let restart = if reload_resources {
+                                    (php_pool_sig(&cur.server) != php_pool_sig(&new_server)
+                                        || xml_reload_workers.is_none() && cur.server.quic_enable != new_server.quic_enable)
+                                        .then_some("lsphp pool or socket-activated QUIC mode changed")
+                                } else {
+                                    hard_config_change(&cur.server, &new_server)
                                 };
-                                if reload_resources {
-                                    let mut next = next;
-                                    let candidate = Arc::get_mut(&mut next).expect("unpublished reload candidate");
-                                    candidate.trust_epoch = Arc::new(());
-                                    if let Err(error) = update_quic_advertisement(candidate, tcp_launch_policy) {
-                                        tracing::warn!(%error, "SIGHUP: invalid listener advertisement; keeping active listeners");
-                                        continue;
-                                    }
-                                    let resources = transaction.prepare_tcp_tls(next.clone(), acme_bootstrap, want_ktls)
-                                        .and_then(|tls| transaction.prepare_reload_tcp_workers(
-                                            next.clone(), tls, bridge_admission.clone(), xml_reload_workers
-                                        ));
-                                    let resources = match resources {
-                                        Ok(resources) => resources,
+                                if let Some(reason) = restart {
+                                    tracing::warn!(
+                                        reason,
+                                        "SIGHUP: change requires a restart — keeping current config (hot-reload covers vhost/rewrite/access/expires/tuning only)"
+                                    );
+                                    break 'reload false;
+                                } else if let Some(vhosts) = reload_would_brick_vhosts(&cur.server, &new_server) {
+                                    // A per-vhost file that now fails to parse/read would regress a live
+                                    // host to a silent 404 (config==None passes hard_config_change since
+                                    // vhost content is the soft-reloadable half). Refuse the swap and
+                                    // keep the working config rather than brick the host on a bad reload.
+                                    tracing::error!(
+                                        vhosts = %vhosts,
+                                        "SIGHUP: reload would 404 mapped vhost(s) whose per-vhost config file failed to load — keeping current config"
+                                    );
+                                    break 'reload false;
+                                } else {
+                                    // Complete fallible application-state construction
+                                    // before touching independent certificate resolvers.
+                                    // Multi-resource atomic publication is tracked in #428.
+                                    #[cfg(feature = "acme")]
+                                    let managed_update = match acme_control.as_ref().map(|control| control.prepare_reload(new_server.clone())).transpose() {
+                                        Ok(update) => update,
                                         Err(error) => {
-                                            tracing::warn!(%error, "SIGHUP: listener change rejected; keeping active listeners");
-                                            continue;
+                                            tracing::error!(%error, "SIGHUP: managed sites rejected, retaining current generation");
+                                            break 'reload false;
                                         }
                                     };
                                     #[cfg(feature = "acme")]
+                                    let candidate = ServerState::reload_managed(&cur, new_server.clone(), managed_update.as_ref().map(|update| update.routing()));
+                                    #[cfg(not(feature = "acme"))]
+                                    let candidate = ServerState::reload(&cur, new_server.clone());
+                                    let next = match candidate {
+                                        Ok(next) => next,
+                                        Err(error) => {
+                                            tracing::error!(%error, "SIGHUP: reload rejected, keeping the current generation");
+                                            break 'reload false;
+                                        }
+                                    };
+                                    if reload_resources {
+                                        let mut next = next;
+                                        let candidate = Arc::get_mut(&mut next).expect("unpublished reload candidate");
+                                        candidate.trust_epoch = Arc::new(());
+                                        if let Err(error) = update_quic_advertisement(candidate, tcp_launch_policy) {
+                                            tracing::warn!(%error, "SIGHUP: invalid listener advertisement; keeping active listeners");
+                                            break 'reload false;
+                                        }
+                                        let resources = transaction.prepare_tcp_tls(next.clone(), acme_bootstrap, want_ktls)
+                                            .and_then(|tls| transaction.prepare_reload_tcp_workers(
+                                                next.clone(), tls, bridge_admission.clone(), xml_reload_workers
+                                            ));
+                                        let resources = match resources {
+                                            Ok(resources) => resources,
+                                            Err(error) => {
+                                                tracing::warn!(%error, "SIGHUP: listener change rejected; keeping active listeners");
+                                                break 'reload false;
+                                            }
+                                        };
+                                        #[cfg(feature = "acme")]
+                                        let transaction = transaction.with_acme_update(managed_update);
+                                        if let Err(error) = transaction.publish_resources(&revision, next, resources) {
+                                            tracing::error!(?error, "SIGHUP: listener publication rejected; keeping active listeners");
+                                            break 'reload false;
+                                        }
+                                        bridge_admission.limit_changed();
+                                        tracing::info!("SIGHUP: listener generation replaced and old connections draining");
+                                        break 'reload true;
+                                    }
+                                    // (OPS9) Live cert reload: re-read the (possibly
+                                    // renewed) cert files and swap them into the running
+                                    // resolver — new handshakes use the new certs, no
+                                    // restart. A load failure keeps the current certs.
+                                    // Application candidate validation has already passed.
+                                    if let Err(e) = transaction.reload_certificates(&new_server) {
+                                        tracing::error!(error = %e, "SIGHUP: active TLS certificate reload failed; retaining certificates whose reload failed");
+                                    }
+                                    // (audit) Be precise about what "certs" means: only the
+                                    // SNI/default SERVER certs are swapped. The client-cert
+                                    // verifier (CA trust store) is baked into the immutable
+                                    // rustls config at boot — a renewed/rotated origin-pull CA
+                                    // needs a restart, and the log must not claim otherwise.
+                                    let has_ca_listener = new_server.listeners.iter().any(|l| {
+                                        l.tls.as_ref().is_some_and(|t| t.ca_cert_file.is_some())
+                                    });
+                                    if has_ca_listener {
+                                        tracing::warn!(
+                                            "SIGHUP: client-CA trust stores are BOOT-frozen; if an origin-pull CA changed, RESTART httpjet"
+                                        );
+                                    }
+                                    #[cfg(feature = "acme")]
                                     let transaction = transaction.with_acme_update(managed_update);
-                                    if let Err(error) = transaction.publish_resources(&revision, next, resources) {
-                                        tracing::error!(?error, "SIGHUP: listener publication rejected; keeping active listeners");
-                                        continue;
+                                    if let Err(error) = transaction.publish(&revision, next) {
+                                        tracing::error!(?error, "SIGHUP: publication conflict; keeping current config");
+                                        break 'reload false;
                                     }
                                     bridge_admission.limit_changed();
-                                    tracing::info!("SIGHUP: listener generation replaced and old connections draining");
-                                    continue;
+                                    tracing::info!("SIGHUP: config hot-reloaded (config + SNI server certs; client-CA stores boot-frozen; cache + lsphp + connections preserved)");
                                 }
-                                // (OPS9) Live cert reload: re-read the (possibly
-                                // renewed) cert files and swap them into the running
-                                // resolver — new handshakes use the new certs, no
-                                // restart. A load failure keeps the current certs.
-                                // Application candidate validation has already passed.
-                                if let Err(e) = transaction.reload_certificates(&new_server) {
-                                    tracing::error!(error = %e, "SIGHUP: active TLS certificate reload failed; retaining certificates whose reload failed");
-                                }
-                                // (audit) Be precise about what "certs" means: only the
-                                // SNI/default SERVER certs are swapped. The client-cert
-                                // verifier (CA trust store) is baked into the immutable
-                                // rustls config at boot — a renewed/rotated origin-pull CA
-                                // needs a restart, and the log must not claim otherwise.
-                                let has_ca_listener = new_server.listeners.iter().any(|l| {
-                                    l.tls.as_ref().is_some_and(|t| t.ca_cert_file.is_some())
-                                });
-                                if has_ca_listener {
-                                    tracing::warn!(
-                                        "SIGHUP: client-CA trust stores are BOOT-frozen; if an origin-pull CA changed, RESTART httpjet"
-                                    );
-                                }
-                                #[cfg(feature = "acme")]
-                                let transaction = transaction.with_acme_update(managed_update);
-                                if let Err(error) = transaction.publish(&revision, next) {
-                                    tracing::error!(?error, "SIGHUP: publication conflict; keeping current config");
-                                    continue;
-                                }
-                                bridge_admission.limit_changed();
-                                tracing::info!("SIGHUP: config hot-reloaded (config + SNI server certs; client-CA stores boot-frozen; cache + lsphp + connections preserved)");
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "SIGHUP: config reload FAILED — keeping current config");
+                                break 'reload false;
                             }
                         }
-                        Err(e) => {
-                            tracing::error!(error = %e, "SIGHUP: config reload FAILED — keeping current config");
-                            match tokio::time::timeout(
-                                config_transaction::BEGIN_TIMEOUT,
-                                transactions.begin(),
-                            )
-                            .await
-                            {
-                                Ok(transaction) => refresh_current_certificates(&transaction),
-                                Err(_) => tracing::warn!(
-                                    "SIGHUP: a configuration transaction is in progress; certificates not re-read"
-                                ),
-                            }
-                        }
+                        true
+                    };
+                    if !applied {
+                        refresh_current_certificates(&transactions).await;
                     }
                 }
                 _ = sigusr1.recv() => {
@@ -2619,6 +2645,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             drained_ms = drain_start.elapsed().as_millis() as u64,
             "connections drained; stopping"
         );
+        if !state.publications.close_and_drain(std::time::Duration::from_secs(2)).await {
+            tracing::warn!("timed out draining bounded public cache writes");
+        }
         if !args.telemetry_file.trim().is_empty() && args.telemetry_flush_secs > 0 {
             telemetry::flush_once(&telemetry_sampler, &telemetry_file).await;
         }
@@ -2656,12 +2685,8 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         // Transport workers have joined and shipped their final access chunks.
         // Keep the application runtime alive until the writers drain that queue.
         let mut log_drains = tokio::task::JoinSet::new();
-        for logger in state
-            .access_log
-            .iter()
-            .chain(state.vhost_access_logs.values().map(|log| &log.logger))
-        {
-            log_drains.spawn(logger.as_ref().clone().shutdown());
+        for logger in state.access_log_writers() {
+            log_drains.spawn(logger.clone().shutdown());
         }
         if tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while log_drains.join_next().await.is_some() {}
@@ -3230,7 +3255,15 @@ fn apply_no_mtls(cfg: &mut hj_core::config::ServerConfig, no_mtls: bool) {
 /// A rejected reload still re-reads the CURRENT config's certificate files: certbot's renewal
 /// hook sends SIGHUP, and an unrelated config problem must not leave a renewed certificate
 /// unloaded until the old one expires. Same paths, so no candidate's certificate is published.
-fn refresh_current_certificates(transaction: &config_transaction::Transaction<'_>) {
+async fn refresh_current_certificates(transactions: &config_transaction::Coordinator) {
+    let Ok(transaction) =
+        tokio::time::timeout(config_transaction::BEGIN_TIMEOUT, transactions.begin()).await
+    else {
+        tracing::warn!(
+            "SIGHUP: a configuration transaction is in progress; certificates not re-read"
+        );
+        return;
+    };
     match transaction.reload_certificates(&transaction.current.server) {
         Ok(()) => tracing::info!(
             "SIGHUP: certificates re-read from the current config; the config change was rejected"
@@ -3774,25 +3807,42 @@ fn lint_native_middleware(cfg: &hj_config::ServerConfig) -> Vec<NativeMiddleware
         let Some(vh) = decl.config.as_ref() else {
             continue;
         };
+        let is_bcrypt = |hash: &str| {
+            ["$2a$", "$2b$", "$2y$"]
+                .iter()
+                .any(|scheme| hash.starts_with(scheme))
+        };
         for ba in &vh.basic_auth {
-            if let Some(ref p) = ba.htpasswd_file
-                && let Err(e) = std::fs::File::open(p)
-            {
-                out.push(NativeMiddlewareFinding {
-                    severity: "error",
-                    code: "basic_auth_htpasswd_unreadable",
-                    message: format!(
-                        "vhost {name}: basic_auth ({}) htpasswd_file '{}' is unreadable: {e}",
-                        ba.path_prefix,
-                        p.display()
-                    ),
-                });
+            if let Some(ref p) = ba.htpasswd_file {
+                match std::fs::File::open(p).and_then(hj_rewrite::auth::read_htpasswd) {
+                    Err(e) => out.push(NativeMiddlewareFinding {
+                        severity: "error",
+                        code: "basic_auth_htpasswd_unreadable",
+                        message: format!(
+                            "vhost {name}: basic_auth ({}) htpasswd_file '{}' is unreadable: {e}",
+                            ba.path_prefix,
+                            p.display()
+                        ),
+                    }),
+                    Ok(entries) => {
+                        let refused = entries.iter().filter(|e| !is_bcrypt(&e.hash)).count();
+                        if refused > 0 {
+                            out.push(NativeMiddlewareFinding {
+                                severity: "warning",
+                                code: "basic_auth_non_bcrypt_hash",
+                                message: format!(
+                                    "vhost {name}: basic_auth ({}) htpasswd_file '{}': {refused} of {} users have no bcrypt hash; their logins will fail (create them with htpasswd -B)",
+                                    ba.path_prefix,
+                                    p.display(),
+                                    entries.len()
+                                ),
+                            });
+                        }
+                    }
+                }
             }
             for (user, hash) in &ba.users {
-                let is_bcrypt = hash.starts_with("$2a$")
-                    || hash.starts_with("$2b$")
-                    || hash.starts_with("$2y$");
-                if !is_bcrypt {
+                if !is_bcrypt(hash) {
                     out.push(NativeMiddlewareFinding {
                         severity: "warning",
                         code: "basic_auth_non_bcrypt_hash",
@@ -3891,6 +3941,9 @@ fn describe_native_middleware(vh: &hj_config::VHostConfig) -> Option<String> {
     }
     if !vh.route_rate_limits.is_empty() {
         parts.push(format!("rate_limits={}", vh.route_rate_limits.len()));
+    }
+    if !vh.route_headers.is_empty() {
+        parts.push(format!("route_headers={}", vh.route_headers.len()));
     }
     if !vh.error_pages.is_empty() {
         parts.push(format!("error_pages={}", vh.error_pages.len()));
@@ -4661,6 +4714,7 @@ fn topology_report(
     if let Err(error) = state::validate_proxy_contexts(cfg) {
         errors.push(error);
     }
+    warnings.extend(state::conflicting_log_files(cfg));
 
     table.sort();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -5434,11 +5488,8 @@ mod tests {
 
     #[test]
     fn systemd_notify_sends_to_filesystem_socket() {
-        let path = std::env::temp_dir().join(format!(
-            "httpjet-notify-test-{}-{}.sock",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
-        ));
+        // Unix socket paths have a small, fixed sun_path buffer.
+        let path = std::env::temp_dir().join(format!("hj-notify-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let receiver = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
         receiver
@@ -5992,15 +6043,27 @@ mod tests {
 
         // Now fix all issues and verify clean lint.
         let ht = dir.join("ok.htpasswd");
-        std::fs::write(&ht, "alice:$2y$04$abcdefghijklmnopqrstuv\n").unwrap();
+        std::fs::write(
+            &ht,
+            "alice:$2y$04$abcdefghijklmnopqrstuv\nbob:$apr1$salt$0123456789012345678901\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
         std::fs::write(dir.join("404.html"), "<html>404</html>").unwrap();
         vh.spa_fallback = Some("/index.html".into());
         vh.error_pages = std::collections::BTreeMap::from([(404, "/404.html".into())]);
         vh.cors[0].allow_origins = vec!["https://app.example.com".into()];
         vh.basic_auth[0].users = vec![("alice".into(), "$2y$04$abcdefghijklmnopqrstuv".into())];
-        vh.basic_auth[0].htpasswd_file = Some(ht);
+        vh.basic_auth[0].htpasswd_file = Some(ht.clone());
         cfg.vhosts.get_mut("app").unwrap().config = Some(Arc::new(vh));
+        let refused = lint_native_middleware(&cfg);
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0].message.contains("1 of 2 users"),
+            "{}",
+            refused[0].message
+        );
+        std::fs::write(&ht, "alice:$2y$04$abcdefghijklmnopqrstuv\n").unwrap();
         assert!(lint_native_middleware(&cfg).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

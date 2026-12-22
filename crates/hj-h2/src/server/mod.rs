@@ -23,6 +23,10 @@
 //! inbound frame processing is in [`recv`], the response writing in [`send`], and the
 //! per-connection/per-stream state structs in [`state`].
 
+#[cfg(feature = "monoio")]
+mod flush_progress;
+#[cfg(feature = "monoio")]
+pub use flush_progress::{WireProgress, bytes_acked};
 mod recv;
 mod send;
 mod state;
@@ -498,6 +502,18 @@ pub type BorrowedMemoBatchCommitFn = dyn Fn(u64, std::time::Instant, u64) -> boo
 #[derive(Clone)]
 pub struct BorrowedMemoBatchCommit(pub std::sync::Arc<BorrowedMemoBatchCommitFn>);
 
+/// Installed only on application connections. Sampling happens on the
+/// connection thread before the callback, preserving the borrowed hit path.
+#[derive(Clone)]
+pub struct ReplayObserver(
+    pub std::sync::Arc<dyn Fn(std::time::Instant, u64) -> hj_core::ResponseCompletion + Send + Sync>,
+);
+impl std::fmt::Debug for ReplayObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplayObserver")
+    }
+}
+
 impl std::fmt::Debug for BorrowedMemoBatchCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BorrowedMemoBatchCommit(..)")
@@ -593,6 +609,15 @@ pub struct Config {
     /// response is judged on its own progress, so traffic on other streams cannot keep a
     /// starved one alive (#599). `None` disables it.
     pub send_stall_timeout: Option<std::time::Duration>,
+    /// A TLS transport can report partial socket writes before an entire
+    /// record batch has flushed. Install a fresh counter per connection.
+    #[cfg(feature = "monoio")]
+    pub wire_progress: Option<WireProgress>,
+    /// The TCP socket under the stream, open for as long as the connection is served.
+    /// With it a reader that keeps acknowledging data is not taken for a stalled one
+    /// while a large send buffer drains.
+    #[cfg(feature = "monoio")]
+    pub tcp_fd: Option<std::os::fd::RawFd>,
     /// Hard bound on a graceful drain after a peer GOAWAY (and, on the tokio `serve`
     /// path, after our own shutdown GOAWAY; the monoio accept loop bounds that one).
     /// Reads continue while streams are pending so window-blocked bodies still get
@@ -613,6 +638,7 @@ pub struct Config {
     /// bodiless GET head. A miss takes the unchanged Request/handler path.
     pub borrowed_memo_probe: Option<BorrowedMemoProbe>,
     pub borrowed_memo_batch_commit: Option<BorrowedMemoBatchCommit>,
+    pub replay_observer: Option<ReplayObserver>,
 }
 
 impl Default for Config {
@@ -636,11 +662,16 @@ impl Default for Config {
             bandwidth_limit: 0,
             reserve_tls_framing: false,
             send_stall_timeout: Some(std::time::Duration::from_secs(60)),
+            #[cfg(feature = "monoio")]
+            wire_progress: None,
+            #[cfg(feature = "monoio")]
+            tcp_fd: None,
             goaway_drain_timeout: GOAWAY_DRAIN_TIMEOUT,
             shutdown_idle_stream_timeout: Some(SHUTDOWN_IDLE_STREAM_TIMEOUT),
             early_reject: None,
             borrowed_memo_probe: None,
             borrowed_memo_batch_commit: None,
+            replay_observer: None,
         }
     }
 }
@@ -665,14 +696,23 @@ fn write_server_settings(out: &mut Vec<u8>, cfg: &Config) {
     frame::write_settings(out, &settings[..count]);
 }
 
+/// A streaming (gRPC) request is bounded only until its response starts. From then on the
+/// client may listen for as long as the call lives, as over a WebSocket (#1497).
 fn advance_body_deadlines(
     streams: &mut FxHashMap<u32, StreamState>,
+    outstreams: &FxHashMap<u32, OutStream>,
     progress: &mut FxHashMap<u32, BodyProgress<tokio::time::Instant>>,
     timeout: std::time::Duration,
     ceiling: std::time::Duration,
 ) {
     let now = tokio::time::Instant::now();
     for (&sid, st) in streams.iter_mut() {
+        if st.streaming.is_some() && outstreams.contains_key(&sid) {
+            if st.body_deadline.take().is_some() {
+                progress.remove(&sid);
+            }
+            continue;
+        }
         if st.headers_done && !st.end_stream && st.body_deadline.is_none() && !st.websocket() {
             st.body_deadline = Some(now + timeout);
             progress.insert(
@@ -990,8 +1030,8 @@ where
     let mut partial_frame_deadline: Option<tokio::time::Instant> = None;
     let mut header_block_deadline: Option<tokio::time::Instant> = None;
 
-    // (HTTP/2-Bomb hardening) Connection-idle deadline, reset at the top of every iteration so
-    // it measures time spent blocked in `select` with nothing happening. If it elapses, GOAWAY
+    // (HTTP/2-Bomb hardening) Connection-idle deadline, reset after the flush of every iteration
+    // so it measures time spent blocked in `select` with nothing happening. If it elapses, GOAWAY
     // gracefully and drain — releasing what a silent peer pins, notably a HEADERS block opened
     // without END_STREAM whose decoded map would otherwise sit in `streams` forever (there was
     // previously no per-connection h2 read timeout: `Config::default()` discarded it). `None`
@@ -1003,9 +1043,6 @@ where
     tokio::pin!(drain);
 
     loop {
-        if let Some(d) = idle_timeout {
-            idle.as_mut().reset(tokio::time::Instant::now() + d);
-        }
         // Drain every complete frame already buffered (synchronous — no await, so
         // cancellation can never split a frame). Each completed request is pushed into
         // `inflight`; control responses are queued into `wbuf`.
@@ -1302,7 +1339,13 @@ where
         // Start body deadlines only after the initial header block is fully
         // decoded. END_STREAM requests are dispatched synchronously above.
         if let Some(d) = request_body_timeout {
-            advance_body_deadlines(&mut streams, &mut body_progress, d, request_body_ceiling);
+            advance_body_deadlines(
+                &mut streams,
+                &outstreams,
+                &mut body_progress,
+                d,
+                request_body_ceiling,
+            );
         }
         let now = tokio::time::Instant::now();
         let expired: Vec<u32> = streams
@@ -1389,7 +1432,7 @@ where
             }
         }
         // Write as much body as the send windows allow (and queue further chunk pulls).
-        pump_streams_merged(
+        let send_again = pump_streams_merged(
             &mut outstreams,
             &mut send_schedule,
             &mut out,
@@ -1413,10 +1456,14 @@ where
         // select blocks on a read — otherwise the peer waits for bytes still queued and
         // the connection deadlocks.
         flush(&mut writer, &mut out).await?;
+        if let Some(d) = idle_timeout {
+            idle.as_mut().reset(tokio::time::Instant::now() + d);
+        }
 
         if should_close(
             reading,
             draining,
+            send_again,
             inflight.is_empty(),
             pulls.is_empty(),
             outstreams.is_empty(),
@@ -1520,7 +1567,7 @@ where
             // at most once.
             _ = &mut idle, if reading && idle_timeout.is_some() => {
                 // A request the server is still answering is not an idle connection: the
-                // peer has nothing to send while it waits. The loop top re-arms the timer.
+                // peer has nothing to send while it waits. The next pass re-arms the timer.
                 if !inflight.is_empty() || !pulls.is_empty() {
                     continue;
                 }
@@ -1716,21 +1763,23 @@ fn earliest<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
 /// loops so the two cannot drift apart (a past drift abandoned in-flight responses on
 /// the monoio path when a client half-closed mid-request).
 ///
-/// Two close cases: (1) reads have stopped and there is nothing left to *produce* —
-/// `inflight` (running handlers) and `pulls` (streaming bodies) are drained; remaining
-/// `outstreams` are deliberately ignored because they are window-blocked and can only
-/// advance via a peer WINDOW_UPDATE, impossible once reads stop. (2) a graceful drain
+/// Two close cases: (1) reads have stopped and there is nothing left to *produce* or to
+/// send — `inflight` (running handlers) and `pulls` (streaming bodies) are drained, and
+/// the last pump stopped for lack of credit, not at the end of a batch (`send_again`).
+/// Remaining `outstreams` are then window-blocked and can only advance via a peer
+/// WINDOW_UPDATE, impossible once reads stop. (2) a graceful drain
 /// (post-GOAWAY) has cleared all in-flight work *including* outstreams (reads continue
 /// during a drain, so window-blocked streams can still finish).
 fn should_close(
     reading: bool,
     draining: bool,
+    send_again: bool,
     inflight_empty: bool,
     pulls_empty: bool,
     outstreams_empty: bool,
     receiving_empty: bool,
 ) -> bool {
-    if !reading && inflight_empty && pulls_empty {
+    if !reading && !send_again && inflight_empty && pulls_empty {
         return true;
     }
     // A request still uploading its body has no handler yet (dispatch waits for
@@ -1795,6 +1844,9 @@ pub(super) struct OutQueue {
     body_backings: Vec<Bytes>,
     flush_gen: u64,
     completions: Vec<hj_core::ResponseCompletion>,
+    replay_observer: Option<ReplayObserver>,
+    sampled_writes: Vec<hj_core::timing::Trace>,
+    first_writes: Vec<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
     // Trailer metadata stays budgeted until its encoded field section is flushed.
     trailer_bodies: Vec<hj_core::StreamBody>,
     data_remaining: Option<usize>,
@@ -1810,7 +1862,9 @@ pub(super) struct OutQueue {
     write_storage: crate::owned_iovec::IoVecStorage,
 }
 
-const SMALL_BODY_INLINE_MAX: usize = 4096;
+/// Largest single-frame payload eligible for inline replay. Frame credit
+/// and the remaining per-turn DATA budget are checked on every emission.
+pub const SMALL_BODY_INLINE_MAX: usize = 4096;
 /// Thread-local pool for `OutQueue::inline` backing buffers: each H2 connection
 /// otherwise grows `inline` from `0 → 64 KiB → 256 KiB` via realloc/memmove and
 /// decommits it on close under `MIMALLOC_PURGE_DELAY=0`.
@@ -1875,12 +1929,69 @@ const RETAINED_FLUSH_METADATA: usize = 256;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(feature = "monoio")]
+mod fairness;
+#[cfg(feature = "monoio")]
 mod send_timing;
 
 impl OutQueue {
     #[inline]
+    fn observe_write(&mut self, done: &hj_core::ResponseCompletion) {
+        if let Some(t) = done.trace() {
+            self.sampled_writes.push(t.clone());
+        }
+    }
+
+    #[inline]
+    fn replay_completion(
+        &self,
+        start: Option<std::time::Instant>,
+        len: usize,
+    ) -> Option<hj_core::ResponseCompletion> {
+        let observer = self.replay_observer.as_ref()?;
+        if !hj_core::timing::selected() {
+            return None;
+        }
+        Some((observer.0)(
+            start.unwrap_or_else(std::time::Instant::now),
+            len as u64,
+        ))
+    }
+
+    #[cold]
+    fn replay_ready(
+        &mut self,
+        done: hj_core::ResponseCompletion,
+        stream: Option<&mut state::OutStream>,
+    ) {
+        self.observe_write(&done);
+        if let Some(clock) = done.first_write_clock() {
+            self.first_writes.push(clock.clone());
+        }
+        if let Some(deferred) = stream {
+            if deferred.send_blocked
+                && let Some(t) = done.trace()
+            {
+                t.credit(true);
+            }
+            deferred.completion = Some(done);
+        } else {
+            self.completions.push(done);
+        }
+    }
+
+    #[inline]
     fn finish_responses(&mut self, success: bool) {
+        self.sampled_writes.clear();
         self.trailer_bodies.clear();
+        if !self.first_writes.is_empty() {
+            if success {
+                let now = std::time::Instant::now();
+                for clock in &self.first_writes {
+                    let _ = clock.set(now);
+                }
+            }
+            self.first_writes.clear();
+        }
         if self.completions.is_empty() {
             return;
         }
@@ -1942,6 +2053,23 @@ impl OutQueue {
         }
         let _ = bytes;
         self.remaining_data()
+    }
+
+    /// Apply a turn limit to DATA space after accounting for TLS framing.
+    /// Charging framing after a 128 KiB limit leaves only 127 KiB of DATA,
+    /// forcing a fifth send for a 512 KiB body even with ample peer credit.
+    #[cfg(feature = "monoio")]
+    #[inline]
+    fn limit_mixed_data(&mut self, policy: &fairness::Policy, pending: usize) -> bool {
+        let mut available = self
+            .data_remaining
+            .map(|_| self.remaining_data_for(pending));
+        if !policy.constrain(&mut available, pending) {
+            return false;
+        }
+        self.reserve_bulk_headroom(pending);
+        self.data_remaining = available;
+        true
     }
 
     /// ARM userspace TLS preserves the full budget for batches of short
@@ -2212,11 +2340,13 @@ async fn paced_flush<IO: monoio::io::AsyncWriteRent>(
 /// re-armed lazily: an armed deadline that is still ahead and no later than the one
 /// a flush needs is reused, so steady traffic touches the timer wheel about once
 /// per window instead of once per flush.
+#[cfg(feature = "monoio")]
 #[derive(Default)]
 struct FlushTimer {
     armed: Option<(std::time::Instant, std::pin::Pin<Box<monoio::time::Sleep>>)>,
 }
 
+#[cfg(feature = "monoio")]
 impl FlushTimer {
     fn arm_by(&mut self, deadline: std::time::Instant, now: std::time::Instant) {
         if let Some((armed, _)) = &self.armed
@@ -2236,12 +2366,10 @@ impl FlushTimer {
     }
 }
 
-/// [`paced_flush`] with a send-progress deadline, the HTTP/1.1 rule: the flush may
-/// stay blocked on the peer one `window` per [`send::SEND_STALL_MIN_PROGRESS`] it
-/// carries. Without it a reader with wide flow-control windows that drains a
-/// trickle (and PINGs to stay out of the idle timer) pinned every queued response.
+/// Only traffic that advances the blocked write can renew the deadline.
 /// A flush that completes on its first poll never touches the timer. A configured
 /// bandwidth pace is waited out before the clock starts.
+#[cfg(feature = "monoio")]
 async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     wh: &mut IO,
     q: &mut OutQueue,
@@ -2249,6 +2377,8 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     pacer: &mut Option<hj_core::budget::BandwidthThrottle>,
     window: Option<std::time::Duration>,
     timer: &mut FlushTimer,
+    wire: Option<&WireProgress>,
+    tcp_fd: Option<std::os::fd::RawFd>,
 ) -> std::io::Result<()> {
     let Some(window) = window.filter(|_| !q.is_empty()) else {
         return paced_flush(wh, q, ktls_fd, pacer).await;
@@ -2259,8 +2389,35 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
             monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
         }
     }
-    let bytes = q.total_bytes() as u64;
-    let mut flush = std::pin::pin!(monoio_flush(wh, q, ktls_fd));
+    let acked = || tcp_fd.and_then(bytes_acked);
+    if let Some(wire) = wire {
+        let flush = std::pin::pin!(monoio_flush(wh, q, ktls_fd));
+        return watch_flush(flush, window, timer, || wire.read(), acked).await;
+    }
+    let written = std::cell::Cell::new(0);
+    let mut counted = flush_progress::CountWrites {
+        inner: wh,
+        count: &written,
+        staged: 0,
+    };
+    let flush = std::pin::pin!(monoio_flush(&mut counted, q, ktls_fd));
+    watch_flush(flush, window, timer, || written.get(), acked).await
+}
+
+// A write counts its bytes only once the socket takes them, so what the peer
+// acknowledged counts as well. The first sample waits for a flush that is stuck, so an
+// ordinary one costs no system call; the window it opens runs from there.
+//
+// Borrow the pinned write. Passing it by value and pinning it here
+// reserves two flush futures in each connection's suspended state.
+#[cfg(feature = "monoio")]
+async fn watch_flush(
+    mut flush: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    window: std::time::Duration,
+    timer: &mut FlushTimer,
+    progress: impl Fn() -> u64,
+    acked: impl Fn() -> Option<u64>,
+) -> std::io::Result<()> {
     let first = std::future::poll_fn(|cx| {
         std::task::Poll::Ready(match flush.as_mut().poll(cx) {
             std::task::Poll::Ready(result) => Some(result),
@@ -2271,10 +2428,12 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     if let Some(result) = first {
         return result;
     }
-    let grains = bytes.div_ceil(send::SEND_STALL_MIN_PROGRESS).max(1);
+    let mut last = progress();
+    let mut last_acked = None;
     let now = std::time::Instant::now();
-    let deadline = now + window.saturating_mul(u32::try_from(grains).unwrap_or(u32::MAX));
-    timer.arm_by(deadline, now);
+    let mut deadline = now + window;
+    let mut check = now + window / 16;
+    timer.arm_by(check, now);
     loop {
         let Some((_, sleep)) = timer.armed.as_mut() else {
             return flush.await;
@@ -2284,14 +2443,28 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
             () = sleep.as_mut() => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    timer.armed = None;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "h2 send made no progress within its window",
-                    ));
+                    let (current, current_acked) = (progress(), acked());
+                    let drained = last_acked
+                        .zip(current_acked)
+                        .map_or(0, |(then, now): (u64, u64)| now.saturating_sub(then));
+                    if current.wrapping_sub(last).max(drained) < send::SEND_STALL_MIN_PROGRESS {
+                        timer.armed = None;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "h2 send made insufficient progress within its window",
+                        ));
+                    }
+                    last = current;
+                    last_acked = current_acked;
+                    deadline = now + window;
+                } else if now >= check {
+                    last_acked = acked();
+                    if last_acked.is_some() {
+                        deadline = now + window;
+                    }
                 }
-                // An earlier deadline, reused from a smaller flush, fired first.
-                timer.arm_by(deadline, now);
+                check = if now >= check { deadline } else { check };
+                timer.arm_by(check, now);
             }
         }
     }
@@ -2311,7 +2484,16 @@ async fn monoio_flush<IO: monoio::io::AsyncWriteRent>(
                 .any(|segment| matches!(segment, Seg::Body(_) | Seg::BodySlice { .. })),
         )
     });
-    let result = monoio_flush_inner(stream, q, ktls_fd).await;
+    let result = if q.sampled_writes.is_empty() {
+        monoio_flush_inner(stream, q, ktls_fd).await
+    } else {
+        let mut traces = std::mem::take(&mut q.sampled_writes);
+        let ret =
+            hj_core::timing::pending_writes(&traces, monoio_flush_inner(stream, q, ktls_fd)).await;
+        traces.clear();
+        q.sampled_writes = traces;
+        ret
+    };
     if let Some((bytes, bulk)) = measurement
         && let Some(timing) = q.timing.as_mut()
         && result.is_ok()
@@ -2754,7 +2936,7 @@ where
     S: Fn(Request) -> F,
     F: Future<Output = Response> + 'static,
 {
-    serve_local_with_stream_peak(
+    serve_local_with_stream_load(
         stream,
         prefix,
         |request, _| service(request),
@@ -2765,11 +2947,31 @@ where
     .await
 }
 
-/// Like [`serve_local_with_prefix`], with an estimate of the most streams
-/// the connection has had in progress at once. For scheduling only. This
-/// includes the new head and may count an upload in more than one stage.
+/// How many streams a connection has in progress. For scheduling only: an upload may count
+/// in more than one stage.
+#[derive(Clone, Default)]
+pub struct StreamLoad {
+    /// The most at once when the request arrived, that request included.
+    pub peak: usize,
+    live: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+}
+
+impl StreamLoad {
+    /// The number now, which has changed since the request arrived.
+    pub fn live(&self) -> usize {
+        self.live.as_ref().map_or(self.peak, |live| live.get())
+    }
+}
+
+impl From<usize> for StreamLoad {
+    fn from(peak: usize) -> Self {
+        Self { peak, live: None }
+    }
+}
+
+/// Like [`serve_local_with_prefix`], and tells the service how busy the connection is.
 #[cfg(feature = "monoio")]
-pub async fn serve_local_with_stream_peak<IO, S, F>(
+pub async fn serve_local_with_stream_load<IO, S, F>(
     stream: IO,
     prefix: Vec<u8>,
     service: S,
@@ -2781,7 +2983,7 @@ where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
     IO::OwnedRead: monoio::io::AsyncReadRent + 'static,
     IO::OwnedWrite: monoio::io::AsyncWriteRent + 'static,
-    S: Fn(Request, usize) -> F,
+    S: Fn(Request, StreamLoad) -> F,
     F: Future<Output = Response> + 'static,
 {
     let end = ConnEndGuard::new();
@@ -2806,7 +3008,7 @@ where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
     IO::OwnedRead: monoio::io::AsyncReadRent + 'static,
     IO::OwnedWrite: monoio::io::AsyncWriteRent + 'static,
-    S: Fn(Request, usize) -> F,
+    S: Fn(Request, StreamLoad) -> F,
     F: Future<Output = Response> + 'static,
 {
     use futures_util::stream::StreamExt;
@@ -2892,6 +3094,7 @@ where
     .then_some(batch);
     let mut out = OutQueue {
         inline: PooledInlineBuf::take_pooled(),
+        replay_observer: config.replay_observer.clone(),
         data_remaining: data_limit,
         #[cfg(any(target_arch = "aarch64", test))]
         reserve_headroom_on_bulk: bulk_headroom && data_limit.is_some(),
@@ -2958,6 +3161,7 @@ where
     // Empty until the first streams arrive (see the tokio loop above).
     let mut streams: FxHashMap<u32, StreamState> = FxHashMap::default();
     let mut stream_peak = 0;
+    let live_streams = std::rc::Rc::new(std::cell::Cell::new(0));
     let mut inflight: Inflight<F> = Inflight::new();
     let mut outstreams: FxHashMap<u32, OutStream> = FxHashMap::default();
     let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
@@ -2972,6 +3176,11 @@ where
     let mut reading = true;
     let mut accepting = true;
     let mut sync_turns: u8 = 0;
+    let fairness = fairness::Policy::configured(
+        config.reserve_tls_framing && monoio::io::AsyncWriteRent::stages_borrowed_slices(&wh),
+    );
+    #[cfg(feature = "experimental-h2-scheduling")]
+    let mut slice_started = None;
     // Graceful-drain state (mirrors the tokio `serve` path): on the shutdown signal we
     // GOAWAY, stop accepting new streams (`accepting=false`), keep reading so in-flight
     // bodies still get flow-control credit, and `draining=true` so the loop exits once
@@ -3011,6 +3220,9 @@ where
     // Lazy pinned idle timer: armed once per idle window instead of inserting
     // and cancelling a fresh timer-wheel entry on every H2 turn.
     let mut last_activity = std::time::Instant::now();
+    // Output sent since the idle timer last fired. A slow client can take longer than the
+    // idle window to receive a response, and has nothing to send while it does (#1504).
+    let mut sent_since_idle_check = false;
     let mut idle_sleep = config
         .conn_idle_timeout
         .map(|d| Box::pin(monoio::time::sleep(d)));
@@ -3173,6 +3385,9 @@ where
                             );
                         }
                         send_conn -= body_len as i64;
+                        if let Some(done) = out.replay_completion(batch_now, body_len) {
+                            out.replay_ready(done, None);
+                        }
                         batch.extra_count += 1;
                         continue;
                     } else if let Some(shared_body) = batch.shared_body.as_ref() {
@@ -3222,6 +3437,9 @@ where
                                 },
                             );
                             send_schedule.ready.push_back(hdr.stream_id);
+                            if let Some(done) = out.replay_completion(batch_now, batch.body_len) {
+                                out.replay_ready(done, outstreams.get_mut(&hdr.stream_id));
+                            }
                             batch.extra_count += 1;
                             continue;
                         }
@@ -3255,6 +3473,9 @@ where
                             if body_len > 0 {
                                 out.consume_data(body_len);
                                 send_conn -= body_len as i64;
+                            }
+                            if let Some(done) = out.replay_completion(batch_now, body_len) {
+                                out.replay_ready(done, None);
                             }
                             batch.extra_count += 1;
                             continue;
@@ -3294,7 +3515,13 @@ where
                 &mut recv,
                 outstreams_len,
                 accepting,
-                &|req| service(req, stream_peak),
+                &|req| {
+                    let load = StreamLoad {
+                        peak: stream_peak,
+                        live: Some(std::rc::Rc::clone(&live_streams)),
+                    };
+                    service(req, load)
+                },
                 &mut inflight,
                 &mut cancelled,
                 &mut inflight_sids,
@@ -3568,7 +3795,13 @@ where
         // then expire any stream whose body stalled: release its body accounting and RST it.
         if !streams.is_empty() || !body_progress.is_empty() {
             if let Some(d) = request_body_timeout {
-                advance_body_deadlines(&mut streams, &mut body_progress, d, request_body_ceiling);
+                advance_body_deadlines(
+                    &mut streams,
+                    &outstreams,
+                    &mut body_progress,
+                    d,
+                    request_body_ceiling,
+                );
             }
             let now = std::time::Instant::now();
             let expired: Vec<u32> = streams
@@ -3595,6 +3828,7 @@ where
             }
         }
 
+        live_streams.set(streams.len() + inflight.len() + outstreams.len());
         // 2) Drain handlers + body pulls ready right now (immediate handlers resolve here).
         if !inflight.is_empty() {
             while let Some((sid, is_head, resp)) =
@@ -3642,6 +3876,14 @@ where
                 );
             }
         }
+        let mut mixed = false;
+        if fairness.enabled() {
+            if outstreams.is_empty() {
+                fairness.observe_short(last_activity, heads_this_turn, out.total_bytes());
+            } else {
+                fairness.observe_busy(heads_this_turn);
+            }
+        }
         let (send_again, stall_deadline) = if outstreams.is_empty() {
             (false, None)
         } else {
@@ -3655,6 +3897,14 @@ where
                 && let Some(remaining) = out.data_remaining.as_mut()
             {
                 *remaining = remaining.saturating_sub(TLS_BATCH - BUSY_TLS_BATCH);
+            }
+            if fairness.enabled()
+                && let Some(large) = send_schedule
+                    .ready
+                    .front()
+                    .and_then(|id| outstreams.get(id))
+            {
+                mixed = out.limit_mixed_data(&fairness, large.pending_len());
             }
             let send_again = pump_streams_merged(
                 &mut outstreams,
@@ -3687,6 +3937,7 @@ where
         };
 
         // 3) Flush queued output.
+        sent_since_idle_check |= !out.is_empty();
         bounded_paced_flush(
             &mut wh,
             &mut out,
@@ -3694,8 +3945,32 @@ where
             &mut pacer,
             config.send_stall_timeout,
             &mut flush_timer,
+            config.wire_progress.as_ref(),
+            config.tcp_fd,
         )
         .await?;
+        // A nonblocking TLS send can complete without yielding to the ring.
+        // Submit pending reads and reap available completions before deciding
+        // whether to send the next bulk quantum.
+        #[cfg(feature = "experimental-h2-scheduling")]
+        let check_io = fairness.yield_due(&mut slice_started, mixed, send_again);
+        #[cfg(not(feature = "experimental-h2-scheduling"))]
+        let check_io = mixed && send_again;
+        let mixed_yield = if check_io {
+            #[cfg(target_os = "linux")]
+            let reaped = {
+                monoio::buf_ring::submit_if_pending();
+                monoio::buf_ring::reap_completions()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let reaped = false;
+            if let Some(t) = out.timing.as_mut() {
+                t.mixed_yield(reaped);
+            }
+            reaped
+        } else {
+            false
+        };
         out.data_remaining = data_limit;
         #[cfg(any(target_arch = "aarch64", test))]
         {
@@ -3711,6 +3986,7 @@ where
         if should_close(
             reading,
             draining,
+            send_again,
             inflight.is_empty(),
             pulls.is_empty(),
             outstreams.is_empty(),
@@ -3787,6 +4063,7 @@ where
                 .as_ref()
                 .map(|connection| connection.shared.clone())
         };
+        live_streams.set(streams.len() + inflight.len() + outstreams.len());
         monoio::select! {
             biased;
             // With whole frames still buffered, take no new input until they are
@@ -3867,11 +4144,12 @@ where
             }, if reading && idle_sleep.is_some() => {
                 if let Some(d) = config.conn_idle_timeout {
                     let elapsed = last_activity.elapsed();
+                    let sent = std::mem::take(&mut sent_since_idle_check);
                     if elapsed < d {
                         if let Some(sleep) = idle_sleep.as_mut() {
                             sleep.as_mut().set(monoio::time::sleep(d - elapsed));
                         }
-                    } else if !inflight.is_empty() || !pulls.is_empty() {
+                    } else if sent || !inflight.is_empty() || !pulls.is_empty() {
                         // A request the server is still answering is not an idle
                         // connection: the peer has nothing to send while it waits.
                         last_activity = std::time::Instant::now();
@@ -3899,7 +4177,7 @@ where
             // Cooperatively yield after 8 consecutive synchronous turns so
             // sibling connections on the same monoio core never starve.
             _ = async {
-                if sync_turns >= 8 {
+                if mixed_yield || sync_turns >= 8 {
                     sync_turns = 0;
                     let mut yielded = false;
                     std::future::poll_fn(|cx| {
@@ -5036,28 +5314,32 @@ mod tests {
     fn should_close_drains_inflight_after_reads_stop() {
         // reading stopped, a handler still running -> must NOT close (the bug).
         assert!(!should_close(
-            false, false, /*inflight*/ false, /*pulls*/ true, true, true
+            false, false, false, /*inflight*/ false, /*pulls*/ true, true, true
         ));
         // reading stopped, a streaming body still producing -> must NOT close.
         assert!(!should_close(
-            false, false, true, /*pulls*/ false, true, true
+            false, false, false, true, /*pulls*/ false, true, true
         ));
         // reading stopped, nothing left to produce -> close (window-blocked outstreams
         // can't advance without reads, so they are intentionally ignored).
         assert!(should_close(
-            false, false, true, true, /*outstreams*/ false, true
+            false, false, false, true, true, /*outstreams*/ false, true
         ));
-        assert!(should_close(false, false, true, true, true, true));
+        assert!(should_close(false, false, false, true, true, true, true));
+        // reading stopped between two batches of a response -> must NOT close (#1503).
+        assert!(!should_close(
+            false, false, /*send_again*/ true, true, true, false, true
+        ));
         // still reading -> never close here (the select drives the next read).
-        assert!(!should_close(true, false, true, true, true, true));
+        assert!(!should_close(true, false, false, true, true, true, true));
         // graceful drain keeps reading, so it only closes once EVERYTHING (incl.
         // outstreams) has drained.
         assert!(!should_close(
-            true, true, true, true, /*outstreams*/ false, true
+            true, true, false, true, true, /*outstreams*/ false, true
         ));
-        assert!(should_close(true, true, true, true, true, true));
+        assert!(should_close(true, true, false, true, true, true, true));
         // #695: a graceful drain waits for a request still uploading its body.
-        assert!(!should_close(true, true, true, true, true, false));
+        assert!(!should_close(true, true, false, true, true, true, false));
     }
 
     /// `AbortOnDrop` must CANCEL its in-flight task on drop (not tokio's default detach), so a
@@ -7318,6 +7600,149 @@ mod tests {
             goaway.is_none_or(|g| g > data),
             "GOAWAY preceded the response of a request in flight: {kinds:?}"
         );
+    }
+
+    /// A response leaves in batches, and between two of them the connection waits for
+    /// nothing. Neither a client that has stopped sending (#1503) nor the idle timer (#1504)
+    /// may end it there.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn a_response_between_two_batches_is_finished() {
+        use std::io::Write;
+
+        const BODY: usize = 1 << 20;
+        let paced = Config {
+            conn_idle_timeout: Some(Duration::from_millis(50)),
+            bandwidth_limit: 768 << 10,
+            ..Config::default()
+        };
+        for (half_closed, config) in [(false, paced), (true, Config::default())] {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = std_listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                let mut wire = crate::conn::PREFACE.to_vec();
+                let window = [(frame::settings::INITIAL_WINDOW_SIZE, 1 << 21)];
+                frame::write_settings(&mut wire, &window);
+                frame::write_window_update(&mut wire, 0, 1 << 21);
+                get_headers(&mut Encoder::new(), 1, "/large", &mut wire);
+                stream.write_all(&wire).unwrap();
+                if half_closed {
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+                read_frames_until(&mut stream, &mut Vec::new(), Duration::from_secs(5), |f| {
+                    f.iter().any(|(kind, flags, _, _)| {
+                        *kind == frame::kind::DATA && flags & frame::flags::END_STREAM != 0
+                    })
+                })
+            });
+            let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                .enable_timer()
+                .build()
+                .unwrap();
+            let _ = runtime.block_on(async move {
+                let (stream, _) = std_listener.accept().unwrap();
+                stream.set_nonblocking(true).unwrap();
+                let stream = monoio::net::TcpStream::from_std(stream).unwrap();
+                let respond = |_req: Request| async {
+                    Response::new(hj_core::Body::Full(Bytes::from(vec![b'x'; BODY])))
+                };
+                serve_local(stream, respond, config).await
+            });
+            let frames = client.join().unwrap();
+            let received: usize = frames
+                .iter()
+                .filter(|(kind, ..)| *kind == frame::kind::DATA)
+                .map(|(.., payload)| payload.len())
+                .sum();
+            let goaway = frames.iter().any(|(kind, ..)| *kind == frame::kind::GOAWAY);
+            assert_eq!(
+                (received, goaway),
+                (BODY, false),
+                "half closed: {half_closed}"
+            );
+        }
+    }
+
+    /// The loop polls a new handler once with a waker that does nothing, so a timer started
+    /// in that poll has to take the waker of the next one.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn a_timer_wakes_the_task_that_polled_it_last() {
+        use std::task::{Context, Waker};
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let waited = runtime.block_on(async {
+            let started = std::time::Instant::now();
+            let mut timer = std::pin::pin!(monoio::time::sleep(Duration::from_millis(20)));
+            let first = timer.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(first.is_pending());
+            // The longer timer ends the test if the first one wakes nobody.
+            monoio::select! {
+                _ = timer => {}
+                _ = monoio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            started.elapsed()
+        });
+        assert!(waited < Duration::from_secs(1), "woken after {waited:?}");
+    }
+
+    /// A burst raises the peak for good, but the number of streams in progress drops back.
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn stream_load_follows_the_connection() {
+        use std::io::Write;
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = std_listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let mut encoder = Encoder::new();
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            get_headers(&mut encoder, 1, "/burst", &mut wire);
+            get_headers(&mut encoder, 3, "/burst", &mut wire);
+            let mut seen = Vec::new();
+            for answers in [2, 1] {
+                stream.write_all(&wire).unwrap();
+                read_frames_until(&mut stream, &mut seen, Duration::from_secs(3), |f| {
+                    f.iter().filter(|f| f.0 == frame::kind::DATA).count() == answers
+                });
+                wire.clear();
+                get_headers(&mut encoder, 5, "/alone", &mut wire);
+            }
+        });
+        let loads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = loads.clone();
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let _ = runtime.block_on(async move {
+            let (stream, _) = std_listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            serve_local_with_stream_load(
+                monoio::net::TcpStream::from_std(stream).unwrap(),
+                Vec::new(),
+                move |_req: Request, load: StreamLoad| {
+                    let seen = seen.clone();
+                    async move {
+                        monoio::time::sleep(Duration::from_millis(50)).await;
+                        seen.borrow_mut().push((load.peak, load.live()));
+                        Response::new(hj_core::Body::Full(Bytes::from_static(b"done")))
+                    }
+                },
+                Config::default(),
+                None,
+                None,
+            )
+            .await
+        });
+        client.join().unwrap();
+        let loads = loads.borrow();
+        assert_eq!(loads[0], (1, 2), "both of the burst are in progress");
+        assert_eq!(loads[2], (2, 1), "the last one is alone");
     }
 
     /// Regression: the monoio loop closed with the peer's in-flight WINDOW_UPDATEs

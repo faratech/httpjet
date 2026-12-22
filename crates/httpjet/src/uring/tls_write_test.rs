@@ -144,21 +144,39 @@ async fn handshake(
     monoio_rustls::ServerTlsStream<MemoryIo>,
     Rc<RefCell<Client>>,
 ) {
+    handshake_with_tickets(version, 0).await
+}
+
+async fn handshake_with_tickets(
+    version: &'static rustls::SupportedProtocolVersion,
+    tickets: usize,
+) -> (
+    monoio_rustls::ServerTlsStream<MemoryIo>,
+    Rc<RefCell<Client>>,
+) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
-    let mut server = rustls::ServerConfig::builder_with_protocol_versions(&[version])
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
-    server.send_tls13_tickets = 0;
+    let mut server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[version])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    server.send_tls13_tickets = tickets;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
-    let client = rustls::ClientConfig::builder_with_protocol_versions(&[version])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[version])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from("localhost")
         .unwrap()
         .to_owned();
@@ -204,6 +222,33 @@ fn tls13_server_flight_and_multi_record_write_each_take_one_socket_write() {
         assert_eq!(client.borrow().writes, 2, "three records, one write");
         assert_eq!(client.borrow().plaintext, body);
     });
+}
+
+/// A peer may finish the handshake and stay silent for the whole idle window: it holds no
+/// write buffer meanwhile, whether or not session tickets still wait for the first write.
+#[test]
+fn a_connection_without_a_request_holds_no_write_buffer() {
+    let mut runtime = super::build_core_runtime().unwrap();
+    for (version, tickets) in [
+        (&rustls::version::TLS12, 0),
+        (&rustls::version::TLS13, 0),
+        (&rustls::version::TLS13, 2),
+    ] {
+        runtime.block_on(async {
+            let (mut stream, client) = handshake_with_tickets(version, tickets).await;
+            assert!(
+                !stream.holds_write_buffer(),
+                "{version:?} tickets={tickets}"
+            );
+            let (written, _) = stream.write(b"reply".to_vec()).await;
+            assert_eq!(written.unwrap(), 5);
+            assert_eq!(client.borrow().plaintext, b"reply");
+            assert!(
+                !stream.holds_write_buffer(),
+                "{version:?} tickets={tickets}"
+            );
+        });
+    }
 }
 
 #[test]

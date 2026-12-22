@@ -87,6 +87,7 @@ fn traced_fast_and_bridged_requests() {
         request_generation: None,
         prepared_prefix: None,
         response_budget: crate::uring::bridge::connection_response_budget(),
+        tcp_fd: None,
     };
     // Drive the same H2 service dispatcher with both on-core and bridged requests.
     runtime.block_on(async {
@@ -112,7 +113,7 @@ fn traced_fast_and_bridged_requests() {
             .header("host", "canon.test")
             .body(hj_core::empty_incoming())
             .unwrap();
-        let response = cache_core.dispatch_h2(&ctx, req, false, 1).await;
+        let response = cache_core.dispatch_h2(&ctx, req, false, 1.into()).await;
         assert_eq!(response.status(), 200);
         let _ = bridge::buffer_body(response.into_body()).await;
         drop(cache_core);
@@ -125,7 +126,7 @@ fn traced_fast_and_bridged_requests() {
                 .header("baggage", "secret=value")
                 .body(hj_core::empty_incoming())
                 .unwrap();
-            let response = core.dispatch_h2(&ctx, req, false, 1).await;
+            let response = core.dispatch_h2(&ctx, req, false, 1.into()).await;
             let _ = bridge::buffer_body(response.into_body()).await;
         }
         let mut h3_ctx = ctx.clone();

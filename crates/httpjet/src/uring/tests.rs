@@ -129,10 +129,28 @@ mod chunked_tests {
                 let peer = conn.peer_addr().expect("getpeername");
                 assert!(peer.ip().is_loopback());
             }
+            // As in accept_drain_loop, wait for terminal cancellation before
+            // connecting again. A mere drop can race the new single-shot accept.
+            accepts.cancel();
+            monoio::time::timeout(std::time::Duration::from_secs(5), async {
+                while let Some(result) = accepts.next().await {
+                    match result {
+                        Err(e) if e.raw_os_error() == Some(libc::ECANCELED) => {}
+                        Err(e) => panic!("unexpected cancellation error: {e}"),
+                        Ok(_) => panic!("unexpected connection during cancellation"),
+                    }
+                }
+            })
+            .await
+            .expect("multishot cancellation timed out");
             drop(accepts);
             // The listener still works single-shot after the stream detaches.
             let extra = std::thread::spawn(move || std::net::TcpStream::connect(addr).unwrap());
-            let (conn, peer) = listener.accept().await.expect("single-shot after detach");
+            let (conn, peer) =
+                monoio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("single-shot accept timed out")
+                    .expect("single-shot after detach");
             use std::os::fd::AsRawFd;
             let flags = unsafe { libc::fcntl(conn.as_raw_fd(), libc::F_GETFD) };
             assert!(flags >= 0, "F_GETFD failed: {}", io::Error::last_os_error());
@@ -384,6 +402,22 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                 return event_stream(EndlessBody(Some(bytes::Bytes::from_static(b"data: 1\n\n"))));
             }
 
+            if req.uri().path() == "/never" {
+                return std::future::pending().await;
+            }
+
+            if req.uri().path() == "/flood" {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    while tx
+                        .send(bytes::Bytes::from(vec![b'x'; 65_536]))
+                        .await
+                        .is_ok()
+                    {}
+                });
+                return event_stream(ChannelBody(rx));
+            }
+
             if req.uri().path() == "/trickle" {
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 tokio::spawn(async move {
@@ -619,9 +653,13 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         } else {
             &[&rustls::version::TLS12][..]
         };
-        let mut config = rustls::ClientConfig::builder_with_protocol_versions(versions)
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let socket = std::net::TcpStream::connect(address).unwrap();
         socket
@@ -637,7 +675,6 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         rustls::StreamOwned::new(connection, socket)
     }
 
-    #[cfg(feature = "ktls")]
     fn h1_content_length(head: &[u8]) -> usize {
         String::from_utf8_lossy(head)
             .lines()
@@ -1036,11 +1073,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert!(cache.take(raw, 8192).is_none());
     }
 
-    #[test]
-    fn h1_keep_alive_head_reuse_isolates_memo_hint_same_and_cross_vhost() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::sync::atomic::Ordering;
-
+    /// Two static vhosts behind the real pipeline, so repeated GETs hit the response memo.
+    fn memo_test_core(
+        max_keep_alive_req: u32,
+    ) -> (tokio::runtime::Runtime, CoreHandler, std::path::PathBuf) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1067,7 +1103,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let state = runtime.block_on(async {
             let mut config = hj_core::config::ServerConfig::default();
             config.server_root = root.clone();
-            config.tuning.max_keep_alive_req = 100;
+            config.tuning.max_keep_alive_req = max_keep_alive_req;
             let mut vh_a = hj_core::config::VHostConfig::default();
             vh_a.doc_root = doc_a.clone();
             let mut vh_b = hj_core::config::VHostConfig::default();
@@ -1134,7 +1170,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let holder = crate::serving_generation::ServingView::new(Arc::new(arc_swap::ArcSwap::new(
             state.clone(),
         )));
-        let state_for_bridge = state.clone();
+        let state_for_bridge = state;
         let bridge = bridge::spawn_bridge(1, move |req: hj_core::Request, ctx: BridgeCtx| {
             let st = state_for_bridge.clone();
             async move {
@@ -1161,6 +1197,16 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             bridge,
             listener_name: Arc::from("Default"),
         };
+        (runtime, core, root)
+    }
+
+    #[test]
+    fn h1_keep_alive_head_reuse_isolates_memo_hint_same_and_cross_vhost() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let (_runtime, core, root) = memo_test_core(100);
+        let state = core.holder.load_full();
 
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local = std_listener.local_addr().unwrap();
@@ -1238,6 +1284,125 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert!(
             state.metrics.fast_memo_hits.load(Ordering::Relaxed) > 0,
             "fast memo must have served hits during keep-alive test"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Read `count` responses with a Content-Length off `stream`.
+    fn read_h1_bodies(stream: &mut std::net::TcpStream, count: usize) -> Vec<Vec<u8>> {
+        use std::io::Read;
+        (0..count)
+            .map(|_| {
+                let head = read_h1_head(stream);
+                assert!(head.starts_with(b"HTTP/1.1 200"));
+                let mut body = vec![0u8; h1_content_length(&head)];
+                stream.read_exact(&mut body).unwrap();
+                body
+            })
+            .collect()
+    }
+
+    /// Data segments `stream` has received (`tcpi_data_segs_in`).
+    fn data_segments_received(stream: &std::net::TcpStream) -> u32 {
+        const DATA_SEGS_IN: usize = 152;
+        let mut info = [0u8; 256];
+        let mut len = info.len() as libc::socklen_t;
+        // SAFETY: `stream` is an open socket and `info`/`len` describe a writable buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(len as usize >= DATA_SEGS_IN + 4);
+        u32::from_ne_bytes(info[DATA_SEGS_IN..DATA_SEGS_IN + 4].try_into().unwrap())
+    }
+
+    /// Pipelined memo hits on a plaintext connection leave in one write. The buffer they
+    /// were collected in used to be the one holding the response they are copied from, so
+    /// every request got a write of its own.
+    #[test]
+    fn plaintext_h1_pipeline_of_memo_hits_is_one_write() {
+        use std::io::Write;
+
+        let (_runtime, core, root) = memo_test_core(1000);
+        let (address, _finished) = serve_h1_once(core, CancellationToken::new());
+        let mut stream = connect(address);
+        let request = "GET /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        for _ in 0..4 {
+            stream.write_all(request.as_bytes()).unwrap();
+            assert_eq!(read_h1_bodies(&mut stream, 1), [b"BODY-A-VHOST1"]);
+        }
+        for _ in 0..3 {
+            let before = data_segments_received(&stream);
+            stream.write_all(request.repeat(12).as_bytes()).unwrap();
+            assert_eq!(read_h1_bodies(&mut stream, 12), [b"BODY-A-VHOST1"; 12]);
+            assert_eq!(data_segments_received(&stream) - before, 1);
+        }
+        // A batch ends where the next response differs, and the order is kept.
+        let other = "GET /x.txt HTTP/1.1\r\nHost: b.test\r\n\r\n";
+        stream
+            .write_all(format!("{request}{request}{other}{request}{other}{other}").as_bytes())
+            .unwrap();
+        let a = b"BODY-A-VHOST1".to_vec();
+        let b = b"BODY-X-VHOST2-DIFFERENT".to_vec();
+        assert_eq!(
+            read_h1_bodies(&mut stream, 6),
+            [a.clone(), a.clone(), b.clone(), a, b.clone(), b]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The last response of a connection may be a memo hit too. With more requests already
+    /// in flight a plain close resets the connection and can take the response with it.
+    #[test]
+    fn a_memo_hit_that_ends_the_connection_lingers_for_pipelined_requests() {
+        use std::io::{Read, Write};
+
+        let (_runtime, core, root) = memo_test_core(4);
+        let ends = core.holder.load().metrics.h1_conn_ends.clone();
+        let hits = core.holder.load_full();
+        let (address, finished) = serve_h1_once(core, CancellationToken::new());
+        let mut stream = connect(address);
+        let request = b"GET /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        for _ in 0..3 {
+            stream.write_all(request).unwrap();
+            assert_eq!(read_h1_bodies(&mut stream, 1), [b"BODY-A-VHOST1"]);
+        }
+        // The fourth request reaches the keep-alive cap; the client does not know that yet.
+        stream.write_all(&request.repeat(2)).unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            stream
+                .write_all(request)
+                .expect("the server still takes what was in flight");
+        }
+        let mut wire = Vec::new();
+        stream
+            .read_to_end(&mut wire)
+            .expect("EOF after the last response, not a reset");
+        let wire = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+        assert_eq!(wire.matches("http/1.1 200").count(), 1, "{wire}");
+        assert!(wire.contains("connection: close\r\n"), "{wire}");
+        assert!(wire.ends_with("body-a-vhost1"), "{wire}");
+        drop(stream);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the lingering close ends at the client's EOF");
+        assert_eq!(
+            hits.metrics
+                .fast_memo_hits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "every response but the first came from the memo"
+        );
+        assert_eq!(
+            ends.snapshot().filter(|(_, n)| *n > 0).collect::<Vec<_>>(),
+            [("keepalive_cap", 1)]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1925,6 +2090,34 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     }
 
     #[test]
+    fn large_incomplete_body_keeps_the_prefix_and_following_request() {
+        let head = b"POST /upload HTTP/1.1\r\ncontent-length: 65536\r\n\r\n";
+        let next = b"GET /next HTTP/1.1\r\nhost: example.test\r\n\r\n";
+        let body: Vec<_> = (0..65536).map(|v| v as u8).collect();
+        for compact in [false, true] {
+            for split in [0, 3, 8192, 65535, 65536] {
+                let mut acc = head.to_vec();
+                acc.extend_from_slice(&body[..split]);
+                let offset = start_fixed_body(&mut acc, head.len(), body.len(), compact);
+                assert_eq!(
+                    offset,
+                    if compact && split < body.len() {
+                        0
+                    } else {
+                        head.len()
+                    }
+                );
+                for chunk in body[split..].chunks(7001) {
+                    hj_core::upload::append(&mut acc, chunk);
+                }
+                hj_core::upload::append(&mut acc, next);
+                assert_eq!(take_fixed_body(&mut acc, offset, body.len()), body);
+                assert_eq!(acc, next);
+            }
+        }
+    }
+
+    #[test]
     fn fixed_body_reuses_intake_allocation_and_preserves_pipeline() {
         let head = b"POST /upload HTTP/1.1\r\ncontent-length: 1048576\r\n\r\n";
         let body = vec![b'x'; 1 << 20];
@@ -2002,10 +2195,14 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .unwrap();
-        let mut server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
-            .unwrap();
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
         server_config.send_tls13_tickets = 0;
         let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2014,9 +2211,13 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let client = std::thread::spawn(move || {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             let mut conn =
                 rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
                     .unwrap();
@@ -2107,18 +2308,26 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .unwrap();
-        let mut server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
-            .unwrap();
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let client_config = Arc::new(client_config);
 
@@ -2193,19 +2402,25 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let client_key = client.signing_key.serialize_der();
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots.add(client_cert.clone()).unwrap();
-        let mut server_config = rustls::ServerConfig::builder()
-            .with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-                    .allow_unauthenticated()
-                    .build()
-                    .unwrap(),
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(client_roots),
+                std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             )
-            .with_single_cert(
-                vec![server_cert.clone()],
-                rustls::pki_types::PrivateKeyDer::try_from(server.signing_key.serialize_der())
-                    .unwrap(),
-            )
-            .unwrap();
+            .allow_unauthenticated()
+            .build()
+            .unwrap(),
+        )
+        .with_single_cert(
+            vec![server_cert.clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(server.signing_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
@@ -2216,7 +2431,12 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             std_listener.set_nonblocking(true).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(server_cert.clone()).unwrap();
-            let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+            let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
             let mut client_config = if present_cert {
                 builder
                     .with_client_auth_cert(
@@ -2305,18 +2525,26 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .unwrap();
-        let mut server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
-            .unwrap();
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let client_config = Arc::new(client_config);
 
@@ -3423,10 +3651,14 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(signed.signing_key.serialize_der()).unwrap();
-        let tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![signed.cert.der().clone()], key)
-            .unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![signed.cert.der().clone()], key)
+        .unwrap();
         let acceptor: monoio_rustls::TlsAcceptor = Arc::new(tls).into();
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std_listener.set_nonblocking(true).unwrap();
@@ -3536,6 +3768,56 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
         assert!(
             drained < SHUTDOWN_IDLE_GRACE + GRACE_SLACK,
             "an endless stream held the drain for {drained:?}"
+        );
+    }
+
+    /// #1501: a worker that stops at the end of its drain must close what it still serves.
+    /// Its runtime does not run suspended tasks again, so the client of a slow download
+    /// waited on a socket nobody owned.
+    #[test]
+    fn connections_left_at_the_end_of_the_drain_are_closed() {
+        use std::io::{Read, Write};
+
+        let (_tokio_runtime, core) = websocket_test_core();
+        let active = core.holder.load().metrics.active_conns.clone();
+        let (group, address) = spawn_test_http_group(core.clone());
+        let clients: Vec<_> = ["/flood", "/never"]
+            .into_iter()
+            .flat_map(|path| {
+                let h1 = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").into_bytes();
+                [(path, "h1", h1), (path, "h2c", h2c_get(path))]
+            })
+            .map(|(path, protocol, request)| {
+                let mut stream = connect(address);
+                stream.write_all(&request).unwrap();
+                (path, protocol, stream)
+            })
+            .collect();
+        wait_for_connections(&core, clients.len() as u64);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let drained = timed_drain(group);
+        let mut open = Vec::new();
+        for (path, protocol, mut stream) in clients {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            let mut sink = vec![0u8; 1 << 20];
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
+                    Err(error) => {
+                        open.push((path, protocol, error.kind()));
+                        break;
+                    }
+                }
+            }
+        }
+        let left = active.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            open.is_empty() && left == 0,
+            "{open:?}, {left} counted, {drained:?}"
         );
     }
 
@@ -4208,6 +4490,7 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
                     core,
                     CancellationToken::new(),
                     None,
+                    None,
                 )
                 .await;
             });
@@ -4663,6 +4946,105 @@ mod uds_tests {
             "only self-owned paths are removed"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn a_shorter_slice_keeps_policy_and_nice() {
+    let read = || {
+        // SAFETY: as in `set_thread_slice`: plain integers, the calling thread, the real size.
+        unsafe {
+            let mut attr: libc::sched_attr = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::sched_attr>() as libc::c_uint;
+            assert_eq!(
+                libc::syscall(libc::SYS_sched_getattr, 0, &raw mut attr, size, 0),
+                0
+            );
+            attr
+        }
+    };
+    // A thread of its own: the setting stays with the thread.
+    std::thread::spawn(move || {
+        // SAFETY: `setpriority` on the calling thread; a higher nice value needs no privilege.
+        assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 3) }, 0);
+        let before = read();
+        set_thread_slice(ServingSlice::Fixed(std::time::Duration::from_micros(500))).unwrap();
+        let after = read();
+        assert_eq!(after.sched_policy, before.sched_policy);
+        assert_eq!((before.sched_nice, after.sched_nice), (3, 3));
+        // Kernels before 6.12 accept the call and have no per-thread slice to report.
+        assert!(matches!(after.sched_runtime, 500_000 | 0));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn the_default_slice_is_just_below_the_kernels() {
+    let slice = || {
+        // SAFETY: as in `set_thread_slice`: plain integers, the calling thread, the real size.
+        unsafe {
+            let mut attr: libc::sched_attr = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::sched_attr>() as libc::c_uint;
+            assert_eq!(
+                libc::syscall(libc::SYS_sched_getattr, 0, &raw mut attr, size, 0),
+                0
+            );
+            attr.sched_runtime
+        }
+    };
+    std::thread::spawn(move || {
+        let kernel = slice();
+        assert_eq!(set_thread_slice(ServingSlice::Kernel).unwrap(), None);
+        assert_eq!(slice(), kernel);
+        let set = set_thread_slice(ServingSlice::BelowKernel).unwrap();
+        // Kernels before 6.12 report no slice, and the thread is left alone.
+        assert_eq!(set.is_some(), kernel != 0);
+        assert_eq!(slice(), kernel / 8 * 7);
+    })
+    .join()
+    .unwrap();
+}
+
+/// #1486: a blocking thread started from a pinned serving thread stayed on that thread's
+/// CPU, with its short slice.
+#[test]
+fn a_blocking_thread_does_not_inherit_the_serving_threads_placement() {
+    let placement = || {
+        (
+            rustix::thread::sched_getaffinity(None).unwrap(),
+            thread_slice_attr().unwrap().unwrap().sched_runtime,
+        )
+    };
+    let runtime = crate::pipeline_runtime(1).unwrap();
+    let handle = runtime.handle().clone();
+    let default = placement();
+    let serving = std::thread::spawn(move || {
+        let mut one = rustix::thread::CpuSet::new();
+        one.set(allowed_cpus()[0]);
+        rustix::thread::sched_setaffinity(None, &one).unwrap();
+        set_thread_slice(ServingSlice::Fixed(std::time::Duration::from_micros(500))).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.spawn_blocking(move || tx.send((std::thread::current().id(), placement())));
+        assert_eq!(placement().0, one);
+        rx.recv().unwrap()
+    });
+    let (thread, placed) = serving.join().unwrap();
+    assert_ne!(thread, std::thread::current().id());
+    assert_eq!(placed, default);
+}
+
+#[test]
+fn serving_slice_setting() {
+    let us = |us| ServingSlice::Fixed(std::time::Duration::from_micros(us));
+    for (value, expected) in [
+        (None, ServingSlice::BelowKernel),
+        (Some(""), ServingSlice::BelowKernel),
+        (Some("2.5ms"), ServingSlice::BelowKernel),
+        (Some("0"), ServingSlice::Kernel),
+        (Some(" 2500 "), us(2500)),
+    ] {
+        assert_eq!(ServingSlice::parse(value), expected, "{value:?}");
     }
 }
 

@@ -300,6 +300,16 @@ impl<'a> SendStream<'a> {
         }
     }
 
+    /// Offset through which the peer acknowledged this stream contiguously.
+    /// Retransmissions and duplicate acknowledgements do not advance it.
+    pub fn acknowledged_offset(&self) -> Result<u64, ClosedStream> {
+        match self.state.send.get(&self.id) {
+            Some(Some(s)) if !s.is_reset() => Ok(s.pending.acknowledged_offset()),
+            Some(None) => Ok(0),
+            _ => Err(ClosedStream { _private: () }),
+        }
+    }
+
     /// Finish a send stream, signalling that no more data will be sent.
     ///
     /// If this fails, no [`StreamEvent::Finished`] will be generated.

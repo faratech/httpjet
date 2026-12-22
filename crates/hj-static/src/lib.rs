@@ -605,7 +605,7 @@ impl StaticFiles {
     }
 }
 
-/// Verified `(size, mtime, inode)` identity of the exact `std::fs::File`
+/// Verified identity and change time of the exact `std::fs::File`
 /// descriptor attached to a `Body::File` response. Consumed by the static
 /// cache lookup to skip a redundant `fstat` on the already-verified fd.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -614,6 +614,9 @@ pub struct VerifiedFileId {
     pub mtime_secs: u64,
     pub mtime_nanos: u32,
     pub inode: u64,
+    pub device: u64,
+    pub ctime_secs: i64,
+    pub ctime_nanos: u32,
 }
 
 impl VerifiedFileId {
@@ -627,6 +630,9 @@ impl VerifiedFileId {
             mtime_secs: dur.as_secs(),
             mtime_nanos: dur.subsec_nanos(),
             inode: resolved.inode,
+            device: resolved.dev,
+            ctime_secs: resolved.ctime.0,
+            ctime_nanos: resolved.ctime.1,
         }
     }
 }
@@ -640,6 +646,7 @@ struct ResolvedFile {
     /// `st_ino` of the resolved file; used for the INode component of the ETag.
     inode: u64,
     dev: u64,
+    ctime: (i64, u32),
     /// Canonical path of the exact fd opened during resolution. This is used by
     /// `accessDenyDir` and the transport; `path` remains the lexical identity for
     /// URI-derived metadata and resolve-memo revalidation.
@@ -661,6 +668,7 @@ impl Clone for ResolvedFile {
             mtime: self.mtime,
             inode: self.inode,
             dev: self.dev,
+            ctime: self.ctime,
             resolved_path: self.resolved_path.clone(),
             file: None,
         }
@@ -686,6 +694,7 @@ impl ResolvedFile {
             || meta.len != self.len
             || meta.inode != self.inode
             || meta.dev != self.dev
+            || meta.ctime != self.ctime
             || meta.mtime != self.mtime
         {
             return None;
@@ -1606,6 +1615,7 @@ fn resolve_file(
                         mtime: cstat.mtime,
                         inode: cstat.inode,
                         dev: cstat.dev,
+                        ctime: cstat.ctime,
                         resolved_path,
                         file: Some(std::fs::File::from(cfd)),
                     }));
@@ -1653,6 +1663,7 @@ fn resolve_file(
         mtime: stat.mtime,
         inode: stat.inode,
         dev: stat.dev,
+        ctime: stat.ctime,
         resolved_path,
         file: Some(std::fs::File::from(fd)),
     }))
@@ -1734,6 +1745,7 @@ fn resolve_precompressed_sibling(
         mtime: stat.mtime,
         inode: stat.inode,
         dev: stat.dev,
+        ctime: stat.ctime,
         resolved_path,
         file: Some(std::fs::File::from(fd)),
     })
@@ -1804,6 +1816,7 @@ struct MetaInfo {
     mtime: SystemTime,
     inode: u64,
     dev: u64,
+    ctime: (i64, u32),
     mode_is_dir: bool,
     mode_is_file: bool,
 }
@@ -2017,6 +2030,7 @@ fn open_beneath(
         mtime,
         inode: meta.ino(),
         dev: meta.dev(),
+        ctime: (meta.ctime(), meta.ctime_nsec() as u32),
         mode_is_dir: meta.is_dir(),
         mode_is_file: meta.is_file(),
     };

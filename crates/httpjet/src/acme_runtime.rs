@@ -251,6 +251,7 @@ impl Prepared {
             }
             let result = tokio::select! { _ = shutdown.cancelled() => None, result = self.manager.issue() => Some(result) };
             let Some(result) = result else {
+                self.manager.forget_unsent_order()?;
                 self.cleanup_until_done().await?;
                 return Ok(());
             };

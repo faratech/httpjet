@@ -19,6 +19,9 @@ documentation.workspace = true
 # standalone; the tokio `serve` survives solely as the RFC 7540 conformance
 # harness's entry point.
 monoio = ["dep:monoio", "dep:libc"]
+# Keep alternate byte limits and the elapsed turn clock out of normal
+# builds. A bounded staging policy can run without the per-turn timer.
+experimental-h2-scheduling = ["monoio"]
 
 [dependencies]
 # Optional (gated by `monoio`): pure-io_uring thread-per-core runtime for serve_local.

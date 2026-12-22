@@ -21,6 +21,7 @@
 //! constant in traffic. Reads (scrape / 30 s flush) sum the shards — rare and cheap.
 
 use std::borrow::Cow;
+pub(crate) mod delivery;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{AcqRel, Relaxed, Release},
@@ -64,6 +65,7 @@ pub const PHASE_SAMPLE_RATE: u64 = 16;
 /// bucket (non-cumulative); the Prometheus render accumulates them.
 #[derive(Default)]
 pub struct AtomicHistogram {
+    eligible: AtomicU64,
     buckets: [AtomicU64; NB],
     /// Count of samples greater than the last finite bound (`+Inf` bucket).
     inf: AtomicU64,
@@ -72,6 +74,9 @@ pub struct AtomicHistogram {
 }
 
 impl AtomicHistogram {
+    pub(crate) fn render(&self, name: &str, help: &str, out: &mut String) {
+        self.snapshot().render_into(name, help, out);
+    }
     pub fn record(&self, d: Duration) {
         let us = d.as_micros().min(u64::MAX as u128) as u64;
         // Linear scan over 16 bounds — cheaper than a branchy binary search at
@@ -93,8 +98,16 @@ impl AtomicHistogram {
     }
 
     #[inline]
-    pub fn record_zero_batch(&self, count: u64) {
-        self.buckets[0].fetch_add(count, Relaxed);
+    pub(crate) fn sample(&self) -> bool {
+        // Each phase needs its own stride. Vary the offset between blocks so
+        // periodic mixes (e.g. 15 small requests, then one large) are covered.
+        let tick = self.eligible.fetch_add(1, Relaxed);
+        let block = tick / PHASE_SAMPLE_RATE;
+        let offset = (block.wrapping_mul(5) + shard_index() as u64) % PHASE_SAMPLE_RATE;
+        tick % PHASE_SAMPLE_RATE == offset
+    }
+    pub(crate) fn eligible(&self) {
+        self.eligible.fetch_add(1, Relaxed);
     }
 
     fn snapshot(&self) -> HistogramSnapshot {
@@ -121,6 +134,17 @@ struct HistogramSnapshot {
 }
 
 impl HistogramSnapshot {
+    // Preserve historical TSV and per-vhost counts while keeping replay
+    // placeholders out of the measured handler distribution.
+    fn merge_vhost(&mut self, vh: &VhostMetrics) {
+        self.merge(&vh.duration.snapshot());
+        let untimed = vh.untimed.load(Relaxed);
+        if let Some(first) = self.buckets.first_mut() {
+            *first += untimed;
+        }
+        self.count += untimed;
+    }
+
     /// Fold another snapshot into this one (per-shard aggregation at read time).
     fn merge(&mut self, other: &HistogramSnapshot) {
         for i in 0..NB {
@@ -165,6 +189,7 @@ pub struct VhostMetrics {
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     duration: AtomicHistogram,
+    untimed: AtomicU64,
 }
 
 /// One shard of the per-request counters + latency histograms. [`Telemetry`]
@@ -172,6 +197,7 @@ pub struct VhostMetrics {
 /// thread's shard and reads sum across all shards.
 #[derive(Default)]
 pub struct TelemetryShard {
+    delivery_eligible: [AtomicU64; 3],
     // --- outcome counters (every request, ~free) ---
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
@@ -251,9 +277,6 @@ pub struct TelemetryShard {
     pub phase_oncore_finalize: AtomicHistogram,
     /// HTTP/1.1 response write/flush completion (sampled).
     pub phase_h1_write: AtomicHistogram,
-    /// Monotonic per-request tick used only to drive 1/N phase sampling (a single
-    /// relaxed counter; the decision is `tick & (rate-1) == 0`).
-    pub sample_tick: AtomicU64,
     /// Per-vhost breakdown, indexed by [`Telemetry::vhost_idx`]; slot
     /// [`VHOST_OVERFLOW`] catches unmapped/foreign hosts + any beyond the cap.
     /// `Box`ed so the ~6 KB array lives on the heap — otherwise `SHARDS` copies of
@@ -322,10 +345,22 @@ impl TelemetryShard {
         dur: Duration,
         vhost_idx: usize,
     ) {
-        // Record duration and status class only into the per-vhost bucket.
-        // Scrapes derive the sample count from that histogram's buckets.
+        self.record_outcome(proto, status, Some(dur), vhost_idx);
+    }
+
+    fn record_outcome(
+        &self,
+        proto: hj_core::Proto,
+        status: u16,
+        dur: Option<Duration>,
+        vhost_idx: usize,
+    ) {
         let vh = &self.per_vhost[vhost_idx.min(VHOST_OVERFLOW)];
-        vh.duration.record(dur);
+        if let Some(d) = dur {
+            vh.duration.record(d);
+        } else {
+            vh.untimed.fetch_add(1, Relaxed);
+        }
         if status >= 400
             && let Some(i) = STATUS_CODES.iter().position(|c| *c == status)
         {
@@ -417,7 +452,7 @@ impl TelemetryShard {
             ),
             (
                 "httpjet_phase_upstream_seconds",
-                "Reverse-proxy upstream forward: checkout through response head (sampled).",
+                "Reverse-proxy checkout through response head (successful forwards).",
                 "phase_upstream",
                 &self.phase_upstream,
             ),
@@ -458,16 +493,6 @@ impl TelemetryShard {
                 &self.phase_h1_write,
             ),
         ]
-    }
-
-    /// 1/`rate` sampler for the fine-grained phase timers (`rate` a power of two;
-    /// ≤1 = every request). One relaxed `fetch_add` + a mask — cheap enough to
-    /// call on every request to decide whether to take the (costlier) `Instant`s.
-    pub fn sample_phase(&self, rate: u64) -> bool {
-        if rate <= 1 {
-            return true;
-        }
-        self.sample_tick.fetch_add(1, Relaxed) & (rate - 1) == 0
     }
 
     fn counter_values(&self) -> [u64; COUNTER_NAMES.len()] {
@@ -605,6 +630,7 @@ pub(crate) fn shard_index() -> usize {
 /// cross-core contention); reads sum across shards. Shared behind `Arc`, recorded
 /// from the request path, rendered for `:9090`, and snapshotted to disk.
 pub struct Telemetry {
+    delivery: delivery::Delivery,
     shards: [PaddedShard; SHARDS],
     /// Dense vhost name → bucket index. Built once at boot and carried across a
     /// SIGHUP reload via the shared `Arc` (so counters stay monotonic); a vhost
@@ -641,6 +667,7 @@ impl Telemetry {
         vhost_names[VHOST_OVERFLOW] = "__other__".to_string();
         // `[T; N]: Default` only covers N ≤ 32, so build the shard array explicitly.
         Telemetry {
+            delivery: delivery::Delivery::default(),
             shards: std::array::from_fn(|_| PaddedShard::default()),
             vhost_index,
             vhost_names,
@@ -674,7 +701,7 @@ impl Telemetry {
         let Some(vh) = s.per_vhost.get(vhost_idx.min(VHOST_OVERFLOW)) else {
             return;
         };
-        vh.duration.record_zero_batch(count);
+        vh.untimed.fetch_add(count, Relaxed);
         match proto {
             hj_core::Proto::Http1 | hj_core::Proto::Http10 => &s.proto_h1,
             hj_core::Proto::Http2 => &s.proto_h2,
@@ -710,6 +737,11 @@ impl Telemetry {
         self.shard().record_request(proto, status, dur, vhost_idx);
     }
 
+    #[inline]
+    pub fn record_replay(&self, proto: hj_core::Proto, status: u16, vhost_idx: usize) {
+        self.shard().record_outcome(proto, status, None, vhost_idx);
+    }
+
     /// Every served request increments exactly one protocol counter. Read the
     /// same sharded counters for the total instead of incrementing it again.
     pub fn requests_total(&self) -> u64 {
@@ -737,6 +769,7 @@ impl Telemetry {
 
     #[inline]
     pub fn record_cache_hit_idx(&self, loopback: bool, vhost_idx: usize) {
+        hj_core::timing::Trace::with_current(|s| s.classify(hj_core::timing::Cache::Hit));
         let s = self.shard();
         s.per_vhost[vhost_idx.min(VHOST_OVERFLOW)]
             .cache_hits
@@ -779,19 +812,19 @@ impl Telemetry {
     /// Record the W-TinyLFU store-admission decision (at `cache_store`): admitted = stored,
     /// rejected = a one-hit-wonder the frequency sketch declined to store/precompress.
     pub fn record_cache_admission(&self, admitted: bool) {
+        hj_core::timing::Trace::with_current(|s| {
+            s.classify(if admitted {
+                hj_core::timing::Cache::Accepted
+            } else {
+                hj_core::timing::Cache::Rejected
+            })
+        });
         let s = self.shard();
         if admitted {
             s.cache_admitted.fetch_add(1, Relaxed);
         } else {
             s.cache_rejected.fetch_add(1, Relaxed);
         }
-    }
-
-    /// 1/`rate` sampler for the fine-grained phase timers (see
-    /// [`TelemetryShard::sample_phase`]). Per-shard tick; the aggregate sampling
-    /// rate is still ≈1/`rate`.
-    pub fn sample_phase(&self, rate: u64) -> bool {
-        self.shard().sample_phase(rate)
     }
 
     /// Sum each counter across all shards (read-side aggregation; scrape/flush only).
@@ -814,7 +847,7 @@ impl Telemetry {
             if idx == 0 {
                 // Global `request_duration` is derived by summing `per_vhost` durations.
                 for vh in &s.0.per_vhost {
-                    agg.merge(&vh.duration.snapshot());
+                    agg.merge_vhost(vh);
                 }
             }
         }
@@ -849,7 +882,7 @@ impl Telemetry {
     fn aggregate_vhost_histogram(&self, i: usize) -> HistogramSnapshot {
         let mut agg = HistogramSnapshot::default();
         for s in &self.shards {
-            agg.merge(&s.0.per_vhost[i].duration.snapshot());
+            agg.merge_vhost(&s.0.per_vhost[i]);
         }
         agg
     }
@@ -997,6 +1030,49 @@ impl Telemetry {
         for (idx, (name, help, _, _)) in self.shards[0].0.histograms().iter().enumerate() {
             self.aggregate_histogram(idx).render_into(name, help, out);
         }
+        let mut measured = HistogramSnapshot::default();
+        let mut untimed = 0;
+        for shard in &self.shards {
+            for vh in &shard.0.per_vhost {
+                measured.merge(&vh.duration.snapshot());
+                untimed += vh.untimed.load(Relaxed);
+            }
+        }
+        measured.render_into(
+            "httpjet_handler_observed_seconds",
+            "Measured handler duration, excluding untimed response replay and transport writes.",
+            out,
+        );
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "# HELP httpjet_handler_untimed_total Responses replayed without a handler duration.\n# TYPE httpjet_handler_untimed_total counter\nhttpjet_handler_untimed_total {untimed}"
+        );
+        out.push_str("# HELP httpjet_phase_eligible_total Invocations eligible for phase timing, including incomplete phases.\n# TYPE httpjet_phase_eligible_total counter\n");
+        for (idx, (_, _, name, _)) in self
+            .shards
+            .first()
+            .into_iter()
+            .flat_map(|s| s.0.histograms())
+            .enumerate()
+        {
+            if let Some(phase) = name.strip_prefix("phase_") {
+                let eligible: u64 = self
+                    .shards
+                    .iter()
+                    .filter_map(|s| {
+                        s.0.histograms()
+                            .get(idx)
+                            .map(|h| h.3.eligible.load(Relaxed))
+                    })
+                    .sum();
+                let _ = writeln!(
+                    out,
+                    "httpjet_phase_eligible_total{{phase=\"{phase}\"}} {eligible}"
+                );
+            }
+        }
+        self.render_delivery(out);
         self.render_per_vhost(out);
     }
 
@@ -1195,7 +1271,8 @@ struct ThreadSample {
     tid: u32,
     class: ThreadClass,
     ticks: u64,
-    slices: u64,
+    /// `None` when `schedstat` could not be read.
+    slices: Option<u64>,
 }
 
 /// Turns per-thread `/proc/self/task/*` readings into monotonic per-class totals.
@@ -1211,20 +1288,33 @@ pub struct CpuSampler {
 }
 
 impl CpuSampler {
-    fn absorb(&mut self, threads: &[ThreadSample]) {
+    /// `unread` are listed threads whose files could not be read (out of descriptors, or
+    /// just exited). They keep their last reading: starting over would count their whole
+    /// life again.
+    fn absorb(&mut self, threads: &[ThreadSample], unread: &[u32]) {
         let mut next = std::collections::HashMap::with_capacity(threads.len());
+        for tid in unread {
+            if let Some(last) = self.last.get(tid) {
+                next.insert(*tid, *last);
+            }
+        }
         for t in threads {
             if t.class == ThreadClass::Other {
                 continue;
             }
+            let slices = t.slices.unwrap_or_else(|| {
+                self.last
+                    .get(&t.tid)
+                    .map_or(0, |(_, _, last_slices)| *last_slices)
+            });
             // A reused tid (or a renamed thread) restarts from zero.
             let (dt, ds) = match self.last.get(&t.tid) {
-                Some(&(class, ticks, slices))
-                    if class == t.class && t.ticks >= ticks && t.slices >= slices =>
+                Some(&(class, last_ticks, last_slices))
+                    if class == t.class && t.ticks >= last_ticks && slices >= last_slices =>
                 {
-                    (t.ticks - ticks, t.slices - slices)
+                    (t.ticks - last_ticks, slices - last_slices)
                 }
-                _ => (t.ticks, t.slices),
+                _ => (t.ticks, slices),
             };
             let acc = &mut self.acc;
             match t.class {
@@ -1239,7 +1329,7 @@ impl CpuSampler {
                 ThreadClass::Uring => acc.ticks_uring += dt,
                 ThreadClass::Other => {}
             }
-            next.insert(t.tid, (t.class, t.ticks, t.slices));
+            next.insert(t.tid, (t.class, t.ticks, slices));
         }
         self.last = next;
     }
@@ -1255,10 +1345,11 @@ impl CpuSampler {
     }
 
     /// Read `/proc/self/task/*` and `/proc/self/stat` (blocking; a few dozen tiny
-    /// procfs reads). A thread that exits mid-scan is skipped; an unreadable process
-    /// stat yields 0 for `ticks_other` and `minflt_total`.
+    /// procfs reads). An unreadable process stat yields 0 for `ticks_other` and
+    /// `minflt_total`.
     fn sample(&mut self) -> CpuTotals {
         let mut threads = Vec::new();
+        let mut unread = Vec::new();
         if let Ok(dir) = std::fs::read_dir("/proc/self/task") {
             for entry in dir.flatten() {
                 let Some(tid) = entry.file_name().to_str().and_then(|t| t.parse().ok()) else {
@@ -1266,6 +1357,7 @@ impl CpuSampler {
                 };
                 let base = entry.path();
                 let Ok(comm) = std::fs::read_to_string(base.join("comm")) else {
+                    unread.push(tid);
                     continue;
                 };
                 let class = classify_thread(comm.trim_end());
@@ -1276,15 +1368,15 @@ impl CpuSampler {
                     .ok()
                     .and_then(|s| parse_proc_stat(&s))
                 else {
+                    unread.push(tid);
                     continue;
                 };
                 let slices = if matches!(class, ThreadClass::Tokio | ThreadClass::UringTls) {
                     std::fs::read_to_string(base.join("schedstat"))
                         .ok()
                         .and_then(|s| parse_schedstat_slices(&s))
-                        .unwrap_or(0)
                 } else {
-                    0
+                    Some(0)
                 };
                 threads.push(ThreadSample {
                     tid,
@@ -1293,8 +1385,8 @@ impl CpuSampler {
                     slices,
                 });
             }
+            self.absorb(&threads, &unread);
         }
-        self.absorb(&threads);
         let process = std::fs::read_to_string("/proc/self/stat")
             .ok()
             .and_then(|s| parse_proc_stat(&s))
@@ -1556,6 +1648,47 @@ mod tests {
     }
 
     #[test]
+    fn independent_phase_strides_and_measured_replays() {
+        let phase = AtomicHistogram::default();
+        for _ in 0..8 {
+            phase.sample();
+        }
+        assert_eq!((0..768).filter(|_| phase.sample()).count(), 48);
+        let t = Telemetry::new(["test".into()]);
+        let shard = t.shard();
+        for i in 0..768 {
+            if shard.phase_rewrite.sample() {
+                shard.phase_rewrite.record(Duration::from_micros(3));
+            }
+            if shard.phase_compress.sample() {
+                shard.phase_compress.record(Duration::from_micros(8));
+            }
+            if i % 2 == 0 && shard.phase_h1_write.sample() {
+                shard.phase_h1_write.record(Duration::from_micros(2));
+            }
+        }
+        let v = t.vhost_idx("test");
+        t.record_requests_batch_200(hj_core::Proto::Http2, v, 47);
+        t.record_replay(hj_core::Proto::Http1, 304, v);
+        t.record_request(hj_core::Proto::Http3, 200, Duration::ZERO, v);
+        let mut out = String::new();
+        t.render_into(&mut out);
+        for line in [
+            "httpjet_phase_rewrite_seconds_count 48",
+            "httpjet_phase_compress_seconds_count 48",
+            "httpjet_phase_h1_write_seconds_count 24",
+            "httpjet_phase_eligible_total{phase=\"compress\"} 768",
+            "httpjet_request_duration_seconds_count 49",
+            "httpjet_handler_observed_seconds_count 1",
+            "httpjet_handler_untimed_total 48",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}");
+        }
+        assert_eq!(t.requests_total(), 49);
+        assert_eq!(t.aggregate_vhost_histogram(v).count, 49);
+    }
+
+    #[test]
     fn record_request_counts_proto_and_status() {
         let t = Telemetry::default();
         let vi = t.vhost_idx("x");
@@ -1743,16 +1876,19 @@ mod tests {
             tid,
             class,
             ticks,
-            slices,
+            slices: Some(slices),
         };
         let mut s = CpuSampler::default();
-        s.absorb(&[
-            t(1, ThreadClass::Tokio, 100, 10),
-            t(2, ThreadClass::Tokio, 50, 5),
-            t(3, ThreadClass::UringTls, 30, 3),
-            t(4, ThreadClass::Uring, 20, 2),
-            t(5, ThreadClass::Other, 1_000, 99),
-        ]);
+        s.absorb(
+            &[
+                t(1, ThreadClass::Tokio, 100, 10),
+                t(2, ThreadClass::Tokio, 50, 5),
+                t(3, ThreadClass::UringTls, 30, 3),
+                t(4, ThreadClass::Uring, 20, 2),
+                t(5, ThreadClass::Other, 1_000, 99),
+            ],
+            &[],
+        );
         let c = s.totals(500, 77);
         assert_eq!(
             (c.ticks_tokio, c.ticks_uring_tls, c.ticks_uring),
@@ -1764,11 +1900,14 @@ mod tests {
 
         // Thread 2 (a blocking-pool thread) exits; its ticks stay counted. Thread 1 moves
         // on; tid 3 is reused by a NEW tls thread with fewer ticks (restarts from zero).
-        s.absorb(&[
-            t(1, ThreadClass::Tokio, 130, 12),
-            t(3, ThreadClass::UringTls, 4, 1),
-            t(4, ThreadClass::Uring, 25, 2),
-        ]);
+        s.absorb(
+            &[
+                t(1, ThreadClass::Tokio, 130, 12),
+                t(3, ThreadClass::UringTls, 4, 1),
+                t(4, ThreadClass::Uring, 25, 2),
+            ],
+            &[],
+        );
         let c = s.totals(600, 80);
         assert_eq!(
             (c.ticks_tokio, c.ticks_uring_tls, c.ticks_uring),
@@ -1778,9 +1917,30 @@ mod tests {
         assert_eq!(c.ticks_other, 600 - 239);
 
         // A tid reappearing under another class is a new thread, not a delta.
-        s.absorb(&[t(1, ThreadClass::Uring, 5, 0)]);
+        s.absorb(&[t(1, ThreadClass::Uring, 5, 0)], &[]);
         assert_eq!(s.totals(0, 0).ticks_uring, 30);
         assert_eq!(s.totals(0, 0).ticks_other, 0, "saturates, never wraps");
+    }
+
+    /// #1522: a thread that could not be read once was counted again from its start.
+    #[test]
+    fn cpu_sampler_keeps_the_last_reading_of_an_unread_thread() {
+        let t = |ticks, slices| ThreadSample {
+            tid: 1,
+            class: ThreadClass::Tokio,
+            ticks,
+            slices,
+        };
+        let mut s = CpuSampler::default();
+        s.absorb(&[t(100, Some(10))], &[]);
+        s.absorb(&[], &[1, 2]);
+        s.absorb(&[t(110, None)], &[]);
+        s.absorb(&[t(115, Some(13))], &[]);
+        let c = s.totals(200, 0);
+        assert_eq!(
+            (c.ticks_tokio, c.slices_tokio, c.ticks_other),
+            (115, 13, 85)
+        );
     }
 
     #[test]
@@ -1968,6 +2128,7 @@ mod tests {
             mtime_secs: 1,
             mtime_nanos: 0,
             inode,
+            change: None,
         };
         for (path, inode) in [("/a", 1), ("/b", 2)] {
             assert!(page_cache.store_static(

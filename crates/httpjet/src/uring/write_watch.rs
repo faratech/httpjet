@@ -65,9 +65,16 @@ pub(crate) struct Slot {
     index: Option<usize>,
     active: bool,
     armed_deadline: Option<Instant>,
+    /// The connection's TCP socket while it is served (see [`Self::bytes_acked`]).
+    pub(crate) tcp_fd: Option<std::os::fd::RawFd>,
 }
 
 impl Slot {
+    /// Bytes the peer has acknowledged so far, where the kernel can say.
+    pub(crate) fn bytes_acked(&self) -> Option<u64> {
+        self.tcp_fd.and_then(hj_h2::server::bytes_acked)
+    }
+
     #[inline]
     pub(crate) fn expired(&self) -> bool {
         if !self.active {

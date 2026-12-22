@@ -60,6 +60,7 @@ pub mod monitor;
 pub mod pool;
 pub mod proto;
 pub mod registry;
+pub mod slabs;
 pub mod supervisor;
 
 pub use cgi::{CgiEnvBuilder, build_cgi_env};
@@ -72,7 +73,8 @@ pub use limits::ResourceLimits;
 pub use monitor::{InFlight, InFlightGuard, Monitor, MonitorConfig};
 pub use pool::{
     DEFAULT_EXTERNAL_GENERATION_PATH, ExternalGeneration, ExternalGenerationWriter, LsapiPool,
-    PoolError, PoolPermit, PoolStats, PooledConn, ReturnGuard,
+    MonoioPermit, MonoioRelease, MonoioWorker, PoolError, PoolPermit, PoolStats, PooledConn,
+    ReturnGuard,
 };
 pub use proto::{
     HEADER_INDEX_LEN, HEADER_OFFSET_LEN, KNOWN_HEADER_COUNT, KNOWN_HEADER_NAMES, LsapiCodec,

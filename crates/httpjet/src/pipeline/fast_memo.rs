@@ -41,6 +41,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,13 +54,79 @@ use super::UaClassifyCache;
 
 const TTL: Duration = Duration::from_secs(1);
 const MAX_ENTRIES: usize = 2048;
+const MAX_KEY_BYTES: usize = 8192;
+const MAX_HEADER_BYTES: usize = 8192;
+const MISS_SLOTS: usize = 8192;
+
+pub(crate) static PRESSURE_ADMISSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+pub(crate) static BYPASSED: std::sync::LazyLock<crate::state::PaddedAtomic> =
+    std::sync::LazyLock::new(crate::state::PaddedAtomic::default);
+
+/// Pack the last pressure turn with each miss fingerprint, only after
+/// saturation. Collisions and a wrapped timestamp can influence an insert,
+/// never a hit. Lookups still compare the full identity and policy.
+struct MissHistory {
+    marks: Box<[u32]>,
+    turns: u64,
+    protect_for: u16,
+}
+
+impl Default for MissHistory {
+    fn default() -> Self {
+        Self {
+            marks: vec![0; MISS_SLOTS].into_boxed_slice(),
+            turns: 0,
+            protect_for: 0,
+        }
+    }
+}
+
+impl MissHistory {
+    const PROTECT_TURNS: u16 = 64;
+
+    #[inline]
+    fn note_hit(&mut self) {
+        self.protect_for = Self::PROTECT_TURNS;
+    }
+
+    fn admit(&mut self, hash: u64) -> bool {
+        const INSERTED: u16 = 1 << 15;
+        let mixed = (hash ^ (hash >> 32)).wrapping_mul(0x9e3779b97f4a7c15);
+        let slot = (mixed as usize >> 12) & (MISS_SLOTS - 1);
+        let tag = ((mixed >> 49) as u16).max(1);
+        let Some(entry) = self.marks.get_mut(slot) else {
+            return true;
+        };
+        let previous = *entry as u16;
+        let turn = self.turns;
+        let age = (turn as u16).wrapping_sub((*entry >> 16) as u16);
+        self.turns = self.turns.wrapping_add(1);
+        let toss = turn.wrapping_mul(0xd1342543de82ef95);
+        if previous & !INSERTED == tag {
+            self.protect_for = Self::PROTECT_TURNS;
+        }
+        let pass = if self.protect_for > 0 {
+            self.protect_for -= 1;
+            // A second miss from far outside capacity should not displace
+            // reusable entries on each sweep. Give recent bypasses a full
+            // chance and sample the rest even when they have a matching tag.
+            (previous == tag && usize::from(age) <= MAX_ENTRIES) || toss >> 59 == 0
+        } else {
+            // Let a new hot set replace an entirely cold one quickly. Leave
+            // occasional gaps to break lockstep eviction at capacity + 1.
+            turn == 0 || toss >> 58 != 0
+        };
+        *entry = ((turn as u32) << 16) | u32::from(if pass { tag | INSERTED } else { tag });
+        pass
+    }
+}
+
 /// Bodies above this never memoize: large files stream/bridge anyway and one
 /// giant `Bytes` per thread per key would pin RAM for no throughput win.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
 /// Per-thread cap on the SUM of memoized body bytes. Without it the worst case
-/// is MAX_ENTRIES x MAX_BODY = 2 GiB per worker; with it, memo RSS is bounded
-/// at workers x 64 MiB. Exceeding it clears the map (same policy as the entry
-/// cap — the hot set re-primes within a second).
+/// is MAX_ENTRIES x MAX_BODY = 2 GiB per worker. Metadata has separate caps.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Distinct vary-sets kept per base key (a crawler and a browser class, a
 /// couple of CORS origins). Overflow drops the bucket rather than growing it.
@@ -281,23 +348,80 @@ pub(super) struct ReplayOptions {
     pub compact_body: bool,
 }
 
+/// Pack the seven variable fields into one allocation. Separate lengths
+/// distinguish adjacent fields even if the concatenation is identical.
+struct StoredKey {
+    lengths: [u16; 7],
+    bytes: Box<[u8]>,
+}
+impl StoredKey {
+    fn fields<'a>(k: &MemoKey<'a>) -> [&'a [u8]; 7] {
+        [
+            k.listener.as_bytes(),
+            k.vhost.as_bytes(),
+            k.host,
+            k.path.as_bytes(),
+            k.query.as_bytes(),
+            k.ae,
+            k.cookie_vary.as_bytes(),
+        ]
+    }
+    fn new(k: &MemoKey) -> Option<Self> {
+        let fields = Self::fields(k);
+        let total: usize = fields.iter().map(|s| s.len()).sum();
+        if total > MAX_KEY_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total);
+        for f in fields {
+            bytes.extend_from_slice(f);
+        }
+        Some(Self {
+            lengths: fields.map(|s| s.len() as u16),
+            bytes: bytes.into_boxed_slice(),
+        })
+    }
+    #[inline]
+    fn matches(&self, k: &MemoKey) -> bool {
+        let mut start = 0;
+        for (field, len) in Self::fields(k).into_iter().zip(self.lengths) {
+            if field.len() != len as usize {
+                return false;
+            }
+            let end = start + field.len();
+            if !field.is_empty() && self.bytes.get(start..end) != Some(field) {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
+    /// Compare only the listener, virtual host, Host field and path. Used
+    /// after a full serve, never as a lookup or authorization decision.
+    fn same_resource(&self, other: &Self) -> bool {
+        let mut bytes = 0;
+        for (&a, &b) in self.lengths.iter().zip(&other.lengths).take(4) {
+            if a != b {
+                return false;
+            }
+            bytes += usize::from(a);
+        }
+        self.bytes.get(..bytes) == other.bytes.get(..bytes)
+    }
+}
+
 struct MemoEntry {
     generation: u64,
     page: Option<crate::lscache::PublicResponseMemo>,
     variant_codec: Option<u8>,
     response_epoch: Option<Arc<str>>,
     purge_epoch: u64,
-    listener: String,
+    identity: StoredKey,
     https: bool,
     h3: bool,
     trusted_proxy: bool,
-    vhost: String,
     host_src: HostSource,
-    host: Vec<u8>,
-    path: String,
-    query: String,
-    ae: Vec<u8>,
-    cookie_vary: String,
     vary: Vec<VaryItem>,
     bandwidth: Option<super::PerConnBandwidth>,
     status: http::StatusCode,
@@ -313,18 +437,63 @@ struct MemoEntry {
     stamped_age_sec: u64,
     replay: ReplayOptions,
     not_modified_headers: Option<Arc<http::HeaderMap>>,
-    body: Bytes,
+    body: Rc<Bytes>,
     expires: Instant,
+}
+
+// A query variation can recur after several other static assets. Store
+// only bucket numbers. An overwritten or missing source merely costs a
+// header comparison. No map, payload, key string or expiry is pinned.
+const HEADER_SOURCES: usize = 512;
+
+struct RepeatedHeaders {
+    fields: Arc<http::HeaderMap>,
+    date: Option<u64>,
+    indexed: bool,
+}
+
+#[derive(Default)]
+struct HeaderSources {
+    last: Option<u64>,
+    by_path: Option<Box<[u64; HEADER_SOURCES]>>,
+}
+
+impl HeaderSources {
+    fn slot(path: &str) -> usize {
+        let mut h = FxHasher::default();
+        h.write(path.as_bytes());
+        h.finish() as usize & (HEADER_SOURCES - 1)
+    }
+
+    fn observe(&mut self, hash: u64, path: &str, indexed: bool) -> Option<u64> {
+        let last = self.last.replace(hash);
+        if !indexed {
+            return last;
+        }
+        let slots = self
+            .by_path
+            .get_or_insert_with(|| Box::new([0; HEADER_SOURCES]));
+        let Some(slot) = slots.get_mut(Self::slot(path)) else {
+            return last;
+        };
+        let old = std::mem::replace(slot, hash);
+        if old == 0 { last } else { Some(old) }
+    }
 }
 
 #[derive(Default)]
 struct Memo {
     /// Base-key hash → the variants (distinct vary-sets) stored under it.
     map: FxHashMap<u64, Vec<MemoEntry>>,
+    static_sources: HeaderSources,
     /// Sum of `body.len()` across every variant (the [`MAX_BYTES`] budget).
     bytes: usize,
     /// Number of variants across `map` (the [`MAX_ENTRIES`] cap).
     count: usize,
+    misses: Option<MissHistory>,
+    /// A conservative lower bound. Removing a key before its deadline can
+    /// cause one early sweep, but cannot delay another key's reclamation.
+    wake_at: Option<Instant>,
     /// `(expires, base-key hash)` per store, split by TTL class so long-lived
     /// (<= 30 s) page entries never head-of-line block reclamation of 1 s static
     /// entries behind them.
@@ -337,10 +506,77 @@ const SHORT_EXPIRY_CUTOFF: Duration = Duration::from_secs(2);
 impl Memo {
     fn clear(&mut self) {
         self.map.clear();
+        self.static_sources = HeaderSources::default();
+        self.misses = None;
+        self.wake_at = None;
         self.expiry_short.clear();
         self.expiry_long.clear();
         self.bytes = 0;
         self.count = 0;
+    }
+
+    /// Request variants of one static asset often produce identical wire
+    /// headers. Share just the finished header map so HPACK can reuse its
+    /// encoded block. Body owners stay distinct for weak replay invalidation.
+    fn previous_static_headers(
+        &mut self,
+        hash: u64,
+        k: &MemoKey<'_>,
+        identity: &StoredKey,
+        body: &Bytes,
+        headers: &http::HeaderMap,
+    ) -> Option<RepeatedHeaders> {
+        static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let by_path = !k.query.is_empty()
+            && *INDEX
+                .get_or_init(|| std::env::var_os("HJ_H2_ASSET_HEADERS").is_none_or(|v| v != "0"));
+        let previous = self.static_sources.observe(hash, k.path, by_path)?;
+        let [old] = self.map.get(&previous)?.as_slice() else {
+            return None;
+        };
+        if old.page.is_some()
+            || old.status != http::StatusCode::OK
+            || old.generation != k.generation
+            || old.h3
+            || old.https != k.https
+            || old.host_src != k.host_src
+            || old.trusted_proxy != k.trusted_proxy
+            || old.purge_epoch != k.purge_epoch
+            || old.response_epoch.as_deref() != k.response_epoch
+            || old.body.len() != body.len()
+            || old.body.as_ptr() != body.as_ptr()
+            || old.headers.len() != headers.len() + usize::from(old.stamp_date)
+            || !identity.same_resource(&old.identity)
+        {
+            return None;
+        }
+        // The stored list is already normalized for a complete 200.
+        // Comparing the entire original list against it makes any field
+        // that still needs stripping or folding take the ordinary path.
+        let mut saved = old.headers.iter();
+        for (name, value) in headers {
+            let (other, field) = saved.next()?;
+            if name != other || value != field || value.is_sensitive() != field.is_sensitive() {
+                return None;
+            }
+        }
+        // An implicit Date is always appended last. It must still be the
+        // exact value we would insert now. Explicit dates remain explicit.
+        let date = if old.stamp_date {
+            let (name, value) = saved.next()?;
+            let (sec, current) = hj_core::http_date_now_with_sec();
+            if name != http::header::DATE || value != current || value.is_sensitive() {
+                return None;
+            }
+            Some(sec)
+        } else {
+            None
+        };
+        Some(RepeatedHeaders {
+            fields: old.headers.clone(),
+            date,
+            indexed: by_path,
+        })
     }
 
     fn queued_len(&self) -> usize {
@@ -348,6 +584,10 @@ impl Memo {
     }
 
     fn push_expiry(&mut self, now: Instant, expires: Instant, h: u64) {
+        if self.wake_at.is_none_or(|at| expires < at) {
+            self.wake_at = Some(expires);
+            super::access_chunk_started();
+        }
         if expires.saturating_duration_since(now) <= SHORT_EXPIRY_CUTOFF {
             self.expiry_short.push_back((expires, h));
         } else {
@@ -415,6 +655,25 @@ impl Memo {
         }
     }
 
+    fn admit(&mut self, hash: u64, len: usize, now: Instant) -> bool {
+        if self.count < MAX_ENTRIES && self.bytes + len <= MAX_BYTES {
+            return true;
+        }
+        self.reclaim_expired(now);
+        if (self.count < MAX_ENTRIES && self.bytes + len <= MAX_BYTES)
+            || self.map.contains_key(&hash)
+            || !PRESSURE_ADMISSION.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .misses
+                .get_or_insert_with(MissHistory::default)
+                .admit(hash)
+        {
+            return true;
+        }
+        BYPASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
     fn evict_for_capacity(&mut self, incoming_bytes: usize, now: Instant) {
         // First drain all expired entries from the fronts of both TTL queues.
         while let Some(&(expires, h)) = self.expiry_short.front() {
@@ -476,6 +735,45 @@ thread_local! {
     static MEMO: RefCell<Memo> = RefCell::new(Memo::default());
 }
 
+pub(crate) fn next_expiry() -> Option<Instant> {
+    MEMO.with(|m| m.borrow().wake_at)
+}
+
+/// A policy deadline can expire before an older item in the same TTL
+/// class. Check behind the head on the timer path only. Preserve FIFO order
+/// and cap the number of retirements per turn. No allocation or sorting.
+pub(super) fn reclaim_idle(now: Instant) -> bool {
+    MEMO.with(|m| {
+        let mut memo = m.borrow_mut();
+        if memo.wake_at.is_none_or(|at| now < at) {
+            return false;
+        }
+        let mut due = [0u64; 64];
+        let mut used = 0;
+        let mut next = None;
+        let mut keep = |&(expires, h): &(Instant, u64)| {
+            if expires <= now
+                && let Some(slot) = due.get_mut(used)
+            {
+                *slot = h;
+                used += 1;
+                return false;
+            }
+            if next.is_none_or(|at| expires < at) {
+                next = Some(expires);
+            }
+            true
+        };
+        memo.expiry_short.retain(&mut keep);
+        memo.expiry_long.retain(keep);
+        memo.wake_at = next;
+        for h in due.into_iter().take(used) {
+            memo.drop_expired(h, now);
+        }
+        next.is_some_and(|at| at <= now)
+    })
+}
+
 const MAX_FILE_PAGE: u64 = 64 * 1024;
 
 /// A public plain file hit names the payload inside an immutable HJPC
@@ -508,6 +806,34 @@ fn file_page_range(resp: &Response) -> Option<(&std::fs::File, u64, usize)> {
 // header probe cannot assume a serial connection, even if H1 primed it.
 pub(super) fn allow_file_replay(proto: Proto, stream_peak: usize) -> bool {
     !cfg!(target_arch = "aarch64") || proto != Proto::Http2 || stream_peak == 1
+}
+
+// Only inline-sized replies may use this exception. H2 accounts both
+// the initial stream and every repeated frame against the same DATA
+// budget and the peer's windows. Keep the smaller ceiling when the
+// per-turn limiter is explicitly disabled.
+fn small_file_limit(setting: Option<&str>, bounded: bool) -> usize {
+    match setting {
+        Some("0") => 0,
+        None | Some("4") if bounded => hj_h2::server::SMALL_BODY_INLINE_MAX.min(4096),
+        _ => 1024,
+    }
+}
+
+#[inline]
+fn small_file_replay(len: usize) -> bool {
+    static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        small_file_limit(
+            std::env::var("HJ_H2_SMALL_FILE_REPLAY").ok().as_deref(),
+            std::env::var_os("HJ_H2_DATA_BATCH_64K").is_none_or(|v| v != "0"),
+        )
+    });
+    cfg!(target_arch = "aarch64") && len != 0 && len <= *LIMIT
+}
+
+pub(super) fn replay_small_plain_page(resp: &Response) -> bool {
+    cfg!(target_arch = "aarch64")
+        && file_page_range(resp).is_some_and(|(_, _, len)| small_file_replay(len))
 }
 
 pub(super) fn file_page_limit(proto: Proto, stream_peak: usize) -> u64 {
@@ -699,17 +1025,6 @@ fn key_hash(k: &MemoKey) -> u64 {
     h.finish()
 }
 
-/// Empty query and encoding fields match by length. The usual string/slice
-/// comparison can still call into libc for a pair of zero-length inputs.
-#[inline]
-fn same_optional_bytes(stored: &[u8], current: &[u8]) -> bool {
-    if current.is_empty() {
-        stored.is_empty()
-    } else {
-        stored == current
-    }
-}
-
 /// Identity guard (page-cache rule 2): a hash collision degrades to a miss,
 /// never a wrong response.
 fn matches(e: &MemoEntry, k: &MemoKey) -> bool {
@@ -719,18 +1034,11 @@ fn matches(e: &MemoEntry, k: &MemoKey) -> bool {
     e.generation == k.generation
         && e.https == k.https
         && e.h3 == (k.proto == Proto::Http3)
-        // A preceding H1 GET can have populated this worker's memo. ARM H2
-        // still needs its stream scheduler or file forwarder for that page.
-        && (k.allow_file_replay || !e.replay.promoted_file)
+        // An H1 or serial H2 request might have primed a larger file.
+        && (k.allow_file_replay || !e.replay.promoted_file || small_file_replay(e.body.len()))
         && e.trusted_proxy == k.trusted_proxy
         && e.host_src == k.host_src
-        && e.listener == k.listener
-        && e.vhost == k.vhost
-        && e.host == k.host
-        && e.path == k.path
-        && same_optional_bytes(e.query.as_bytes(), k.query.as_bytes())
-        && same_optional_bytes(&e.ae, k.ae)
-        && same_optional_bytes(e.cookie_vary.as_bytes(), k.cookie_vary.as_bytes())
+        && e.identity.matches(k)
 }
 
 #[derive(Clone)]
@@ -795,7 +1103,7 @@ pub(super) fn probe_serve_with_inm<E>(
             let body = if hit.status == http::StatusCode::NOT_MODIFIED {
                 Body::Empty
             } else {
-                Body::Full(hit.body)
+                Body::Full((*hit.body).clone())
             };
             let mut response = http::Response::new(body);
             *response.status_mut() = hit.status;
@@ -825,7 +1133,7 @@ pub(super) struct SharedMemoServe {
     pub suppress_h2_hints: bool,
     pub status: http::StatusCode,
     pub headers: Arc<http::HeaderMap>,
-    pub body: Bytes,
+    pub body: Rc<Bytes>,
     pub bandwidth: Option<super::PerConnBandwidth>,
     pub expires: Instant,
 }
@@ -1018,7 +1326,7 @@ pub(super) fn probe_shared_serve_with_inm<E>(
                                 suppress_h2_hints: false,
                                 status: http::StatusCode::NOT_MODIFIED,
                                 headers: nm_headers,
-                                body: Bytes::new(),
+                                body: Rc::new(Bytes::new()),
                                 bandwidth: None,
                                 expires: e.expires,
                             };
@@ -1038,6 +1346,11 @@ pub(super) fn probe_shared_serve_with_inm<E>(
         };
         m.bytes -= removed_bytes;
         m.count -= removed_count;
+        if let Some(misses) = &mut m.misses
+            && matches!(result, Some(Ok(_)))
+        {
+            misses.note_hit();
+        }
         result
     })
 }
@@ -1088,13 +1401,17 @@ pub(super) fn probe(
                 e.stamped_date_sec = sec;
             }
         }
-        let mut resp = http::Response::new(Body::Full(e.body.clone()));
+        let mut resp = http::Response::new(Body::Full((*e.body).clone()));
         *resp.status_mut() = e.status;
         if let Some(rate) = e.bandwidth {
             resp.extensions_mut().insert(rate);
         }
         *resp.headers_mut() = (*e.headers).clone();
-        Some((resp, e.page.clone()))
+        let page = e.page.clone();
+        if let Some(misses) = &mut m.misses {
+            misses.note_hit();
+        }
+        Some((resp, page))
     })
 }
 
@@ -1128,6 +1445,23 @@ pub(super) fn store_until_opts(
     policy_deadline: Instant,
     replay: ReplayOptions,
 ) -> bool {
+    install(k, vary, resp, now, policy_deadline, replay).is_some()
+}
+
+/// Installation always owns a new key, expiry and body. Only the header
+/// list can already have an exact HPACK representation on the connection.
+pub(super) struct Installed {
+    pub(super) repeated: Option<hj_core::SharedHeaders>,
+}
+
+pub(super) fn install(
+    k: &MemoKey,
+    vary: Vec<VaryItem>,
+    resp: &Response,
+    now: Instant,
+    policy_deadline: Instant,
+    replay: ReplayOptions,
+) -> Option<Installed> {
     let page = resp
         .extensions()
         .get::<crate::lscache::PublicResponseMemo>()
@@ -1147,7 +1481,7 @@ pub(super) fn store_until_opts(
                 | http::StatusCode::GONE
         ) || resp.headers().contains_key(http::header::SET_COOKIE)))
     {
-        return false;
+        return None;
     }
     let (stamp_age, stamped_age_sec, page_deadline) = match page.as_ref() {
         Some(p) => {
@@ -1169,64 +1503,68 @@ pub(super) fn store_until_opts(
     };
     let expires = (now + page_ttl).min(policy_deadline).min(page_deadline);
     if expires <= Instant::now() {
-        return false;
+        return None;
     }
 
     let Body::Full(body) = resp.body() else {
-        return false;
+        return None;
     };
     if body.len() > MAX_BODY {
-        return false;
+        return None;
     }
     if vary
         .iter()
         .any(|v| matches!(v, VaryItem::Header { value: Some(b), .. } if b.len() > MAX_VARY_VALUE))
     {
-        return false;
+        return None;
     }
     let h = key_hash(k);
-    // A cloned HeaderMap has no spare entry capacity, so stamping Date on each replay
-    // regrew the whole header array (a ~6 KiB realloc + copy on the forum, re-faulting
-    // fresh pages under MIMALLOC_PURGE_DELAY=0). Store the slot; a replay overwrites it.
-    let mut headers = if page.is_some() {
-        // A hit can expose HeaderValue slices of a larger metadata buffer.
-        // Own compact values instead of pinning that buffer in this extra memo.
-        if resp.headers().len() > 64 {
-            return false;
-        }
-        let mut compact = http::HeaderMap::with_capacity(resp.headers().len() + 1);
-        let mut charge = 0usize;
-        for (name, value) in resp.headers() {
-            charge = charge
-                .saturating_add(name.as_str().len())
-                .saturating_add(value.len())
-                .saturating_add(64);
-            if charge > 8192 {
-                return false;
-            }
-            let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) else {
-                return false;
-            };
-            compact.append(name.clone(), value);
-        }
-        compact
-    } else {
-        resp.headers().clone()
-    };
-    // Pre-strip hop-by-hop headers and duplicate Content-Length once at store
-    // time so H2/H3 writers can serialize directly from `SharedHeaders` (#1296).
-    hj_core::strip_hop_by_hop_response(&mut headers);
-    hj_core::sanitize_h2_h3_body_headers(&mut headers, false, resp.status(), false);
-    let stamp_date = !headers.contains_key(http::header::DATE);
-    let stamped_date_sec = if stamp_date {
-        let (sec, date_val) = hj_core::http_date_now_with_sec();
-        headers.insert(http::header::DATE, date_val);
-        sec
-    } else {
-        0
-    };
-    let headers = Arc::new(headers);
+    if !MEMO.with(|m| m.borrow_mut().admit(h, body.len(), now)) {
+        return None;
+    }
+    if resp.headers().len() > 64 || vary.len() > 32 {
+        return None;
+    }
+    let identity = StoredKey::new(k)?;
+    let header_bytes: usize = resp
+        .headers()
+        .iter()
+        .map(|(n, v)| n.as_str().len() + v.len() + 64)
+        .sum();
+    let vary_bytes: usize = vary
+        .iter()
+        .map(|v| match v {
+            VaryItem::Header { value, .. } => value.as_ref().map_or(0, Bytes::len),
+            VaryItem::UaClass { raw_ua, .. } => raw_ua.as_ref().map_or(0, Bytes::len),
+        })
+        .sum();
+    if header_bytes + vary_bytes > MAX_HEADER_BYTES {
+        return None;
+    }
     let is_page = page.is_some();
+    let previous = if !is_page
+        && !k.has_cookie
+        && k.proto == Proto::Http2
+        && resp.status() == http::StatusCode::OK
+        && !resp.headers().contains_key(http::header::LINK)
+        && !resp.headers().contains_key(http::header::SET_COOKIE)
+    {
+        MEMO.with(|m| {
+            m.borrow_mut()
+                .previous_static_headers(h, k, &identity, body, resp.headers())
+        })
+    } else {
+        None
+    };
+    let (headers, date, repeated) = if let Some(shared) = previous {
+        let repeated = shared
+            .indexed
+            .then(|| hj_core::SharedHeaders(shared.fields.clone()));
+        (shared.fields, shared.date, repeated)
+    } else {
+        let (headers, date) = prepare_headers(resp, is_page)?;
+        (headers, date, None)
+    };
     let variant_codec = if is_page {
         crate::lscache::response_variant_codec(resp)
     } else {
@@ -1238,28 +1576,22 @@ pub(super) fn store_until_opts(
         variant_codec,
         response_epoch: k.response_epoch.map(Arc::from),
         purge_epoch: k.purge_epoch,
-        listener: k.listener.to_owned(),
+        identity,
         https: k.https,
         h3: k.proto == Proto::Http3,
         trusted_proxy: k.trusted_proxy,
-        vhost: k.vhost.to_owned(),
         host_src: k.host_src,
-        host: k.host.to_owned(),
-        path: k.path.to_owned(),
-        query: k.query.to_owned(),
-        ae: k.ae.to_owned(),
-        cookie_vary: k.cookie_vary.to_owned(),
         vary,
         bandwidth: resp.extensions().get::<super::PerConnBandwidth>().copied(),
         status: resp.status(),
         headers,
-        stamp_date,
+        stamp_date: date.is_some(),
         suppress_h2_hints: resp
             .extensions()
             .get::<hj_core::SuppressH2EarlyHints>()
             .is_some()
             && resp.headers().contains_key(http::header::LINK),
-        stamped_date_sec,
+        stamped_date_sec: date.unwrap_or(0),
         stamp_age,
         stamped_age_sec,
         replay,
@@ -1267,16 +1599,18 @@ pub(super) fn store_until_opts(
         // Held for the memo's TTL. A pooled egress buffer (marked `FreshBody` by its producer)
         // or a page-cache body (which may slice a larger backing allocation) is copied out so
         // the memo entry cannot pin a multi-MiB parent buffer beyond its accounted length.
-        body: if (is_page && !replay.compact_body)
-            || resp
-                .extensions()
-                .get::<hj_core::FreshBody>()
-                .is_some_and(|fresh| fresh.names(body))
-        {
-            Bytes::copy_from_slice(body)
-        } else {
-            body.clone()
-        },
+        body: Rc::new(
+            if (is_page && !replay.compact_body)
+                || resp
+                    .extensions()
+                    .get::<hj_core::FreshBody>()
+                    .is_some_and(|fresh| fresh.names(body))
+            {
+                Bytes::copy_from_slice(body)
+            } else {
+                body.clone()
+            },
+        ),
         expires,
     };
     MEMO.with(|m| {
@@ -1292,7 +1626,8 @@ pub(super) fn store_until_opts(
         let Memo {
             map, bytes, count, ..
         } = &mut *m;
-        let bucket = map.entry(h).or_default();
+        // Most exact keys have one variant. Grow only if a second arrives.
+        let bucket = map.entry(h).or_insert_with(|| Vec::with_capacity(1));
         if let Some(i) = bucket
             .iter()
             .position(|e| matches(e, k) && vary_same(&e.vary, &entry.vary))
@@ -1300,7 +1635,7 @@ pub(super) fn store_until_opts(
             *bytes -= bucket[i].body.len();
             *bytes += entry.body.len();
             bucket[i] = entry;
-            return true;
+            return;
         }
         if bucket.len() >= MAX_VARIANTS {
             for e in bucket.drain(..) {
@@ -1311,13 +1646,54 @@ pub(super) fn store_until_opts(
         *bytes += entry.body.len();
         *count += 1;
         bucket.push(entry);
-        true
-    })
+    });
+    Some(Installed { repeated })
+}
+
+fn prepare_headers(resp: &Response, is_page: bool) -> Option<(Arc<http::HeaderMap>, Option<u64>)> {
+    // A cloned HeaderMap has no spare entry capacity, so stamping Date on each replay
+    // regrew the whole header array (a ~6 KiB realloc + copy on the forum, re-faulting
+    // fresh pages under MIMALLOC_PURGE_DELAY=0). Store the slot; a replay overwrites it.
+    let mut headers = if is_page {
+        // A hit can expose HeaderValue slices of a larger metadata buffer.
+        // Own compact values instead of pinning that buffer in this extra memo.
+        let mut compact = http::HeaderMap::with_capacity(resp.headers().len() + 1);
+        for (name, value) in resp.headers() {
+            let value = http::HeaderValue::from_bytes(value.as_bytes()).ok()?;
+            compact.append(name.clone(), value);
+        }
+        compact
+    } else {
+        resp.headers().clone()
+    };
+    // Pre-strip hop-by-hop headers and duplicate Content-Length once at store
+    // time so H2/H3 writers can serialize directly from `SharedHeaders` (#1296).
+    hj_core::strip_hop_by_hop_response(&mut headers);
+    hj_core::sanitize_h2_h3_body_headers(&mut headers, false, resp.status(), false);
+    let stamp_date = !headers.contains_key(http::header::DATE);
+    let stamped_date_sec = if stamp_date {
+        let (sec, date_val) = hj_core::http_date_now_with_sec();
+        headers.insert(http::header::DATE, date_val);
+        Some(sec)
+    } else {
+        None
+    };
+    Some((Arc::new(headers), stamped_date_sec))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_file_replay_requires_the_http2_turn_budget_for_larger_replies() {
+        assert_eq!(small_file_limit(None, true), 4096);
+        assert_eq!(small_file_limit(Some("4"), true), 4096);
+        assert_eq!(small_file_limit(None, false), 1024);
+        assert_eq!(small_file_limit(Some("4"), false), 1024);
+        assert_eq!(small_file_limit(Some("1"), true), 1024);
+        assert_eq!(small_file_limit(Some("0"), true), 0);
+    }
 
     fn file_page_response() -> Response {
         use std::os::unix::fs::FileExt;
@@ -2222,6 +2598,414 @@ mod tests {
             let m = m.borrow();
             (m.count, m.bytes, m.map.len(), m.queued_len())
         })
+    }
+
+    #[test]
+    fn admission_breaks_fifo_cycle_without_dropping_key_fields() {
+        let t = Instant::now();
+        let request = req(&[]);
+        let ua = ua_cache();
+        let mut hits = 0usize;
+        MEMO.with(|m| m.borrow_mut().clear());
+        for n in 0..32768 {
+            let query = format!("id={}", n % (MAX_ENTRIES + 1));
+            let mut k = key("/item", b"");
+            k.query = &query;
+            if let Some((r, _)) = probe(&k, &request, &ua, t) {
+                assert!(matches!(r.body(),Body::Full(b) if b.as_ref()==query.as_bytes()));
+                hits += 1;
+            } else {
+                let r = Response::new(Body::Full(Bytes::copy_from_slice(query.as_bytes())));
+                store(&k, vec![], &r, t);
+            }
+        }
+        assert!(hits > 26000, "{hits}");
+        assert_eq!(accounting().0, MAX_ENTRIES);
+        let mut k = key("/a", b"b");
+        k.query = "x";
+        let mut other = key("/ax", b"b");
+        other.query = "";
+        assert!(!StoredKey::new(&k).unwrap().matches(&other));
+        let huge = "z".repeat(MAX_KEY_BYTES);
+        other.query = &huge;
+        assert!(StoredKey::new(&other).is_none());
+    }
+
+    #[test]
+    fn rotating_static_sources_are_only_hints_to_existing_buckets() {
+        let mut sources = HeaderSources::default();
+        assert_eq!(sources.observe(1, "/a", false), None);
+        assert_eq!(sources.observe(2, "/b", false), Some(1));
+        assert!(sources.by_path.is_none());
+        let other = ["/b", "/c", "/d", "/e"]
+            .into_iter()
+            .find(|p| HeaderSources::slot(p) != HeaderSources::slot("/a"))
+            .unwrap();
+        assert_eq!(sources.observe(3, "/a", true), Some(2));
+        assert_eq!(sources.observe(4, other, true), Some(3));
+        assert_eq!(sources.observe(5, "/a", true), Some(3));
+        assert_eq!(sources.observe(6, other, true), Some(4));
+
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        let mut a = key("/a", b"");
+        a.proto = Proto::Http2;
+        a.query = "v=1";
+        let b = MemoKey { path: other, ..a };
+        let c = MemoKey { query: "v=2", ..a };
+        let mut response = resp(b"same bytes");
+        response.headers_mut().insert(
+            http::header::DATE,
+            http::HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+        );
+        for key in [&a, &b, &c] {
+            assert!(store_until_opts(
+                key,
+                vec![],
+                &response,
+                now,
+                now + TTL,
+                ReplayOptions::default()
+            ));
+        }
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let first = &m.map[&key_hash(&a)][0];
+            let separate = &m.map[&key_hash(&b)][0];
+            let same = &m.map[&key_hash(&c)][0];
+            assert!(!Arc::ptr_eq(&first.headers, &separate.headers));
+            assert!(!Rc::ptr_eq(&first.body, &same.body));
+            assert_eq!(
+                Arc::ptr_eq(&first.headers, &same.headers),
+                m.static_sources.by_path.is_some()
+            );
+            assert_eq!(m.count, 3);
+            m.clear();
+            assert!(m.static_sources.by_path.is_none());
+        });
+    }
+
+    #[test]
+    fn identical_static_headers_preserve_distinct_keys_owners_and_expiries() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        let mut a = key("/asset", b"");
+        a.proto = Proto::Http2;
+        a.query = "v=1";
+        let b = MemoKey { query: "v=2", ..a };
+        let other = MemoKey { query: "v=3", ..a };
+        let mut response = resp(b"same asset");
+        response.headers_mut().insert(
+            http::header::DATE,
+            http::HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"),
+        );
+        for (key, ms) in [(&a, 50), (&b, 900)] {
+            assert!(store_until_opts(
+                key,
+                vec![],
+                &response,
+                now,
+                now + Duration::from_millis(ms),
+                ReplayOptions::default()
+            ));
+        }
+        let body = MEMO.with(|m| {
+            let m = m.borrow();
+            let first = &m.map[&key_hash(&a)];
+            let second = &m.map[&key_hash(&b)];
+            assert_eq!(first.capacity(), 1);
+            assert_eq!(second.capacity(), 1);
+            assert!(Arc::ptr_eq(&first[0].headers, &second[0].headers));
+            assert!(!Rc::ptr_eq(&first[0].body, &second[0].body));
+            assert_eq!(m.bytes, 2 * b"same asset".len());
+            Rc::downgrade(&first[0].body)
+        });
+        let req = req(&[]);
+        let cache = ua_cache();
+        assert!(probe(&other, &req, &cache, now).is_none());
+        let later = now + Duration::from_millis(120);
+        MEMO.with(|m| m.borrow_mut().reclaim_expired(later));
+        assert!(body.upgrade().is_none());
+        assert!(probe(&a, &req, &cache, later).is_none());
+        assert!(probe(&b, &req, &cache, later).is_some());
+        MEMO.with(|m| m.borrow_mut().clear());
+    }
+
+    #[test]
+    fn query_reuse_falls_back_for_uncanonical_headers_and_stale_dates() {
+        use http::HeaderValue;
+        use http::header::{CONNECTION, CONTENT_LENGTH, DATE};
+        let fixed = HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT");
+        for kind in ["fold", "hop", "stale", "sensitive", "date"] {
+            MEMO.with(|m| m.borrow_mut().clear());
+            let mut first = key("/resource", b"");
+            first.proto = Proto::Http2;
+            first.query = "a";
+            let next = MemoKey {
+                query: "b",
+                ..first
+            };
+            let now = Instant::now();
+            let mut response = resp(b"same");
+            response
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("4"));
+            if kind != "stale" {
+                response.headers_mut().insert(DATE, fixed.clone());
+            }
+            store(&first, Vec::new(), &response, now);
+            match kind {
+                "fold" => {
+                    response
+                        .headers_mut()
+                        .append(CONTENT_LENGTH, HeaderValue::from_static("4"));
+                }
+                "hop" => {
+                    response
+                        .headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("x-extra"));
+                    response
+                        .headers_mut()
+                        .insert("x-extra", HeaderValue::from_static("local"));
+                }
+                "stale" => MEMO.with(|m| {
+                    let mut m = m.borrow_mut();
+                    let entry = &mut m.map.get_mut(&key_hash(&first)).unwrap()[0];
+                    Arc::make_mut(&mut entry.headers).insert(DATE, fixed.clone());
+                }),
+                "sensitive" => response
+                    .headers_mut()
+                    .get_mut(CONTENT_LENGTH)
+                    .unwrap()
+                    .set_sensitive(true),
+                _ => {
+                    assert_eq!(kind, "date");
+                    response.headers_mut().remove(DATE);
+                }
+            }
+            let stored = install(
+                &next,
+                Vec::new(),
+                &response,
+                now,
+                now + TTL,
+                ReplayOptions::default(),
+            )
+            .unwrap();
+            assert!(stored.repeated.is_none(), "{kind}");
+            MEMO.with(|m| {
+                let m = m.borrow();
+                let got = &m.map[&key_hash(&next)][0].headers;
+                assert!(!got.contains_key(CONNECTION) && !got.contains_key("x-extra"));
+                assert_eq!(got.get_all(CONTENT_LENGTH).iter().count(), 1);
+                assert_eq!(got[CONTENT_LENGTH].is_sensitive(), kind == "sensitive");
+                assert_eq!(got[DATE] != fixed, matches!(kind, "date" | "stale"));
+            });
+        }
+        MEMO.with(|m| m.borrow_mut().clear());
+    }
+
+    #[test]
+    fn distinct_headers_bodies_and_scopes_do_not_share_static_headers() {
+        use http::HeaderValue;
+        for reason in [
+            "value",
+            "repeat",
+            "sensitivity",
+            "order",
+            "body",
+            "path",
+            "host",
+            "generation",
+            "link",
+            "cookie",
+        ] {
+            MEMO.with(|m| m.borrow_mut().clear());
+            let now = Instant::now();
+            let mut a = key("/asset", b"");
+            a.proto = Proto::Http2;
+            a.query = "one";
+            let mut b = MemoKey { query: "two", ..a };
+            let mut first = resp(b"original");
+            let mut next = resp(b"original");
+            for r in [&mut first, &mut next] {
+                r.headers_mut()
+                    .insert("x-one", HeaderValue::from_static("one"));
+                r.headers_mut()
+                    .append("x-many", HeaderValue::from_static("a"));
+                r.headers_mut()
+                    .append("x-many", HeaderValue::from_static("b"));
+                if reason == "link" {
+                    r.headers_mut().insert(
+                        http::header::LINK,
+                        HeaderValue::from_static("</asset>; rel=preload"),
+                    );
+                }
+            }
+            match reason {
+                "value" => {
+                    next.headers_mut()
+                        .insert("x-one", HeaderValue::from_static("two"));
+                }
+                "repeat" => {
+                    next.headers_mut()
+                        .append("x-many", HeaderValue::from_static("c"));
+                }
+                "sensitivity" => next
+                    .headers_mut()
+                    .get_mut("x-one")
+                    .unwrap()
+                    .set_sensitive(true),
+                "order" => {
+                    next.headers_mut()
+                        .insert("x-many", HeaderValue::from_static("b"));
+                    next.headers_mut()
+                        .append("x-many", HeaderValue::from_static("a"));
+                }
+                "body" => *next.body_mut() = Body::Full(Bytes::from_static(b"modified")),
+                "path" => b.path = "/other",
+                "host" => b.host = b"another.example",
+                "generation" => b.generation += 1,
+                "cookie" => b.has_cookie = true,
+                _ => {}
+            }
+            store(&a, vec![], &first, now);
+            store(&b, vec![], &next, now);
+            MEMO.with(|m| {
+                let m = m.borrow();
+                let x = &m.map[&key_hash(&a)][0];
+                let y = &m.map[&key_hash(&b)][0];
+                assert!(!Arc::ptr_eq(&x.headers, &y.headers), "{reason}");
+                if reason == "sensitivity" {
+                    assert!(y.headers["x-one"].is_sensitive());
+                }
+            });
+        }
+        MEMO.with(|m| m.borrow_mut().clear());
+    }
+
+    #[test]
+    fn first_sightings_at_capacity_are_sampled_and_repeat_misses_admitted() {
+        let mut seen = MissHistory::default();
+        assert!(seen.admit(100));
+        seen.note_hit();
+        assert!(!seen.admit(101));
+        assert!(seen.admit(101));
+        let n = (0..32768)
+            .filter(|&i| {
+                seen.note_hit();
+                seen.admit(i + 512)
+            })
+            .count();
+        assert!((990..=1060).contains(&n), "{n}");
+        let cold = (0..32768).filter(|&i| seen.admit(i + 65536)).count();
+        assert!(cold > 31000, "{cold}");
+    }
+
+    #[test]
+    fn admission_prefers_near_repeats_after_pressure_and_wrap() {
+        let mut history = MissHistory::default();
+        history.turns = 65534;
+        history.note_hit();
+        assert!(!history.admit(11));
+        history.turns += 3;
+        assert!(history.admit(11));
+        assert!(!history.admit(22));
+        history.turns += MAX_ENTRIES as u64;
+        assert!(!history.admit(22));
+        assert!(history.admit(22));
+    }
+
+    #[test]
+    fn a_cycle_twice_the_item_limit_keeps_reusable_exact_responses() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        let r = req(&[]);
+        let c = ua_cache();
+        let mut hits = 0;
+        for n in 0..32768 {
+            let query = format!("n={}", n % (MAX_ENTRIES * 2));
+            let mut k = key("/item", b"");
+            k.query = &query;
+            if let Some((response, _)) = probe(&k, &r, &c, now) {
+                assert!(
+                    matches!(response.body(), Body::Full(body) if body.as_ref() == query.as_bytes())
+                );
+                hits += 1;
+            } else {
+                let value = Response::new(Body::Full(Bytes::copy_from_slice(query.as_bytes())));
+                store(&k, Vec::new(), &value, now);
+            }
+        }
+        assert!(hits >= 11_000, "{hits}");
+        assert_eq!(accounting().0, MAX_ENTRIES);
+    }
+
+    #[test]
+    fn new_popular_set_recovers_after_a_scan() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        let r = req(&[]);
+        let c = ua_cache();
+        let mut hits = 0;
+        for n in 0..16384 {
+            let id = if n < 8192 { n } else { 16384 + n % MAX_ENTRIES };
+            let path = format!("/scan/{id}");
+            let k = key(&path, b"");
+            if probe(&k, &r, &c, now).is_some() {
+                hits += 1;
+            } else {
+                store(&k, vec![], &resp(b"ok"), now);
+            }
+        }
+        assert!(hits >= 6000, "{hits}");
+        assert_eq!(accounting().0, MAX_ENTRIES);
+    }
+
+    #[test]
+    fn idle_expiry_releases_hint_payloads_without_interrupting_writes() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        let k = key("/file", b"");
+        store(&k, vec![], &resp(b"body"), now);
+        let (hint, in_flight) = MEMO.with(|m| {
+            let memo = m.borrow();
+            let body = &memo.map[&key_hash(&k)][0].body;
+            (Rc::downgrade(body), (**body).clone())
+        });
+        for n in 0..80 {
+            let path = format!("/asset/{n}");
+            store(&key(&path, b""), vec![], &resp(b"other"), now);
+        }
+        assert!(!reclaim_idle(now));
+        assert!(hint.upgrade().is_some());
+        assert!(reclaim_idle(now + TTL));
+        assert!(hint.upgrade().is_none());
+        assert_eq!(in_flight.as_ref(), b"body");
+        assert!(!reclaim_idle(now + TTL));
+        assert_eq!(accounting(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn idle_reaping_honors_an_earlier_deadline_behind_the_head() {
+        MEMO.with(|m| m.borrow_mut().clear());
+        let now = Instant::now();
+        assert_eq!(next_expiry(), None);
+        let earlier = now + Duration::from_millis(25);
+        store(&key("/longer", b""), vec![], &resp(b"live"), now);
+        assert_eq!(next_expiry(), Some(now + TTL));
+        let mut waiting = std::pin::pin!(super::super::access_chunk_pending());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending());
+        store_until(&key("/sooner", b""), vec![], &resp(b"stale"), now, earlier);
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_ready());
+        assert_eq!(next_expiry(), Some(earlier));
+        assert!(!reclaim_idle(earlier));
+        assert_eq!(accounting(), (1, 4, 1, 1));
+        assert_eq!(next_expiry(), Some(now + TTL));
+        assert!(!reclaim_idle(now + TTL));
+        assert_eq!(accounting(), (0, 0, 0, 0));
+        assert_eq!(next_expiry(), None);
     }
 
     #[test]

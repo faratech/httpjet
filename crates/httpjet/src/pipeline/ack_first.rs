@@ -103,9 +103,42 @@ pub(crate) struct Counters {
     pub(crate) resent: AtomicU64,
     /// After an acknowledgement, the script answered below 400.
     pub(crate) script_ok: AtomicU64,
-    /// After an acknowledgement, the script answered 400 or above, failed, or was never
-    /// received by PHP within the resend window.
-    pub(crate) script_error: AtomicU64,
+    /// After an acknowledgement, the script refused the request itself.
+    pub(crate) script_4xx: AtomicU64,
+    /// After an acknowledgement, the script answered 500 or above.
+    pub(crate) script_5xx: AtomicU64,
+    /// After an acknowledgement, PHP died, timed out, or never received the request
+    /// within the resend window. The cause is logged.
+    pub(crate) script_failed: AtomicU64,
+}
+
+/// How the script of an acknowledged request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptEnd {
+    Ok,
+    ClientError,
+    ServerError,
+    Failed,
+}
+
+impl ScriptEnd {
+    pub(crate) fn of(status: http::StatusCode) -> Self {
+        match status.as_u16() {
+            0..400 => Self::Ok,
+            400..500 => Self::ClientError,
+            _ => Self::ServerError,
+        }
+    }
+
+    pub(crate) fn count(self) {
+        let counter = match self {
+            Self::Ok => &COUNTERS.script_ok,
+            Self::ClientError => &COUNTERS.script_4xx,
+            Self::ServerError => &COUNTERS.script_5xx,
+            Self::Failed => &COUNTERS.script_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) static COUNTERS: Counters = Counters {
@@ -116,11 +149,13 @@ pub(crate) static COUNTERS: Counters = Counters {
     unanswered: AtomicU64::new(0),
     resent: AtomicU64::new(0),
     script_ok: AtomicU64::new(0),
-    script_error: AtomicU64::new(0),
+    script_4xx: AtomicU64::new(0),
+    script_5xx: AtomicU64::new(0),
+    script_failed: AtomicU64::new(0),
 };
 
 impl Counters {
-    pub(crate) fn snapshot(&self) -> [(&'static str, u64); 8] {
+    pub(crate) fn snapshot(&self) -> [(&'static str, u64); 10] {
         [
             ("acked", self.acked.load(Ordering::Relaxed)),
             ("overflow", self.overflow.load(Ordering::Relaxed)),
@@ -129,7 +164,9 @@ impl Counters {
             ("unanswered", self.unanswered.load(Ordering::Relaxed)),
             ("resent", self.resent.load(Ordering::Relaxed)),
             ("script_ok", self.script_ok.load(Ordering::Relaxed)),
-            ("script_error", self.script_error.load(Ordering::Relaxed)),
+            ("script_4xx", self.script_4xx.load(Ordering::Relaxed)),
+            ("script_5xx", self.script_5xx.load(Ordering::Relaxed)),
+            ("script_failed", self.script_failed.load(Ordering::Relaxed)),
         ]
     }
 }

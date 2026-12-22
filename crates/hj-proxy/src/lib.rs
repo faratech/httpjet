@@ -57,7 +57,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 pub use headers::is_websocket_upgrade;
-pub use pool::{PeerSnapshot, RequestReservation, Upstream, UpstreamPool};
+pub use pool::{PeerSnapshot, RequestReservation, Upstream, UpstreamPool, client_config_builder};
 pub use target::{ProxyTarget, TargetParseError};
 
 use crate::error::ProxyError;
@@ -1030,6 +1030,7 @@ fn into_streaming_response_with_drain(
     h1_drain: Option<H1DrainHold>,
 ) -> Response {
     let (mut parts, incoming) = resp.into_parts();
+    hj_core::handler::UpstreamServerError::Proxy(parts.status).attach(&mut parts.extensions);
     // Judged before sanitize strips Transfer-Encoding: with neither framing an HTTP/1
     // body ends at the upstream's close, which a cut connection also produces.
     // A Transfer-Encoding whose last coding is not `chunked` is read to the close too.
@@ -1252,6 +1253,7 @@ fn wrap_body_inactivity_timeout(
 struct UploadProgress {
     base: tokio::time::Instant,
     last_ms: std::sync::atomic::AtomicU64,
+    unbounded: std::sync::atomic::AtomicBool,
 }
 
 impl UploadProgress {
@@ -1261,7 +1263,19 @@ impl UploadProgress {
         UploadProgress {
             base: tokio::time::Instant::now(),
             last_ms: std::sync::atomic::AtomicU64::new(0),
+            unbounded: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Lift the body's inactivity limit: the gRPC call has answered, so its client may
+    /// listen without sending for as long as the call lives.
+    fn lift_limit(&self) {
+        self.unbounded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn limited(&self) -> bool {
+        !self.unbounded.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn record(&self, done: bool) {
@@ -1360,10 +1374,12 @@ impl HttpBody for InactivityBody {
                 std::task::Poll::Ready(opt)
             }
             std::task::Poll::Pending => match this.sleep.as_mut().poll(cx) {
-                std::task::Poll::Ready(()) => {
+                std::task::Poll::Ready(())
+                    if this.progress.as_ref().is_none_or(|p| p.limited()) =>
+                {
                     std::task::Poll::Ready(Some(Err(Box::new(BodyInactivityTimeout) as BoxError)))
                 }
-                std::task::Poll::Pending => std::task::Poll::Pending,
+                _ => std::task::Poll::Pending,
             },
         }
     }

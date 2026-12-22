@@ -1,6 +1,6 @@
 use std::{
     cmp,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     mem,
     ops::{Bound, Index, IndexMut, Range, RangeBounds},
 };
@@ -280,12 +280,23 @@ impl IndexMut<SpaceId> for [PacketSpace; 3] {
 /// O(1) ring-buffer replacement for `BTreeMap<u64, SentPacket>` keyed by monotonic
 /// packet number. Uses `Option<SentPacket>` slots so occasional gaps from
 /// `PacketNumberFilter` (RFC 9000 §21.4) never shift indices.
+///
+/// A packet that stays unacknowledged while later ones leave the queue would pin one
+/// empty slot per packet sent since, for as long as the peer withholds that ACK. Once
+/// the ring is mostly empty slots its oldest packets move to `stragglers`.
 #[derive(Debug, Default)]
 pub(super) struct SentPacketQueue {
+    /// Packet number of the first slot of `entries`.
     base: u64,
     entries: VecDeque<Option<SentPacket>>,
+    /// Occupied slots of `entries`.
     len: usize,
+    /// Packets numbered below `base`.
+    stragglers: BTreeMap<u64, SentPacket>,
 }
+
+/// Ring length below which empty slots are not worth reclaiming.
+const SPARSE_RING_MIN: usize = 256;
 
 impl SentPacketQueue {
     pub(super) fn new() -> Self {
@@ -294,13 +305,15 @@ impl SentPacketQueue {
 
     #[inline]
     pub(super) fn get(&self, pn: &u64) -> Option<&SentPacket> {
-        let idx = pn.checked_sub(self.base)? as usize;
-        self.entries.get(idx)?.as_ref()
+        match pn.checked_sub(self.base) {
+            Some(idx) => self.entries.get(idx as usize)?.as_ref(),
+            None => self.stragglers.get(pn),
+        }
     }
 
     #[inline]
     pub(super) fn insert(&mut self, pn: u64, packet: SentPacket) -> Option<SentPacket> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && pn >= self.base {
             self.base = pn;
             self.entries.push_back(Some(packet));
             self.len = 1;
@@ -321,25 +334,37 @@ impl SentPacketQueue {
             }
             self.entries.push_back(Some(packet));
             self.len += 1;
+            self.reclaim_empty_slots();
             None
         } else {
-            let lead = (self.base - pn) as usize;
-            for _ in 1..lead {
-                self.entries.push_front(None);
+            self.stragglers.insert(pn, packet)
+        }
+    }
+
+    /// Keep the ring at least a quarter full. Every slot is popped at most once, so this
+    /// costs nothing beyond the push that created it.
+    #[inline]
+    fn reclaim_empty_slots(&mut self) {
+        while self.entries.len() > SPARSE_RING_MIN && self.len * 4 < self.entries.len() {
+            if let Some(Some(packet)) = self.entries.pop_front() {
+                self.stragglers.insert(self.base, packet);
+                self.len -= 1;
             }
-            self.entries.push_front(Some(packet));
-            self.base = pn;
-            self.len += 1;
-            None
+            self.base += 1;
         }
     }
 
     #[inline]
     pub(super) fn remove(&mut self, pn: &u64) -> Option<SentPacket> {
-        let idx = pn.checked_sub(self.base)? as usize;
+        let Some(idx) = pn.checked_sub(self.base) else {
+            return self.stragglers.remove(pn);
+        };
+        let idx = idx as usize;
         let packet = self.entries.get_mut(idx)?.take()?;
         self.len -= 1;
         if self.len == 0 {
+            // Later numbers only: what is below stays with `stragglers`.
+            self.base += self.entries.len() as u64;
             self.entries.clear();
         } else if idx == 0 {
             while matches!(self.entries.front(), Some(None)) {
@@ -352,17 +377,23 @@ impl SentPacketQueue {
 
     #[inline]
     pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
-        self.entries.iter().filter_map(Option::as_ref)
+        self.stragglers
+            .values()
+            .chain(self.entries.iter().filter_map(Option::as_ref))
     }
 
     #[inline]
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> {
-        self.entries.iter_mut().filter_map(Option::as_mut)
+        self.stragglers
+            .values_mut()
+            .chain(self.entries.iter_mut().filter_map(Option::as_mut))
     }
 
     #[inline]
     pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
-        self.entries.into_iter().flatten()
+        self.stragglers
+            .into_values()
+            .chain(self.entries.into_iter().flatten())
     }
 
     #[inline]
@@ -390,12 +421,18 @@ impl SentPacketQueue {
             ((lo - self.base) as usize, (hi - self.base) as usize)
         };
         let base = self.base;
-        (idx_start..idx_end).filter_map(move |i| {
+        // Skipped without a lookup when empty; `BTreeMap::range` panics on start > end.
+        let stragglers = (!self.stragglers.is_empty() && start < end)
+            .then(|| self.stragglers.range(start..end))
+            .into_iter()
+            .flatten()
+            .map(|(pn, packet)| (*pn, packet));
+        stragglers.chain((idx_start..idx_end).filter_map(move |i| {
             self.entries
                 .get(i)
                 .and_then(Option::as_ref)
                 .map(|pkt| (base + i as u64, pkt))
-        })
+        }))
     }
 }
 
@@ -1239,6 +1276,85 @@ mod test {
         acks.insert_one(2, t3);
         acks.packet_received(t3, 2, true, &dedup);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
+    }
+
+    fn sent_packet(size: u16) -> SentPacket {
+        SentPacket {
+            path_generation: 0,
+            time_sent: Instant::now(),
+            size,
+            ack_eliciting: true,
+            largest_acked: None,
+            retransmits: ThinRetransmits::default(),
+            stream_frames: Default::default(),
+        }
+    }
+
+    /// A peer that never acknowledges one packet must not make the queue remember an
+    /// empty slot for every packet sent and acknowledged after it.
+    #[test]
+    fn a_withheld_ack_does_not_grow_the_sent_queue() {
+        let mut queue = SentPacketQueue::new();
+        queue.insert(0, sent_packet(1));
+        queue.insert(1, sent_packet(1));
+        for pn in 2..100_000 {
+            queue.insert(pn, sent_packet(1));
+            assert!(queue.remove(&pn).is_some());
+            assert!(queue.entries.len() <= 2 * SPARSE_RING_MIN, "at {pn}");
+        }
+        assert!(queue.entries.capacity() <= 4 * SPARSE_RING_MIN);
+        assert_eq!(
+            queue.range(0..200_000).map(|(pn, _)| pn).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(queue.remove(&0).is_some());
+        assert!(queue.get(&0).is_none() && queue.get(&1).is_some());
+    }
+
+    /// The queue answers as the `BTreeMap` it replaces, with ACKs in any order.
+    #[test]
+    fn sent_queue_matches_a_btree_map() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for keep_one_in in [2u32, 9, 400] {
+            let mut queue = SentPacketQueue::new();
+            let mut model = BTreeMap::new();
+            let mut next = 0u64;
+            for step in 0..20_000u32 {
+                next += 1 + u64::from(rng.random_range(0..50u32) == 0);
+                let size = rng.random_range(0..1500u16);
+                queue.insert(next, sent_packet(size));
+                model.insert(next, size);
+                if rng.random_range(0..keep_one_in) != 0 {
+                    let back = u64::from(rng.random_range(0..6u32));
+                    let pn = next.saturating_sub(back);
+                    assert_eq!(queue.remove(&pn).map(|p| p.size), model.remove(&pn));
+                }
+                if step % 97 == 0 {
+                    let from = rng.random_range(0..=next);
+                    let to = rng.random_range(0..=next + 2);
+                    let seen: Vec<_> =
+                        queue.range(from..to).map(|(pn, p)| (pn, p.size)).collect();
+                    let want: Vec<_> = model
+                        .iter()
+                        .filter(|(pn, _)| (from..to).contains(*pn))
+                        .map(|(pn, size)| (*pn, *size))
+                        .collect();
+                    assert_eq!(seen, want);
+                    let oldest = model.keys().next().copied().unwrap_or(0);
+                    assert_eq!(queue.get(&oldest).map(|p| p.size), model.get(&oldest).copied());
+                    assert!(queue.values().map(|p| p.size).eq(model.values().copied()));
+                    assert!(queue.values_mut().map(|p| p.size).eq(model.values().copied()));
+                    if rng.random_range(0..40u32) == 0 {
+                        for pn in std::mem::take(&mut model).into_keys() {
+                            assert!(queue.remove(&pn).is_some());
+                        }
+                        assert_eq!(queue.values().count(), 0);
+                    }
+                }
+            }
+            assert!(queue.into_values().map(|p| p.size).eq(model.into_values()));
+        }
     }
 
     #[test]

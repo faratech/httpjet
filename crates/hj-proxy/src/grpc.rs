@@ -258,6 +258,7 @@ impl Proxy {
                         _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
                         _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
                     };
+                    progress.lift_limit();
                     (
                         crate::into_streaming_response(response, None),
                         Call::Dedicated {
@@ -319,6 +320,7 @@ impl Proxy {
 
 fn shared_response(resp: http::Response<StreamBody>) -> Response {
     let (mut parts, body) = resp.into_parts();
+    hj_core::handler::UpstreamServerError::Proxy(parts.status).attach(&mut parts.extensions);
     if !parts.headers.contains_key(http::header::CONTENT_LENGTH)
         || parts
             .headers

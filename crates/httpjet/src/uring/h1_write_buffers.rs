@@ -31,7 +31,14 @@ fn find_h1_date_value_offset(head: &[u8]) -> Option<usize> {
     None
 }
 
+/// Most bytes a pipelined batch holds, and how many such buffers a thread keeps. A batch
+/// buffer belongs to the write in progress, so idle connections hold none.
+pub(super) const BATCH_CAPACITY: usize = 57_344;
+const POOLED_BATCHES_MAX: usize = 4;
+
 thread_local! {
+    static POOLED_BATCHES: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static POOLED_RESP_BUFS: std::cell::RefCell<Vec<ResponseBuffers>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -39,9 +46,31 @@ thread_local! {
 /// Drop pooled H1 response buffers (and any `shared_wire` `Bytes` they retain)
 /// on the calling worker thread during mimalloc OS-trim collection.
 pub(crate) fn clear_pooled_response_buffers() {
+    POOLED_BATCHES.with(|cell| cell.borrow_mut().clear());
     POOLED_RESP_BUFS.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.clear();
+        }
+    });
+}
+
+/// An empty buffer for one batch of pipelined responses. It is not `ResponseBuffers::head`:
+/// taking that one drops the cached response the batch is copied from.
+pub(super) fn take_batch() -> Vec<u8> {
+    POOLED_BATCHES
+        .with(|cell| cell.borrow_mut().pop())
+        .unwrap_or_default()
+}
+
+pub(super) fn recycle_batch(mut batch: Vec<u8>) {
+    if batch.capacity() == 0 || batch.capacity() > 2 * BATCH_CAPACITY {
+        return;
+    }
+    batch.clear();
+    POOLED_BATCHES.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        if pool.len() < POOLED_BATCHES_MAX {
+            pool.push(batch);
         }
     });
 }
@@ -80,6 +109,7 @@ impl ResponseBuffers {
     /// templates so the next connection can hit on Request #1 without re-serializing.
     pub(super) fn return_to_pool(mut self) {
         self.send_slot.disarm();
+        self.send_slot.tcp_fd = None;
         if self.head.capacity() > RETAIN_HEAD_CAPACITY {
             self.head = Vec::new();
             self.shared_head = None;

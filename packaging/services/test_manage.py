@@ -152,6 +152,40 @@ class GenericStateTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("start", "1.0.0-1"))
         self.assertEqual(self.manager.link.resolve(), self.manager.prefix / "releases/1.0.0-1/bin/httpjet")
 
+    def test_rolled_back_unit_is_reloaded_before_the_old_version_starts(self):
+        self.install("1.0.0-1")
+        state = self.manager.load()
+        state.update(init="systemd", activated=True)
+        self.manager.save(state)
+        unit = self.manager.path("/usr/local/lib/systemd/system/httpjet.service")
+        loaded, started = [], []
+        def run(command, **options):
+            if [str(part) for part in command] == ["systemctl", "daemon-reload"]:
+                loaded.append(unit.read_bytes())
+            return subprocess.CompletedProcess(command, 1, "", "")
+        def service(action, state):
+            self.manager.active = action == "start"
+            if action == "start":
+                started.append((state["current"], loaded[-1]))
+                if state["current"] == "1.2.0-1":
+                    raise generic.InstallError("candidate not ready")
+        self.manager.active = True
+        self.manager.running = lambda state: self.manager.active
+        self.manager.service = service
+        for release in ("1.1.0-1", "1.2.0-1"):
+            packaged = self.payload(release) / "share/httpjet/services/systemd/httpjet.service"
+            packaged.write_bytes(packaged.read_bytes() + b"# " + release.encode() + b"\n")
+        def install(release):
+            self.manager.install(self.payload(release), release, "amd64", "systemd",
+                                 "https://example.invalid/releases", self.key, "A" * 40)
+        with patch.object(generic, "run", side_effect=run):
+            install("1.1.0-1")
+            with self.assertRaisesRegex(generic.InstallError, "candidate not ready"):
+                install("1.2.0-1")
+        self.assertEqual([release for release, _ in started], ["1.1.0-1", "1.2.0-1", "1.1.0-1"])
+        for release, definition in started:
+            self.assertTrue(definition.endswith(b"# " + release.encode() + b"\n"), release)
+
     def test_readiness_requires_exact_pid_private_file_and_fresh_start(self):
         runtime = self.manager.ready.parent
         runtime.mkdir(parents=True)

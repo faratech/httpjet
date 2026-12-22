@@ -40,6 +40,9 @@ mod php_env_tests;
 #[path = "header_mutation_tests.rs"]
 mod header_mutation_tests;
 
+#[path = "native_route_tests.rs"]
+mod native_route_tests;
+
 const LISTENER: &str = "http";
 const VHOST: &str = "testvh";
 const CANON_HOST: &str = "canon.test";
@@ -330,6 +333,7 @@ pub(super) fn build_state_opts(
             suffix: "php".into(),
             kind: ContextKind::Lsapi,
             handler: "php".into(),
+            path_prefix: String::new(),
         }],
         ..VHostConfig::default()
     };
@@ -568,6 +572,7 @@ async fn cgi_route_summary_reloads_and_missing_processor_fails_closed() {
         suffix: "fcgi".into(),
         kind: ContextKind::Cgi,
         handler: "missing-fastcgi".into(),
+        path_prefix: String::new(),
     });
     let routed = ServerState::reload(&initial, Arc::new(with_route)).unwrap();
     assert!(routed.has_cgi_script_routes);
@@ -2219,6 +2224,7 @@ async fn errordocument_declared_cgi_with_missing_processor_never_serves_source()
         suffix: "fcgi".into(),
         kind: ContextKind::Cgi,
         handler: "missing-fastcgi".into(),
+        path_prefix: String::new(),
     });
     let state = ServerState::reload(&initial, Arc::new(with_route)).unwrap();
 
@@ -2334,6 +2340,7 @@ async fn unsupported_normalized_script_handler_fails_closed() {
         suffix: "tmpl".into(),
         kind: ContextKind::Other,
         handler: "misspelled-type".into(),
+        path_prefix: String::new(),
     });
     let routed = ServerState::reload(&initial, Arc::new(next)).unwrap();
 
@@ -3356,6 +3363,45 @@ async fn serve_page_with_validator(
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_static_queries_can_share_headers_but_never_request_ids_or_hits() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let root = temp_root("static-query-headers");
+    std::fs::write(root.join("query.txt"), b"original bytes").unwrap();
+    for request_ids in [false, true] {
+        let mut state = build_state(root.clone());
+        Arc::get_mut(&mut state).unwrap().request_id_header = request_ids;
+        let mut ids = std::collections::HashSet::new();
+        let mut repeated = 0;
+        for seq in 0..16 {
+            let path = format!("/query.txt?ids={request_ids}&item={seq}");
+            let response = serve_file_page_as(&state, &path, Proto::Http2)
+                .await
+                .expect("eligible static GET");
+            let response = hj_core::stamp_date(response);
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let fields = if let Some(h) = response.extensions().get::<hj_core::SharedHeaders>() {
+                assert!(!request_ids);
+                assert!(response.headers().is_empty());
+                repeated += 1;
+                h.0.as_ref()
+            } else {
+                response.headers()
+            };
+            assert_eq!(fields.get_all(header::DATE).iter().count(), 1);
+            assert!(fields.contains_key(header::ETAG));
+            if request_ids {
+                assert!(ids.insert(fields["x-request-id"].clone()));
+            }
+            assert_eq!(&body_bytes(response.into_body())[..], b"original bytes");
+        }
+        assert_eq!(state.metrics.fast_memo_hits.load(Relaxed), 0);
+        let indexed = std::env::var_os("HJ_H2_ASSET_HEADERS").is_none_or(|v| v != "0");
+        assert_eq!(repeated != 0, indexed && !request_ids);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn promoted_file_pages_revalidate_against_the_entry_and_keep_full_get_replay() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3393,18 +3439,13 @@ fn promoted_file_pages_revalidate_against_the_entry_and_keep_full_get_replay() {
                 )
                 .await;
                 let before = hits();
-                let memoized = !(files && cfg!(target_arch = "aarch64") && proto == Proto::Http2);
                 for _ in 0..3 {
                     let r = serve_file_page_as(&state, &path, proto).await.unwrap();
                     let (body, truncated) = crate::uring::bridge::buffer_body(r.into_body()).await;
                     assert!(!truncated);
                     assert_eq!(body, b"stored body"[..]);
                 }
-                assert_eq!(
-                    hits() - before,
-                    u64::from(memoized),
-                    "{proto:?}, file={files}"
-                );
+                assert_eq!(hits() - before, 1, "{proto:?}, file={files}");
                 let warmed = hits();
                 let r = serve_page_with_validator(&state, &path, proto, Some(tag))
                     .await
@@ -3432,7 +3473,7 @@ fn promoted_file_pages_revalidate_against_the_entry_and_keep_full_get_replay() {
                 let old = hits();
                 let r = serve_file_page_as(&state, &path, proto).await.unwrap();
                 assert_eq!(r.status(), http::StatusCode::OK);
-                assert_eq!(hits() - old, u64::from(memoized));
+                assert_eq!(hits() - old, 1);
                 store.purge_all();
                 assert!(!is_cache_hit(
                     serve_page_with_validator(&state, &path, proto, Some(tag))
@@ -3468,7 +3509,14 @@ fn h1_warmup_preserves_h2_file_scheduling_and_buffered_replay() {
             }
             let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
             let hits = || state.metrics.fast_memo_hits.load(Relaxed);
-            for payload in [&[b's'; 16384][..], &[b'l'; 65536][..]] {
+            for payload in [
+                &[b'a'; 1024][..],
+                &[b'b'; 1025][..],
+                &[b'c'; 4096][..],
+                &[b'd'; 4097][..],
+                &[b's'; 16384][..],
+                &[b'l'; 65536][..],
+            ] {
                 let path = format!("/mixed-{files}-{}.html", payload.len());
                 seed_public_entry(&state, &store, &path, payload).await;
                 let before = hits();
@@ -3477,7 +3525,7 @@ fn h1_warmup_preserves_h2_file_scheduling_and_buffered_replay() {
                     assert!(matches!(r.body(), Body::Full(b) if b.as_ref() == payload));
                 }
                 assert_eq!(hits() - before, 1);
-                let scheduled = files && cfg!(target_arch = "aarch64");
+                let scheduled = files && cfg!(target_arch = "aarch64") && payload.len() > 4096;
                 for _ in 0..2 {
                     let start = hits();
                     let r = serve_file_page_as(&state, &path, Proto::Http2)
@@ -3514,7 +3562,11 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
         .unwrap();
     let _region = tokio.enter();
     crate::uring::build_core_runtime().unwrap().block_on(async {
-        let cases: [(&str, &'static [u8]); 5] = [
+        let cases: [(&str, &'static [u8]); 9] = [
+            ("tiny", &[b'x'; 1024]),
+            ("tiny-plus", &[b'y'; 1025]),
+            ("replay-limit", &[b'z'; 4096]),
+            ("over-replay-limit", &[b'w'; 4097]),
             ("single-frame", &[b'a'; 16384]),
             ("over-frame", &[b'b'; 16385]),
             ("two-frames", &[b'd'; 32768]),
@@ -3534,6 +3586,7 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
             let state = build_state_full(root.clone(), vec![], vec![], Some(store.clone()), None);
             let path = format!("/disk-{name}.html");
             seed_public_entry(&state, &store, &path, payload).await;
+            let memo = !cfg!(target_arch = "aarch64") || payload.len() <= 4096;
             for hit in 0..3 {
                 let response = serve_file_page_as(&state, &path, Proto::Http2)
                     .await
@@ -3545,9 +3598,7 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
                     .map_or_else(|| response.headers(), |shared| shared.0.as_ref());
                 assert_eq!(headers[header::CONTENT_LENGTH], payload.len().to_string());
                 let bytes = match response.into_body() {
-                    Body::Stream(body)
-                        if cfg!(target_arch = "aarch64") && hit > 0 && payload.len() <= 16384 =>
-                    {
+                    Body::Stream(body) if !memo && hit > 0 && payload.len() <= 16384 => {
                         assert_eq!(
                             http_body::Body::size_hint(&body).exact(),
                             Some(payload.len() as u64)
@@ -3560,17 +3611,11 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
                         assert!(!truncated);
                         bytes
                     }
-                    Body::Full(bytes)
-                        if !cfg!(target_arch = "aarch64")
-                            || (hit == 0 && payload.len() <= 16384) =>
-                    {
-                        bytes
-                    }
+                    Body::Full(bytes) if memo || (hit == 0 && payload.len() <= 16384) => bytes,
                     _ => panic!("unexpected HTTP/2 file delivery for {name}"),
                 };
                 assert_eq!(bytes.as_ref(), payload);
             }
-            let memo = !cfg!(target_arch = "aarch64");
             assert_eq!(
                 state.metrics.fast_memo_stores.load(Relaxed),
                 u64::from(memo)
@@ -3595,7 +3640,7 @@ fn h2_file_page_delivery_keeps_exact_lengths_and_replays_only_supported_sizes() 
                         &conn,
                         &mut req,
                         false,
-                        peak,
+                        peak.into(),
                         &mut resume,
                         &mut prefix,
                     )
@@ -4412,6 +4457,69 @@ mod resolved_static_rewrite_e2e {
             "application/x-rewritten-static"
         );
         assert_same_response(full, fast, b"ancestor target");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #1484: a rewrite out of a directory leaves that directory's rules behind, as an
+    /// internal redirect does, whichever path serves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_directory_does_not_govern_the_target_of_a_rewrite_out_of_it() {
+        let root = temp_root("rewrite-out-of-directory");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("front.html"), b"front controller").unwrap();
+        std::fs::write(root.join("front.php"), b"<?php // source").unwrap();
+        std::fs::write(
+            root.join(".htaccess"),
+            "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\n\
+             RewriteRule \\.asset$ /front.php [L]\n\
+             RewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule . /front.html [L]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sub/.htaccess"),
+            "<FilesMatch \"^front\\.\">\nRequire all denied\n</FilesMatch>\n\
+             <Files \"secret.txt\">\nRequire all denied\n</Files>\n\
+             Header set X-Source sub\nSetHandler none\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sub/secret.txt"), b"secret").unwrap();
+        let state = build_state_inner(
+            root.clone(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            None,
+            None,
+            |config| {
+                config.php_config = Some(hj_core::config::PhpConfig {
+                    suffixes: vec!["php".into()],
+                    ..Default::default()
+                });
+            },
+        );
+        for path in ["/sub/missing", "/sub/deep/missing"] {
+            let full = run(&state, request(path, None)).await;
+            assert_eq!(full.status(), http::StatusCode::OK, "{path}");
+            assert_eq!(full.headers()["x-source"], "sub");
+            let fast = fast_serve_req(&state, &request(path, None))
+                .await
+                .expect("the ancestor chain is already loaded");
+            assert_same_response(full, fast, b"front controller");
+        }
+        // Its own files keep their rules, and so does a target inside it.
+        for path in ["/sub/secret.txt", "/sub/front.html"] {
+            let resp = run(&state, request(path, None)).await;
+            assert_eq!(resp.status(), http::StatusCode::FORBIDDEN, "{path}");
+        }
+        // `SetHandler none` there must not turn the parent's script into a download.
+        let script = run(&state, request("/sub/missing.asset", None)).await;
+        assert_eq!(script.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!identity_bytes(script).starts_with(b"<?php"));
+        assert!(
+            fast_serve_req(&state, &request("/sub/missing.asset", None))
+                .await
+                .is_none_or(|resp| resp.status() != http::StatusCode::OK)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5282,6 +5390,48 @@ fn cookie_header_with_non_ascii_byte_is_still_classified() {
     );
 }
 
+/// The on-core page-cache path reads the same cookies: one non-ASCII byte in another
+/// crumb must not turn a member into a guest who may be served the public page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_ascii_cookie_byte_never_serves_a_member_the_public_page() {
+    let doc_root = temp_root("member-non-ascii-cookie");
+    let mut cfg = hj_pagecache::StoreConfig::default();
+    cfg.private_enabled = true;
+    cfg.private_user_cookie = "xf_user".into();
+    cfg.private_session_cookie = "xf_session".into();
+    cfg.standard_cc_vhosts.push(VHOST.into());
+    let store = Arc::new(hj_pagecache::PageStore::new(cfg));
+    let state = build_state_full(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(store.clone()),
+        None,
+    );
+    seed_public_entry(&state, &store, "/page", b"guest page").await;
+    let with_cookie = |cookie: &'static [u8]| {
+        let mut req = get(CANON_HOST, "/page", None);
+        req.headers_mut().insert(
+            header::COOKIE,
+            http::HeaderValue::from_bytes(cookie).unwrap(),
+        );
+        req
+    };
+    let guest = fast_serve_req(&state, &with_cookie(b"x=\xc3\xa9")).await;
+    assert!(is_cache_hit(guest.as_ref()), "a guest is served on-core");
+    for member in [
+        &b"xf_user=7; xf_session=member; x=\xc3\xa9"[..],
+        &b"x=\x80; xf_user=7; xf_session=member"[..],
+    ] {
+        let served = fast_serve_req(&state, &with_cookie(member)).await;
+        assert!(
+            !is_cache_hit(served.as_ref()),
+            "a member was served the public page"
+        );
+    }
+    std::fs::remove_dir_all(doc_root).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewrite_cond_on_cookie_sees_a_non_ascii_cookie_line() {
     let doc_root = temp_root("cookie_rw");
@@ -5522,6 +5672,93 @@ pub(crate) async fn unified_access_line(state: &Arc<ServerState>, needle: &str) 
         "no access-log line containing {needle:?} in {}",
         path.display()
     );
+}
+
+/// #1502: two writers on one file each rotate it, and the one that did not goes on
+/// writing to the archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vhosts_that_share_a_log_file_share_its_rotation() {
+    let doc_root = temp_root("shared-log");
+    let logs = doc_root.join("shared");
+    std::fs::create_dir_all(&logs).unwrap();
+    let file = |rolling_bytes| hj_core::config::VhostLogFile {
+        path: logs.join("sites.log"),
+        rolling_bytes,
+        keep_days: 0,
+        log_headers: 0,
+        log_notes: Vec::new(),
+    };
+    let state = build_state_inner(
+        doc_root.clone(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        None,
+        None,
+        |config| {
+            let first = config.vhosts.values().next().unwrap().clone();
+            for name in ["a.test", "b.test"] {
+                let mut decl = first.clone();
+                decl.name = name.into();
+                let vhost = Arc::make_mut(decl.config.as_mut().unwrap());
+                vhost.access_log_file = Some(file(1000));
+                vhost.error_log_file = Some(file(1000));
+                config.vhosts.insert(name.into(), decl);
+            }
+        },
+    );
+    assert!(crate::state::conflicting_log_files(&state.server).is_empty());
+    let mut differing = state.server.as_ref().clone();
+    let vhost = differing.vhosts.get_mut("b.test").unwrap();
+    let config = Arc::make_mut(vhost.config.as_mut().unwrap());
+    config.access_log_file.as_mut().unwrap().keep_days = 7;
+    let conflicts = crate::state::conflicting_log_files(&differing);
+    assert!(
+        conflicts.len() == 1 && conflicts[0].contains("those of vhost 'a.test' apply"),
+        "{conflicts:?}"
+    );
+    let mut unified = state.server.as_ref().clone();
+    let vhost = unified.vhosts.get_mut("b.test").unwrap();
+    let config = Arc::make_mut(vhost.config.as_mut().unwrap());
+    config.access_log_file.as_mut().unwrap().path =
+        unified.server_root.join("logs/httpjet_access.log");
+    let conflicts = crate::state::conflicting_log_files(&unified);
+    assert!(
+        conflicts.len() == 1 && conflicts[0].contains("those of the server's access log apply"),
+        "{conflicts:?}"
+    );
+
+    let line = "x".repeat(99);
+    state.vhost_access_logs["a.test"].logger.log_line(&line);
+    state.vhost_access_logs["b.test"].logger.log_line(&line);
+    state.vhost_error_logs["b.test"].log_line(&line);
+    for _ in 0..8 {
+        state.vhost_access_logs["a.test"].logger.log_line(&line);
+    }
+    for name in ["a.test", "b.test"] {
+        let access = state.vhost_access_logs[name].logger.as_ref().clone();
+        access.shutdown().await;
+        state.vhost_error_logs[name]
+            .as_ref()
+            .clone()
+            .shutdown()
+            .await;
+    }
+    let mut sizes: Vec<u64> = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, [100, 1000], "one full archive and the new live file");
+
+    // Its writer has stopped, so this line is shed.
+    state.vhost_access_logs["a.test"].logger.log_line(&line);
+    let metrics = crate::metrics::render(&state);
+    for total in ["access", "error"] {
+        let want = format!("\nhttpjet_log_{total}_dropped_lines_total 1\n");
+        assert!(metrics.contains(&want), "{want}");
+    }
+    let _ = std::fs::remove_dir_all(doc_root);
 }
 
 // #914: a non-ASCII User-Agent / Referer is logged escaped, not as "-".
@@ -8414,6 +8651,62 @@ async fn fast_memo_never_replays_a_target_chain_ip_deny() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The routed-prefix memo skips the target's own access chain on a hit, so a cached page
+/// whose URL is a symlink into a directory with an address rule must not enter it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_memo_never_skips_a_symlink_targets_ip_deny() {
+    use std::sync::atomic::Ordering;
+    let root = temp_root("prefix-target-ip-deny");
+    std::fs::create_dir(root.join("restricted")).unwrap();
+    std::fs::create_dir(root.join("pub")).unwrap();
+    for name in ["pub/plain.html", "restricted/page.html"] {
+        std::fs::write(root.join(name), b"cached").unwrap();
+    }
+    std::fs::write(
+        root.join("restricted/.htaccess"),
+        "Order Allow,Deny\nAllow from all\nDeny from 203.0.113.7\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        root.join("restricted/page.html"),
+        root.join("pub/page.html"),
+    )
+    .unwrap();
+    std::fs::write(root.join(".htaccess"), "# root\n").unwrap();
+    let mut cfg = hj_pagecache::StoreConfig::default();
+    cfg.standard_cc_vhosts.push(VHOST.into());
+    let store = Arc::new(hj_pagecache::PageStore::new(cfg));
+    let state = build_state_full(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(store.clone()),
+        None,
+    );
+    let cookied = |path: &str| get_with(CANON_HOST, path, &[("cookie", "_ga=1")]);
+    let hits = || state.metrics.prefix_memo_hits.load(Ordering::Relaxed);
+    let allowed = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    for path in ["/pub/plain.html", "/pub/page.html"] {
+        seed_public_entry(&state, &store, path, b"cached").await;
+        let before = hits();
+        for _ in 0..3 {
+            let served = fast_serve_from(&state, allowed, &cookied(path)).await;
+            assert!(is_cache_hit(served.as_ref()), "{path}");
+        }
+        if path == "/pub/plain.html" {
+            assert!(hits() > before, "control: a plain target is memoized");
+        }
+    }
+    let denied = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+    assert!(
+        fast_serve_from(&state, denied, &cookied("/pub/page.html"))
+            .await
+            .is_none(),
+        "the prefix memo served a client the target chain denies"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// (#1023) A precompressed sibling the static handler substitutes may be a
 /// symlink into a directory with its own `.htaccess`. That chain's revalidation
 /// deadline bounds the memo entry exactly like the request chain's (#557): a
@@ -11165,6 +11458,12 @@ async fn page_cache_bypasses_chains_reading_the_client_address() {
         "hit",
         "a keyed chain must stay cacheable"
     );
+    // #1521: only the hits of a `[P]` route were counted.
+    let metrics = crate::metrics::render(&state);
+    for counter in ["hits", "misses"] {
+        let want = format!("httpjet_cache_{counter}_by_vhost{{vhost=\"{VHOST}\"}} 1\n");
+        assert!(metrics.contains(&want), "{want}");
+    }
     upstream.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -12753,7 +13052,7 @@ async fn concurrent_fast_serve_declines_do_not_cross_contaminate_prefix_out() {
     let (res_a, res_b) = tokio::join!(
         crate::pipeline::fast_serve::fast_serve_inner(
             &state,
-            "Default",
+            LISTENER,
             ip_a,
             local,
             40001,
@@ -12771,7 +13070,7 @@ async fn concurrent_fast_serve_declines_do_not_cross_contaminate_prefix_out() {
         ),
         crate::pipeline::fast_serve::fast_serve_inner(
             &state,
-            "Default",
+            LISTENER,
             ip_b,
             local,
             40002,
@@ -12791,10 +13090,16 @@ async fn concurrent_fast_serve_declines_do_not_cross_contaminate_prefix_out() {
     assert!(res_a.is_none());
     assert!(res_b.is_none());
     if let Some(pa) = prefix_a {
+        let crate::uring::bridge::PreparedPrefix::Checked(pa) = *pa else {
+            panic!("a POST must not use the GET route hint")
+        };
         assert_eq!(pa.client_ip, ip_a);
         assert!(!pa.effective_https);
     }
     if let Some(pb) = prefix_b {
+        let crate::uring::bridge::PreparedPrefix::Checked(pb) = *pb else {
+            panic!("a POST must not use the GET route hint")
+        };
         assert_eq!(pb.client_ip, ip_b);
         assert!(pb.effective_https);
     }

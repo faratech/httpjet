@@ -39,14 +39,70 @@ use hashbrown::{HashMap as HbHashMap, HashSet as HbHashSet};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use parking_lot::Mutex;
 
+/// The three disjoint portions of an individual store. A phase may be
+/// absent if the commit was vetoed before it began.
+#[derive(Default)]
+pub struct StoreTiming {
+    pub prepare: Option<Duration>,
+    pub lock_wait: Option<Duration>,
+    pub publish: Option<Duration>,
+}
+
+#[derive(Default)]
+pub struct StoreOptions<'a> {
+    pub ticket: Option<&'a Publication>,
+    /// Preserve the epoch barrier when an eligible background store must
+    /// run in the foreground due to resource pressure.
+    pub fallback_generation: Option<u64>,
+    pub timing: Option<&'a mut StoreTiming>,
+    pub decision: Option<crate::shadow::Decision>,
+}
+
+#[derive(Default)]
+struct PublicationSlots {
+    keys: [Mutex<HashMap<u64, u64>>; 32],
+    next: AtomicU64,
+}
+impl PublicationSlots {
+    fn stripe(&self, hash: u64) -> &Mutex<HashMap<u64, u64>> {
+        let [first, ..] = &self.keys;
+        self.keys
+            .get(hash as usize % self.keys.len())
+            .unwrap_or(first)
+    }
+    fn invalidate(&self, hash: u64) -> parking_lot::MutexGuard<'_, HashMap<u64, u64>> {
+        let mut keys = self.stripe(hash).lock();
+        keys.remove(&hash);
+        keys
+    }
+}
+
+/// An exact, single-owner reservation. Dropping an invalidated ticket never
+/// retires its replacement, including after a vary specification is removed.
+pub struct Publication {
+    slots: Arc<PublicationSlots>,
+    hash: u64,
+    stamp: u64,
+    generation: u64,
+}
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let mut keys = self.slots.stripe(self.hash).lock();
+        if keys.get(&self.hash) == Some(&self.stamp) {
+            keys.remove(&self.hash);
+        }
+    }
+}
+
 use hj_cache::sharded::{
     CacheValue, EvictCause, OnEvict, SHARDS, ShardAccess, ShardCacheConfig, ShardKey, ShardedCache,
 };
 
 use crate::diskstore::{
     DiskStore, ReadError, ScanSummary, StoredBodyFile, TAG_PURGE_FLOOR_RECORD_BYTES,
-    TAG_PURGE_STAMP_RECORD_BYTES, key_hash as stable_key_hash,
+    TAG_PURGE_STAMP_RECORD_BYTES,
 };
+use crate::index_hash;
 use crate::key::PageCacheKey;
 use crate::metablob::{DecodedMeta, MetaBlob, MetaError, cloned_file_path};
 
@@ -169,13 +225,24 @@ pub enum PageScope {
     Private { owner_hash: u64 },
 }
 
-/// Static file validator: (size, mtime, inode) snapshot for freshness checking.
+/// A write can retain both the size and mtime of a file. Compare its change
+/// time as well, including after a warm restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileChange {
+    pub device: u64,
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+/// Static file validator from the selected descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileId {
     pub size: u64,
     pub mtime_secs: u64,
     pub mtime_nanos: u32,
     pub inode: u64,
+    /// Absent on older disk records. Their first validation forces a fresh read.
+    pub change: Option<FileChange>,
 }
 
 impl FileId {
@@ -193,6 +260,17 @@ impl FileId {
             mtime_secs: dur.as_secs(),
             mtime_nanos: dur.subsec_nanos(),
             inode: inode_of(md),
+            #[cfg(unix)]
+            change: {
+                use std::os::unix::fs::MetadataExt;
+                Some(FileChange {
+                    device: md.dev(),
+                    seconds: md.ctime(),
+                    nanos: md.ctime_nsec() as u32,
+                })
+            },
+            #[cfg(not(unix))]
+            change: None,
         }
     }
 }
@@ -209,7 +287,7 @@ fn inode_of(_md: &std::fs::Metadata) -> u64 {
 }
 
 /// Static file cache entry. Stored alongside page entries in the unified cache.
-/// Identified by vhost_id + path; freshness validated by (size, mtime, inode).
+/// Identified by vhost_id + path; freshness validated by `FileId`.
 /// Never TTL-expires; invalidated when stat() shows the file changed or is gone.
 #[derive(Clone)]
 pub struct StaticNode {
@@ -664,11 +742,14 @@ fn tag_vec_ram_bytes(tags: &Vec<Arc<str>>) -> u64 {
 /// and its pre-built `HeaderMap` table).
 fn snapshot_heap_bytes(r: &CachedResponse) -> u64 {
     // The prebuilt map's table, plus one per-encoding hit map for each stored
-    // variant (a hit fills the slot of the variant it serves). Names and values
+    // variant (a hit fills the slot of the variant it serves), and for a body that
+    // is itself stored as plain zstd (generation `u32::MAX`). Names and values
     // are shared with `headers` by reference count.
     let prebuilt = r.prebuilt_headers.as_ref().map_or(0, |p| {
-        size_of::<HeaderMap>() as u64
-            + header_table_bytes(&p.map) * (1 + r.variants.len().min(3) as u64)
+        let zstd_body =
+            r.dict_gen == u32::MAX && r.variants.iter().all(|(token, _)| token != "zstd");
+        let hit_maps = (r.variants.len() + usize::from(zstd_body)).min(3);
+        size_of::<HeaderMap>() as u64 + header_table_bytes(&p.map) * (1 + hit_maps as u64)
     });
     size_of::<CachedResponse>() as u64
         + string_heap_bytes(&r.identity)
@@ -704,32 +785,22 @@ impl CacheKeyId {
         // static key would tear the wrong-type entry down on store (never wrong content —
         // reads are type+identity guarded — but a spurious cross-type eviction). Every
         // in-RAM page CacheKeyId (store, lookup, boot-scan reinsert) goes through here, so
-        // the mask is applied consistently; the on-disk filename uses the raw `key_hash`
-        // independently. Masking also makes a page key unable to alias the NIL terminator.
-        CacheKeyId(stable_key_hash(key) & !(1u64 << 63))
+        // the mask is applied consistently. The on-disk filename uses a stable
+        // locator independently of the process seed.
+        Self::from_raw_page_hash(index_hash::key_hash(key))
     }
 
     /// Derive from an ALREADY-COMPUTED raw page hash (`crate::key_hash`) — the glue layer
     /// hashes each key once per request for single-flight/admission and hands it down, so
     /// the storage id costs a mask, not a second pass over every key field. Must stay the
-    /// exact inverse of `CacheKeyId::new`: same FNV, same bit-63 mask (see `new`).
+    /// same derivation as `CacheKeyId::new`, including the bit-63 mask.
     fn from_raw_page_hash(raw: u64) -> Self {
         CacheKeyId(raw & !(1u64 << 63))
     }
 
     /// Create a key for a static file entry. Uses bit 63 as a type discriminant.
     fn for_static(vhost_id: u32, path: &str) -> Self {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut eat = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01B3);
-            }
-            h ^= 0xFF;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        };
-        eat(&vhost_id.to_le_bytes());
-        eat(path.as_bytes());
+        let h = index_hash::static_hash(vhost_id, path);
         // Set bit 63 to mark as static.
         let mut id = h | (1u64 << 63);
         // NIL-sentinel guard: `CacheKeyId(u64::MAX)` is the intrusive-LRU terminator, so a
@@ -742,8 +813,7 @@ impl CacheKeyId {
     }
 }
 
-/// The primitive's intrusive-LRU list terminator. `key_hash` is guarded never to
-/// yield this bit pattern (see `diskstore::key_hash`), so it can double as NIL.
+/// Both index constructors reserve the intrusive-LRU list terminator.
 const NIL: CacheKeyId = CacheKeyId(0xFFFF_FFFF_FFFF_FFFF);
 
 impl ShardKey for CacheKeyId {
@@ -1016,6 +1086,7 @@ struct HotShard {
 struct HotNode {
     body_id: u64,
     body: Bytes,
+    weight: u64,
     last: Instant,
     prev: u32,
     next: u32,
@@ -1056,9 +1127,8 @@ impl HotTier {
         (self.max_bytes / SHARDS as u64).max(1)
     }
 
-    fn weight(body_id: u64, body: &Bytes) -> u64 {
-        let _ = body_id;
-        body.len() as u64 + 64
+    fn weight(held_bytes: usize) -> u64 {
+        held_bytes as u64 + 64
     }
 
     fn get(&self, body_id: u64, now: Instant) -> Option<Bytes> {
@@ -1088,6 +1158,12 @@ impl HotTier {
     }
 
     fn insert(&self, body_id: u64, body: Bytes, now: Instant) {
+        let held_bytes = body.len();
+        self.insert_slice(body_id, body, held_bytes, now);
+    }
+
+    /// `held_bytes`: the size of the buffer that `body` is a slice of.
+    fn insert_slice(&self, body_id: u64, body: Bytes, held_bytes: usize, now: Instant) {
         let budget = self.budget_per_shard();
         let mut s = self.shards[Self::shard_idx(body_id)].0.write();
         let old_weight = s
@@ -1095,9 +1171,8 @@ impl HotTier {
             .get(&body_id)
             .copied()
             .and_then(|idx| s.node(idx))
-            .map(|node| Self::weight(body_id, &node.body))
-            .unwrap_or(0);
-        let new_weight = Self::weight(body_id, &body);
+            .map_or(0, |node| node.weight);
+        let new_weight = Self::weight(held_bytes);
         loop {
             if self.try_replace_weight(old_weight, new_weight) {
                 break;
@@ -1115,7 +1190,7 @@ impl HotTier {
             let removed = s.remove_idx(victim);
             self.release_weight(removed);
         }
-        s.insert(body_id, body, now);
+        s.insert(body_id, body, new_weight, now);
         let evicted = s.enforce(budget, body_id);
         self.release_weight(evicted);
     }
@@ -1258,14 +1333,14 @@ impl HotShard {
         self.push_front_idx(idx);
     }
 
-    fn insert(&mut self, id: u64, body: Bytes, now: Instant) {
+    fn insert(&mut self, id: u64, body: Bytes, weight: u64, now: Instant) {
         if let Some(&old_idx) = self.map.get(&id) {
             self.remove_idx(old_idx);
         }
-        let w = HotTier::weight(id, &body);
         let Some(idx) = self.alloc_slot(HotNode {
             body_id: id,
             body,
+            weight,
             last: now,
             prev: HOT_NIL,
             next: HOT_NIL,
@@ -1273,7 +1348,7 @@ impl HotShard {
             return;
         };
         self.map.insert(id, idx);
-        self.bytes += w;
+        self.bytes += weight;
         self.push_front_idx(idx);
     }
 
@@ -1291,9 +1366,8 @@ impl HotShard {
         };
         self.free.push(idx);
         self.map.remove(&n.body_id);
-        let weight = HotTier::weight(n.body_id, &n.body);
-        self.bytes = self.bytes.saturating_sub(weight);
-        weight
+        self.bytes = self.bytes.saturating_sub(n.weight);
+        n.weight
     }
 
     fn enforce(&mut self, budget: u64, protect: u64) -> u64 {
@@ -1857,6 +1931,7 @@ impl TagIndex {
 /// a caller must never lock a shard while holding a `tag_index` lock (`purge_tags`
 /// removes the tag set BEFORE locking any shard, honoring this).
 struct StoreEvict {
+    shadow: Option<Arc<crate::shadow::Shadow>>,
     disk: Option<Arc<DiskStore>>,
     hot: Option<Arc<HotTier>>,
     tag_index: Arc<TagIndex>,
@@ -1972,6 +2047,14 @@ impl OnEvict<CacheKeyId, StoredEntry> for StoreEvict {
     fn on_evict(&self, id: &CacheKeyId, entry: &StoredEntry, cause: EvictCause) {
         match entry {
             CacheEntry::Page(node) => {
+                if let Some(shadow) = &self.shadow {
+                    shadow.removed(
+                        id.0,
+                        node.stored_at,
+                        matches!(cause, EvictCause::Size | EvictCause::Disk),
+                        cause == EvictCause::Expired,
+                    );
+                }
                 if let Some(lease) = node.snapshot_lease.get() {
                     lease.0.revoke();
                 }
@@ -2025,6 +2108,11 @@ pub struct BodyReadFailures(std::cell::RefCell<Vec<(BodyReadOp, Arc<Path>, ReadE
 
 /// Unified page-response and static-file body store.
 pub struct PageStore {
+    shadow: Option<Arc<crate::shadow::Shadow>>,
+    // Registered, still-unpublished public writes only. Take after page_commit
+    // (if needed) and before touching URL variation, a shard or its tags.
+    publications: Arc<PublicationSlots>,
+    generation: AtomicU64,
     /// The shared sharded byte-weighted LRU index (`hj_cache::sharded`) for page and static entries.
     inner: ShardedCache<CacheKeyId, StoredEntry, StoreEvict>,
     config: StoreConfig,
@@ -2074,9 +2162,12 @@ pub struct PageStore {
     tag_epoch_prune_floor: AtomicU64,
     /// Cache fills currently rendering, keyed by the purge epoch they snapshotted before dispatch.
     active_render_epochs: Arc<Mutex<BTreeMap<u64, usize>>>,
-    /// Serializes a page entry's final-file publication/index commit with tag/global
-    /// purge stamping and teardown. Lock order is `page_commit -> shard -> tag_index`.
-    page_commit: Mutex<()>,
+    /// Fills take shared access through publication and index install. The shard
+    /// lock orders replacements of the same key, and tag memberships have their
+    /// own locks. Purges hold exclusive access through stamping, teardown and
+    /// the older-version sweep. Peer adoption, recompression and filter swaps
+    /// also take exclusive access. Order: page_commit, shard, tag index.
+    page_commit: parking_lot::RwLock<()>,
 
     /// `Some` from construction until the boot scan finishes (file tier only).
     scan_purge: Mutex<Option<ScanPurgeBuffer>>,
@@ -2121,7 +2212,7 @@ pub struct PageStore {
     misses: hj_cache::ShardedCounter,
     stores: hj_cache::ShardedCounter,
     purges: hj_cache::ShardedCounter,
-    /// Cumulative `page_commit` hold time on the STORE path (µs) + call count.
+    /// Cumulative time waiting for and committing a store (µs) + call count.
     /// Measure-first telemetry for the store-vs-purge serialization: optimize the
     /// critical section only if real hold times justify cutting into it.
     store_commit_hold_us: hj_cache::ShardedCounter,
@@ -2295,16 +2386,23 @@ impl PageStore {
         let disk_evictions = Arc::new(AtomicU64::new(0));
         let disk_evict_ages: Arc<[AtomicU64; 4]> = Arc::new(Default::default());
         let ghosts = Arc::new(GhostTable::new(disk.is_some()));
+        let shadow = crate::shadow::Shadow::configured(disk.is_some(), disk_max_bytes);
         let evictions = Arc::new(AtomicU64::new(0));
 
-        // The primitive divides each configured TOTAL by SHARDS internally, reproducing the page
-        // store's old `(max_mem_bytes / SHARDS).max(1)` per-shard budgets exactly.
+        // A few large files can hash to the same shard even on a nearly
+        // empty tier. Allow at most one additional local share, capped
+        // at 4 MiB. This uses the same hard disk reservation. RAM-only
+        // stores and small tiers keep their existing targets.
+        let spare_disk = disk.is_some()
+            && disk_max_bytes >= 1024 * 1024 * 1024
+            && std::env::var_os("HJ_DISK_SPARE").is_none_or(|v| v != "0");
         let inner = ShardedCache::new(
             ShardCacheConfig {
                 max_ram_bytes: config.max_mem_bytes,
                 max_disk_bytes: disk_max_bytes,
             },
             StoreEvict {
+                shadow: shadow.clone(),
                 disk: disk.clone(),
                 hot: hot.clone(),
                 tag_index: tag_index.clone(),
@@ -2313,7 +2411,8 @@ impl PageStore {
                 ghosts: ghosts.clone(),
                 evictions: evictions.clone(),
             },
-        );
+        )
+        .with_spare_disk(if spare_disk { 4 * 1024 * 1024 } else { 0 });
 
         let scan_purge = Mutex::new(disk.as_ref().map(|_| ScanPurgeBuffer::default()));
 
@@ -2334,7 +2433,9 @@ impl PageStore {
             tag_purge_floor_ms: AtomicU64::new(tag_purge_floor_ms),
             tag_epoch_prune_floor: AtomicU64::new(0),
             active_render_epochs: Arc::new(Mutex::new(BTreeMap::new())),
-            page_commit: Mutex::new(()),
+            page_commit: parking_lot::RwLock::new(()),
+            publications: Arc::default(),
+            generation: AtomicU64::new(1),
             scan_purge,
             #[cfg(test)]
             scan_insert_probe: Mutex::new(None),
@@ -2364,6 +2465,7 @@ impl PageStore {
             evictions,
             disk_evict_ages,
             swept_expired: AtomicU64::new(0),
+            shadow,
             ghosts,
             ghost_hits: AtomicU64::new(0),
             expired_misses: AtomicU64::new(0),
@@ -2428,7 +2530,7 @@ impl PageStore {
         p.ticks_since_rebuild.store(0, Ordering::Relaxed);
         p.rebuilt_at_removals.store(removals, Ordering::Relaxed);
         {
-            let _page_commit = self.page_commit.lock();
+            let _page_commit = self.page_commit.write();
             let _gate = p.gate.write();
             *p.rebuild_log.lock() = Some(Vec::new());
         }
@@ -2445,7 +2547,7 @@ impl PageStore {
             }
         }
         let words = p.bits.words_for(hashes.into_iter());
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         let _gate = p.gate.write();
         let marked = p.rebuild_log.lock().take().unwrap_or_default();
         p.bits.install(words, marked.into_iter());
@@ -2670,15 +2772,15 @@ impl PageStore {
                     return None;
                 };
                 let read = if transient_read && !promote_hot {
-                    disk.read_body_pooled(path, *len)
+                    disk.read_body_pooled(path, *len).map(|body| (body, 0))
                 } else {
-                    disk.read_body(path, *len)
+                    disk.read_body_slice(path, *len)
                 };
                 match read {
-                    Ok(b) => {
+                    Ok((b, held_bytes)) => {
                         if promote_hot {
                             if let Some(hot) = &self.hot {
-                                hot.insert(*body_id, b.clone(), now);
+                                hot.insert_slice(*body_id, b.clone(), held_bytes, now);
                             }
                         }
                         Some(b)
@@ -2722,7 +2824,7 @@ impl PageStore {
         let hot = self.hot.as_ref()?;
         if entry.dict_gen != 0
             || bytes.len() != len as usize
-            || HotTier::weight(body_id, &bytes) > self.config.hot_mem_bytes
+            || HotTier::weight(bytes.len()) > self.config.hot_mem_bytes
         {
             return None;
         }
@@ -2759,6 +2861,7 @@ impl PageStore {
     /// follow-up to a `body_bytes() == None`), so subsequent requests re-render
     /// instead of re-attempting a dead file.
     pub fn invalidate_key(&self, key: &PageCacheKey) {
+        let _fence = self.publications.invalidate(index_hash::key_hash(key));
         self.inner.remove(&CacheKeyId::new(key));
     }
 
@@ -2880,6 +2983,7 @@ impl PageStore {
         names: &[String],
         variant_hash: u64,
     ) -> bool {
+        let _fence = self.publications.invalidate(base_hash);
         self.url_vary.prepare(
             base,
             base_hash,
@@ -2892,6 +2996,7 @@ impl PageStore {
 
     /// `base` no longer varies: drop its spec and retire every variant.
     pub fn url_vary_drop(&self, base: &PageCacheKey, base_hash: u64) {
+        let _fence = self.publications.invalidate(base_hash);
         self.url_vary
             .drop_spec(base, base_hash, |hash| self.invalidate_page_hash(hash));
     }
@@ -3133,8 +3238,6 @@ impl PageStore {
                     return None;
                 }
                 if !key_matches {
-                    // Rate-limit the warn (audit): an attacker who can force FNV
-                    // second preimages can otherwise spam one line PER REQUEST.
                     // Log at collision counts 1, 2, 4, 8... — O(log n) total.
                     let prev = self.key_id_collisions.fetch_add(1, Ordering::Relaxed);
                     if prev == 0 || prev.is_power_of_two() {
@@ -3161,6 +3264,9 @@ impl PageStore {
                 if count {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     if self.ghosts.take(id.0, now) {
+                        if let Some(s) = &self.shadow {
+                            s.ghost(id.0, now);
+                        }
                         self.ghost_hits.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -3276,7 +3382,7 @@ impl PageStore {
         let Some(stored_at) = now_inst.checked_sub(Duration::from_millis(age_ms)) else {
             return false;
         };
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         if self.purged_after(&se.tags, fetch_epoch)
             || se.stored_unix_ms <= self.purge_all_wall_ms.load(Ordering::Acquire)
             || self.tag_purged_since_wall(&se.tags, se.stored_unix_ms)
@@ -3344,7 +3450,7 @@ impl PageStore {
         entry: CachedResponse,
         render_epoch: u64,
     ) -> bool {
-        self.store_if_not_purged_since_hashed(stable_key_hash(&key), key, entry, render_epoch)
+        self.store_if_not_purged_since_hashed(index_hash::key_hash(&key), key, entry, render_epoch)
     }
 
     /// Caller-supplied raw page hash variant (the glue layer already computed it for
@@ -3354,10 +3460,127 @@ impl PageStore {
         &self,
         key_hash: u64,
         key: PageCacheKey,
-        mut entry: CachedResponse,
+        entry: CachedResponse,
         render_epoch: u64,
     ) -> bool {
+        self.store_observed(key_hash, key, entry, render_epoch, None, None)
+    }
+
+    /// Installation of a generation is serialized with the final commit,
+    /// never with container preparation. A retired worker cannot repopulate it.
+    pub fn activate_generation(&self, generation: u64) {
+        let _guard = self.page_commit.write();
+        self.generation.fetch_max(generation, Ordering::Release);
+    }
+
+    /// Hold a slot only after admission. The caller already bounds the number
+    /// of outstanding jobs. A contended or uncertain key stays synchronous.
+    pub fn reserve_publication(&self, hash: u64, generation: u64) -> Option<Publication> {
+        let mut keys = self.publications.stripe(hash).try_lock()?;
+        if generation != self.generation.load(Ordering::Acquire)
+            || keys.contains_key(&hash)
+            || self.url_vary_may_have(hash)
+        {
+            return None;
+        }
+        let stamp = self.publications.next.fetch_add(1, Ordering::Relaxed);
+        keys.insert(hash, stamp);
+        Some(Publication {
+            slots: self.publications.clone(),
+            hash,
+            stamp,
+            generation,
+        })
+    }
+
+    /// Identical signed representation and atomic installer for foreground
+    /// and queued work. A stale ticket can only discard its own preparation.
+    pub fn store_observed(
+        &self,
+        key_hash: u64,
+        key: PageCacheKey,
+        entry: CachedResponse,
+        render_epoch: u64,
+        ticket: Option<&Publication>,
+        timing: Option<&mut StoreTiming>,
+    ) -> bool {
+        self.store_with_options(
+            key_hash,
+            key,
+            entry,
+            render_epoch,
+            StoreOptions {
+                ticket,
+                fallback_generation: None,
+                timing,
+                decision: None,
+            },
+        )
+    }
+
+    pub fn shadow(&self) -> Option<&crate::shadow::Shadow> {
+        self.shadow.as_deref()
+    }
+    #[inline]
+    pub fn shadow_hit(&self, hash: u64) {
+        if let Some(shadow) = &self.shadow {
+            shadow.hit(CacheKeyId::from_raw_page_hash(hash).0);
+        }
+    }
+    pub fn shadow_encoding(&self, hash: u64, at: Instant, cpu_ns: u64) {
+        if let Some(shadow) = &self.shadow {
+            shadow.additional_encoding(CacheKeyId::from_raw_page_hash(hash).0, at, cpu_ns);
+        }
+    }
+    pub fn shadow_offer(
+        &self,
+        hash: u64,
+        low: bool,
+        followers: bool,
+    ) -> Option<crate::shadow::Decision> {
+        Some(
+            self.shadow
+                .as_ref()?
+                .decide(CacheKeyId::from_raw_page_hash(hash).0, low, followers),
+        )
+    }
+
+    pub fn store_with_options(
+        &self,
+        key_hash: u64,
+        key: PageCacheKey,
+        mut entry: CachedResponse,
+        render_epoch: u64,
+        options: StoreOptions<'_>,
+    ) -> bool {
+        let StoreOptions {
+            ticket,
+            fallback_generation,
+            mut timing,
+            decision,
+        } = options;
+        let generation = ticket.map(|p| p.generation).or(fallback_generation);
+        let prepare = timing.as_ref().map(|_| Instant::now());
+        if let Some(p) = ticket
+            && (p.hash != key_hash
+                || !Arc::ptr_eq(&p.slots, &self.publications)
+                || p.generation != self.generation.load(Ordering::Acquire)
+                || entry.stored_at.elapsed() >= entry.ttl
+                || !matches!(entry.scope, PageScope::Public)
+                || entry.status != 200
+                || key.private_owner != 0
+                || index_hash::key_hash(&key) != key_hash)
+        {
+            return false;
+        }
         if entry.body.len() as u64 > self.config.max_obj_bytes {
+            return false;
+        }
+        // Reject a render already vetoed by a completed purge before packing
+        // metadata or touching tmpfs. The locked publication checks below
+        // remain authoritative for races after this observation.
+        if self.purge_epoch() != render_epoch && self.purged_after(&entry.tags, render_epoch) {
+            self.store_purge_rejections.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let id = CacheKeyId::from_raw_page_hash(key_hash);
@@ -3400,23 +3623,53 @@ impl PageStore {
             }
         };
         let mut new_file: Option<Arc<Path>> = None;
-        // Hold-time measurement spans from just before the lock to just after the
-        // shard closure returns (lock still held): µs-resolution accounting of the
-        // store-vs-purge serialization window without a Drop-guard in every path.
+        // Include time waiting on both the purge gate and the selected shard.
+        // Concurrent stores can overlap, so this is a per-call cost.
         let commit_hold_start = std::time::Instant::now();
-        let _page_commit = self.page_commit.lock();
+        if let (Some(t), Some(start)) = (timing.as_deref_mut(), prepare) {
+            t.prepare = Some(commit_hold_start.saturating_duration_since(start));
+        }
+        let _page_commit = self.page_commit.read();
+        let _ticket_guard = if let Some(expected) = generation {
+            let entries = self.publications.stripe(key_hash).lock();
+            if entries.get(&key_hash).copied() != ticket.map(|p| p.stamp)
+                || self.generation.load(Ordering::Acquire) != expected
+                || self.url_vary_may_have(key_hash)
+            {
+                return false;
+            }
+            Some(entries)
+        } else {
+            None
+        };
         self.mark_stored_path(node.path_hash);
 
         // (2) FAST PART, UNDER THE SHARD LOCK (via `with_shard`). Returns `true` on a committed
         // install; `false` (with the caller cleaning up `new_file`) on a veto/collision/bypass.
+        let mut publish_start = None;
         let installed = self.inner.with_shard(&id, |acc| {
+            if let Some(t) = timing.as_deref_mut() {
+                let now = Instant::now();
+                t.lock_wait = Some(now.saturating_duration_since(commit_hold_start));
+                publish_start = Some(now);
+            }
+            if generation.is_some()
+                && (node.stored_at.elapsed() >= node.ttl
+                    || acc.get(&id)
+                        .and_then(CacheEntry::as_page)
+                        .is_some_and(|prev| prev.stored_at >= node.stored_at))
+            {
+                return false;
+            }
             if self.purged_after(&tags, render_epoch) {
                 self.store_purge_rejections.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             #[cfg(test)]
             {
-                if let Some(hook) = self.store_commit_probe.lock().take() {
+                // A paused test hook must not block unrelated shards on its own mutex.
+                let hook = self.store_commit_probe.lock().take();
+                if let Some(hook) = hook {
                     hook(self);
                 }
             }
@@ -3487,7 +3740,8 @@ impl PageStore {
                         new_file = Some(path);
                         #[cfg(test)]
                         {
-                            if let Some(hook) = self.store_publish_probe.lock().take() {
+                            let hook = self.store_publish_probe.lock().take();
+                            if let Some(hook) = hook {
                                 hook(self);
                             }
                         }
@@ -3538,9 +3792,18 @@ impl PageStore {
                 acc.teardown(&id, EvictCause::Explicit);
                 return false;
             }
+            if let (Some(s),Some(d))=(&self.shadow,decision)
+                && let Some(n)=acc.get(&id).and_then(CacheEntry::as_page)
+            {
+                s.installed(id.0,n.stored_at,n.ttl,n.disk_weight(),d);
+            }
             true
         });
+        drop(_ticket_guard);
         drop(_page_commit);
+        if let (Some(t), Some(start)) = (timing, publish_start) {
+            t.publish = Some(start.elapsed());
+        }
         self.store_commit_hold_us.fetch_add(
             commit_hold_start.elapsed().as_micros() as u64,
             Ordering::Relaxed,
@@ -3829,7 +4092,7 @@ impl PageStore {
             return self.fill_dict_body(key, identity, stored_at, compressed, dict_gen);
         };
         // SLOW PART, off the lock: build a complete private temp container. Final publication
-        // shares the page commit mutex with purge, so a completed tag purge can never leave a
+        // takes the same exclusive guard as a purge, so a completed tag purge can never leave a
         // newer unindexed version for the next boot scan to resurrect.
         let stored_unix_ms = wall_ms_of(stored_at);
         let prepared = match disk.prepare_entry(
@@ -3851,7 +4114,7 @@ impl PageStore {
         };
         let new_body_id = self.body_id_seq.fetch_add(1, Ordering::Relaxed);
         let new_len = compressed.len() as u32;
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         let mut prepared = Some(prepared);
         let mut published_path = None;
 
@@ -4009,9 +4272,9 @@ impl PageStore {
             }
             let verdict = self.url_vary.register_scanned(
                 &se.key,
-                stable_key_hash(&se.key),
+                index_hash::key_hash(&se.key),
                 stored_at,
-                stable_key_hash,
+                index_hash::key_hash,
                 |base_hash| {
                     let id = CacheKeyId::from_raw_page_hash(base_hash);
                     self.inner.with_shard(&id, |acc| {
@@ -4443,7 +4706,7 @@ impl PageStore {
         // sweep (#592): a store publishes its body file under this lock, so
         // sweeping outside it let a just-published live file (prepared with a
         // lower version_seq, published in the gap) be unlinked by seq alone.
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         let sweeps = self.purge_tags_locked(tags);
         if let Some(disk) = &self.disk {
             for (key, max_version_seq) in sweeps {
@@ -4549,7 +4812,7 @@ impl PageStore {
 
     /// Purge everything (handles `X-LiteSpeed-Purge: *`).
     pub fn purge_all(&self) {
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         let stamp = wall_now_ms();
         self.purge_all_wall_ms.fetch_max(stamp, Ordering::AcqRel);
         let epoch = self.purge_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -5006,7 +5269,7 @@ impl PageStore {
     /// predates it; the generational floor bounds old tags while active render epochs prevent
     /// pruning a purge a slow in-flight store still needs to observe.
     fn prune_tag_purge_epoch(&self) {
-        let _page_commit = self.page_commit.lock();
+        let _page_commit = self.page_commit.write();
         let floor = self.tag_epoch_prune_floor.load(Ordering::Acquire);
         if floor > 0 {
             let active_floor = self.active_render_epochs.lock().keys().next().copied();
@@ -5152,7 +5415,7 @@ mod tests {
 
     #[test]
     fn from_raw_page_hash_matches_new_and_never_nil() {
-        // The glue layer computes the raw FNV once per request (single-flight/admission)
+        // The glue layer computes the index hash once per request (single-flight/admission)
         // and hands it to `*_hashed` store methods; that derivation MUST stay the exact
         // inverse of `CacheKeyId::new` — same hash, same bit-63 mask, same NIL guard.
         for (vh, host, path, q) in [
@@ -5254,6 +5517,31 @@ mod tests {
             base + 3 * table,
             "at most three slots"
         );
+        // #1508: a body stored as plain zstd is served from the zstd slot itself.
+        r.dict_gen = u32::MAX;
+        assert_eq!(snapshot_heap_bytes(&r), base + 3 * table);
+        r.variants.clear();
+        assert_eq!(snapshot_heap_bytes(&r), base + table);
+    }
+
+    /// #1508: a small body is a slice of the whole file it was read in, metadata included.
+    #[test]
+    fn the_hot_tier_charges_the_buffer_a_body_keeps_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        let k = PageCacheKey::public(1, true, "h", "/p", "");
+        let mut page = entry_id(b"tiny", &[], Duration::from_secs(60), "h\n/p");
+        page.headers.push((
+            http::HeaderName::from_static("x-large"),
+            HeaderValue::from_str(&"v".repeat(3000)).unwrap(),
+        ));
+        s.store(k.clone(), page);
+        let got = s.lookup(&k, "h\n/p", Instant::now()).unwrap();
+        assert_eq!(&s.body_bytes(&got).unwrap()[..], b"tiny");
+        let charged = s.stats().hot_bytes;
+        assert!(charged > 3000, "{charged}");
+        s.invalidate_key(&k);
+        assert_eq!(s.stats().hot_bytes, 0);
     }
 
     // ---- tag_purge_epoch bound (behavioral) ----
@@ -5349,6 +5637,118 @@ mod tests {
                 render_epoch
             ),
             "pre-purge render must not store after maintenance pruning"
+        );
+    }
+
+    #[test]
+    fn queued_invalidation_fences_only_the_exact_ticket_and_generation() {
+        let s = PageStore::new(cfg());
+        let key = PageCacheKey::public(1, true, "h", "/held", "");
+        let hash = index_hash::key_hash(&key);
+        let epoch = s.purge_epoch();
+        let _render = s.begin_render(epoch);
+        let publish = |ticket: &Publication, body: &[u8]| {
+            s.store_observed(
+                hash,
+                key.clone(),
+                entry(body, &["held"], Duration::from_secs(60)),
+                epoch,
+                Some(ticket),
+                None,
+            )
+        };
+        let first = s.reserve_publication(hash, 1).unwrap();
+        assert!(s.reserve_publication(hash, 1).is_none());
+        s.invalidate_key(&key);
+        let second = s.reserve_publication(hash, 1).unwrap();
+        assert!(!publish(&first, b"stale"));
+        drop(first);
+        assert!(s.reserve_publication(hash, 1).is_none());
+        s.activate_generation(2);
+        assert!(!publish(&second, b"retired"));
+        drop(second);
+        assert!(s.reserve_publication(hash, 1).is_none());
+        let third = s.reserve_publication(hash, 2).unwrap();
+        s.purge_tags(&["held"]);
+        assert!(!publish(&third, b"purged"));
+        assert!(s.lookup(&key, "id", Instant::now()).is_none());
+    }
+
+    #[test]
+    fn synchronous_overflow_cannot_republish_a_retired_or_varied_page() {
+        let s = PageStore::new(cfg());
+        let key = PageCacheKey::public(1, true, "h", "/overflow", "");
+        let hash = index_hash::key_hash(&key);
+        let commit = |generation| {
+            s.store_with_options(
+                hash,
+                key.clone(),
+                entry(b"foreground", &[], Duration::from_secs(60)),
+                s.purge_epoch(),
+                StoreOptions {
+                    fallback_generation: Some(generation),
+                    ..Default::default()
+                },
+            )
+        };
+        s.activate_generation(2);
+        assert!(!commit(1));
+        assert!(s.url_vary_prepare(&key, hash, &["language".to_owned()], hash ^ 1));
+        assert!(!commit(2));
+        s.url_vary_drop(&key, hash);
+        assert!(commit(2));
+    }
+
+    #[test]
+    fn queued_store_revalidates_vary_expiry_and_predecessor() {
+        let s = PageStore::new(cfg());
+        let key = PageCacheKey::public(1, true, "h", "/held", "");
+        let hash = index_hash::key_hash(&key);
+        let epoch = s.purge_epoch();
+        let ticket = s.reserve_publication(hash, 1).unwrap();
+        let build = || entry(b"delayed", &[], Duration::from_secs(60));
+        let mut expired = build();
+        expired.ttl = Duration::ZERO;
+        assert!(!s.store_observed(hash, key.clone(), expired, epoch, Some(&ticket), None));
+        let mut private = build();
+        private.scope = PageScope::Private { owner_hash: 7 };
+        assert!(!s.store_observed(hash, key.clone(), private, epoch, Some(&ticket), None));
+        assert!(s.url_vary_prepare(&key, hash, &["language".to_owned()], hash ^ 1));
+        s.url_vary_drop(&key, hash);
+        assert!(!s.store_observed(hash, key.clone(), build(), epoch, Some(&ticket), None));
+        let next = s.reserve_publication(hash, 1).unwrap();
+        let delayed = build();
+        assert!(s.store(key.clone(), entry(b"new", &[], Duration::from_secs(60))));
+        assert!(!s.store_observed(hash, key.clone(), delayed, epoch, Some(&next), None));
+        assert_eq!(
+            s.lookup(&key, "id", Instant::now())
+                .unwrap()
+                .body
+                .in_mem()
+                .unwrap()
+                .as_ref(),
+            b"new"
+        );
+        let mut timing = StoreTiming::default();
+        s.invalidate_key(&key);
+        let last = s.reserve_publication(hash, 1).unwrap();
+        assert!(s.store_observed(
+            hash,
+            key.clone(),
+            build(),
+            epoch,
+            Some(&last),
+            Some(&mut timing)
+        ));
+        assert!(timing.prepare.is_some() && timing.lock_wait.is_some() && timing.publish.is_some());
+        assert_eq!(
+            s.lookup(&key, "id", Instant::now())
+                .unwrap()
+                .body
+                .in_mem()
+                .unwrap()
+                .as_ref(),
+            b"delayed"
         );
     }
 
@@ -5610,6 +6010,44 @@ mod tests {
                 .is_none(),
             "stale entry was removed, not retained for the old identity"
         );
+    }
+
+    #[test]
+    fn static_cache_rejects_a_same_size_and_mtime_in_place_change() {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), b"current").unwrap();
+        let current = FileId::stat(source.path()).unwrap();
+        let stamp = current.change.unwrap();
+        let stale = FileId {
+            change: Some(FileChange {
+                seconds: stamp.seconds - 1,
+                ..stamp
+            }),
+            ..current
+        };
+        for old in [
+            stale,
+            FileId {
+                change: None,
+                ..current
+            },
+        ] {
+            let s = PageStore::new(cfg());
+            assert!(s.store_static(
+                7,
+                source.path(),
+                old,
+                Bytes::from_static(b"earlier"),
+                Arc::from("text/plain"),
+                String::new(),
+                String::new(),
+            ));
+            assert!(s.get_static_body(7, source.path(), &current).is_none());
+            assert!(
+                s.get_static(7, source.path(), &old, Instant::now())
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -6156,7 +6594,7 @@ mod tests {
         s.load_from_disk(|_| {});
         let k = PageCacheKey::public(1, true, "h", "/wiped", "");
         let id = "h\n/wiped";
-        let hex = format!("{:016x}", stable_key_hash(&k));
+        let hex = format!("{:016x}", crate::diskstore::key_hash(&k));
         let leaf = dir
             .path()
             .join(&hex[0..1])
@@ -6975,7 +7413,7 @@ mod tests {
         let b = PageStore::new(disk_cfg(dir_b.path(), 64 * 1024 * 1024));
         b.purge_tags(&["T0", "T1", "T2", "T3"]);
         {
-            let _page_commit = b.page_commit.lock();
+            let _page_commit = b.page_commit.write();
             b.compact_tag_purge_state_locked(4, 2);
         }
         assert_eq!(b.tag_purge_floor_ms.load(Ordering::Acquire), 0);
@@ -6983,7 +7421,7 @@ mod tests {
 
         b.purge_tags(&["T4"]);
         {
-            let _page_commit = b.page_commit.lock();
+            let _page_commit = b.page_commit.write();
             b.compact_tag_purge_state_locked(4, 2);
         }
         let overflow_floor = b.tag_purge_floor_ms.load(Ordering::Acquire);
@@ -7008,7 +7446,7 @@ mod tests {
         store.tag_purge_wall.insert(tag_hash, 20);
 
         let vetoed = wall_purge_veto(stored_unix_ms, &store.tag_purge_floor_ms, || {
-            let _page_commit = store.page_commit.lock();
+            let _page_commit = store.page_commit.write();
             store.compact_tag_purge_state_locked(0, 0);
             store
                 .tag_purge_wall
@@ -7642,6 +8080,58 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_publication_allows_an_independent_shard_to_finish_before_purge() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = disk_cfg(dir.path(), 64 * 1024 * 1024);
+        config.path_presence = true;
+        let store = PageStore::new(config);
+        store.load_from_disk(|_| {});
+        let slow = PageCacheKey::public(1, true, "h", "/slow", "");
+        let shard = CacheKeyId::new(&slow).shard_index(SHARDS);
+        let (fast, path) = (0..1024)
+            .map(|i| {
+                let path = format!("/fast/{i}");
+                (PageCacheKey::public(1, true, "h", &path, ""), path)
+            })
+            .find(|(key, _)| CacheKeyId::new(key).shard_index(SHARDS) != shard)
+            .unwrap();
+        let (ready, paused) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *store.store_publish_probe.lock() = Some(Box::new(move |_| {
+            ready.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let (done, completed) = mpsc::channel();
+        let body = || entry(b"data", &["common"], Duration::from_secs(600));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| store.store(slow, body()));
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| done.send(store.store(fast, body())).unwrap());
+            let independent = completed.recv_timeout(Duration::from_secs(3));
+            release.send(()).unwrap();
+            assert!(first.join().unwrap());
+            second.join().unwrap();
+            assert_eq!(
+                independent,
+                Ok(true),
+                "unrelated shard waited on the first publication"
+            );
+        });
+        assert!(store.may_hold_path(1, "/slow"));
+        assert!(store.may_hold_path(1, &path));
+        assert_eq!(store.tag_entry_count("common"), 2);
+        assert_eq!(pc_files(dir.path()), 2);
+        store.purge_tags(&["common"]);
+        assert_eq!(store.tag_entry_count("common"), 0);
+        assert_eq!(store.entry_count(), 0);
+        assert_eq!(pc_files(dir.path()), 0);
+        drop(store);
+        let restarted = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        assert_eq!(restarted.load_from_disk(|_| {}).loaded, 0);
+    }
+
+    #[test]
     fn tag_purge_serializes_with_store_before_tag_membership() {
         let store = Arc::new(PageStore::new(cfg()));
         let key = PageCacheKey::public(1, true, "example.com", "/slow", "");
@@ -7667,7 +8157,7 @@ mod tests {
             })
         };
         paused.wait();
-        assert!(store.page_commit.try_lock().is_none());
+        assert!(store.page_commit.try_write().is_none());
 
         let purge_started = Arc::new(std::sync::Barrier::new(2));
         let purging = {
@@ -7750,7 +8240,7 @@ mod tests {
             1,
             "the final file is already boot-scannable"
         );
-        assert!(store.page_commit.try_lock().is_none());
+        assert!(store.page_commit.try_write().is_none());
 
         let purge_started = Arc::new(std::sync::Barrier::new(2));
         let purging = {

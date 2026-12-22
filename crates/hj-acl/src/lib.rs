@@ -86,14 +86,6 @@ impl Rule {
             Some(net) => net.prefix_len(),
         }
     }
-
-    #[inline]
-    fn matches(&self, ip: IpAddr) -> bool {
-        match self.net {
-            None => true,
-            Some(net) => net_contains(&net, ip),
-        }
-    }
 }
 
 /// Access-control evaluator built from a server's [`Security`] block.
@@ -122,12 +114,9 @@ pub struct AccessControl {
     /// Unique instance id so thread-local peer classification caches stay
     /// isolated across instances and invalidate immediately on SIGHUP reload.
     id: u64,
-    /// Allow/deny rules, **sorted most-specific-first** (longest prefix first;
-    /// `ALL` last). Kept for inspection/tests; hot-path matching uses the compact
-    /// `v4_rules` / `v6_rules` tables below.
-    rules: Vec<Rule>,
-    v4_rules: Vec<V4Rule>,
-    v6_rules: Vec<V6Rule>,
+    /// Compiled in most-specific-first order, including any catch-all at the end.
+    v4_rules: Box<[V4Rule]>,
+    v6_rules: Box<[V6Rule]>,
     /// Every peer is trusted: an `ALL` rule exists (so every address matches some
     /// rule) and every rule is a trusted allow. Lets the XFF walk skip trust scans.
     all_trusted: bool,
@@ -228,9 +217,8 @@ impl AccessControl {
 
         Ok(AccessControl {
             id,
-            rules,
-            v4_rules,
-            v6_rules,
+            v4_rules: v4_rules.into_boxed_slice(),
+            v6_rules: v6_rules.into_boxed_slice(),
             all_trusted,
             deny_globs,
         })
@@ -249,7 +237,7 @@ impl AccessControl {
     /// If no rule matches at all the connection is **allowed** (LiteSpeed's
     /// open default when no access-control list is configured). In practice this
     /// path is only reached when there is no `ALL` rule; when `ALL` is present
-    /// it is in `self.rules` (with prefix 0, sorted last) and always matches.
+    /// it is in both tables (with prefix 0, sorted last) and always matches.
     ///
     /// This yields the familiar behavior: a base `allow ALL` with specific
     /// `deny <cidr>` entries blocks exactly those networks (first-deny within
@@ -264,6 +252,9 @@ impl AccessControl {
     /// so keep-alive / Cloudflare edge peers pay O(1) instead of scanning ~25 CIDRs
     /// on every request.
     pub fn classify_peer(&self, ip: IpAddr) -> (AclDecision, bool) {
+        if self.all_trusted || (self.v4_rules.is_empty() && self.v6_rules.is_empty()) {
+            return (AclDecision::Allow, self.all_trusted);
+        }
         let ip = ip.to_canonical();
         const CACHE_SLOTS: usize = 16;
         thread_local! {
@@ -295,7 +286,7 @@ impl AccessControl {
         let res = match ip {
             IpAddr::V4(v4) => {
                 let bits = u32::from(v4);
-                let mut found = (AclDecision::Allow, self.all_trusted);
+                let mut found = (AclDecision::Allow, false);
                 for r in &self.v4_rules {
                     if (bits & r.mask) == r.network {
                         let decision = if r.allow {
@@ -303,7 +294,7 @@ impl AccessControl {
                         } else {
                             AclDecision::Deny
                         };
-                        found = (decision, self.all_trusted || r.trusted);
+                        found = (decision, r.trusted);
                         break;
                     }
                 }
@@ -311,7 +302,7 @@ impl AccessControl {
             }
             IpAddr::V6(v6) => {
                 let bits = u128::from(v6);
-                let mut found = (AclDecision::Allow, self.all_trusted);
+                let mut found = (AclDecision::Allow, false);
                 for r in &self.v6_rules {
                     if (bits & r.mask) == r.network {
                         let decision = if r.allow {
@@ -319,7 +310,7 @@ impl AccessControl {
                         } else {
                             AclDecision::Deny
                         };
-                        found = (decision, self.all_trusted || r.trusted);
+                        found = (decision, r.trusted);
                         break;
                     }
                 }
@@ -432,7 +423,7 @@ impl AccessControl {
     }
 
     /// Like [`Self::resolve_client_ip`], reusing a precomputed `peer_trusted`
-    /// verdict from [`Self::classify_peer`] so `self.rules` is not scanned twice.
+    /// verdict from [`Self::classify_peer`] to avoid a second scan.
     pub fn resolve_client_ip_with_trust(
         &self,
         peer: IpAddr,
@@ -854,14 +845,6 @@ fn first_valid_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
     let v = headers.get(name)?;
     let s = v.to_str().ok()?;
     parse_ip(s)
-}
-
-/// Family-aware containment check: an IPv4 network never contains an IPv6
-/// address (and vice-versa). `ipnet`'s `contains` already enforces this, but we
-/// keep a thin wrapper for clarity and to centralize the semantics.
-#[inline]
-fn net_contains(net: &IpNet, ip: IpAddr) -> bool {
-    net.contains(&ip)
 }
 
 #[cfg(test)]
@@ -1463,9 +1446,39 @@ mod tests {
 
     #[test]
     fn ipv4_net_does_not_match_ipv6() {
-        let net: IpNet = "10.0.0.0/8".parse().unwrap();
+        let acl = AccessControl::from_security(&Security {
+            access_control: vec![AccessRule {
+                spec: "10.0.0.0/8".into(),
+                allow: false,
+                trusted: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
         let v6 = IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]);
-        assert!(!net_contains(&net, v6));
+        assert_eq!(acl.classify_peer(v6), (AclDecision::Allow, false));
+        assert_eq!(acl.check_peer(ip("10.0.0.1")), AclDecision::Deny);
+    }
+
+    #[test]
+    fn constant_peer_decisions_are_isolated_from_cached_networks() {
+        let empty = AccessControl::from_security(&Security::default()).unwrap();
+        let all = AccessControl::from_security(&Security {
+            access_control: vec![AccessRule {
+                spec: "ALL".into(),
+                allow: true,
+                trusted: true,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let cf = AccessControl::from_security(&cf_security()).unwrap();
+        for addr in [ip("192.0.2.55"), ip("2001:db8::7"), ip("::ffff:192.0.2.55")] {
+            assert_eq!(empty.classify_peer(addr), (AclDecision::Allow, false));
+            assert_eq!(all.classify_peer(addr), (AclDecision::Allow, true));
+            assert_eq!(cf.classify_peer(addr), (AclDecision::Allow, false));
+            assert_eq!(all.classify_peer(addr), (AclDecision::Allow, true));
+        }
     }
 
     #[test]

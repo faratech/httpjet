@@ -664,6 +664,9 @@ pub struct VHostConfig {
     /// Native per-route per-IP rate limiting rules (nginx `limit_req_zone` parity).
     /// Empty by default (zero overhead when unused).
     pub route_rate_limits: Vec<RouteRateLimit>,
+    /// `(URI prefix, headers)` of `httpjet.toml` proxy and FastCGI routes, set on
+    /// their successful responses. Static routes use [`Context::extra_headers`].
+    pub route_headers: Vec<(String, Vec<(String, String)>)>,
     /// Redirect cleartext HTTP requests on this vhost to `https://<host><uri>` (308).
     pub force_https: bool,
     /// Optional SPA fallback path under `doc_root` (e.g. `"/index.html"`): when a
@@ -671,7 +674,7 @@ pub struct VHostConfig {
     pub spa_fallback: Option<String>,
     /// Declarative redirect rules (`from` → `to` with status 301/302/307/308).
     pub redirects: Vec<RedirectRule>,
-    /// Proxy route URI prefixes whose matched prefix should be stripped before
+    /// URIs of the proxy contexts whose prefix should be stripped before
     /// forwarding to the upstream (e.g., `/api/v1/users` → `/users`).
     pub strip_prefix_routes: Vec<String>,
     /// Declarative CORS rules (including automatic `204` `OPTIONS` preflight).
@@ -691,6 +694,11 @@ pub struct VHostConfig {
 }
 
 impl VHostConfig {
+    /// Whether any route requires a login (forward auth, JWT or Basic).
+    pub fn has_login_rules(&self) -> bool {
+        !self.forward_auth.is_empty() || !self.jwt_auth.is_empty() || !self.basic_auth.is_empty()
+    }
+
     /// Returns `true` when any declarative native middleware (auth, rate-limit,
     /// CORS, redirects, SPA fallback, strip_prefix, error_pages, autoindex) is
     /// configured on this vhost, signalling on-core fast paths to defer to `handle_inner`.
@@ -699,6 +707,7 @@ impl VHostConfig {
         !self.forward_auth.is_empty()
             || !self.jwt_auth.is_empty()
             || !self.route_rate_limits.is_empty()
+            || !self.route_headers.is_empty()
             || self.force_https
             || self.spa_fallback.is_some()
             || !self.redirects.is_empty()
@@ -755,6 +764,13 @@ impl BasicAuthConfig {
     pub fn matches_path(&self, path: &str) -> bool {
         path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
     }
+
+    /// Whether an internal rewrite from `requested` to `target` enters this rule's
+    /// area. A requested path under the prefix was already judged, and an excluded
+    /// one stays exempt: a front controller serves `/login` from `/index.php`.
+    pub fn entered_by_rewrite(&self, requested: &str, target: &str) -> bool {
+        self.matches_path(target) && !path_matches_rule_prefix(requested, &self.path_prefix)
+    }
 }
 
 /// Per-route per-IP request rate limit rule.
@@ -772,6 +788,12 @@ impl RouteRateLimit {
     /// Returns true if `path` matches this route's `path_prefix`.
     pub fn matches_path(&self, path: &str) -> bool {
         path_matches_rule_prefix(path, &self.path_prefix)
+    }
+
+    /// Whether an internal rewrite from `requested` to `target` enters this rule's
+    /// area; see [`BasicAuthConfig::entered_by_rewrite`].
+    pub fn entered_by_rewrite(&self, requested: &str, target: &str) -> bool {
+        self.matches_path(target) && !path_matches_rule_prefix(requested, &self.path_prefix)
     }
 }
 
@@ -805,6 +827,12 @@ impl ForwardAuthConfig {
     /// Returns true if `path` is matched by `path_prefix` and not excluded.
     pub fn matches_path(&self, path: &str) -> bool {
         path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
+    }
+
+    /// Whether an internal rewrite from `requested` to `target` enters this rule's
+    /// area; see [`BasicAuthConfig::entered_by_rewrite`].
+    pub fn entered_by_rewrite(&self, requested: &str, target: &str) -> bool {
+        self.matches_path(target) && !path_matches_rule_prefix(requested, &self.path_prefix)
     }
 }
 
@@ -845,6 +873,12 @@ impl JwtAuthConfig {
     /// Returns true if `path` is matched by `path_prefix` and not excluded.
     pub fn matches_path(&self, path: &str) -> bool {
         path_matches_rule(path, &self.path_prefix, &self.exclude_prefixes)
+    }
+
+    /// Whether an internal rewrite from `requested` to `target` enters this rule's
+    /// area; see [`BasicAuthConfig::entered_by_rewrite`].
+    pub fn entered_by_rewrite(&self, requested: &str, target: &str) -> bool {
+        self.matches_path(target) && !path_matches_rule_prefix(requested, &self.path_prefix)
     }
 }
 
@@ -1122,6 +1156,8 @@ pub struct ScriptHandler {
     pub kind: ContextKind,
     /// The ext-processor handler name (e.g. `"php8"`).
     pub handler: String,
+    /// The `httpjet.toml` FastCGI route it belongs to. Empty: the whole vhost.
+    pub path_prefix: String,
 }
 
 #[derive(Debug, Clone)]

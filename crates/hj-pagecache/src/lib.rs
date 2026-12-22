@@ -25,16 +25,19 @@
 pub mod admission;
 pub mod classify;
 pub mod diskstore;
+mod index_hash;
 pub mod key;
 mod metablob;
 pub mod proto;
+pub mod shadow;
 pub mod shared_paths;
 pub mod store;
 pub mod urlvary;
 
 pub use admission::AdmissionFilter;
 pub use classify::{Disposition, classify_response};
-pub use diskstore::{
+/// Process-local page index and admission keys. Use `diskstore::key_hash` for stable file locators.
+pub use index_hash::{
     key_hash, key_hash_host_prefix, key_hash_prefix, key_hash_ref, key_hash_ref_with_prefix,
     key_hash_vhost_prefix,
 };

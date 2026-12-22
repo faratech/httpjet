@@ -93,9 +93,8 @@ pub(crate) trait BlockEncoder: Send + Sync {
     fn write_unflushed(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
         self.write(buf)
     }
-    /// The body is expected to be about one page ([`PROGRESSIVE_SIZE_HINT`]). Called
-    /// before the first write.
-    fn expect_page(&mut self) {}
+    /// Advisory only, before the first write. No promised frame length.
+    fn expect_size(&mut self, _bytes: u32) {}
     /// Finalize the stream, returning the trailing bytes.
     fn finish(self: Box<Self>) -> io::Result<Vec<u8>>;
 }
@@ -263,8 +262,13 @@ fn take_zstd_stream_encoder(level: i32) -> io::Result<RawZstdEncoder<'static>> {
 
 /// Return a context whose frame finished cleanly; `reinit` resets the session and keeps the
 /// level. One dropped mid-stream (client gone) is simply freed.
-fn return_zstd_stream_encoder(level: i32, mut enc: RawZstdEncoder<'static>) {
-    if enc.reinit().is_err() {
+fn return_zstd_stream_encoder(level: i32, mut enc: RawZstdEncoder<'static>, hinted: bool) {
+    if enc.reinit().is_err()
+        || (hinted
+            && enc
+                .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(0))
+                .is_err())
+    {
         return;
     }
     let mut pool = ZSTD_STREAM_POOL
@@ -298,13 +302,11 @@ impl BlockEncoder for ZstdEnc {
         }
         Ok(std::mem::replace(w.writer_mut(), next_sink(buf.len())))
     }
-    fn expect_page(&mut self) {
+    fn expect_size(&mut self, bytes: u32) {
         let w = &mut self.writer;
-        self.hinted = w
+        self.hinted |= w
             .operation_mut()
-            .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(
-                PROGRESSIVE_SIZE_HINT,
-            ))
+            .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(bytes))
             .is_ok();
     }
     fn finish(self: Box<Self>) -> io::Result<Vec<u8>> {
@@ -314,16 +316,8 @@ impl BlockEncoder for ZstdEnc {
             hinted,
         } = *self;
         w.finish()?;
-        let (sink, mut enc) = w.into_inner();
-        // A pooled context serves any stream next: one still hinted is dropped.
-        if !hinted
-            || (enc.reinit().is_ok()
-                && enc
-                    .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(0))
-                    .is_ok())
-        {
-            return_zstd_stream_encoder(level, enc);
-        }
+        let (sink, enc) = w.into_inner();
+        return_zstd_stream_encoder(level, enc, hinted);
         Ok(sink)
     }
 }
@@ -443,7 +437,7 @@ impl CompressStream {
         CompressStream {
             inner,
             state: EncState::Active(encoder),
-            pending_in: STREAM_OUT.take_buf(FLUSH_THRESHOLD, FLUSH_THRESHOLD),
+            pending_in: Vec::new(),
             flush_first_when_idle: false,
             flush_when_idle: false,
             unbatched_rest: false,
@@ -460,10 +454,19 @@ impl CompressStream {
     /// body. The encoder takes each frame as it arrives and closes its own blocks.
     pub fn flush_first_when_idle(mut self) -> Self {
         if let EncState::Active(enc) = &mut self.state {
-            enc.expect_page();
+            enc.expect_size(PROGRESSIVE_SIZE_HINT);
         }
         self.flush_first_when_idle = true;
         self.unbatched_rest = true;
+        self
+    }
+
+    pub(crate) fn with_size_hint(mut self, bytes: u64) -> Self {
+        if (1..=8 * 1024 * 1024).contains(&bytes)
+            && let EncState::Active(encoder) = &mut self.state
+        {
+            encoder.expect_size(bytes as u32);
+        }
         self
     }
 
@@ -599,19 +602,32 @@ impl Body for CompressStream {
                                     }
                                 }
                             }
-                            self.pending_in.extend_from_slice(&data);
-                            if self.pending_in.len() < FLUSH_THRESHOLD {
-                                continue;
+                            let direct =
+                                self.pending_in.is_empty() && data.len() >= FLUSH_THRESHOLD;
+                            if !direct {
+                                if self.pending_in.capacity() == 0 {
+                                    self.pending_in =
+                                        STREAM_OUT.take_buf(FLUSH_THRESHOLD, FLUSH_THRESHOLD);
+                                }
+                                self.pending_in.extend_from_slice(&data);
+                                if self.pending_in.len() < FLUSH_THRESHOLD {
+                                    continue;
+                                }
                             }
                             let this = &mut *self;
                             this.flush_first_when_idle = false;
                             let EncState::Active(enc) = &mut this.state else {
                                 unreachable!("state is Active in this arm");
                             };
-                            // Compress in place and keep the batch buffer's capacity: the
-                            // next batch refills it instead of regrowing from zero.
-                            let written = enc.write_block(&this.pending_in);
-                            this.pending_in.clear();
+                            // A complete block already has contiguous storage. Borrow
+                            // it for the encoder instead of copying the whole frame.
+                            let written = if direct {
+                                enc.write_block(&data)
+                            } else {
+                                let block = enc.write_block(&this.pending_in);
+                                this.pending_in.clear();
+                                block
+                            };
                             match written {
                                 Ok(buf) if buf.is_empty() => continue, // encoder buffering
                                 Ok(buf) => {
@@ -738,6 +754,22 @@ mod tests {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         b.map_err(|e| Box::new(e) as BoxError).boxed()
+    }
+
+    #[tokio::test]
+    async fn full_sized_frames_skip_input_copy_and_reset_advisory_size() {
+        let data = Bytes::from(vec![b'x'; FLUSH_THRESHOLD * 4]);
+        for coding in [Encoding::Zstd, Encoding::Gzip, Encoding::Brotli] {
+            let source = || into_stream_body(http_body_util::Full::new(data.clone()));
+            let mut stream = CompressStream::new(source(), coding, &Levels::default())
+                .with_size_hint(data.len() as u64);
+            let mut wire = Vec::new();
+            while let Some(f) = stream.frame().await {
+                wire.extend_from_slice(f.unwrap().data_ref().unwrap());
+                assert_eq!(stream.pending_in.capacity(), 0);
+            }
+            assert_eq!(decode(coding, &wire), data.as_ref());
+        }
     }
 
     /// A progressive body is encoded with the match tables zstd picks for a page-sized

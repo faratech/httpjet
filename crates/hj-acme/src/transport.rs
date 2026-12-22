@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -27,6 +27,7 @@ pub(crate) struct BoundedHttp {
     directory: Directory,
     retry_after: Arc<AtomicU64>,
     last_status: Arc<AtomicU16>,
+    order_may_exist: Arc<AtomicBool>,
 }
 
 impl BoundedHttp {
@@ -54,6 +55,7 @@ impl BoundedHttp {
             directory,
             retry_after: Arc::new(AtomicU64::new(0)),
             last_status: Arc::new(AtomicU16::new(0)),
+            order_may_exist: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -87,6 +89,17 @@ impl BoundedHttp {
     pub(crate) fn last_status(&self) -> u16 {
         self.last_status.load(Ordering::Relaxed)
     }
+
+    /// The next POST asks for a new order.
+    pub(crate) fn expect_order(&self) {
+        self.order_may_exist.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a POST has gone out since [`Self::expect_order`] that the authority did not
+    /// refuse. True before the first call: an earlier process may have sent one.
+    pub(crate) fn order_may_exist(&self) -> bool {
+        self.order_may_exist.load(Ordering::Relaxed)
+    }
 }
 
 impl HttpClient for BoundedHttp {
@@ -109,6 +122,11 @@ impl HttpClient for BoundedHttp {
             if body.len() > MAX_BODY {
                 return Err(Error::Str("ACME request exceeds limit"));
             }
+            let post = parts.method == Method::POST;
+            let before = this.order_may_exist();
+            if post {
+                this.order_may_exist.store(true, Ordering::Relaxed);
+            }
             let mut response = this
                 .client
                 .request(parts.method, parts.uri.to_string())
@@ -116,9 +134,17 @@ impl HttpClient for BoundedHttp {
                 .body(body)
                 .send()
                 .await
-                .map_err(|_| Error::Str("ACME HTTP request failed"))?;
+                .map_err(|error| {
+                    if error.is_connect() {
+                        this.order_may_exist.store(before, Ordering::Relaxed);
+                    }
+                    Error::Str("ACME HTTP request failed")
+                })?;
             this.last_status
                 .store(response.status().as_u16(), Ordering::Relaxed);
+            if post && response.status().as_u16() >= 400 {
+                this.order_may_exist.store(before, Ordering::Relaxed);
+            }
             if response.status().is_redirection() {
                 return Err(Error::Str("ACME redirects are prohibited"));
             }

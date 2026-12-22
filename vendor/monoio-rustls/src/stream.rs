@@ -408,6 +408,15 @@ impl<IO, C> Stream<IO, C> {
         }
     }
 
+    /// Whether this connection holds a ciphertext write buffer right now.
+    pub fn holds_write_buffer(&self) -> bool {
+        match &self.w_buffer {
+            WriteBuffer::Safe(buffer) => buffer.buffer.as_ref().is_none_or(|b| b.capacity() > 0),
+            #[cfg(feature = "unsafe_io")]
+            WriteBuffer::Unsafe(_) => false,
+        }
+    }
+
     /// Let an H1 response head share the write batch with a nearly full body.
     /// The caller uses rustls's default 64 KiB buffer limit at idle.
     #[cfg(target_arch = "aarch64")]
@@ -1376,8 +1385,10 @@ where
             while self.session.wants_write() {
                 wrlen += self.write_io().await?;
             }
-            self.w_buffer.shrink_to_idle();
         }
+        // Deferred tickets wait inside rustls, so the drained buffer goes back either way:
+        // a peer that never sends a request must not hold one.
+        self.w_buffer.shrink_to_idle();
 
         Ok((rdlen, wrlen))
     }

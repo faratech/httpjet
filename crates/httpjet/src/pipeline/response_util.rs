@@ -37,6 +37,7 @@ pub(super) async fn apply_error_document(
     request_headers: &http::HeaderMap,
     chain: &[Arc<Htaccess>],
     cur_path: &str,
+    request_path: &str,
     resp: &mut Response,
 ) {
     if chain.is_empty() {
@@ -76,8 +77,9 @@ pub(super) async fn apply_error_document(
                 http::HeaderValue::from_static("text/html; charset=UTF-8"),
             );
         }
-        ErrorDoc::Path(p) => {
-            let rel = normalized_request_path(&p);
+        ErrorDoc::Path(target) => {
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let rel = normalized_request_path(path);
             // An ErrorDocument is a distinct internal request. Source-path rewrite and
             // SetEnvIf variables must not satisfy target-path `Allow from env=` rules.
             // Build the target context field-by-field so the source env and all of
@@ -87,16 +89,21 @@ pub(super) async fn apply_error_document(
             // Recreate automatic server variables for the internal request while
             // excluding all source-path SetEnvIf/rewrite/auth state.
             super::seed_server_env(&mut target_ctx);
-            let replacement = render_path_error_document(
+            // Keep the nested handler off the ordinary request future.
+            // Only an error with a configured local target needs its
+            // path resolution, access checks and backend state.
+            let replacement = Box::pin(render_path_error_document(
                 state,
                 &mut target_ctx,
                 request_headers,
                 &rel,
+                query,
                 cur_path,
+                request_path,
                 status,
                 resp.status(),
                 resp.extensions().get::<super::PhpBackendFailed>().is_some(),
-            )
+            ))
             .await;
             if let Some(rendered) = replacement {
                 *resp = rendered;
@@ -112,7 +119,9 @@ async fn render_path_error_document(
     ctx: &mut ReqCtx,
     request_headers: &http::HeaderMap,
     rel: &str,
-    orig_request_path: &str,
+    query: &str,
+    failed_path: &str,
+    request_path: &str,
     status: u16,
     keep: StatusCode,
     php_backend_failed: bool,
@@ -133,6 +142,19 @@ async fn render_path_error_document(
     };
     let target_chain = || target_chain_with_dirs.iter().map(|(_, ht)| ht.as_ref());
 
+    // Only the rules of the requested path are known to have passed.
+    if ctx.vhost.has_native_middleware() {
+        let chain: Vec<Arc<Htaccess>> = target_chain_with_dirs
+            .iter()
+            .map(|(_, ht)| ht.clone())
+            .collect();
+        let index_url = super::index_file_url(state, ctx, rel, &chain);
+        let targets = [rel, index_url.as_deref().unwrap_or(rel)];
+        if super::native_mw::enters_login_area(&ctx.vhost, request_path, &targets) {
+            return None;
+        }
+    }
+
     // Policy reads inbound headers through borrowed lookups. No owned request
     // (and no full HeaderMap clone) is needed until terminal dispatch.
     let has_set_env = target_chain().any(|ht| !ht.set_env_if.is_empty() || ht.has_set_env());
@@ -144,8 +166,16 @@ async fn render_path_error_document(
             .iter()
             .any(|(_, ht)| !ht.rules.is_noop());
     if has_set_env {
-        apply_set_env_iter_with_headers(ctx, target_chain(), "GET", request_headers, rel, "", None)
-            .ok()?;
+        apply_set_env_iter_with_headers(
+            ctx,
+            target_chain(),
+            "GET",
+            request_headers,
+            rel,
+            query,
+            None,
+        )
+        .ok()?;
     }
 
     // An `allowBrowse 0` context is not accessible to the error page either (#814).
@@ -184,7 +214,7 @@ async fn render_path_error_document(
             &raw_request_target,
             &target_chain_with_dirs,
             rel,
-            "",
+            query,
             &mut super::rewrite_glue::RewriteTrace::default(),
         ) {
             super::rewrite_glue::RwResult::Unchanged { env } => {
@@ -215,7 +245,8 @@ async fn render_path_error_document(
             &target_chain_with_dirs,
         )
     {
-        let configured_handler = super::configured_script_handler_for_script(ctx, &script_abs);
+        let configured_handler =
+            super::configured_script_handler_for_script(ctx, &script_name, &script_abs);
         if !super::suffix_routing::vhost_scripts_enabled(state, ctx)
             || configured_handler.is_some_and(super::script_handler_is_unusable)
         {
@@ -247,7 +278,8 @@ async fn render_path_error_document(
                 super::ResourceRequest {
                     method: "GET",
                     headers: request_headers,
-                    query: "",
+                    login: request_headers,
+                    query,
                 },
                 &target,
                 rel,
@@ -266,7 +298,8 @@ async fn render_path_error_document(
             &script_name,
             &path_info,
             fastcgi_handler.as_deref(),
-            orig_request_path,
+            query,
+            failed_path,
             orig_query.as_deref(),
             status,
         )
@@ -315,7 +348,8 @@ async fn render_path_error_document(
                 super::ResourceRequest {
                     method: "GET",
                     headers: request_headers,
-                    query: "",
+                    login: request_headers,
+                    query,
                 },
                 &target,
                 rel,
@@ -356,7 +390,7 @@ async fn render_path_error_document(
 /// error-handler env: `REDIRECT_STATUS` (the original code, e.g. `404`),
 /// `REDIRECT_URL` (the original request path) and `REDIRECT_QUERY_STRING`, so
 /// the PHP page can detect it is an error subrequest. `QUERY_STRING` is the
-/// error document's own (empty).
+/// error document's own.
 async fn run_script_error_document(
     state: &Arc<ServerState>,
     ctx: &mut ReqCtx,
@@ -365,6 +399,7 @@ async fn run_script_error_document(
     script_rel: &str,
     path_info: &str,
     fastcgi_handler: Option<&str>,
+    query: &str,
     orig_request_path: &str,
     orig_query: Option<&str>,
     status: u16,
@@ -379,7 +414,7 @@ async fn run_script_error_document(
     }
     // The subrequest URI is the original request's (it is REQUEST_URI), so its
     // query would otherwise become the error document's QUERY_STRING.
-    ctx.set_env("QUERY_STRING", String::new());
+    ctx.set_env("QUERY_STRING", query.to_string());
 
     let mut rendered = if let Some(handler_name) = fastcgi_handler {
         let Some(handler) = state
@@ -557,7 +592,16 @@ pub(super) async fn error_doc_or_page(
     status: StatusCode,
 ) -> Response {
     let mut resp = error_page(status);
-    apply_error_document(state, ctx, request_headers, chain, cur_path, &mut resp).await;
+    apply_error_document(
+        state,
+        ctx,
+        request_headers,
+        chain,
+        cur_path,
+        request_path,
+        &mut resp,
+    )
+    .await;
     let rel = resolved_rel_path(cur_path);
     apply_error_response_headers(
         ctx,
@@ -596,7 +640,16 @@ pub(super) async fn auth_refusal(
             .find_map(|ht| ht.error_document(status.as_u16()))
             .is_some_and(|doc| matches!(doc, ErrorDoc::External(_)));
     if !skip_doc {
-        apply_error_document(state, ctx, request_headers, chain, cur_path, &mut resp).await;
+        apply_error_document(
+            state,
+            ctx,
+            request_headers,
+            chain,
+            cur_path,
+            request_path,
+            &mut resp,
+        )
+        .await;
     }
     if resp.status() == status {
         let headers = resp.headers_mut();

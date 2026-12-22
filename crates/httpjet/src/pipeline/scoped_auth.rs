@@ -25,7 +25,7 @@ static AUTH_WORK: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(AUTH_CONCURRENCY)));
 static AUTH_QUEUE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
-async fn auth_permit() -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+pub(super) async fn auth_permit() -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
     auth_permit_from(&AUTH_WORK, &AUTH_QUEUE).await
 }
 
@@ -37,7 +37,9 @@ static AUTH_BY_VHOST: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// Wait (as briefly as for a worker) for one of `vhost`'s verification shares.
-async fn vhost_auth_share(vhost: &str) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+pub(super) async fn vhost_auth_share(
+    vhost: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
     let shares = AUTH_BY_VHOST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -404,7 +406,7 @@ async fn enforce_resource_under(
     enforce_chain(
         state,
         ctx,
-        request.headers,
+        request.login,
         &chain,
         path,
         request_path,
@@ -551,7 +553,7 @@ pub(super) async fn enforce_listing_target(
     enforce_resource(state, ctx, request, &resource, request_path, authenticated).await
 }
 
-fn static_candidates(
+pub(super) fn static_candidates(
     state: &ServerState,
     ctx: &ReqCtx,
     path: &str,

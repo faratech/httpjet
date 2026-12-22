@@ -132,8 +132,8 @@ impl StateCell {
         // observe the new waker, or we will observe a racing fire to have set
         // the state, or both.
         let mut w = self.waker.0.borrow_mut();
-        if w.is_none() {
-            let _ = w.insert(waker.clone());
+        if !w.as_ref().is_some_and(|current| current.will_wake(waker)) {
+            *w = Some(waker.clone());
         }
 
         self.read_state()

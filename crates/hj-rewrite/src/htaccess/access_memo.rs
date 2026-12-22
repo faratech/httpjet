@@ -385,6 +385,35 @@ mod tests {
         }
     }
 
+    /// A front controller serves every URL from one script: only an `expr=` needs the URL.
+    #[test]
+    fn header_memo_is_shared_across_urls_unless_an_expr_reads_them() {
+        for (text, entries, on_b) in [
+            (
+                "<FilesMatch \"\\.php$\">\nHeader set X-A b\n</FilesMatch>\n",
+                1,
+                1,
+            ),
+            (
+                "<If \"%{REQUEST_URI} =~ m#php$#\">\nHeader set X-A b\n</If>\n",
+                1,
+                1,
+            ),
+            ("Header set X-A b \"expr=%{REQUEST_URI} =~ m#^/a#\"\n", 3, 0),
+        ] {
+            let h = crate::Htaccess::parse(text).unwrap();
+            assert!(h.header_memo_useful, "{text:?}");
+            for _ in 0..2 {
+                for (url, ops) in [("/a", 1), ("/b", on_b), ("/c", on_b)] {
+                    let got =
+                        crate::chain_response_headers([&h], "/index.php", None, url, 200, &[]);
+                    assert_eq!(got.len(), ops, "{text:?} {url}");
+                }
+            }
+            assert_eq!(h.header_memo[1].len(), entries, "{text:?}");
+        }
+    }
+
     #[test]
     fn path_matchers_keep_the_memo() {
         let text = "<FilesMatch \"\\.log$\">\nRequire all denied\n</FilesMatch>\n\

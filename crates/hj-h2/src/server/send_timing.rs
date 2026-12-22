@@ -8,11 +8,17 @@ pub(super) struct SendTiming {
     short_only_us: [u64; 17],
     with_bulk_us: [u64; 17],
     flushes: u64,
+    yields: u64,
+    io_ready: u64,
     over_64k: u64,
     max_wire_bytes: usize,
 }
 
 impl SendTiming {
+    pub(super) fn mixed_yield(&mut self, ready: bool) {
+        self.yields += 1;
+        self.io_ready += u64::from(ready);
+    }
     pub(super) fn short_ready(&mut self) {
         self.first_short.get_or_insert_with(Instant::now);
     }
@@ -41,12 +47,14 @@ impl Drop for SendTiming {
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr().lock(),
-            "h2 send timing flushes={} over_64k={} max_wire_bytes={} short_only_us={:?} with_bulk_us={:?}",
+            "h2 send timing flushes={} over_64k={} max_wire_bytes={} short_only_us={:?} with_bulk_us={:?} mixed_yields={} io_ready={}",
             self.flushes,
             self.over_64k,
             self.max_wire_bytes,
             self.short_only_us,
-            self.with_bulk_us
+            self.with_bulk_us,
+            self.yields,
+            self.io_ready
         );
     }
 }

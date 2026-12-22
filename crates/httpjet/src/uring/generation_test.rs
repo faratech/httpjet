@@ -20,14 +20,21 @@ impl FixtureTls {
                 signed.signing_key.serialize_der(),
             )
         });
-        let builder = rustls::ServerConfig::builder();
+        let builder = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap();
         let builder = if let Some((cert, _)) = &client {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.clone()).unwrap();
             builder.with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .build()
-                    .unwrap(),
+                rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+                )
+                .build()
+                .unwrap(),
             )
         } else {
             builder.with_no_client_auth()
@@ -93,7 +100,12 @@ fn try_fixture_connect(
     // Trust only the expected certificate, never bypass certificate validation.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(tls.certificate.clone()).unwrap();
-    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots);
     let mut config = if let Some((cert, key)) = &tls.client {
         builder
             .with_client_auth_cert(

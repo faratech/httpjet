@@ -15,6 +15,7 @@ http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
+pin-project-lite = "0.2"
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 # FxHashMap for the vhost router's per-request lookups. Stored keys are trusted config

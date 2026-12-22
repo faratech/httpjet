@@ -308,6 +308,117 @@ fn serve_bumps_recency_then_eviction_spares_it() {
 }
 
 #[test]
+fn sparse_disk_allows_colliding_files_and_returns_their_share_under_pressure() {
+    let (cache, hook) = cache(256 * 4096, 256 * 300);
+    let c = cache.with_spare_disk(u64::MAX);
+    let item = |i: u64| TestKey(i << 8);
+    // These four objects collide on shard 0. The fourth exceeded a
+    // 300-byte target in a cache with more than 99% of its space free.
+    for i in 0..4 {
+        c.insert(item(i), Arc::new(TestValue::disk(10, 90)));
+    }
+    for _ in 0..2 {
+        for i in 0..4 {
+            assert!(c.get(&item(i)).is_some());
+        }
+        assert_eq!(c.sweep_expired(), 0);
+    }
+    assert_eq!(hook.disk_evictions.load(Ordering::Relaxed), 0);
+    for i in 4..7 {
+        c.insert(item(i), Arc::new(TestValue::disk(10, 90)));
+    }
+    assert!(c.get(&item(0)).is_none());
+    assert_eq!(c.disk_bytes(), 540);
+    assert!(c.get(&item(1)).is_some());
+    assert_accounting(&c);
+    // Bring the tier over 75% with unrelated shard occupants.
+    for i in 1..=192 {
+        c.insert(TestKey(i), Arc::new(TestValue::disk(10, 300)));
+    }
+    let callbacks = hook.after_unlock.load(Ordering::Relaxed);
+    assert_eq!(c.sweep_expired(), 0);
+    assert_eq!(hook.expired.load(Ordering::Relaxed), 0);
+    assert_eq!(hook.after_unlock.load(Ordering::Relaxed), callbacks + 1);
+    assert_eq!(hook.disk_evictions.load(Ordering::Relaxed), 4);
+    assert_eq!(c.disk_bytes(), 192 * 300 + 270);
+    for i in [1, 5, 6] {
+        assert!(c.get(&item(i)).is_some());
+    }
+    c.insert(item(7), Arc::new(TestValue::disk(10, 90)));
+    assert_eq!(c.disk_bytes(), 192 * 300 + 270);
+    assert!(c.get(&item(7)).is_some());
+    assert_accounting(&c);
+    c.clear();
+    assert_eq!(c.disk_bytes(), 0);
+    assert_accounting(&c);
+}
+
+#[test]
+fn sparse_disk_bounds_cleanup_and_preserves_hard_totals_and_ram_limits() {
+    let (c, hook) = cache(256 * 100, 256 * 100);
+    let c = c.with_spare_disk(100);
+    for i in 0..20 {
+        c.insert(TestKey(i << 8), Arc::new(TestValue::disk(1, 10)));
+    }
+    assert_eq!(c.disk_bytes(), 200);
+    for i in 1..=191 {
+        c.insert(TestKey(i), Arc::new(TestValue::disk(1, 100)));
+    }
+    assert_eq!(c.sweep_expired(), 0);
+    assert_eq!(hook.disk_evictions.load(Ordering::Relaxed), 8);
+    assert_eq!(c.sweep_expired(), 0);
+    assert_eq!(hook.disk_evictions.load(Ordering::Relaxed), 10);
+    assert_accounting(&c);
+    c.clear();
+    for i in 0..17 {
+        c.insert(TestKey(i), Arc::new(TestValue::disk(1, 1600)));
+        assert!(c.disk_bytes() <= 256 * 100);
+    }
+    assert_eq!(c.entry_count(), 16);
+    assert_eq!(c.sweep_expired(), 0);
+    assert_eq!(c.disk_bytes(), 256 * 100);
+    assert_accounting(&c);
+    c.clear();
+    for i in 0..8 {
+        c.insert(TestKey(i << 8), Arc::new(TestValue::disk(50, 20)));
+    }
+    assert_eq!(c.entry_count(), 2);
+    assert_eq!(c.ram_bytes(), 100);
+    assert_accounting(&c);
+}
+
+#[test]
+fn sparse_disk_concurrent_replacements_never_overcommit() {
+    let (c, _) = cache(256 * 512, 256 * 300);
+    let c = c.with_spare_disk(300);
+    std::thread::scope(|scope| {
+        for worker in 0..4u64 {
+            let c = &c;
+            scope.spawn(move || {
+                for phase in 0..20 {
+                    for i in 0..256 {
+                        let key = TestKey(((phase * 4 + worker) % 16) << 8 | i);
+                        c.insert(key, Arc::new(TestValue::disk(20, 50 + worker * 20)));
+                        if (i + phase) % 11 == 0 {
+                            c.remove(&key);
+                        }
+                    }
+                    if worker == 0 {
+                        c.sweep_expired();
+                    }
+                    let guard = c.global_budget.lock();
+                    assert!(guard.disk_used <= guard.disk_max && guard.ram_used <= guard.ram_max);
+                }
+            });
+        }
+    });
+    assert_accounting(&c);
+    assert!(c.disk_bytes() <= 256 * 300);
+    c.clear();
+    assert_accounting(&c);
+}
+
+#[test]
 fn disk_cap_evicts_and_dual_budget_independence() {
     // Generous RAM, tight disk. A disk-weighted value's body is bounded by the disk cap;
     // its small ram weight by the (generous) ram cap. Offloading frees ram budget.
@@ -549,4 +660,43 @@ fn after_unlock_fires_once_per_evicting_critical_section() {
     assert_eq!(c.sweep_expired(), 3);
     assert_eq!(drains(), before + 1, "one drain for the swept shard");
     assert_accounting(&c);
+}
+
+/// #1483: every replacement left its old deadline queued until it was due, up to a week.
+#[test]
+fn replaced_and_removed_entries_do_not_pile_up_in_the_deadline_queue() {
+    let (c, hook) = cache(1 << 30, 0);
+    let queued = || {
+        c.shards
+            .iter()
+            .map(|s| s.read().expiry.len())
+            .sum::<usize>()
+    };
+    let day = Instant::now() + Duration::from_secs(86_400);
+    let put = |k: u64, deadline: Instant| {
+        c.with_shard(&TestKey(k), |a| {
+            a.insert_replacing(&TestKey(k), Arc::new(TestValue::expiring(1, deadline)))
+        })
+    };
+    let bound = SHARDS * (STALE_DEADLINES_FLOOR + 1);
+    for _ in 0..20_000 {
+        assert!(put(1, day));
+    }
+    assert!(queued() <= bound, "{} after replacing", queued());
+    for k in 0..20_000 {
+        assert!(put(k, day));
+        c.remove(&TestKey(k));
+    }
+    assert!(queued() <= bound, "{} after removing", queued());
+    // The live entries keep theirs: every one still expires.
+    let soon = Instant::now() + Duration::from_millis(1);
+    hook.expired.store(0, Ordering::Relaxed);
+    for k in 0..5_000 {
+        assert!(put(k, day));
+        assert!(put(k, soon));
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(c.sweep_expired(), 5_000);
+    assert_eq!(hook.expired.load(Ordering::Relaxed), 5_000);
+    assert_eq!(c.entry_count(), 0);
 }

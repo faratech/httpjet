@@ -5,7 +5,7 @@
 //! XML produces, so every downstream crate (`hj-core`, `hj-tls`, `hj-proxy`,
 //! `hj-pagecache`, `httpjet`) operates identically regardless of config format.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -307,21 +307,19 @@ struct TomlRoute {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TomlHealthCheck {
-    #[serde(default = "default_hc_mode")]
-    mode: String,
+    /// `connect`, `GET` or `HEAD`. Absent: `GET` when a path, Host or status is
+    /// given, else `connect`.
+    mode: Option<String>,
     #[serde(default = "default_hc_interval")]
     interval_secs: u64,
-    #[serde(default = "default_hc_timeout")]
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     #[serde(default = "default_hc_rise")]
     rise: u32,
     #[serde(default = "default_hc_fall")]
     fall: u32,
-    #[serde(default = "default_hc_path")]
-    path: String,
+    path: Option<String>,
     host: Option<String>,
-    #[serde(default = "default_hc_status")]
-    expected_status: u16,
+    expected_status: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,26 +379,14 @@ fn default_jwks_max_stale_secs() -> u64 {
 fn default_verify_depth() -> u32 {
     1
 }
-fn default_hc_mode() -> String {
-    "http".to_string()
-}
 fn default_hc_interval() -> u64 {
     5
-}
-fn default_hc_timeout() -> u64 {
-    2
 }
 fn default_hc_rise() -> u32 {
     2
 }
 fn default_hc_fall() -> u32 {
     3
-}
-fn default_hc_path() -> String {
-    "/".to_string()
-}
-fn default_hc_status() -> u16 {
-    200
 }
 fn default_auth_uri() -> String {
     "/".to_string()
@@ -452,33 +438,112 @@ fn parse_ext_address(raw: &str) -> ExtAddress {
     ExtAddress::HostPort(trimmed.to_string())
 }
 
+fn refused(
+    path: &Path,
+    directive: &'static str,
+    (value, reason): super::balance::Refusal,
+) -> ConfigError {
+    ConfigError::InvalidValue {
+        path: path.to_path_buf(),
+        directive,
+        value,
+        reason: reason.into(),
+    }
+}
+
 fn parse_lb_policy(path: &Path, raw: &str) -> Result<LoadBalancePolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let raw = raw.trim();
+    // Cookie names are case-sensitive, so only the keyword is folded.
+    if let Some((kind, name)) = raw.split_once(':') {
+        let key = format!("{}:{}", kind.trim().to_ascii_lowercase(), name.trim());
+        return super::balance::parse_affinity_key(&key)
+            .map(LoadBalancePolicy::ConsistentHash)
+            .map_err(|refusal| refused(path, "load_balance", refusal));
+    }
+    match raw.to_ascii_lowercase().as_str() {
         "" | "primary_first" | "failover" => Ok(LoadBalancePolicy::PrimaryFirst),
         "weighted_round_robin" | "round_robin" | "wrr" => Ok(LoadBalancePolicy::WeightedRoundRobin),
         "weighted_least_active" | "least_active" | "least_conn" => {
             Ok(LoadBalancePolicy::WeightedLeastActive)
         }
         "client_ip" | "ip_hash" => Ok(LoadBalancePolicy::ConsistentHash(AffinityKey::ClientIp)),
-        other => {
-            if let Some(h) = other.strip_prefix("header:") {
-                return Ok(LoadBalancePolicy::ConsistentHash(AffinityKey::Header(
-                    h.to_string(),
-                )));
+        _ => Err(refused(
+            path,
+            "load_balance",
+            (
+                raw.to_string(),
+                "expected primary_first, round_robin, least_active, client_ip, header:<name>, or cookie:<name>",
+            ),
+        )),
+    }
+}
+
+fn convert_health_check(path: &Path, hc: TomlHealthCheck) -> Result<HealthCheckConfig> {
+    let http = hc.path.is_some() || hc.host.is_some() || hc.expected_status.is_some();
+    let interval = hc.interval_secs.max(1);
+    let config = HealthCheckConfig {
+        mode: hc
+            .mode
+            .unwrap_or_else(|| if http { "GET" } else { "connect" }.to_string()),
+        interval: Duration::from_secs(interval),
+        timeout: Duration::from_secs(hc.timeout_secs.unwrap_or(2.min(interval)).max(1)),
+        rise: hc.rise.max(1),
+        fall: hc.fall.max(1),
+        path: hc.path.unwrap_or_else(|| "/".to_string()),
+        host: hc.host,
+        expected_status: hc.expected_status.unwrap_or(200),
+    };
+    if interval > 3600 {
+        return Err(refused(
+            path,
+            "routes.health_check",
+            (interval.to_string(), "interval_secs must be at most 3600"),
+        ));
+    }
+    super::balance::validate_health_check(&config)
+        .map_err(|refusal| refused(path, "routes.health_check", refusal))?;
+    Ok(config)
+}
+
+/// The addresses of a balanced or health-checked group, in the form the XML
+/// parser's rules expect.
+fn validate_proxy_group(path: &Path, targets: &[String]) -> Result<()> {
+    let normalized: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            let target = target.trim();
+            match target.strip_prefix("unix:") {
+                Some(socket) => format!("uds://{socket}"),
+                None if target.starts_with("uds://") => target.to_string(),
+                None => target.trim_end_matches('/').to_string(),
             }
-            if let Some(c) = other.strip_prefix("cookie:") {
-                return Ok(LoadBalancePolicy::ConsistentHash(AffinityKey::Cookie(
-                    c.to_string(),
-                )));
-            }
-            Err(ConfigError::InvalidValue {
-                path: path.to_path_buf(),
-                directive: "load_balance",
-                value: raw.to_string(),
-                reason: "expected primary_first, round_robin, least_active, client_ip, header:<name>, or cookie:<name>".into(),
-            })
+        })
+        .collect();
+    super::balance::validate_group_addresses(normalized.iter().map(String::as_str))
+        .map_err(|refusal| refused(path, "routes.proxy", refusal))
+}
+
+fn convert_route_headers(
+    path: &Path,
+    headers: BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>> {
+    for (name, value) in &headers {
+        validate_header_name(path, "routes.headers", name)?;
+        if !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+        {
+            return Err(refused(
+                path,
+                "routes.headers",
+                (
+                    name.clone(),
+                    "header values must be printable ASCII without line breaks",
+                ),
+            ));
         }
     }
+    Ok(headers.into_iter().collect())
 }
 
 fn validate_path_prefix(config_path: &Path, directive: &'static str, prefix: &str) -> Result<()> {
@@ -627,6 +692,65 @@ fn convert_forward_auth(
     })
 }
 
+/// A FastCGI route takes what it does not set from the static route whose files it
+/// shares. Declared for the same path, the two are one mount: what the FastCGI route
+/// sets and either one's `allow_browse = false` hold for both.
+fn inherit_static_routes(contexts: &mut [Context], fastcgi: &[usize]) {
+    let mut order = fastcgi.to_vec();
+    order.sort_by_key(|&index| (contexts[index].uri.len(), index));
+    for index in order {
+        let uri = &contexts[index].uri;
+        let outer = contexts
+            .iter()
+            .enumerate()
+            .filter(|&(at, outer)| {
+                at != index
+                    && outer.enabled
+                    && mount_covers(&outer.uri, uri)
+                    && (outer.uri != *uri || at < index || !fastcgi.contains(&at))
+            })
+            .max_by_key(|&(at, outer)| (outer.uri.len(), at));
+        let Some((at, outer)) = outer.filter(|(_, outer)| outer.kind == ContextKind::Static) else {
+            continue;
+        };
+        let outer = outer.clone();
+        let route = &mut contexts[index];
+        if !route.enabled {
+            continue;
+        }
+        if route.location.is_none() {
+            let below = route.uri.strip_prefix(&outer.uri).unwrap_or_default();
+            route.location = outer
+                .location
+                .map(|location| location.join(below.trim_start_matches('/')));
+        }
+        if route.uri == outer.uri {
+            route.allow_browse &= outer.allow_browse;
+        }
+        if route.bandwidth_limit == 0 {
+            route.bandwidth_limit = outer.bandwidth_limit;
+        }
+        route.max_body_override = route.max_body_override.or(outer.max_body_override);
+        route.timeout_override = route.timeout_override.or(outer.timeout_override);
+        route.sub_filter = route.sub_filter.take().or(outer.sub_filter);
+        // The last context of a path is the one that serves it.
+        if route.uri == outer.uri && at > index {
+            contexts[at] = Context {
+                extra_headers: outer.extra_headers,
+                ..route.clone()
+            };
+        }
+    }
+}
+
+/// Whether the route mounted at `outer` also covers the one at `inner`.
+fn mount_covers(outer: &str, inner: &str) -> bool {
+    outer == "/"
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/') || outer.ends_with('/'))
+}
+
 fn convert_jwt_auth(path: &Path, raw: TomlJwtAuth, default_prefix: &str) -> Result<JwtAuthConfig> {
     if raw.jwks_uri.is_none() && raw.static_keys.is_empty() {
         return Err(ConfigError::InvalidValue {
@@ -651,6 +775,23 @@ fn convert_jwt_auth(path: &Path, raw: TomlJwtAuth, default_prefix: &str) -> Resu
     }
     for (_, hdr) in &raw.claim_headers {
         validate_header_name(path, "jwt_auth.claim_headers", hdr)?;
+        // Claim headers are taken off every request to the vhost before any rule runs.
+        // Only `Authorization` and `Cookie` stay until the token in them is checked.
+        let same = |token: &String| {
+            token
+                .replace('_', "-")
+                .eq_ignore_ascii_case(&hdr.replace('_', "-"))
+                && !["authorization", "cookie"]
+                    .iter()
+                    .any(|kept| token.eq_ignore_ascii_case(kept))
+        };
+        if raw.header_name.as_ref().is_some_and(same) {
+            return Err(refused(
+                path,
+                "jwt_auth.claim_headers",
+                (hdr.clone(), "the token itself arrives in this header"),
+            ));
+        }
     }
     let mut static_keys = Vec::with_capacity(raw.static_keys.len());
     for k in raw.static_keys {
@@ -711,6 +852,11 @@ pub(crate) fn parse_toml_config(
     config_path: &Path,
     text: &str,
 ) -> Result<ServerConfig> {
+    // The process directory is `/` under systemd, so a relative path must not
+    // depend on it. `join` leaves an absolute path alone.
+    let config_dir = config_path.parent().unwrap_or(Path::new(""));
+    let from_dir = |p: PathBuf| config_dir.join(p);
+
     let raw: TomlConfig = toml::from_str(text).map_err(|e| ConfigError::Toml {
         path: config_path.to_path_buf(),
         msg: e.to_string(),
@@ -782,7 +928,7 @@ pub(crate) fn parse_toml_config(
 
     let mut cache = CacheConfig::default();
     if let Some(p) = raw.cache.store_path {
-        cache.store_path = p;
+        cache.store_path = from_dir(p);
     }
     if let Some(v) = raw.cache.default_ttl_secs {
         cache.default_ttl_secs = v;
@@ -846,6 +992,15 @@ pub(crate) fn parse_toml_config(
     let mut auto_vhost_maps = Vec::new();
 
     for vh in raw.vhosts {
+        if vhosts.contains_key(&vh.name) {
+            return Err(ConfigError::InvalidValue {
+                path: config_path.to_path_buf(),
+                directive: "vhosts.name",
+                value: vh.name,
+                reason: "duplicate vhost name".into(),
+            });
+        }
+        let vh_root = from_dir(vh.root);
         let domains = if vh.domains.is_empty() {
             vec!["*".to_string()]
         } else {
@@ -866,7 +1021,10 @@ pub(crate) fn parse_toml_config(
             domains,
         });
 
-        let doc_root = vh.doc_root.unwrap_or_else(|| vh.root.clone());
+        let doc_root = match vh.doc_root {
+            Some(doc_root) => vh_root.join(doc_root),
+            None => vh_root.clone(),
+        };
         let effective_symlink = if vh.restrained {
             false
         } else {
@@ -878,6 +1036,7 @@ pub(crate) fn parse_toml_config(
         let mut forward_auth = Vec::new();
         let mut jwt_auth = Vec::new();
         let mut route_rate_limits = Vec::new();
+        let mut route_headers = Vec::new();
         let mut strip_prefix_routes = Vec::new();
         let mut cors = Vec::new();
         let mut basic_auth = Vec::new();
@@ -919,7 +1078,7 @@ pub(crate) fn parse_toml_config(
                 exclude_prefixes: ba.exclude_prefixes,
                 realm: ba.realm,
                 users: ba.users.into_iter().collect(),
-                htpasswd_file: ba.htpasswd_file,
+                htpasswd_file: ba.htpasswd_file.map(from_dir),
             });
         }
         let mut error_pages = BTreeMap::new();
@@ -948,7 +1107,7 @@ pub(crate) fn parse_toml_config(
             .map(|ws| WebSocketMap {
                 uri: ws.uri,
                 address: ws.address,
-                upstream_ca_file: ws.upstream_ca_file,
+                upstream_ca_file: ws.upstream_ca_file.map(from_dir),
             })
             .collect();
 
@@ -959,9 +1118,10 @@ pub(crate) fn parse_toml_config(
             jwt_auth.push(convert_jwt_auth(config_path, ja, "/")?);
         }
 
+        let mut fastcgi_contexts = Vec::new();
         for (route_idx, route) in vh.routes.into_iter().enumerate() {
             validate_path_prefix(config_path, "routes.path", &route.path)?;
-            if route.strip_prefix {
+            if route.strip_prefix && route.enabled && route.proxy.is_some() {
                 strip_prefix_routes.push(route.path.clone());
             }
             if let Some(c) = route.cors {
@@ -986,7 +1146,7 @@ pub(crate) fn parse_toml_config(
                     exclude_prefixes: ba.exclude_prefixes,
                     realm: ba.realm,
                     users: ba.users.into_iter().collect(),
-                    htpasswd_file: ba.htpasswd_file,
+                    htpasswd_file: ba.htpasswd_file.map(from_dir),
                 });
             }
             if let Some(max_requests) = route.rate_limit
@@ -1013,11 +1173,21 @@ pub(crate) fn parse_toml_config(
                 })?),
                 None => None,
             };
-            let extra_headers: Vec<(String, String)> = route
-                .headers
-                .into_iter()
-                .map(|(k, v)| ("set".to_string(), format!("{k} {v}")))
-                .collect();
+            if route.timeout_secs == Some(0) {
+                return Err(refused(
+                    config_path,
+                    "routes.timeout_secs",
+                    ("0".into(), "a zero timeout would fail every request"),
+                ));
+            }
+            let extra_headers = convert_route_headers(config_path, route.headers)?;
+            if route.enabled
+                && !extra_headers.is_empty()
+                && (route.fastcgi.is_some() || route.proxy.is_some())
+            {
+                route_headers.push((route.path.clone(), extra_headers.clone()));
+            }
+            let location = route.location.map(|location| doc_root.join(location));
             let sub_filter = match route.sub_filter {
                 Some(sf) => {
                     let mut cfg = SubFilterConfig::default();
@@ -1043,64 +1213,69 @@ pub(crate) fn parse_toml_config(
 
             if let Some(fcgi_addr) = route.fastcgi {
                 let proc_name = format!("toml_fcgi_{}_{}", vh.name, route_idx);
-                ext_processors.push(ExtProcessor {
-                    name: proc_name.clone(),
-                    kind: ExtKind::FastCgi,
-                    address: parse_ext_address(&fcgi_addr),
-                    extra_addresses: Vec::new(),
-                    load_balance: LoadBalanceConfig::default(),
-                    client_cert_file: None,
-                    client_key_file: None,
-                    max_conns: route.max_conns.unwrap_or(100),
-                    init_timeout: Duration::from_secs(route.timeout_secs.unwrap_or(60)),
-                    retry_timeout: Duration::from_secs(0),
-                    pc_keep_alive_timeout: Duration::from_secs(60),
-                    resp_buffer: false,
-                    env: Vec::new(),
-                    auto_start: 0,
-                    path: None,
-                    backlog: 0,
-                    instances: 1,
-                    run_on_startup: 0,
-                });
+                if route.enabled {
+                    ext_processors.push(ExtProcessor {
+                        name: proc_name.clone(),
+                        kind: ExtKind::FastCgi,
+                        address: parse_ext_address(&fcgi_addr),
+                        extra_addresses: Vec::new(),
+                        load_balance: LoadBalanceConfig::default(),
+                        client_cert_file: None,
+                        client_key_file: None,
+                        max_conns: route.max_conns.unwrap_or(100),
+                        init_timeout: Duration::from_secs(route.timeout_secs.unwrap_or(60)),
+                        retry_timeout: Duration::from_secs(0),
+                        pc_keep_alive_timeout: Duration::from_secs(60),
+                        resp_buffer: false,
+                        env: Vec::new(),
+                        auto_start: 0,
+                        path: None,
+                        backlog: 0,
+                        instances: 1,
+                        run_on_startup: 0,
+                    });
+                }
                 let suffixes = if route.fastcgi_suffixes.is_empty() {
                     vec!["php".to_string()]
                 } else {
                     route.fastcgi_suffixes
                 };
                 for suffix in suffixes {
-                    script_handlers.push(ScriptHandler {
+                    let mut handler = ScriptHandler {
                         suffix: suffix.trim_start_matches('.').to_ascii_lowercase(),
                         kind: ContextKind::Cgi,
                         handler: proc_name.clone(),
-                    });
+                        path_prefix: route.path.clone(),
+                    };
+                    if route.enabled {
+                        script_handlers.push(handler);
+                    } else {
+                        // Still declared, or the scripts' source would be served as
+                        // files; without a processor they answer 503. First, so that
+                        // an enabled route for the same path wins.
+                        handler.handler.clear();
+                        script_handlers.insert(0, handler);
+                    }
                 }
-                // Preserve route-level headers/limits/sub_filter/location on FastCGI routes.
-                if !extra_headers.is_empty()
-                    || max_body_override.is_some()
-                    || route.bandwidth_limit > 0
-                    || route.timeout_secs.is_some()
-                    || sub_filter.is_some()
-                    || route.location.is_some()
-                {
-                    contexts.push(Context {
-                        kind: ContextKind::Static,
-                        uri: route.path,
-                        location: route.location,
-                        handler: None,
-                        enabled: route.enabled,
-                        allow_browse: route.allow_browse,
-                        extra_headers,
-                        inherit_extra_headers: true,
-                        add_default_charset: None,
-                        charset: None,
-                        cache_policy: None,
-                        max_body_override,
-                        bandwidth_limit: route.bandwidth_limit,
-                        timeout_override: route.timeout_secs,
-                        sub_filter,
-                    });
-                }
+                // It also keeps the route's paths from a proxy route around it.
+                fastcgi_contexts.push(contexts.len());
+                contexts.push(Context {
+                    kind: ContextKind::Static,
+                    uri: route.path,
+                    location,
+                    handler: None,
+                    enabled: route.enabled,
+                    allow_browse: route.allow_browse,
+                    extra_headers,
+                    inherit_extra_headers: true,
+                    add_default_charset: None,
+                    charset: None,
+                    cache_policy: None,
+                    max_body_override,
+                    bandwidth_limit: route.bandwidth_limit,
+                    timeout_override: route.timeout_secs,
+                    sub_filter,
+                });
             } else if let Some(proxy_spec) = route.proxy {
                 let mut targets = proxy_spec.into_vec();
                 if targets.is_empty() {
@@ -1110,6 +1285,23 @@ pub(crate) fn parse_toml_config(
                         value: String::new(),
                         reason: "proxy target list must not be empty".into(),
                     });
+                }
+                if route.load_balance.is_some()
+                    || !route.weights.is_empty()
+                    || route.health_check.is_some()
+                {
+                    validate_proxy_group(config_path, &targets)?;
+                }
+                if let Some(weight) = route
+                    .weights
+                    .iter()
+                    .find(|w| !super::balance::valid_weight(**w))
+                {
+                    return Err(refused(
+                        config_path,
+                        "routes.weights",
+                        (weight.to_string(), "weights must be integers in 1..=1000"),
+                    ));
                 }
                 if !route.weights.is_empty() && route.weights.len() != targets.len() {
                     return Err(ConfigError::InvalidValue {
@@ -1130,16 +1322,10 @@ pub(crate) fn parse_toml_config(
                     None if !route.weights.is_empty() => LoadBalancePolicy::WeightedRoundRobin,
                     None => LoadBalancePolicy::PrimaryFirst,
                 };
-                let health_check = route.health_check.map(|hc| HealthCheckConfig {
-                    mode: hc.mode,
-                    interval: Duration::from_secs(hc.interval_secs.max(1)),
-                    timeout: Duration::from_secs(hc.timeout_secs.max(1)),
-                    rise: hc.rise.max(1),
-                    fall: hc.fall.max(1),
-                    path: hc.path,
-                    host: hc.host,
-                    expected_status: hc.expected_status,
-                });
+                let health_check = route
+                    .health_check
+                    .map(|hc| convert_health_check(config_path, hc))
+                    .transpose()?;
                 let proc_name = format!("toml_proxy_{}_{}", vh.name, route_idx);
                 ext_processors.push(ExtProcessor {
                     name: proc_name.clone(),
@@ -1186,7 +1372,7 @@ pub(crate) fn parse_toml_config(
                 contexts.push(Context {
                     kind: ContextKind::Static,
                     uri: route.path,
-                    location: route.location,
+                    location,
                     handler: None,
                     enabled: route.enabled,
                     allow_browse: route.allow_browse,
@@ -1203,6 +1389,29 @@ pub(crate) fn parse_toml_config(
             }
         }
 
+        inherit_static_routes(&mut contexts, &fastcgi_contexts);
+
+        // Outside the FastCGI routes no processor runs their scripts, and the source
+        // must not be served there either.
+        let mut unrouted: BTreeSet<String> = script_handlers
+            .iter()
+            .map(|handler: &ScriptHandler| handler.suffix.clone())
+            .collect();
+        for handler in script_handlers.iter().filter(|h| h.path_prefix == "/") {
+            unrouted.remove(&handler.suffix);
+        }
+        for suffix in unrouted {
+            script_handlers.insert(
+                0,
+                ScriptHandler {
+                    suffix,
+                    kind: ContextKind::Cgi,
+                    handler: String::new(),
+                    path_prefix: String::new(),
+                },
+            );
+        }
+
         let vh_cfg = VHostConfig {
             doc_root,
             index_files: vh.index_files.unwrap_or_else(|| server_index_files.clone()),
@@ -1212,10 +1421,10 @@ pub(crate) fn parse_toml_config(
             script_handlers,
             websockets,
             vhssl: vh.tls.map(|t| VhSsl {
-                key_file: t.key,
-                cert_file: t.cert,
+                key_file: from_dir(t.key),
+                cert_file: from_dir(t.cert),
                 cert_chain: t.cert_chain,
-                ca_cert_file: t.ca_cert,
+                ca_cert_file: t.ca_cert.map(from_dir),
             }),
             cache_policy: vh.cache.map(|c| VhostCachePolicy {
                 enable_cache: c.enable,
@@ -1230,6 +1439,7 @@ pub(crate) fn parse_toml_config(
             forward_auth,
             jwt_auth,
             route_rate_limits,
+            route_headers,
             force_https: vh.force_https,
             spa_fallback: vh.spa_fallback,
             redirects,
@@ -1247,7 +1457,7 @@ pub(crate) fn parse_toml_config(
             vh.name.clone(),
             VHostDecl {
                 name: vh.name,
-                vh_root: vh.root,
+                vh_root,
                 config_file: config_path.to_path_buf(),
                 allow_symbol_link: vh.allow_symlink,
                 restrained: vh.restrained,
@@ -1295,14 +1505,14 @@ pub(crate) fn parse_toml_config(
             maps
         };
         let tls = l.tls.map(|t| ListenerTls {
-            key_file: t.key,
-            cert_file: t.cert,
+            key_file: from_dir(t.key),
+            cert_file: from_dir(t.cert),
             cert_chain: t.cert_chain,
-            ca_cert_file: t.ca_cert,
+            ca_cert_file: t.ca_cert.map(from_dir),
             client_verify: t.client_verify,
             verify_depth: t.verify_depth,
             enable_stapling: t.enable_stapling,
-            crl_file: t.crl_file,
+            crl_file: t.crl_file.map(from_dir),
         });
         let listener = Listener {
             name: l.name,
@@ -1572,7 +1782,8 @@ max_body = "8M"
         assert_eq!(vh.route_rate_limits[0].path_prefix, "/blog/");
         assert_eq!(vh.route_rate_limits[0].max_requests, 20);
         assert_eq!(vh.route_rate_limits[0].window_secs, 60);
-        let sf = vh.contexts[0].sub_filter.as_ref().expect("sub_filter set");
+        let blog = vh.contexts.iter().find(|c| c.uri == "/blog/").unwrap();
+        let sf = blog.sub_filter.as_ref().expect("sub_filter set");
         assert!(sf.once);
         assert_eq!(sf.max_body, 8 * 1024 * 1024);
         assert_eq!(
@@ -1667,7 +1878,12 @@ X-Frame-Options = "DENY"
         let cfg = parse_toml_config(Path::new("/etc/httpjet"), Path::new("httpjet.toml"), doc)
             .expect("parse fastcgi route with metadata");
         let vh = cfg.vhosts["php"].config.as_ref().unwrap();
-        assert_eq!(vh.script_handlers.len(), 1);
+        let handlers: Vec<_> = vh
+            .script_handlers
+            .iter()
+            .map(|h| (h.path_prefix.as_str(), h.handler.is_empty()))
+            .collect();
+        assert_eq!(handlers, [("", true), ("/app/", false)]);
         assert_eq!(vh.contexts.len(), 1);
         assert_eq!(vh.contexts[0].uri, "/app/");
         assert_eq!(vh.contexts[0].max_body_override, Some(16 * 1024 * 1024));
@@ -1748,6 +1964,311 @@ allow_credentials = true
         assert!(
             parse_toml_config(Path::new("/etc/httpjet"), Path::new("httpjet.toml"), doc).is_err(),
             "wildcard allow_origins with allow_credentials = true must be rejected"
+        );
+    }
+
+    fn site(routes: &str) -> Result<ServerConfig> {
+        parse_toml_config(
+            Path::new("/etc/httpjet"),
+            Path::new("/etc/httpjet/httpjet.toml"),
+            &format!(
+                "[[listeners]]\nname = \"http\"\naddress = \"*:8080\"\n\
+                 [[vhosts]]\nname = \"app\"\nroot = \"/srv/app\"\n{routes}"
+            ),
+        )
+    }
+
+    fn proxy(extra: &str) -> Result<ServerConfig> {
+        site(&format!(
+            "[[vhosts.routes]]\npath = \"/api/\"\n\
+             proxy = [\"http://127.0.0.1:9001\", \"http://127.0.0.1:9002\"]\n{extra}"
+        ))
+    }
+
+    fn health(extra: &str) -> Result<HealthCheckConfig> {
+        proxy(&format!("[vhosts.routes.health_check]\n{extra}")).map(|cfg| {
+            cfg.ext_processors[0]
+                .load_balance
+                .health_check
+                .clone()
+                .unwrap()
+        })
+    }
+
+    /// #1490: the default mode was "http", which the prober sent as the request
+    /// method, so the route answered 503 forever.
+    #[test]
+    fn a_health_check_probes_with_a_real_method() {
+        assert_eq!(health("interval_secs = 5\n").unwrap().mode, "connect");
+        assert_eq!(health("path = \"/healthz\"\n").unwrap().mode, "GET");
+        assert_eq!(health("expected_status = 204\n").unwrap().mode, "GET");
+        assert_eq!(health("mode = \"HEAD\"\n").unwrap().mode, "HEAD");
+        assert_eq!(
+            health("path = \"/x\"\nmode = \"connect\"\n").unwrap().mode,
+            "connect"
+        );
+        let short = health("interval_secs = 1\n").unwrap();
+        assert_eq!(short.timeout, Duration::from_secs(1));
+        for refused in [
+            "mode = \"http\"\n",
+            "mode = \"get\"\n",
+            "interval_secs = 2\ntimeout_secs = 3\n",
+            "path = \"healthz\"\n",
+            "path = \"/a b\"\n",
+            "host = \"user@host\"\n",
+            "expected_status = 99\n",
+            "interval_secs = 100000\n",
+        ] {
+            assert!(health(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// #1491: the pair was stored as ("set", "X-Frame-Options DENY").
+    #[test]
+    fn route_headers_keep_their_names() {
+        let want = vec![("X-Frame-Options".to_string(), "DENY".to_string())];
+        let headers = "[vhosts.routes.headers]\nX-Frame-Options = \"DENY\"\n";
+        let cfg = site(&format!("[[vhosts.routes]]\npath = \"/s/\"\n{headers}")).unwrap();
+        let vh = cfg.vhosts["app"].config.as_ref().unwrap();
+        assert_eq!(vh.contexts[0].extra_headers, want);
+        assert!(
+            vh.route_headers.is_empty(),
+            "static contexts apply their own"
+        );
+        for backend in [
+            "proxy = \"http://127.0.0.1:9001\"",
+            "fastcgi = \"127.0.0.1:9000\"",
+        ] {
+            let route = format!("[[vhosts.routes]]\npath = \"/s/\"\n{backend}\n");
+            let cfg = site(&format!("{route}{headers}")).unwrap();
+            let vh = cfg.vhosts["app"].config.as_ref().unwrap();
+            assert_eq!(vh.route_headers, vec![("/s/".to_string(), want.clone())]);
+            assert!(vh.has_native_middleware());
+        }
+        for bad in [
+            "\"X Frame\" = \"DENY\"",
+            "X-A = \"a\\nX-B: b\"",
+            "X-A = \"caf\u{e9}\"",
+        ] {
+            let doc =
+                format!("[[vhosts.routes]]\npath = \"/s/\"\n[vhosts.routes.headers]\n{bad}\n");
+            assert!(site(&doc).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sticky_names_keep_their_case_and_are_validated() {
+        let policy = |lb: &str| {
+            proxy(&format!("load_balance = \"{lb}\"\n"))
+                .map(|cfg| cfg.ext_processors[0].load_balance.policy.clone())
+        };
+        assert_eq!(
+            policy("cookie:JSESSIONID").unwrap(),
+            LoadBalancePolicy::ConsistentHash(AffinityKey::Cookie("JSESSIONID".into()))
+        );
+        assert_eq!(
+            policy("Header:X-User").unwrap(),
+            LoadBalancePolicy::ConsistentHash(AffinityKey::Header("x-user".into()))
+        );
+        assert_eq!(
+            policy("Round_Robin").unwrap(),
+            LoadBalancePolicy::WeightedRoundRobin
+        );
+        for refused in ["cookie:", "cookie:a b", "header:x:y z", "random"] {
+            assert!(policy(refused).is_err(), "{refused}");
+        }
+        assert!(proxy("weights = [0, 1]\n").is_err());
+        assert!(proxy("weights = [1001, 1]\n").is_err());
+    }
+
+    #[test]
+    fn grouped_proxies_need_one_scheme_and_plain_authorities() {
+        let group = |second: &str| {
+            site(&format!(
+                "[[vhosts.routes]]\npath = \"/api/\"\nload_balance = \"round_robin\"\n\
+                 proxy = [\"http://127.0.0.1:9001/\", \"{second}\"]\n"
+            ))
+        };
+        assert!(group("http://127.0.0.1:9002").is_ok());
+        assert!(group("unix:/run/app.sock").is_ok());
+        assert!(group("https://127.0.0.1:9002").is_err());
+        assert!(group("http://127.0.0.1:9002/app").is_err());
+    }
+
+    #[test]
+    fn a_zero_route_timeout_and_a_repeated_vhost_name_are_refused() {
+        assert!(proxy("timeout_secs = 0\n").is_err());
+        assert!(proxy("timeout_secs = 1\n").is_ok());
+        let again = "[[vhosts]]\nname = \"app\"\nroot = \"/srv/other\"\n";
+        assert!(site(again).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    /// The suffix stays declared: without a handler its source would be served.
+    #[test]
+    fn a_disabled_fastcgi_route_runs_nothing_and_shadows_nothing() {
+        let route = |port: u16, enabled: bool| {
+            format!(
+                "[[vhosts.routes]]\npath = \"/\"\nfastcgi = \"127.0.0.1:{port}\"\nenabled = {enabled}\n"
+            )
+        };
+        let cfg = site(&route(9000, false)).unwrap();
+        assert!(cfg.ext_processors.is_empty());
+        let handlers = &cfg.vhosts["app"].config.as_ref().unwrap().script_handlers;
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(
+            (handlers[0].suffix.as_str(), handlers[0].handler.as_str()),
+            ("php", "")
+        );
+        let cfg = site(&format!("{}{}", route(9000, true), route(9001, false))).unwrap();
+        let handlers = &cfg.vhosts["app"].config.as_ref().unwrap().script_handlers;
+        assert!(
+            !handlers.last().unwrap().handler.is_empty(),
+            "the last one wins"
+        );
+    }
+
+    /// #1526: the FastCGI route's own context hid the static route's folder and refusal.
+    #[test]
+    fn a_fastcgi_route_keeps_the_settings_of_the_static_route_around_it() {
+        let contexts = |routes: &str| {
+            let cfg = site(routes).unwrap();
+            cfg.vhosts["app"].config.as_ref().unwrap().contexts.clone()
+        };
+        let fastcgi = |path: &str, extra: &str| {
+            format!("[[vhosts.routes]]\npath = \"{path}\"\nfastcgi = \"127.0.0.1:9000\"\n{extra}")
+        };
+        let root = "[[vhosts.routes]]\npath = \"/\"\nlocation = \"public\"\n\
+                    max_body_size = \"1M\"\nbandwidth_limit = 4096\n";
+        let public = Path::new("/srv/app/public");
+
+        let same = contexts(&format!("{root}{}", fastcgi("/", "timeout_secs = 5\n")));
+        assert_eq!(same[1].location.as_deref(), Some(public));
+        assert_eq!(same[1].max_body_override, Some(1 << 20));
+        assert_eq!(same[1].bandwidth_limit, 4096);
+        assert_eq!(same[1].timeout_override, Some(5));
+
+        // Whatever the order, and through another FastCGI route.
+        let nested = contexts(&format!(
+            "{}{}{root}",
+            fastcgi("/app/api/", ""),
+            fastcgi("/app", "")
+        ));
+        assert_eq!(nested[0].location, Some(public.join("app/api")));
+        assert_eq!(nested[1].location, Some(public.join("app")));
+        let own = contexts(&format!(
+            "{root}{}",
+            fastcgi("/api/", "location = \"code\"\nmax_body_size = \"2M\"\n")
+        ));
+        assert_eq!(own[1].location.as_deref(), Some(Path::new("/srv/app/code")));
+        assert_eq!(own[1].max_body_override, Some(2 << 20));
+
+        // #1527: the same path declared the other way round.
+        let last = contexts(&format!(
+            "{}{root}",
+            fastcgi(
+                "/",
+                "location = \"code\"\ntimeout_secs = 5\nallow_browse = false\n"
+            )
+        ));
+        assert_eq!(
+            last[1].location.as_deref(),
+            Some(Path::new("/srv/app/code"))
+        );
+        assert_eq!(last[1].timeout_override, Some(5));
+        assert_eq!(last[1].bandwidth_limit, 4096);
+        assert!(!last[1].allow_browse);
+
+        let closed = "[[vhosts.routes]]\npath = \"/private/\"\nallow_browse = false\n";
+        let shut = contexts(&format!("{closed}{}", fastcgi("/private/", "")));
+        assert!(!shut[1].allow_browse, "one mount, one refusal");
+        let inner = contexts(&format!("{closed}{}", fastcgi("/private/api/", "")));
+        assert!(inner[1].allow_browse, "the longest path wins");
+
+        let proxied = contexts(&format!(
+            "{root}[[vhosts.routes]]\npath = \"/app/\"\nproxy = \"http://127.0.0.1:9001\"\n{}",
+            fastcgi("/app/api/", "")
+        ));
+        assert_eq!(
+            proxied[2].location, None,
+            "nothing comes from a proxy route"
+        );
+    }
+
+    #[test]
+    fn a_claim_cannot_take_the_header_the_token_arrives_in() {
+        let rule = |token: &str, claim: &str| {
+            site(&format!(
+                "[[vhosts.jwt_auth]]\nheader_name = \"{token}\"\n\
+                 claim_headers = {{ sub = \"{claim}\" }}\n\
+                 static_keys = [{{ alg = \"HS256\", key = \"{}\" }}]\n",
+                "k".repeat(32)
+            ))
+        };
+        let refused = rule("X-Token", "x_token").unwrap_err().to_string();
+        assert!(refused.contains("jwt_auth.claim_headers"), "{refused}");
+        assert!(rule("X-Token", "X-User").is_ok());
+        assert!(rule("Authorization", "authorization").is_ok());
+    }
+
+    #[test]
+    fn relative_paths_start_at_the_config_directory() {
+        let cfg = parse_toml_config(
+            Path::new("/etc/httpjet"),
+            Path::new("/etc/httpjet/httpjet.toml"),
+            r#"
+[cache]
+store_path = "cache"
+[[listeners]]
+name = "https"
+address = "*:8443"
+[listeners.tls]
+cert = "tls/a.crt"
+key = "/abs/a.key"
+ca_cert = "tls/ca.pem"
+crl_file = "tls/a.crl"
+[[vhosts]]
+name = "app"
+root = "sites/app"
+doc_root = "public"
+[vhosts.tls]
+cert = "tls/v.crt"
+key = "tls/v.key"
+[[vhosts.basic_auth]]
+htpasswd_file = "users"
+[[vhosts.websockets]]
+uri = "/ws"
+address = "127.0.0.1:1"
+upstream_ca_file = "up.pem"
+[[vhosts.routes]]
+path = "/assets/"
+location = "static"
+"#,
+        )
+        .unwrap();
+        let at = |p: &str| PathBuf::from(p);
+        assert_eq!(cfg.cache.store_path, at("/etc/httpjet/cache"));
+        let tls = cfg.listeners[0].tls.as_ref().unwrap();
+        assert_eq!(tls.cert_file, at("/etc/httpjet/tls/a.crt"));
+        assert_eq!(tls.key_file, at("/abs/a.key"));
+        assert_eq!(tls.ca_cert_file, Some(at("/etc/httpjet/tls/ca.pem")));
+        assert_eq!(tls.crl_file, Some(at("/etc/httpjet/tls/a.crl")));
+        assert_eq!(cfg.vhosts["app"].vh_root, at("/etc/httpjet/sites/app"));
+        let vh = cfg.vhosts["app"].config.as_ref().unwrap();
+        assert_eq!(vh.doc_root, at("/etc/httpjet/sites/app/public"));
+        let vhssl = vh.vhssl.as_ref().unwrap();
+        assert_eq!(vhssl.cert_file, at("/etc/httpjet/tls/v.crt"));
+        assert_eq!(vhssl.key_file, at("/etc/httpjet/tls/v.key"));
+        assert_eq!(
+            vh.basic_auth[0].htpasswd_file,
+            Some(at("/etc/httpjet/users"))
+        );
+        assert_eq!(
+            vh.websockets[0].upstream_ca_file,
+            Some(at("/etc/httpjet/up.pem"))
+        );
+        assert_eq!(
+            vh.contexts[0].location,
+            Some(at("/etc/httpjet/sites/app/public/static"))
         );
     }
 }

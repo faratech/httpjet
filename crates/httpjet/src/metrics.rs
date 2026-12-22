@@ -422,7 +422,7 @@ mod profile {
 }
 
 /// Snapshot the live counters into the Prometheus text body.
-fn render(state: &ServerState) -> String {
+pub(crate) fn render(state: &ServerState) -> String {
     let mut body = render_metrics(
         state.telemetry.requests_total(),
         state.metrics.active_conns.load(Ordering::Relaxed),
@@ -452,12 +452,26 @@ fn render(state: &ServerState) -> String {
         state.metrics.tls_handshakes_resumed.load(Ordering::Relaxed),
         state.page_cache.as_ref().map(|pc| pc.stats()),
     );
+    body.push_str(&format!(
+        "# HELP httpjet_fast_memo_pressure_bypass_total Skipped memo inserts while at capacity.\n# TYPE httpjet_fast_memo_pressure_bypass_total counter\nhttpjet_fast_memo_pressure_bypass_total {}\n",
+        crate::pipeline::fast_memo::BYPASSED.load(Ordering::Relaxed),
+    ));
+
     append_body_budget_metrics(&mut body, &state.body_budget);
     append_buffered_work_metrics(&mut body, &state.buffered_work);
     append_static_variant_metrics(&mut body, &state.metrics);
     append_fast_bridge_metrics(&mut body, &state.metrics.fast_bridge);
     append_ack_first_metrics(&mut body);
     append_esi_metrics(&mut body);
+    let (flexible, releases) = crate::uring::tls_placement::counts();
+    body.push_str(&format!(
+        "# HELP httpjet_tls_workers_flexible TLS workers temporarily sharing CPUs on one core or cluster.\n\
+         # TYPE httpjet_tls_workers_flexible gauge\n\
+         httpjet_tls_workers_flexible {flexible}\n\
+         # HELP httpjet_tls_affinity_relaxations_total Times a TLS worker relaxed affinity under scheduler pressure.\n\
+         # TYPE httpjet_tls_affinity_relaxations_total counter\n\
+         httpjet_tls_affinity_relaxations_total {releases}\n"
+    ));
     append_pagecache_lookup_metrics(&mut body, &state.metrics.pagecache_lookup);
     append_early_bridge_metrics(
         &mut body,
@@ -551,6 +565,13 @@ httpjet_basic_auth_total{{result=\"deny\"}} {}\n",
     ));
     // Per-request telemetry (counters + latency histograms) self-renders.
     state.telemetry.render_into(&mut body);
+    state.publications.render(&mut body);
+    crate::pipeline::early_route::render(&mut body);
+    #[cfg(target_arch = "aarch64")]
+    crate::uring::bridge::turns::render(&mut body);
+    if let Some(shadow) = state.page_cache.as_ref().and_then(|store| store.shadow()) {
+        shadow.render(&mut body);
+    }
     append_lsapi_pool_metrics(
         &mut body,
         state
@@ -615,10 +636,20 @@ httpjet_basic_auth_total{{result=\"deny\"}} {}\n",
                 .cache_entries_throttled
                 .load(Ordering::Relaxed),
             access_log_dropped: state
-                .access_log
-                .as_ref()
+                .access_log_writers()
+                .into_iter()
                 .map(|l| l.dropped_lines())
-                .unwrap_or(0),
+                .sum(),
+            error_log_dropped: state
+                .error_log_writers()
+                .into_iter()
+                .map(|l| l.dropped_lines())
+                .sum(),
+            access_log_burst: state
+                .access_log_writers()
+                .into_iter()
+                .map(|l| l.burst_lines())
+                .sum(),
             vhost_log_dropped: state
                 .vhost_access_logs
                 .iter()
@@ -879,6 +910,10 @@ fn append_connection_metrics(out: &mut String, metrics: &crate::state::Metrics) 
          # TYPE httpjet_h2_request_header_bytes_total counter\n\
          httpjet_h2_request_header_bytes_total{{form=\"hpack\"}} {hpack}\n\
          httpjet_h2_request_header_bytes_total{{form=\"decoded\"}} {decoded}\n"
+    ));
+    out.push_str(&format!(
+        "# HELP httpjet_h3_mixed_yields_total QUIC turns reaching the competing-work datagram budget.\n# TYPE httpjet_h3_mixed_yields_total counter\nhttpjet_h3_mixed_yields_total {}\n",
+        crate::uring::h3::MIXED_YIELDS.load(Ordering::Relaxed),
     ));
     let h3 = crate::uring::h3::admission_counts();
     out.push_str(&format!(
@@ -1236,22 +1271,17 @@ fn try_enter_cache_entries_render(state: &ServerState) -> bool {
 struct RuntimeDiagnostics {
     cache_entries_renders: u64,
     cache_entries_throttled: u64,
-    /// The unified access log's shed lines.
+    /// Shed lines of all access logs, and of all error logs.
     access_log_dropped: u64,
-    /// Per-vhost writers: (vhost, "access" | "error", shed lines).
+    error_log_dropped: u64,
+    /// All access records that used the compact burst allowance.
+    access_log_burst: u64,
+    /// Per vhost, (vhost, "access" | "error", shed lines of the log it writes). Vhosts
+    /// that share a file each show its count.
     vhost_log_dropped: Vec<(String, &'static str, u64)>,
 }
 
 fn append_runtime_diagnostics(out: &mut String, mut d: RuntimeDiagnostics) {
-    let vhost_dropped = |log: &str| -> u64 {
-        d.vhost_log_dropped
-            .iter()
-            .filter(|(_, kind, _)| *kind == log)
-            .map(|(_, _, n)| n)
-            .sum()
-    };
-    let access_log_dropped = d.access_log_dropped + vhost_dropped("access");
-    let error_log_dropped = vhost_dropped("error");
     let mut metric = |name: &str, kind: &str, help: &str, value: u64| {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
@@ -1270,23 +1300,29 @@ fn append_runtime_diagnostics(out: &mut String, mut d: RuntimeDiagnostics) {
         d.cache_entries_throttled,
     );
     metric(
+        "httpjet_log_access_burst_lines_total",
+        "counter",
+        "Access records in compact batches admitted beyond the ordinary line limit.",
+        d.access_log_burst,
+    );
+    metric(
         "httpjet_log_access_dropped_lines_total",
         "counter",
         "Access-log lines shed because the non-blocking writer queue was full or gone (unified plus per-vhost logs).",
-        access_log_dropped,
+        d.access_log_dropped,
     );
     metric(
         "httpjet_log_error_dropped_lines_total",
         "counter",
         "Per-vhost error-log lines shed because the non-blocking writer queue was full or gone.",
-        error_log_dropped,
+        d.error_log_dropped,
     );
     if d.vhost_log_dropped.is_empty() {
         return;
     }
     d.vhost_log_dropped.sort();
     out.push_str(
-        "# HELP httpjet_log_vhost_dropped_lines_total Lines shed by a vhost's own access or error log writer.\n\
+        "# HELP httpjet_log_vhost_dropped_lines_total Lines shed by the access or error log a vhost writes, in full for each vhost that shares it.\n\
          # TYPE httpjet_log_vhost_dropped_lines_total counter\n",
     );
     for (vhost, log, n) in &d.vhost_log_dropped {
@@ -1856,6 +1892,18 @@ fn render_metrics(
             s.stores.to_string(),
         );
         metric(
+            "httpjet_pagecache_commit_calls_total",
+            "counter",
+            "Page-cache store attempts reaching the commit gate, including rejected commits.",
+            s.store_commit_calls.to_string(),
+        );
+        metric(
+            "httpjet_pagecache_commit_microseconds_total",
+            "counter",
+            "Time spent waiting for and committing page-cache stores in microseconds. Concurrent calls overlap.",
+            s.store_commit_hold_us.to_string(),
+        );
+        metric(
             "httpjet_pagecache_purges_total",
             "counter",
             "Page-cache tag purges.",
@@ -2239,6 +2287,8 @@ mod tests {
             hits: 30,
             misses: 10,
             stores: 5,
+            store_commit_calls: 6,
+            store_commit_hold_us: 192,
             purges: 1,
             store_purge_rejections: 3,
             entries: 12,
@@ -2266,6 +2316,8 @@ mod tests {
         );
         assert!(body.contains("httpjet_pagecache_hits_total 30\n"));
         assert!(body.contains("httpjet_pagecache_misses_total 10\n"));
+        assert!(body.contains("httpjet_pagecache_commit_calls_total 6\n"));
+        assert!(body.contains("httpjet_pagecache_commit_microseconds_total 192\n"));
         // 30 / (30+10) = 0.75.
         assert!(
             body.contains("httpjet_pagecache_hit_ratio 0.7500\n"),
@@ -2514,7 +2566,9 @@ mod tests {
             RuntimeDiagnostics {
                 cache_entries_renders: 2,
                 cache_entries_throttled: 3,
-                access_log_dropped: 4,
+                access_log_dropped: 10,
+                error_log_dropped: 2,
+                access_log_burst: 768,
                 vhost_log_dropped: vec![
                     ("windowsforum.com".into(), "error", 2),
                     ("windowsforum.com".into(), "access", 5),
@@ -2526,6 +2580,7 @@ mod tests {
             body.contains("httpjet_debug_cache_entries_renders_total 2\n"),
             "{body}"
         );
+        assert!(body.contains("httpjet_log_access_burst_lines_total 768\n"));
         assert!(
             body.contains("httpjet_debug_cache_entries_throttled_total 3\n"),
             "{body}"

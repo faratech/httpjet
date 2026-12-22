@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
+http = "1"
 httparse = "1"
 memchr = "2"
 # Light library crates with clean byte-parser entry points (no monoio/TLS pulled in).
@@ -25,9 +26,9 @@ hj-pagecache = { path = "../crates/hj-pagecache" }
 bytes = "1"
 tokio = { version = "1", features = ["rt", "io-util", "time", "test-util"] }
 tokio-util = { version = "0.7", features = ["codec"] }
-# The H1 codec is reached via `#[path]` include in its targets (std-only source),
-# NOT a dep on the `httpjet` crate — that would drag monoio/quinn/aws-lc into the
-# ASan fuzz build. Same source file the server compiles, so no divergence.
+# The included HTTP/1 codec uses http::HeaderMap for trailers. Declare
+# that dependency here because this workspace builds the shared source
+# directly, without depending on the server binary.
 
 [workspace]
 

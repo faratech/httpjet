@@ -1327,9 +1327,13 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_millis(100)))
             .unwrap();
         if tls {
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
             let mut handshake =
                 rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
                     .unwrap();

@@ -90,6 +90,18 @@ fn start(
     std::thread::JoinHandle<()>,
     Arc<hj_core::budget::BodyBufferBudget>,
 ) {
+    start_with(transport, None)
+}
+
+/// `body_limit`: idle timeout and ceiling of a request body.
+fn start_with(
+    transport: Transport,
+    body_limit: Option<Duration>,
+) -> (
+    Client,
+    std::thread::JoinHandle<()>,
+    Arc<hj_core::budget::BodyBufferBudget>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(128 * 1024));
@@ -99,7 +111,8 @@ fn start(
         max_concurrent_streams: 2,
         body_budget: Some(budget.clone()),
         max_request_body: 1024 * 1024,
-        request_body_timeout: None,
+        request_body_timeout: body_limit,
+        request_body_ceiling: body_limit.unwrap_or(Duration::from_secs(900)),
         conn_idle_timeout: None,
         ..Default::default()
     };
@@ -340,6 +353,63 @@ fn bidi_and_table_reuse(transport: Transport) {
     assert_eq!(budget.in_flight(), 0);
 }
 
+/// #1497: a call that mostly listens was reset when its request body idled.
+fn quiet_call_outlives_the_body_limits(transport: Transport) {
+    let limit = Duration::from_millis(150);
+    let (mut client, server, budget) = start_with(transport, Some(limit));
+    client.head(1, true, "5S");
+    client.headers(1, false);
+    let message = [0, 0, 0, 0, 2, b'{', b'}'];
+    for _ in 0..2 {
+        std::thread::sleep(limit * 2);
+        client.echo(1, &message);
+    }
+    client
+        .send(|wire| frame::write_frame(wire, frame::kind::DATA, frame::flags::END_STREAM, 1, b""));
+    client.headers(1, true);
+    client.finish(server);
+    assert_eq!(budget.in_flight(), 0);
+}
+
+/// #1505: the call's own handler has answered; a refusal of its trailers is not a second
+/// response head.
+fn oversized_trailers_reset_the_call(transport: Transport) {
+    for split in [false, true] {
+        let (mut client, server, budget) = start(transport);
+        client.head(1, true, "5S");
+        client.headers(1, false);
+        client.echo(1, &[0, 0, 0, 0, 2, b'{', b'}']);
+        // Small on the wire, above the 128 KiB header list limit once decoded: one entry
+        // of 3,000 bytes for the dynamic table, and 49 references to it.
+        let mut block = b"\x40\x07x-large\x7f\xb9\x16".to_vec();
+        block.resize(block.len() + 3000, b'v');
+        block.resize(block.len() + 49, 0xbe);
+        client.encoder = hpack::Encoder::new();
+        let (first, rest) = block.split_at(if split { 100 } else { block.len() });
+        client.send(|wire| {
+            let end = if split { 0 } else { frame::flags::END_HEADERS };
+            let flags = end | frame::flags::END_STREAM;
+            frame::write_frame(wire, frame::kind::HEADERS, flags, 1, first);
+            if split {
+                let flags = frame::flags::END_HEADERS;
+                frame::write_frame(wire, frame::kind::CONTINUATION, flags, 1, rest);
+            }
+        });
+        let (head, payload) = loop {
+            let (head, payload) = client.read();
+            if head.stream_id == 1 && head.kind != frame::kind::WINDOW_UPDATE {
+                break (head, payload);
+            }
+        };
+        assert_eq!(head.kind, frame::kind::RST_STREAM, "{:?}", client.sections);
+        assert_eq!(payload, frame::error_code::ENHANCE_YOUR_CALM.to_be_bytes());
+        client.head(3, false, "");
+        client.headers(3, false);
+        client.finish(server);
+        assert_eq!(budget.in_flight(), 0);
+    }
+}
+
 fn deadline_while_output_window_is_zero(transport: Transport) {
     let (mut client, server, budget) = start(transport);
     client.send(|wire| frame::write_settings(wire, &[(frame::settings::INITIAL_WINDOW_SIZE, 0)]));
@@ -371,6 +441,26 @@ fn deadline_while_output_window_is_zero(transport: Transport) {
 #[test]
 fn tokio_rpc_is_bidirectional_and_keeps_hpack_synchronized() {
     bidi_and_table_reuse(Transport::Tokio);
+}
+#[test]
+fn tokio_quiet_rpc_outlives_the_body_limits() {
+    quiet_call_outlives_the_body_limits(Transport::Tokio);
+}
+
+#[cfg(feature = "monoio")]
+#[test]
+fn uring_quiet_rpc_outlives_the_body_limits() {
+    quiet_call_outlives_the_body_limits(Transport::Uring);
+}
+
+#[test]
+fn tokio_rpc_with_oversized_trailers_is_reset() {
+    oversized_trailers_reset_the_call(Transport::Tokio);
+}
+#[cfg(feature = "monoio")]
+#[test]
+fn uring_rpc_with_oversized_trailers_is_reset() {
+    oversized_trailers_reset_the_call(Transport::Uring);
 }
 #[test]
 fn tokio_rpc_deadline_cancels_a_window_blocked_response() {

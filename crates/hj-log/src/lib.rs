@@ -1,8 +1,8 @@
 //! httpjet logging: non-blocking **access** and **error** logging.
 //!
-//! Both loggers push records onto a bounded-free `mpsc` channel that is drained
-//! by a single background tokio task owning the open file handle. The request
-//! path therefore never blocks on disk I/O — it only does a channel send.
+//! Each logger sends records to a dedicated writer thread. A single atomic
+//! reservation limits both pending lines and owned bytes before the send.
+//! Serving threads never wait for the log file.
 //!
 //! # Access logging
 //!
@@ -82,7 +82,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use tokio::sync::oneshot;
@@ -92,29 +92,34 @@ pub use syslog::{SyslogConfig, SyslogFacility, SyslogSeverity, SyslogTap, Syslog
 pub use tracing_layer::ErrorLogLayer;
 pub use writer::RollConfig;
 
-/// (#8) Cap on the number of in-flight log `Line` records buffered toward the
-/// writer task. A stalled writer (hung disk / multi-second gzip during a roll)
-/// would otherwise let the unbounded queue grow with request volume until OOM;
-/// past this cap we SHED lines (the request path must never block or OOM on
-/// logging). Control messages (Reopen/Shutdown) are never counted and never shed.
+/// The ordinary line budget bounds per-message bookkeeping even for empty
+/// records. Reopen and Shutdown are always delivered independently of it.
 const MAX_QUEUED_LINES: u64 = 65_536;
 
-/// Byte budget for the same backlog, charged with each message's owned heap
-/// capacity. Lines alone let oversized records (an 8 KiB URI plus 16 KiB of
-/// logged headers, more once obs-text is `\xNN`-escaped) hold over 1.5 GiB per
-/// logger. 64 MiB is twice what the line cap holds at a typical ~500 bytes per
-/// record, so ordinary traffic still sheds on the line cap first.
+/// The hard byte cap charges owned capacity including spare buffer space.
 const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Rendered batches have one queue node for hundreds of short records.
+/// Charge them separately so a burst cannot displace the last partial
+/// batch, or ordinary records from unrelated connections. At full depth
+/// this adds at most 3,072 messages. Keep 16 MiB of the byte budget in
+/// reserve when extending the queue with dense batches.
+const BURST_LINES: u64 = 6 * MAX_QUEUED_LINES;
+const BURST_BYTES: u64 = 3 * (MAX_QUEUED_BYTES / 4);
+const DENSE_SHIFT: u32 = 17;
+const BYTE_SHIFT: u32 = 37;
+const WRITER_GONE: u64 = u64::MAX;
+const _: () = {
+    assert!(MAX_QUEUED_LINES < 1 << DENSE_SHIFT);
+    assert!(BURST_LINES < 1 << (BYTE_SHIFT - DENSE_SHIFT));
+    assert!(MAX_QUEUED_BYTES < 1 << (64 - BYTE_SHIFT));
+};
 
 pub(crate) const RECYCLED_CHUNK_MIN_CAP: usize = 64 * 1024;
 pub(crate) const RECYCLED_CHUNK_MAX_CAP: usize = 256 * 1024;
 const CHUNK_POOL_SLOTS: usize = 128;
 
-/// Per-logger state shared between the logger handle and any supervisory code:
-/// the in-flight line depth counter and a gone-flag that fires exactly once when
-/// the writer task disappears. Stored per-logger (not process-wide) so that two
-/// independent loggers each track their own liveness independently — a dead
-/// error-log writer does not suppress the gone warning for the access-log writer.
+/// Keep frequently updated counters on separate cache lines.
 #[repr(align(64))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
@@ -126,12 +131,15 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Each writer owns an independent budget, liveness state and buffer pool.
 pub(crate) struct LoggerStateInner {
-    pub depth: CachePadded<AtomicU64>,
-    /// Owned bytes of the queued messages ([`Msg::queued_bytes`]).
-    pub queued_bytes: CachePadded<AtomicU64>,
-    pub gone: AtomicBool,
+    // One atomic reservation covers ordinary lines, dense lines and the
+    // combined buffer capacity. Saturating either line class still leaves
+    // the other class available, subject to the shared byte bound.
+    backlog: CachePadded<AtomicU64>,
     pub dropped: CachePadded<AtomicU64>,
+    burst: AtomicU64,
+    compact_bursts: bool,
     pub chunk_tx: flume::Sender<Vec<u8>>,
     pub chunk_rx: flume::Receiver<Vec<u8>>,
 }
@@ -140,32 +148,102 @@ impl LoggerStateInner {
     pub(crate) fn new() -> Self {
         let (chunk_tx, chunk_rx) = flume::bounded(CHUNK_POOL_SLOTS);
         LoggerStateInner {
-            depth: CachePadded(AtomicU64::new(0)),
-            queued_bytes: CachePadded(AtomicU64::new(0)),
-            gone: AtomicBool::new(false),
+            backlog: CachePadded(AtomicU64::new(0)),
             dropped: CachePadded(AtomicU64::new(0)),
+            burst: AtomicU64::new(0),
+            compact_bursts: std::env::var_os("HJ_LOG_COMPACT_BURSTS").is_none_or(|v| v != "0"),
             chunk_tx,
             chunk_rx,
         }
     }
 
-    /// Admit `lines` lines holding `bytes` owned bytes, or shed them (counted
-    /// in `dropped`) when either budget would be exceeded.
-    fn admit(&self, lines: u64, bytes: u64) -> bool {
-        if self.gone.load(Ordering::Relaxed)
-            || self.depth.load(Ordering::Relaxed).saturating_add(lines) > MAX_QUEUED_LINES
-            || self
-                .queued_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(bytes)
-                > MAX_QUEUED_BYTES
+    #[inline]
+    fn counts(usage: u64) -> (u64, u64, u64) {
+        let ordinary = usage & ((1 << DENSE_SHIFT) - 1);
+        let dense = (usage >> DENSE_SHIFT) & ((1 << (BYTE_SHIFT - DENSE_SHIFT)) - 1);
+        (ordinary, dense, usage >> BYTE_SHIFT)
+    }
+
+    #[inline]
+    fn totals(usage: u64) -> (u64, u64) {
+        let (ordinary, dense, bytes) = Self::counts(usage);
+        (ordinary + dense, bytes)
+    }
+
+    /// Classification must depend only on the message and the immutable
+    /// writer setting, so the consumer can release the exact reservation.
+    #[inline]
+    fn line_charge(&self, lines: u64, bytes: u64) -> (u64, u64) {
+        if self.compact_bursts
+            && (128..=MAX_QUEUED_LINES).contains(&lines)
+            && (lines..=256 * lines).contains(&bytes)
         {
-            self.dropped.fetch_add(lines, Ordering::Relaxed);
-            return false;
+            (0, lines)
+        } else {
+            (lines, 0)
         }
-        self.depth.fetch_add(lines, Ordering::Relaxed);
-        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-        true
+    }
+
+    #[cfg(test)]
+    fn usage(&self) -> (u64, u64) {
+        match self.backlog.load(Ordering::Relaxed) {
+            WRITER_GONE => (0, 0),
+            v => Self::totals(v),
+        }
+    }
+
+    /// Flume publishes the message. The counter needs only atomic arithmetic.
+    #[inline]
+    fn admit(&self, lines: u64, bytes: u64) -> bool {
+        let (single, batch) = self.line_charge(lines, bytes);
+        let reservation = self
+            .backlog
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let (ordinary, dense, size) = Self::counts(used);
+                let ordinary = ordinary.checked_add(single)?;
+                let dense = dense.checked_add(batch)?;
+                let charge = size.checked_add(bytes)?;
+                if ordinary > MAX_QUEUED_LINES || dense > BURST_LINES || charge > MAX_QUEUED_BYTES {
+                    return None;
+                }
+                if batch != 0 && ordinary + dense > MAX_QUEUED_LINES && charge > BURST_BYTES {
+                    return None;
+                }
+                Some((charge << BYTE_SHIFT) | (dense << DENSE_SHIFT) | ordinary)
+            });
+        match reservation {
+            Ok(previous) => {
+                let (count, _) = Self::totals(previous);
+                if batch != 0 && count + lines > MAX_QUEUED_LINES {
+                    self.burst.fetch_add(lines, Ordering::Relaxed);
+                }
+                true
+            }
+            Err(_) => {
+                self.dropped.fetch_add(lines, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Return exactly the charge held by a dequeued message. Check the three
+    /// fields separately so an invalid release cannot borrow across words.
+    #[inline]
+    fn release(&self, lines: u64, bytes: u64) {
+        let (single, batch) = self.line_charge(lines, bytes);
+        let _ = self
+            .backlog
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                if used == WRITER_GONE {
+                    return None;
+                }
+                let (ordinary, dense, size) = Self::counts(used);
+                Some(
+                    (size.checked_sub(bytes)? << BYTE_SHIFT)
+                        | (dense.checked_sub(batch)? << DENSE_SHIFT)
+                        | ordinary.checked_sub(single)?,
+                )
+            });
     }
 
     /// Return a pre-faulted chunk buffer to the logger's pool when its capacity
@@ -177,26 +255,20 @@ impl LoggerStateInner {
         }
     }
 
-    /// Undo an [`admit`](Self::admit) whose send failed because the writer is
-    /// gone; warns once.
-    fn writer_gone(&self, lines: u64, bytes: u64, what: &str) {
-        let _ = self
-            .depth
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(lines))
-            });
-        let _ = self
-            .queued_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(bytes))
-            });
-        self.dropped.fetch_add(lines, Ordering::Relaxed);
-        if !self.gone.swap(true, Ordering::Relaxed) {
-            // The writer will never drain again, so any lines that were still queued
-            // when it died keep their never-released charge. Reset the gauges the
-            // first time we notice — else stale charge can pin them at the shed cap.
-            self.depth.store(0, Ordering::Relaxed);
-            self.queued_bytes.store(0, Ordering::Relaxed);
+    /// No record behind a shutdown marker or disconnected receiver can be
+    /// drained. Count each pending send once, including concurrent senders.
+    fn close(&self) -> bool {
+        let previous = self.backlog.swap(WRITER_GONE, Ordering::Relaxed);
+        if previous != WRITER_GONE {
+            self.dropped
+                .fetch_add(Self::totals(previous).0, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn writer_gone(&self, what: &str) {
+        if self.close() {
             eprintln!("hj-log: {what} writer task gone; subsequent {what} lines are dropped");
         }
     }
@@ -204,22 +276,20 @@ impl LoggerStateInner {
 
 pub(crate) type LoggerState = Arc<LoggerStateInner>;
 
-/// Send a `Line` to the writer task; if it has gone away, emit ONE stderr line
-/// (per-logger `gone` flag inside `state`) so a dead logger is *noticed* rather
-/// than silently swallowing every subsequent record. Never blocks, never panics.
+/// Send a record to the writer. Report a disconnected writer on stderr once.
 /// (Logging must not take the request path down — so this only warns; it does not
 /// retry or error out.)
 ///
 /// The backlog is charged BEFORE sending (so the writer's release can never
-/// underflow it) and shed past `MAX_QUEUED_LINES` lines or `MAX_QUEUED_BYTES`
-/// bytes, so a stalled writer can't grow the queue without bound.
+/// underflow it). Individual records use the ordinary line limit and
+/// share the hard byte cap with rendered batches.
 fn send_or_warn(tx: &flume::Sender<Msg>, state: &LoggerState, msg: Msg, what: &str) {
     let bytes = msg.queued_bytes();
     if !state.admit(1, bytes) {
         return; // shed: writer backlogged at a cap — drop rather than risk OOM
     }
     if tx.send(msg).is_err() {
-        state.writer_gone(1, bytes, what);
+        state.writer_gone(what);
     }
 }
 
@@ -956,8 +1026,7 @@ impl Msg {
 pub struct AccessLogger {
     tx: flume::Sender<Msg>,
     format: LogFormat,
-    /// Per-logger state: `(depth, gone)`. `depth` bounds the in-flight line
-    /// queue; `gone` fires once when the writer task disappears.
+    /// The shared backlog accounting and the recycled buffer pool.
     state: LoggerState,
 }
 
@@ -1113,12 +1182,10 @@ impl AccessLogger {
     /// Queue a chunk already admitted via [`AccessLogger::try_admit_chunk`].
     /// `chunk.capacity()` MUST equal the `chunk_cap` passed to `try_admit_chunk`.
     pub fn log_admitted_chunk(&self, chunk: Vec<u8>, lines: u32) {
-        let lines64 = u64::from(lines);
-        let bytes = chunk.capacity() as u64;
         if let Err(flume::SendError(Msg::Chunk(returned, _))) =
             self.tx.send(Msg::Chunk(chunk, lines))
         {
-            self.state.writer_gone(lines64, bytes, "access-log");
+            self.state.writer_gone("access-log");
             self.state.recycle_chunk_buf(returned);
         }
     }
@@ -1137,12 +1204,7 @@ impl AccessLogger {
             self.state.recycle_chunk_buf(chunk);
             return;
         }
-        if let Err(flume::SendError(Msg::Chunk(returned, _))) =
-            self.tx.send(Msg::Chunk(chunk, lines))
-        {
-            self.state.writer_gone(lines64, bytes, "access-log");
-            self.state.recycle_chunk_buf(returned);
-        }
+        self.log_admitted_chunk(chunk, lines);
     }
 
     /// Request that the writer re-open the log file. Use from a SIGUSR1 handler
@@ -1156,9 +1218,27 @@ impl AccessLogger {
         self.format
     }
 
+    /// Another handle on this writer, for records rendered as `format`.
+    pub fn with_format(&self, format: LogFormat) -> Self {
+        Self {
+            format,
+            ..self.clone()
+        }
+    }
+
+    /// Whether both handles feed one writer.
+    pub fn same_writer(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Number of records shed because the writer queue was full or gone.
     pub fn dropped_lines(&self) -> u64 {
         self.state.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Lines in compact chunks admitted past the ordinary queue depth.
+    pub fn burst_lines(&self) -> u64 {
+        self.state.burst.load(Ordering::Relaxed)
     }
 
     /// Flush all queued records and stop the writer task. Awaiting this returns
@@ -1200,7 +1280,7 @@ impl LogLevel {
 pub struct ErrorLogger {
     format: ErrorLogFormat,
     tx: flume::Sender<Msg>,
-    /// Per-logger state: `(depth, gone)` (see [`AccessLogger`]).
+    /// The shared backlog accounting (see [`AccessLogger`]).
     state: LoggerState,
 }
 
@@ -1510,10 +1590,243 @@ mod tests {
     }
 
     #[test]
+    fn stalled_writer_drains_compact_bursts_without_losing_records() {
+        use std::io::Read;
+        const COUNT: usize = 512;
+        const WIDTH: usize = 116;
+        const BATCHES: usize = 544;
+        let dir = std::env::temp_dir().join(format!("hj-log-pause-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for compact in [false, true] {
+            let (tx, rx) = flume::unbounded();
+            let state = Arc::new(LoggerStateInner {
+                compact_bursts: compact,
+                ..LoggerStateInner::new()
+            });
+            let logger = AccessLogger {
+                tx,
+                format: LogFormat::Common,
+                state: state.clone(),
+            };
+            // Hold the receiver until all 278,528 numbered records have
+            // arrived. Exercise both normal entry points and FIFO shutdown.
+            for i in 0..BATCHES {
+                let mut buf = Vec::with_capacity(72 * 1024);
+                for j in 0..COUNT {
+                    let start = buf.len();
+                    buf.extend_from_slice((i * COUNT + j).to_string().as_bytes());
+                    buf.resize(start + WIDTH - 1, b' ');
+                    buf.push(b'\n');
+                }
+                if i % 2 == 0 {
+                    logger.log_chunk(buf, COUNT as u32);
+                } else if logger.try_admit_chunk(COUNT as u32, buf.capacity()) {
+                    logger.log_admitted_chunk(buf, COUNT as u32);
+                }
+            }
+            let total = BATCHES * COUNT;
+            let expected = if compact {
+                total
+            } else {
+                MAX_QUEUED_LINES as usize
+            };
+            assert_eq!(state.usage().0, expected as u64);
+            assert_eq!(logger.dropped_lines(), (total - expected) as u64);
+            assert_eq!(logger.burst_lines(), expected as u64 - MAX_QUEUED_LINES);
+            let (ack, mut arrived) = tokio::sync::oneshot::channel();
+            logger.tx.send(Msg::Shutdown(ack)).unwrap();
+            let path = dir.join(format!("{compact}.log"));
+            let cfg = RollConfig {
+                path: path.clone(),
+                rolling_size: 0,
+                keep_days: 0,
+                compress_archive: false,
+            };
+            writer::run_access(cfg, rx, state.clone(), None, true);
+            arrived.try_recv().unwrap();
+            assert_eq!(logger.dropped_lines(), (total - expected) as u64);
+            assert_eq!(state.usage(), (0, 0));
+            let mut file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+            let mut line = [0; WIDTH];
+            for i in 0..expected {
+                file.read_exact(&mut line).unwrap();
+                assert_eq!(line[WIDTH - 1], b'\n');
+                assert_eq!(
+                    std::str::from_utf8(&line)
+                        .unwrap()
+                        .trim_end()
+                        .parse::<usize>()
+                        .unwrap(),
+                    i
+                );
+            }
+            assert_eq!(file.read(&mut line).unwrap(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_sends_after_the_shutdown_marker_are_accounted_once() {
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::new(LoggerStateInner::new());
+        let logger = AccessLogger {
+            tx,
+            format: LogFormat::Common,
+            state: state.clone(),
+        };
+        let dir = std::env::temp_dir().join(format!("hj-log-stop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("access.log");
+        logger.log_line("before shutdown");
+        let (ack, mut done) = tokio::sync::oneshot::channel();
+        logger.tx.send(Msg::Shutdown(ack)).unwrap();
+        logger.log_chunk(b"late 1\nlate 2\n".to_vec(), 2);
+        assert!(logger.try_admit_chunk(1, 8));
+        let cfg = RollConfig {
+            path: path.clone(),
+            rolling_size: 0,
+            keep_days: 0,
+            compress_archive: false,
+        };
+        writer::run_access(cfg, rx, state.clone(), None, true);
+        done.try_recv().unwrap();
+        assert_eq!(logger.dropped_lines(), 3);
+        logger.log_admitted_chunk(b"inflight".to_vec(), 1);
+        assert_eq!(logger.dropped_lines(), 3);
+        logger.log_line("after shutdown");
+        assert_eq!(logger.dropped_lines(), 4);
+        assert_eq!(state.usage(), (0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"before shutdown\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_bursts_leave_room_for_the_last_partial_batch() {
+        let state = LoggerStateInner {
+            compact_bursts: true,
+            ..LoggerStateInner::new()
+        };
+        // A static-file burst can outrun a paused writer for a full
+        // 262,144 requests. The ticker can flush underfull chunks at
+        // any point, and individual non-memo records must still fit.
+        for _ in 0..512 {
+            assert!(state.admit(512, 72 * 1024));
+        }
+        assert!(state.admit(76, 72 * 1024));
+        assert!(state.admit(1, 256));
+        assert!(state.admit(179, 72 * 1024));
+        assert_eq!(state.usage(), (262_400, 514 * 72 * 1024 + 256));
+        assert_eq!(
+            state.burst.load(Ordering::Relaxed),
+            262_144 - MAX_QUEUED_LINES
+        );
+        // Release the partial chunks first, then drain the rest.
+        state.release(179, 72 * 1024);
+        state.release(1, 256);
+        state.release(76, 72 * 1024);
+        for _ in 0..512 {
+            state.release(512, 72 * 1024);
+        }
+        assert_eq!(state.usage(), (0, 0));
+        assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn compact_bursts_and_ordinary_records_share_one_hard_byte_limit() {
+        let state = LoggerStateInner {
+            compact_bursts: true,
+            ..LoggerStateInner::new()
+        };
+        for _ in 0..BURST_LINES / 512 {
+            assert!(state.admit(512, 65536));
+        }
+        assert!(!state.admit(128, 16384));
+        assert_eq!(state.usage(), (BURST_LINES, BURST_BYTES));
+        let reserve = MAX_QUEUED_BYTES - BURST_BYTES;
+        assert!(!state.admit(1, reserve + 1));
+        assert!(state.admit(MAX_QUEUED_LINES - 1, reserve - 1));
+        assert!(state.admit(1, 1));
+        assert_eq!(
+            state.usage(),
+            (BURST_LINES + MAX_QUEUED_LINES, MAX_QUEUED_BYTES)
+        );
+        assert!(!state.admit(1, 0));
+        assert!(state.close());
+        state.release(512, 65536);
+        assert!(!state.admit(512, 65536));
+        assert_eq!(state.usage(), (0, 0));
+        assert_eq!(
+            state.dropped.load(Ordering::Relaxed),
+            BURST_LINES + MAX_QUEUED_LINES + 128 + 1 + 1 + 512
+        );
+    }
+
+    #[test]
+    fn log_admission_reserves_both_limits_across_concurrent_producers() {
+        // Hold all reservations until the producers have joined. One
+        // overcommit in any of these cases must fail this test.
+        for (lines, bytes, cap) in [
+            (256, 16384, BURST_LINES),
+            (256, 32768, BURST_LINES),
+            (256, 65536, BURST_BYTES / 256),
+            (64, 4096, MAX_QUEUED_LINES),
+            (1, 32768, 2048),
+        ] {
+            let state = LoggerStateInner {
+                compact_bursts: true,
+                ..LoggerStateInner::new()
+            };
+            let start = std::sync::Barrier::new(8);
+            let accepted = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            (0..512).filter(|_| state.admit(lines, bytes)).count() as u64
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|j| j.join().unwrap()).sum::<u64>()
+            });
+            assert_eq!(accepted * lines, cap);
+            assert_eq!(state.usage(), (cap, accepted * bytes));
+            assert_eq!(state.dropped.load(Ordering::Relaxed), 4096 * lines - cap);
+            for _ in 0..accepted {
+                state.release(lines, bytes);
+            }
+            assert_eq!(state.usage(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn compact_allowance_obeys_byte_density_and_disconnection() {
+        let state = LoggerStateInner {
+            compact_bursts: true,
+            ..LoggerStateInner::new()
+        };
+        assert!(state.admit(MAX_QUEUED_LINES, BURST_BYTES - 32768));
+        assert!(!state.admit(1, 1));
+        assert!(!state.admit(127, 127));
+        assert!(!state.admit(128, 32769));
+        assert!(state.admit(128, 32768));
+        assert!(!state.admit(512, 65536));
+        assert_eq!(state.usage(), (MAX_QUEUED_LINES + 128, BURST_BYTES));
+        assert_eq!(state.burst.load(Ordering::Relaxed), 128);
+        state.writer_gone("test");
+        state.writer_gone("test");
+        assert_eq!(state.usage(), (0, 0));
+        assert!(!state.admit(1, 1));
+        assert_eq!(
+            state.dropped.load(Ordering::Relaxed),
+            MAX_QUEUED_LINES + 128 + 1 + 127 + 128 + 512 + 1
+        );
+    }
+
+    #[test]
     fn shed_lines_increment_drop_counter() {
         let (tx, rx) = flume::unbounded();
         let state = Arc::new(LoggerStateInner::new());
-        state.depth.store(MAX_QUEUED_LINES, Ordering::Relaxed);
+        assert!(state.admit(MAX_QUEUED_LINES, MAX_QUEUED_BYTES / 2));
         send_or_warn(&tx, &state, Msg::Line("dropped".into()), "access-log");
         assert_eq!(state.dropped.load(Ordering::Relaxed), 1);
         assert!(
@@ -1548,8 +1861,8 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, MAX_QUEUED_BYTES / charge);
-        assert_eq!(state.depth.load(Ordering::Relaxed), queued);
-        assert_eq!(state.queued_bytes.load(Ordering::Relaxed), queued * charge);
+        assert_eq!(state.usage().0, queued);
+        assert_eq!(state.usage().1, queued * charge);
         assert_eq!(state.dropped.load(Ordering::Relaxed), sent - queued);
 
         // A chunk is charged by its capacity and shed whole, line-accurately.
@@ -1566,7 +1879,7 @@ mod tests {
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
         logger.log_chunk(vec![0; chunk], 7);
         assert_eq!(state.dropped.load(Ordering::Relaxed), 7);
-        assert_eq!(state.queued_bytes.load(Ordering::Relaxed), MAX_QUEUED_BYTES);
+        assert_eq!(state.usage().1, MAX_QUEUED_BYTES);
     }
 
     /// The writer releases exactly what was charged, so a drained backlog reads 0.
@@ -1583,9 +1896,15 @@ mod tests {
             logger.log_with_extra(sample(), Some("continuation".into()));
             logger.log_chunk(b"one\ntwo\n".to_vec(), 2);
         }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.usage() != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("writer releases both charges before shutdown");
         logger.shutdown().await;
-        assert_eq!(state.queued_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(state.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(state.usage(), (0, 0));
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1710,6 +2029,56 @@ mod tests {
         .await
         .expect("all three records are on disk without a shutdown");
         assert_eq!(std::fs::read_to_string(&live).unwrap(), line.repeat(3));
+        logger.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Serving cores hand over their lines as chunks. At a few requests a second each one
+    /// holds a line or two and used to be flushed on its own, 2 ms after it arrived.
+    #[tokio::test]
+    async fn small_chunks_share_the_coalesce_window() {
+        let dir = std::env::temp_dir().join(format!("hj-log-chunks-{}", std::process::id()));
+        let live = dir.join("access.log");
+        let logger = AccessLogger::spawn_coalesced(&live, LogFormat::Combined, 0, 0, false, None);
+        let started = std::time::Instant::now();
+        for n in 0..3 {
+            logger.log_chunk(format!("line {n}\n").into_bytes(), 1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let early = std::fs::read_to_string(&live).unwrap_or_default();
+        if started.elapsed() < Duration::from_millis(200) {
+            assert_eq!(early, "", "written before the window closed");
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::fs::read_to_string(&live).unwrap_or_default() != "line 0\nline 1\nline 2\n" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all three lines are on disk without a shutdown");
+        logger.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A burst that fills the buffer is on disk soon after it ends, also when a trickle of
+    /// single lines follows it.
+    #[tokio::test]
+    async fn a_trickle_after_a_burst_does_not_hold_the_burst_back() {
+        let dir = std::env::temp_dir().join(format!("hj-log-burst-{}", std::process::id()));
+        let live = dir.join("access.log");
+        let logger = AccessLogger::spawn_coalesced(&live, LogFormat::Combined, 0, 0, false, None);
+        for _ in 0..5 {
+            logger.log_chunk([b"x".repeat(15 * 1024 - 1), b"\n".to_vec()].concat(), 1);
+        }
+        let started = std::time::Instant::now();
+        while std::fs::metadata(&live).map_or(0, |m| m.len()) < 75 * 1024 {
+            assert!(
+                started.elapsed() < Duration::from_millis(900),
+                "the burst is still in memory"
+            );
+            logger.log_chunk(b"line\n".to_vec(), 1);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
         logger.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2027,7 +2396,7 @@ mod tests {
     fn shed_chunk_recycles_buffer_and_counts_dropped_lines() {
         let (tx, _rx) = flume::unbounded();
         let state: LoggerState = Arc::new(LoggerStateInner::new());
-        state.depth.store(MAX_QUEUED_LINES, Ordering::Relaxed);
+        assert!(state.admit(MAX_QUEUED_LINES, MAX_QUEUED_BYTES / 2));
         let logger = AccessLogger {
             tx,
             format: LogFormat::Combined,

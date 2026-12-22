@@ -190,6 +190,7 @@ impl Default for FastBridgeCounters {
 impl FastBridgeCounters {
     #[inline]
     pub(crate) fn bump(&self, why: FastBridge) {
+        hj_core::timing::Trace::with_current(|s| s.bridge_reason(why as u8));
         if let Some(counter) = self
             .0
             .get(crate::telemetry::shard_index())

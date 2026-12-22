@@ -1,5 +1,194 @@
 use super::*;
 
+#[test]
+fn run_queue_reactivation_is_bounded_even_above_the_slab() {
+    for id in [0, CONN_SLAB_CAP - 1, CONN_SLAB_CAP, usize::MAX] {
+        let mut q = ConnRunQueue::default();
+        let first = ConnectionHandle(id);
+        let last = ConnectionHandle(3);
+        assert!(q.insert(first));
+        assert!(q.insert(last));
+        for _ in 0..64 {
+            assert!(q.remove(&first));
+            assert!(!q.remove(&first));
+            assert!(!q.contains(&first));
+            assert_eq!(q.len(), 1);
+            assert!(q.insert(first));
+            assert!(!q.insert(first));
+        }
+        assert_eq!(q.queue.len(), 2);
+        assert_eq!(q.len(), 2);
+        assert!(q.iter().copied().eq([first, last]));
+        assert_eq!(q.pop_front(), Some(first));
+        assert_eq!(q.pop_front(), Some(last));
+        assert_eq!(q.pop_front(), None);
+        assert!(q.insert(first));
+        assert!(q.remove(&first));
+        assert_eq!(q.pop_front(), None);
+        assert!(q.is_empty());
+        assert!(q.insert(first));
+        q.clear();
+        assert!(!q.contains(&first));
+        assert_eq!(q.pop_front(), None);
+    }
+}
+
+#[test]
+fn cancelled_request_never_polls_a_ready_handler_and_keeps_one_copy() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    for reset in [false, true] {
+        let cancel = CancellationToken::new();
+        let witness = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ran = witness.clone();
+        let payload = [0x2a; 4096];
+        let work = async move {
+            ran.set(true);
+            std::hint::black_box(payload);
+        };
+        let limit = std::mem::size_of_val(&work) + 256;
+        let task = run_cancelable_request(cancel.clone(), work);
+        assert!(std::mem::size_of_val(&task) < limit);
+        let mut task = std::pin::pin!(task);
+        if reset {
+            cancel.cancel();
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(witness.get(), !reset);
+        assert_eq!(std::rc::Rc::strong_count(&witness), 1);
+    }
+}
+
+#[test]
+fn quic_ring_can_reuse_the_entire_slot_after_touching_only_a_prefix() {
+    use monoio::buf_ring::{ProvidedBufRing, RecvMsgMultiStream};
+    use std::os::fd::AsRawFd;
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = receiver.local_addr().unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ring = ProvidedBufRing::register_prefault(8, MAX_DATAGRAM, 1, 4096).unwrap();
+        assert_eq!(ring.buf_size(), MAX_DATAGRAM);
+        let mut messages = RecvMsgMultiStream::new(
+            receiver.as_raw_fd(),
+            ring,
+            std::mem::size_of::<libc::sockaddr_storage>() as u32,
+            128,
+        )
+        .unwrap();
+        // Wrap the ring repeatedly. Short datagrams must not expose a
+        // tail left behind by a previous full-size receive.
+        for (n, len) in [1200, 64_000, 32, 8193, 4096]
+            .into_iter()
+            .cycle()
+            .take(32)
+            .enumerate()
+        {
+            let expected = vec![n as u8; len];
+            assert_eq!(sender.send_to(&expected, address).unwrap(), len);
+            let lease = monoio::time::timeout(Duration::from_secs(2), messages.next_msg())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let parsed = io_uring::types::RecvMsgOut::parse(&lease, messages.msghdr()).unwrap();
+            assert_eq!(parsed.payload_data().len(), expected.len());
+            assert!(parsed.payload_data() == expected);
+        }
+    });
+}
+
+#[test]
+fn sparse_connection_tables_release_empty_blocks_and_preserve_live_handles() {
+    const LAST: usize = CONN_SLAB_CAP - 1;
+    let mut map = ConnMap::<[u8; 512]>::default();
+    for i in [
+        0,
+        1,
+        CONN_BLOCK - 1,
+        CONN_BLOCK,
+        CONN_BLOCK * 5,
+        LAST,
+        CONN_SLAB_CAP,
+        usize::MAX,
+    ] {
+        assert!(map.insert(ConnectionHandle(i), [i as u8; 512]).is_none());
+    }
+    assert_eq!(map.len(), 8);
+    let high = ConnectionHandle(LAST);
+    assert_eq!(map.insert(high, [42; 512]), Some([255; 512]));
+    assert_eq!(map.len(), 8);
+    for id in [
+        0,
+        1,
+        CONN_BLOCK - 1,
+        CONN_BLOCK,
+        CONN_BLOCK * 5,
+        CONN_SLAB_CAP,
+        usize::MAX,
+    ] {
+        assert_eq!(map.remove(&ConnectionHandle(id)), Some([id as u8; 512]));
+        assert!(map.remove(&ConnectionHandle(id)).is_none());
+    }
+    assert!(map.overflow.is_none());
+    let reserved: usize = map.blocks.iter().map(|b| b.slots.capacity()).sum();
+    assert!(
+        reserved <= CONN_BLOCK,
+        "{reserved} slots for one sparse handle"
+    );
+    assert_eq!(map.get(&high), Some(&[42; 512]));
+    assert_eq!(map.keys().copied().collect::<Vec<_>>(), [high]);
+    assert_eq!(map.remove(&high), Some([42; 512]));
+    assert!(map.is_empty());
+    assert!(
+        map.blocks
+            .iter()
+            .all(|b| b.used == 0 && b.slots.capacity() == 0)
+    );
+}
+
+#[test]
+fn connection_table_reuse_and_rollover_match_a_reference_map() {
+    let mut map = ConnMap::default();
+    let mut expected = std::collections::HashMap::new();
+    for i in 0..8192usize {
+        let key = ConnectionHandle(match i % 5 {
+            0 => CONN_SLAB_CAP + i % 113,
+            1 => CONN_SLAB_CAP - 1 - i % 77,
+            _ => (i * 373) % (CONN_BLOCK * 5),
+        });
+        match i % 7 {
+            0 | 3 => assert_eq!(map.remove(&key), expected.remove(&key)),
+            4 => {
+                if let Some(value) = map.get_mut(&key) {
+                    *value += 1;
+                }
+                if let Some(value) = expected.get_mut(&key) {
+                    *value += 1;
+                }
+            }
+            _ => assert_eq!(map.insert(key, i), expected.insert(key, i)),
+        }
+        assert_eq!(map.len(), expected.len());
+        assert_eq!(map.get(&key), expected.get(&key));
+        if i == 3900 {
+            map.clear();
+            expected.clear();
+            assert!(map.is_empty() && map.keys().next().is_none());
+        }
+    }
+    assert_eq!(
+        map.values().sum::<usize>(),
+        expected.values().sum::<usize>()
+    );
+    assert_eq!(
+        map.into_iter().collect::<std::collections::HashMap<_, _>>(),
+        expected
+    );
+}
+
 #[cfg(test)]
 mod h3_codec_tests {
     use super::*;
@@ -936,6 +1125,28 @@ mod h3_codec_tests {
                 .code,
             H3_EXCESSIVE_LOAD
         );
+    }
+
+    /// #1500: a browser sends PRIORITY_UPDATE for as long as its connection lives. Only a
+    /// run of 10,000 frames without a request is a flood.
+    #[test]
+    fn the_control_frame_limit_counts_since_the_last_request() {
+        const PRIORITY_UPDATE: [u8; 6] = [0x80, 0x0f, 0x07, 0x00, 0x01, 0x00];
+        let id = StreamId::new(quinn_proto::Side::Client, Dir::Uni, 0);
+        for requests in [true, false] {
+            let mut state = H3State::default();
+            let mut stream = PeerUniStream::default();
+            consume_peer_uni(&mut state, id, &mut stream, &[0x00, 0x04, 0x00]).unwrap();
+            let sent = (0..10_100)
+                .take_while(|sent| {
+                    if requests && sent % 100 == 0 {
+                        state.next_request_stream_index += 1;
+                    }
+                    consume_peer_uni(&mut state, id, &mut stream, &PRIORITY_UPDATE).is_ok()
+                })
+                .count();
+            assert_eq!(sent, if requests { 10_100 } else { 10_000 });
+        }
     }
 
     #[test]
@@ -2167,9 +2378,20 @@ mod h3_codec_tests {
             );
         }
         assert_eq!(st.next_deadline(), Some(t0 + timeout));
-        assert!(reclaim_stalled_sends(&mut st, t0 + timeout - Duration::from_nanos(1)).is_empty());
+        let probes = std::cell::Cell::new(0);
+        let probe = |_| {
+            probes.set(probes.get() + 1);
+            None
+        };
+        assert!(
+            reclaim_stalled_sends(&mut st, t0 + timeout - Duration::from_nanos(1), probe)
+                .is_empty()
+        );
         let resets = admission_counts().send_stall_resets;
-        assert_eq!(reclaim_stalled_sends(&mut st, t0 + timeout), vec![id]);
+        assert_eq!(
+            reclaim_stalled_sends(&mut st, t0 + timeout, probe),
+            vec![id]
+        );
         assert!(
             admission_counts().send_stall_resets > resets,
             "the reset is exported through the admission counters"
@@ -2189,7 +2411,8 @@ mod h3_codec_tests {
             since: t0,
             progressed: 0,
         });
-        assert!(reclaim_stalled_sends(&mut st, t0 + timeout * 10).is_empty());
+        assert!(reclaim_stalled_sends(&mut st, t0 + timeout * 10, probe).is_empty());
+        assert_eq!(probes.get(), 0, "only pending FINs require ACK probes");
     }
 
     #[test]
@@ -3040,10 +3263,14 @@ mod admission_tests {
             let key =
                 rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
                     .unwrap();
-            let mut server_tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key)
-                .unwrap();
+            let mut server_tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
             server_tls.alpn_protocols = vec![b"h3".to_vec()];
             server_tls.max_early_data_size = 0;
             let server_config = Arc::new(server_config(Arc::new(server_tls)).unwrap());
@@ -3055,9 +3282,13 @@ mod admission_tests {
             );
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let mut client_tls = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut client_tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             client_tls.alpn_protocols = vec![b"h3".to_vec()];
             let client_config = quinn_proto::ClientConfig::new(Arc::new(
                 quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls))
@@ -3689,10 +3920,7 @@ mod admission_tests {
         let pointer = body.as_ptr();
         let mut part =
             PendingPart::data_frame(body, None, Some(budget.reserve(40 * 1024).unwrap()));
-        let PendingPart::DataFrame { data, .. } = &part else {
-            unreachable!()
-        };
-        assert_eq!(data.as_ptr(), pointer);
+        assert!(matches!(&part, PendingPart::DataFrame { data, .. } if data.as_ptr() == pointer));
         let mut sent = 0;
         assert_eq!(part.write(&mut conn.send_stream(id), &mut sent), Ok(true));
         assert!(sent > 32 * 1024);
@@ -3835,7 +4063,7 @@ mod admission_tests {
         let mut work = FxConnSet::default();
         let mut runtime = crate::uring::build_core_runtime().unwrap();
         runtime.block_on(async {
-            let udp = IoUringDatagram::new(UdpSocket::from_std(socket).unwrap()).unwrap();
+            let udp = IoUringDatagram::new(UdpSocket::from_std(socket).unwrap(), None).unwrap();
             let child_resumed = resumed.clone();
             let child_inflight = inflight.clone();
             scheduling::inline_or_spawn(async move {
@@ -3998,7 +4226,7 @@ mod admission_tests {
         let mut work = FxConnSet::from_iter([e.hd]);
         let mut runtime = crate::uring::build_core_runtime().unwrap();
         runtime.block_on(async {
-            let udp = IoUringDatagram::new(UdpSocket::from_std(socket).unwrap()).unwrap();
+            let udp = IoUringDatagram::new(UdpSocket::from_std(socket).unwrap(), None).unwrap();
             // The final drain of a capped pump already consumed the credit
             // datagram. No rounds remain, but its queued Writable must survive.
             let mut no_recv_multi = None;
@@ -4096,7 +4324,8 @@ mod admission_tests {
         affected.insert(pending_send);
         let mut rt = crate::uring::build_core_runtime().unwrap();
         rt.block_on(async {
-            let udp = IoUringDatagram::new(UdpSocket::from_std(server_sock).unwrap()).unwrap();
+            let udp =
+                IoUringDatagram::new(UdpSocket::from_std(server_sock).unwrap(), None).unwrap();
             monoio::time::timeout(Duration::from_secs(1), udp.readable())
                 .await
                 .unwrap()
@@ -4764,13 +4993,21 @@ mod admission_tests {
             .reserve(wire.len())
             .unwrap();
         let epoch = e.h3[&e.hd].epoch;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observer = hj_core::ResponseCompletion::counting(move |end, n| {
+            tx.send((end, n)).unwrap();
+        });
         let completion = Completion {
             conn: e.hd,
             stream: id,
             epoch,
-            kind: CompletionKind::Full(wire.clone().into(), None, Some(lease)),
+            kind: CompletionKind::Full(wire.clone().into(), Some(observer), Some(lease)),
         };
         write_completion(&mut e.conns, &mut e.h3, completion);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (hj_core::ResponseEnd::Complete, Some(wire.len() as u64))
+        );
         assert!(e.h3[&e.hd].pending.is_empty());
         assert_eq!(
             e.h3[&e.hd]
@@ -4886,6 +5123,89 @@ mod admission_tests {
         assert!(h3_drain_complete(&e.h3, 0, true));
     }
 
+    #[test]
+    fn fin_progress_renews_only_the_stream_that_made_progress() {
+        let now = Instant::now();
+        let window = Duration::from_millis(100);
+        let grace = window * FIN_ACK_WINDOWS;
+        let mut st = H3State {
+            send_stall_timeout: Some(window),
+            ..Default::default()
+        };
+        let slow = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let stuck = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 1);
+        let retired = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 2);
+        for id in [slow, stuck, retired] {
+            let mut fin = ResponseFin::new(now, None);
+            fin.acknowledged = SEND_STALL_MIN_PROGRESS;
+            st.insert_response_fin(id, fin);
+        }
+        let expired = reclaim_stalled_sends(&mut st, now + grace, |id| {
+            if id == slow {
+                Some(2 * SEND_STALL_MIN_PROGRESS)
+            } else if id == stuck {
+                Some(2 * SEND_STALL_MIN_PROGRESS - 1)
+            } else {
+                None
+            }
+        });
+        assert_eq!(expired, [stuck]);
+        assert_eq!(st.response_fins.len(), 1);
+        assert_eq!(st.next_send_stall_deadline(), Some(now + grace * 2));
+        assert_eq!(
+            reclaim_stalled_sends(&mut st, now + grace * 2, |_| Some(
+                2 * SEND_STALL_MIN_PROGRESS
+            )),
+            [slow]
+        );
+        assert!(st.next_send_stall_deadline().is_none());
+    }
+
+    #[test]
+    fn fin_wait_observes_partial_quic_acknowledgements_and_keeps_the_lease() {
+        let mut h = Harness::new(65_000);
+        let start = Instant::now();
+        let peer = spoofed(94);
+        let (mut e, id, expected, global) = queued_response(&mut h, peer, start);
+        let window = Duration::from_millis(100);
+        let mut prefix = 0;
+        for i in 1..=100 {
+            let now = start + Duration::from_millis(i);
+            for c in [&mut e.client, e.conns.get_mut(&e.hd).unwrap()] {
+                if c.poll_timeout().is_some_and(|d| d <= now) {
+                    c.handle_timeout(now);
+                }
+            }
+            h.to_client(
+                e.conns.get_mut(&e.hd).unwrap(),
+                e.client_handle,
+                &mut e.client,
+                now,
+            );
+            h.to_server(&mut e.conns, &mut e.client, peer, now);
+            let c = e.conns.get_mut(&e.hd).unwrap();
+            prefix = c.send_stream(id).acknowledged_offset().unwrap();
+            if prefix >= SEND_STALL_MIN_PROGRESS {
+                break;
+            }
+        }
+        assert!(prefix >= SEND_STALL_MIN_PROGRESS && prefix < expected.len() as u64);
+        let st = e.h3.get_mut(&e.hd).unwrap();
+        st.send_stall_timeout = Some(window);
+        let deadline = st.next_send_stall_deadline().unwrap();
+        let conn = e.conns.get_mut(&e.hd).unwrap();
+        let expired = reclaim_stalled_sends(st, deadline, |id| {
+            conn.send_stream(id).acknowledged_offset().ok()
+        });
+        assert!(expired.is_empty());
+        assert_eq!(st.response_fins[&id].acknowledged, prefix);
+        assert_eq!(global.in_flight(), expected.len() as u64);
+        assert_eq!(
+            st.next_send_stall_deadline(),
+            Some(deadline + window * FIN_ACK_WINDOWS)
+        );
+    }
+
     /// A peer that never acknowledges a finished response's data (while keeping the
     /// connection alive) must not hold quinn's copy, and its egress lease, forever.
     #[test]
@@ -4900,7 +5220,13 @@ mod admission_tests {
             global.in_flight() > 0,
             "quinn holds the unacknowledged body"
         );
-        let early = super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), now + window);
+        let mut probed = false;
+        let early =
+            super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), now + window, |_| {
+                probed = true;
+                None
+            });
+        assert!(!probed, "stay off the acknowledgement path until expiry");
         assert!(early.is_empty(), "inside its window the response waits");
         let late = now + window * (super::FIN_ACK_WINDOWS + 1);
         assert_eq!(
@@ -4908,7 +5234,14 @@ mod admission_tests {
             Some(true),
             "the driver revisits the connection by then"
         );
-        let reset = super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), late);
+        let reset = super::reclaim_stalled_sends(e.h3.get_mut(&e.hd).unwrap(), late, |id| {
+            e.conns
+                .get_mut(&e.hd)
+                .unwrap()
+                .send_stream(id)
+                .acknowledged_offset()
+                .ok()
+        });
         assert_eq!(reset, vec![id]);
         assert!(e.h3[&e.hd].response_fins.is_empty());
         let _ = e
@@ -6146,4 +6479,54 @@ fn h3_dynamic_qpack_compresses_repeated_headers_with_zero_blocked_streams() {
         second.len(),
         first.len()
     );
+}
+
+#[test]
+fn contended_send_limits_leave_standalone_and_solo_unchanged() {
+    for mode in [FlushMode::Coalesce, FlushMode::FirstResponse] {
+        assert_eq!(mode.with_contention(true, 16).turn_limit(), 16);
+        assert_eq!(mode.with_contention(false, 16), mode);
+        assert_eq!(mode.with_contention(true, 0), mode);
+        assert_eq!(mode.with_contention(true, 128), mode);
+    }
+    assert_eq!(
+        FlushMode::Standalone.with_contention(true, 16),
+        FlushMode::Standalone
+    );
+}
+
+/// #1524: the requests a core cancelled as it stopped were never run again, so each kept
+/// its end of the bridge open and a streamed answer blocked for good. A core with none
+/// left must stop at once: a reload is refused until the old workers are gone.
+#[test]
+fn cancelled_requests_end_with_their_core() {
+    let (senders, receivers): (Vec<_>, Vec<_>) = (0..16)
+        .map(|_| tokio::sync::oneshot::channel::<()>())
+        .unzip();
+    let mut runtime = super::super::build_h3_core_runtime().unwrap();
+    runtime.block_on(async move {
+        let mut budget = scheduling::InlineBudget::default();
+        let mut start = |head: tokio::sync::oneshot::Receiver<()>| {
+            let work = async move { drop(head.await) };
+            match scheduling::dispatch_work(work, false, &mut budget) {
+                scheduling::Dispatch::Spawned(token) => token,
+                scheduling::Dispatch::Inline(_) => unreachable!("not eligible"),
+            }
+        };
+        let (answer, head) = tokio::sync::oneshot::channel();
+        start(head);
+        answer.send(()).unwrap();
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        let stopping = Instant::now();
+        super::super::connection_task::abandon_tasks().await;
+        assert!(stopping.elapsed() < Duration::from_millis(40));
+
+        let requests: Vec<_> = receivers.into_iter().map(start).collect();
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        requests.iter().for_each(CancellationToken::cancel);
+        super::super::connection_task::abandon_tasks().await;
+    });
+    drop(runtime);
+    let waiting = senders.iter().filter(|sender| !sender.is_closed()).count();
+    assert_eq!(waiting, 0, "requests still held by a core that is gone");
 }

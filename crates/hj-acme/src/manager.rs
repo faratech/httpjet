@@ -241,6 +241,7 @@ impl AcmeManager {
         let result = tokio::time::timeout(Duration::from_secs(120), self.issue_inner())
             .await
             .unwrap_or(Err(ManagerError::Timeout));
+        self.forget_unsent_order()?;
         if self.http.retry_after() > self.state.next_attempt {
             self.state.next_attempt = self.http.retry_after();
             self.persist()?;
@@ -301,6 +302,7 @@ impl AcmeManager {
                 csr: csr.der().to_vec(),
             });
             self.persist()?;
+            self.http.expect_order();
             let identifiers = self
                 .state
                 .domains
@@ -308,19 +310,10 @@ impl AcmeManager {
                 .cloned()
                 .map(Identifier::Dns)
                 .collect::<Vec<_>>();
-            let order = match account.new_order(&NewOrder::new(&identifiers)).await {
-                Ok(order) => order,
-                Err(_) => {
-                    // An error status is the authority's answer: no order exists, so
-                    // the marker for an unknown outcome must not outlive it. Only a
-                    // request that got no answer leaves the outcome unknown.
-                    if self.http.last_status() >= 400 {
-                        self.state.order = None;
-                        self.persist()?;
-                    }
-                    return Err(ManagerError::Authority);
-                }
-            };
+            let order = account
+                .new_order(&NewOrder::new(&identifiers))
+                .await
+                .map_err(|_| ManagerError::Authority)?;
             if !order.url().parse().is_ok_and(|u| self.http.permits(&u)) {
                 return Err(ManagerError::Authority);
             }
@@ -450,6 +443,20 @@ impl AcmeManager {
             .await;
             order.refresh().await.map_err(|_| ManagerError::Authority)?;
         }
+    }
+
+    /// Drop the marker for an order of unknown outcome when the outcome is known after all:
+    /// the request never left (the authority failed at the nonce before it), or the
+    /// authority refused it. `issue` does this when it ends; a caller that drops its future
+    /// does it here, so a stop during an attempt cannot block renewal.
+    pub fn forget_unsent_order(&mut self) -> Result<(), ManagerError> {
+        if self.state.order.as_ref().is_some_and(|o| o.url.is_none())
+            && !self.http.order_may_exist()
+        {
+            self.state.order = None;
+            self.persist()?;
+        }
+        Ok(())
     }
 
     /// Validate and commit the pair in the SAME atomic account/order snapshot.

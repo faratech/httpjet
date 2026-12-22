@@ -844,6 +844,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
             ..Default::default()
         },
         |server| {
+            server.tuning.enable_dyn_gzip = true;
             let vhost = server.vhosts.get_mut(VHOST).unwrap();
             let vc = Arc::make_mut(vhost.config.as_mut().unwrap());
             vc.index_files = vec!["index.php".into(), "index.html".into()];
@@ -924,7 +925,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
     );
 
     // Member GET takes on-core path (twice to exercise FAST_SCRIPT_ROUTE_MEMO hit).
-    let mut last_prep = None;
+    let mut preps = Vec::new();
     for _ in 0..2 {
         let req = make_member_get();
         let mut lsapi_out = None;
@@ -948,7 +949,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         )
         .await;
         assert!(resp.is_none());
-        last_prep = Some(lsapi_out.unwrap_or_else(|| {
+        preps.push(lsapi_out.unwrap_or_else(|| {
             let bridges: Vec<_> = state
                 .metrics
                 .fast_bridge
@@ -959,26 +960,44 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         }));
     }
 
-    // If the member route starts opting into private cache, finish_fast_lsapi hands back
-    // and flips only the member cohort off.
-    let prep = last_prep.unwrap();
-    let req = make_member_get();
-    let priv_resp = http::Response::builder()
-        .status(200)
-        .header("x-litespeed-cache-control", "private, max-age=60")
-        .body(Body::Empty)
-        .unwrap();
-    assert!(
-        crate::pipeline::oncore_lsapi::finish_fast_lsapi(
+    // A page too large to compress on a multiplexed connection's core goes back to
+    // dispatch as well. That alone leaves the cohort on.
+    let mut req = make_member_get();
+    req.headers_mut().insert(
+        http::header::ACCEPT_ENCODING,
+        http::HeaderValue::from_static("gzip"),
+    );
+    let mut finish = |control: Option<&str>| {
+        let mut response = http::Response::builder().status(200);
+        if let Some(control) = control {
+            response = response.header("x-litespeed-cache-control", control);
+        }
+        crate::pipeline::oncore_lsapi::finish_fast_lsapi_inner(
             &state,
-            *prep,
+            *preps.pop().unwrap(),
             &req,
-            priv_resp,
+            response
+                .body(Body::Full(bytes::Bytes::from(vec![b'x'; 64 * 1024])))
+                .unwrap(),
             std::time::Instant::now(),
             Duration::ZERO,
             Duration::from_micros(50),
+            2,
         )
-        .is_err(),
+    };
+    assert!(finish(None).is_err(), "a large page leaves the core");
+    assert!(crate::script_memo::allows_for(
+        state.generation,
+        VHOST,
+        path,
+        query,
+        true
+    ));
+
+    // If the member route starts opting into private cache, the response is handed back
+    // and only the member cohort flips off, whatever its size.
+    assert!(
+        finish(Some("private, max-age=60")).is_err(),
         "member GET with private cache opt-in must hand back to dispatch"
     );
     assert!(
@@ -1195,6 +1214,121 @@ async fn script_route_memo_never_skips_symlink_target_ip_rules() {
     }
 }
 
+/// `UnsetEnv` of a variable the server itself sets holds for every request, also for one
+/// whose route comes from the memo.
+#[tokio::test]
+async fn script_route_memo_keeps_a_rules_change_to_a_server_variable() {
+    let root = temp_root("route-memo-server-env");
+    std::fs::write(root.join("tool.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "UnsetEnv HTTPS\nUnsetEnv HTTP_ACCEPT_ENCODING\nSetEnv APP live\n",
+    )
+    .unwrap();
+    let (state, _peer) = php_state(root.clone());
+    state
+        .early_bridge
+        .set_mode(crate::pipeline::early_bridge::Mode::On);
+    let (status, _) = echoed(run(&state, get(CANON_HOST, "/tool.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    for (round, (tls, ae)) in [(false, None), (false, Some("gzip")), (true, Some("gzip"))]
+        .into_iter()
+        .flat_map(|shape| [shape; 2])
+        .enumerate()
+    {
+        let mut req = get(CANON_HOST, "/tool.php", None);
+        if let Some(ae) = ae {
+            req.headers_mut()
+                .insert(http::header::ACCEPT_ENCODING, ae.parse().unwrap());
+        }
+        let mut lsapi_out = None;
+        let resp = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            12345,
+            tls,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut lsapi_out),
+            None,
+            crate::pipeline::fast_serve::PageFiles::Forward,
+        )
+        .await;
+        assert!(resp.is_none());
+        let ctx = lsapi_out.expect("prepared for the serving core").ctx;
+        assert_eq!(ctx.get_env("APP"), Some("live"), "round {round}");
+        assert_eq!(ctx.get_env("HTTPS"), None, "round {round}");
+        assert_eq!(ctx.get_env("HTTP_ACCEPT_ENCODING"), None, "round {round}");
+    }
+}
+
+/// A rule may write what the first request happened to send. A later request that sends
+/// something else still gets the rule's value.
+#[tokio::test]
+async fn script_route_memo_keeps_a_rules_own_value_for_later_requests() {
+    let rules = [
+        "SetEnv HTTP_ACCEPT_ENCODING identity\nSetEnv QUERY_STRING fixed=1\n",
+        "SetEnvIf Host . HTTP_ACCEPT_ENCODING=identity QUERY_STRING=fixed=1\n",
+        "RewriteEngine on\nRewriteRule ^ - [E=HTTP_ACCEPT_ENCODING:identity,E=QUERY_STRING:fixed=1]\n",
+    ];
+    for (i, rule) in rules.into_iter().enumerate() {
+        let root = temp_root(&format!("route-memo-own-value-{i}"));
+        std::fs::write(root.join("tool.php"), b"<?php\n").unwrap();
+        std::fs::write(root.join(".htaccess"), rule).unwrap();
+        let (state, _peer) = php_state(root.clone());
+        state
+            .early_bridge
+            .set_mode(crate::pipeline::early_bridge::Mode::On);
+        let (status, _) =
+            echoed(run(&state, get(CANON_HOST, "/tool.php?fixed=1", None)).await).await;
+        assert_eq!(status, http::StatusCode::OK);
+        for (query, ae) in [
+            ("fixed=1", "identity"),
+            ("fixed=1", "gzip"),
+            ("q=2", "gzip"),
+        ] {
+            let mut req = get(CANON_HOST, &format!("/tool.php?{query}"), None);
+            req.headers_mut()
+                .insert(http::header::ACCEPT_ENCODING, ae.parse().unwrap());
+            let mut lsapi_out = None;
+            let resp = crate::pipeline::fast_serve_inner(
+                &state,
+                LISTENER,
+                "127.0.0.1".parse().unwrap(),
+                "127.0.0.1:80".parse().unwrap(),
+                12345,
+                false,
+                false,
+                false,
+                hj_core::Proto::Http1,
+                None,
+                &req,
+                false,
+                false,
+                Some(&mut lsapi_out),
+                None,
+                crate::pipeline::fast_serve::PageFiles::Forward,
+            )
+            .await;
+            assert!(resp.is_none());
+            let ctx = lsapi_out.expect("prepared for the serving core").ctx;
+            let got = ["HTTP_ACCEPT_ENCODING", "QUERY_STRING"].map(|k| ctx.get_env(k));
+            assert_eq!(
+                got,
+                [Some("identity"), Some("fixed=1")],
+                "{rule:?} {query} {ae}"
+            );
+        }
+    }
+}
+
 /// Whether `req` from `peer` is prepared for the on-core LSAPI path.
 async fn prepared_on_core(state: &Arc<ServerState>, peer: &str, req: Request) -> bool {
     let mut lsapi_out = None;
@@ -1298,6 +1432,33 @@ async fn script_route_memo_never_skips_symlinked_source_ip_rules() {
             "round {round}: refused client ran the script on-core"
         );
     }
+}
+
+/// #1496: the query of an `ErrorDocument` target was looked up as part of the file name.
+#[tokio::test]
+async fn an_error_document_gets_the_query_of_its_target() {
+    let root = temp_root("errordoc-query");
+    std::fs::write(root.join("err.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join("err.html"), b"static page").unwrap();
+    std::fs::write(root.join("secret.txt"), b"data").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "ErrorDocument 403 /err.php?error=403&from=x\nErrorDocument 404 /err.html?v=2\n\
+         <Files secret.txt>\nRequire all denied\n</Files>\n",
+    )
+    .unwrap();
+    let (state, _peer) = php_state(root);
+    let resp = run(&state, get(CANON_HOST, "/secret.txt?q=own", None)).await;
+    let (status, env) = echoed(resp).await;
+    assert_eq!(status, http::StatusCode::FORBIDDEN);
+    assert_eq!(env["SCRIPT_NAME"], "/err.php");
+    assert_eq!(env["QUERY_STRING"], "error=403&from=x");
+    assert_eq!(env["REDIRECT_QUERY_STRING"], "q=own");
+    assert_eq!(env["REQUEST_URI"], "/secret.txt?q=own");
+
+    let resp = run(&state, get(CANON_HOST, "/missing", None)).await;
+    assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(body_bytes(resp.into_body()).as_ref(), b"static page");
 }
 
 fn response_with(status: i32, headers: &[&str], body: &[u8]) -> Vec<u8> {

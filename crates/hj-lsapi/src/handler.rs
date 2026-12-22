@@ -304,7 +304,8 @@ enum RetryKind {
     /// accept loop drops the next request of a worker its master marked to retire
     /// (excess idle children) without reading it, so the script never started. A
     /// worker that read the request and then died yields EOF instead, which stays
-    /// terminal. Replayed like `IdempotentReset` (OLS `ExtConn::connError` resends any
+    /// terminal. CONN_CLOSE as the first packet on a reused connection says the same.
+    /// Replayed like `IdempotentReset` (OLS `ExtConn::connError` resends any
     /// method in this state too).
     UnreadReset,
     /// BEGIN_REQUEST could not be written to a REUSED idle socket on a bodiless
@@ -397,6 +398,18 @@ fn closed_before_headers(saw_packet: bool) -> ReadFail {
         "lsapi closed before headers".into(),
     ));
     fail.retryable = !saw_packet;
+    fail
+}
+
+/// RESP_END or CONN_CLOSE before any response head. `unread`: CONN_CLOSE as the first
+/// packet on a reused connection. lsapilib sends that between two requests, when more
+/// workers are busy than it allows, so it has not read the one just sent.
+fn ended_before_headers(unread: bool) -> ReadFail {
+    let mut fail = ReadFail::terminal(HandlerError::BadGateway(
+        "lsapi response ended before headers".into(),
+    ));
+    fail.retryable = unread;
+    fail.unread = unread;
     fail
 }
 
@@ -825,8 +838,7 @@ pub fn log_lsapi_stderr(body: &[u8]) {
 /// Single-pass parser from raw LSAPI `RESP_HEADER` bytes straight into an
 /// `http::Response` head + `(enforced_content_length, unbuffered_flag)`,
 /// eliminating the intermediate `Vec<(HeaderName, HeaderValue)>` allocation.
-/// When `timing` is `None` (fast path with slow-log disabled), skips allocating
-/// `http::Extensions`.
+/// When `timing` is `None`, only upstream server errors need an extension.
 pub fn parse_inline_response_head_raw(
     body: &[u8],
     little_endian: bool,
@@ -913,6 +925,7 @@ pub fn parse_inline_response_head_raw(
     let mut response = Response::new(Body::Empty);
     *response.status_mut() = status;
     *response.headers_mut() = head;
+    hj_core::handler::UpstreamServerError::Lsapi(status).attach(response.extensions_mut());
     if let Some((acquire, ttfb)) = timing {
         response.extensions_mut().insert(LsapiTiming {
             acquire,
@@ -2196,6 +2209,7 @@ impl Lsapi {
         let mut saw_packet = false;
         let (mut response, enforced_len, unbuffered) = loop {
             let next = reader.next(conn.stream_mut()).await;
+            let first_packet = !saw_packet;
             if matches!(next, Ok(Some(_))) {
                 saw_packet = true;
             }
@@ -2232,11 +2246,11 @@ impl Lsapi {
                     PacketType::ReqReceived => {
                         accept_worker_pid = false;
                     }
-                    PacketType::RespEnd | PacketType::ConnClose => {
+                    ptype @ (PacketType::RespEnd | PacketType::ConnClose) => {
                         conn.poison();
-                        return Err(ReadFail::terminal(HandlerError::BadGateway(
-                            "lsapi response ended before headers".into(),
-                        )));
+                        return Err(ended_before_headers(
+                            ptype == PacketType::ConnClose && first_packet && conn.is_reused(),
+                        ));
                     }
                     PacketType::InternalError => {
                         conn.poison();
@@ -2284,6 +2298,10 @@ impl Lsapi {
         };
 
         let complete_at = enforced_len.filter(|&len| len <= INLINE_BODY_CAP as u64 && !unbuffered);
+        // The initial drain can consume a quarter MiB before it decides
+        // to stream. Track those read buffers too, not just the final one.
+        let slabs = (enforced_len.is_none() && crate::slabs::tracking())
+            .then(|| reader.track_buffers(&mut prelude));
         let mut prelude_len: usize = prelude.iter().map(Bytes::len).sum();
         let mut fills = 0;
         enum InlineEnd {
@@ -2440,6 +2458,11 @@ impl Lsapi {
         let guard = Arc::new(guard);
         let cancel = Arc::new(tokio::sync::Notify::new());
         let (tx, body) = Channel::<Bytes, BoxError>::new(8);
+        if let Some(slabs) = slabs {
+            response
+                .extensions_mut()
+                .insert(slabs.with_read_ahead(prelude_len));
+        }
         tokio::spawn(pump_body(
             ResponseTail {
                 read_half,
@@ -2518,6 +2541,7 @@ impl Lsapi {
                     }
                 },
             };
+            let first_packet = !saw_packet;
             if matches!(next, Ok(Some(_))) {
                 saw_packet = true;
             }
@@ -2549,11 +2573,11 @@ impl Lsapi {
                     PacketType::ReqReceived => {
                         accept_worker_pid = false;
                     }
-                    PacketType::RespEnd | PacketType::ConnClose => {
+                    ptype @ (PacketType::RespEnd | PacketType::ConnClose) => {
                         fail(&guard, &cancel);
-                        return Err(ReadFail::terminal(HandlerError::BadGateway(
-                            "lsapi response ended before headers".into(),
-                        )));
+                        return Err(ended_before_headers(
+                            ptype == PacketType::ConnClose && first_packet && guard.is_reused(),
+                        ));
                     }
                     PacketType::InternalError => {
                         fail(&guard, &cancel);
@@ -2693,6 +2717,7 @@ impl Lsapi {
         let mut response = Response::new(Body::Empty);
         *response.status_mut() = status;
         *response.headers_mut() = head;
+        hj_core::handler::UpstreamServerError::Lsapi(status).attach(response.extensions_mut());
         response.extensions_mut().insert(LsapiTiming {
             acquire,
             ttfb,
@@ -2718,6 +2743,8 @@ impl Lsapi {
         // already collected as a `prelude` so none are lost.
         let complete_at = enforced_len.filter(|&len| len <= INLINE_BODY_CAP as u64 && !unbuffered);
         let mut prelude: Vec<Bytes> = Vec::new();
+        let slabs = (enforced_len.is_none() && crate::slabs::tracking())
+            .then(|| reader.track_buffers(&mut prelude));
         let mut prelude_len: usize = 0;
         let mut fills = 0;
         enum InlineEnd {
@@ -2865,6 +2892,11 @@ impl Lsapi {
         // declared length every store/collect/egress path waits that out on the
         // client's clock.
         let (tx, channel) = Channel::<Bytes, BoxError>::new(8);
+        if let Some(slabs) = slabs {
+            response
+                .extensions_mut()
+                .insert(slabs.with_read_ahead(prelude_len));
+        }
         tokio::spawn(pump_body(
             ResponseTail {
                 read_half,
@@ -3642,6 +3674,8 @@ struct PacketReader {
     /// The current buffer once a response head or body frame was sliced from it; the
     /// unparsed bytes are then `frozen[start..]`.
     frozen: Option<Bytes>,
+    frozen_capacity: usize,
+    tracked: Option<crate::slabs::StreamSlabs>,
     /// Per-read idle ceiling: no progress within this window -> `TimedOut`.
     timeout: Duration,
     /// Absolute total-processing deadline; reads also fail `TimedOut` once it
@@ -3672,11 +3706,22 @@ impl PacketReader {
             buf: PACKET_BUFS.take_buf(0, Self::READ_CHUNK),
             start: 0,
             frozen: None,
+            frozen_capacity: 0,
+            tracked: None,
             timeout,
             deadline,
             parked: None,
             expect: 0,
         }
+    }
+
+    fn track_buffers(&mut self, prelude: &mut [Bytes]) -> crate::slabs::StreamSlabs {
+        let book = crate::slabs::StreamSlabs::default();
+        if let Some(b) = self.frozen.as_mut() {
+            book.wrap_prelude(b, self.frozen_capacity, prelude);
+        }
+        self.tracked = Some(book.clone());
+        book
     }
 
     /// The response's remaining declared body bytes, for sizing the next refill.
@@ -3931,7 +3976,12 @@ impl PacketReader {
             self.frozen
                 .get_or_insert_with(|| {
                     let (pool, keep) = Self::pool_for(buf.capacity());
-                    pool.freeze(std::mem::take(buf), keep)
+                    self.frozen_capacity = buf.capacity();
+                    let bytes = pool.freeze(std::mem::take(buf), keep);
+                    match &self.tracked {
+                        Some(book) => book.wrap(bytes, self.frozen_capacity),
+                        None => bytes,
+                    }
                 })
                 .slice(body_at)
         } else {
@@ -4884,6 +4934,24 @@ mod retry_tag_tests {
             Some(RetryKind::PreFlush),
         );
         assert!(matches!(e, Err(HandlerError::ServiceUnavailable)));
+    }
+
+    #[test]
+    fn only_upstream_server_errors_retain_the_accepted_status_without_timing() {
+        use hj_core::handler::UpstreamServerError;
+        for status in [200, 404, 502, 503] {
+            let body = [0i32.to_le_bytes(), i32::to_le_bytes(status)].concat();
+            let (r, _, _) = parse_inline_response_head_raw(&body, true, false, None).unwrap();
+            assert_eq!(r.status().as_u16(), status as u16);
+            if status >= 500 {
+                assert_eq!(
+                    r.extensions().get::<UpstreamServerError>(),
+                    Some(&UpstreamServerError::Lsapi(r.status()))
+                );
+            } else {
+                assert!(r.extensions().is_empty());
+            }
+        }
     }
 
     #[test]

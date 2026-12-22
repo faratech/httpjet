@@ -100,3 +100,4 @@ pub use header_value::{HeaderValueContext, HeaderValueTemplate};
 
 pub use directives::{apply_request_headers, apply_request_headers_with_context};
 pub use htaccess::allowed_echo_header;
+pub use htaccess::chain_cookie_env_is_pure_suffix;

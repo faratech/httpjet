@@ -220,6 +220,36 @@ async fn bidi_response_arrives_before_request_eof_and_status_finishes_the_call()
     server.abort();
 }
 
+/// #1497: the upload's inactivity limit ended a call that only listens.
+#[tokio::test]
+async fn a_quiet_upload_does_not_end_a_call_that_has_answered() {
+    let (address, server) = backend().await;
+    let target = ProxyTarget::parse_url(&format!("h2://{address}")).unwrap();
+    let message = Bytes::from_static(b"\0\0\0\0\x02{}");
+    for shared in [false, true] {
+        let mut proxy = Proxy::new();
+        proxy.set_shared_grpc(shared);
+        let (sender, request) = channel(None);
+        let response = forward(Arc::new(proxy), target.clone(), rpc("/bidi", request)).await;
+        let Body::Stream(mut body) = response.into_body() else {
+            panic!("RPC body must stream");
+        };
+        tokio::time::pause();
+        tokio::time::advance(crate::BODY_INACTIVITY_TIMEOUT * 3).await;
+        tokio::time::resume();
+        sender.send(Ok(Frame::data(message.clone()))).await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed.into_data().unwrap(), message, "shared {shared}");
+        drop(sender);
+        assert!(body.collect().await.unwrap().trailers().is_some());
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn trailers_only_errors_are_preserved_and_missing_or_invalid_status_is_an_error() {
     let (address, server) = backend().await;

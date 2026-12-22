@@ -167,14 +167,14 @@ pub(super) async fn finish_body(
     policy: RequestDecompression,
 ) -> Result<Bytes, StatusCode> {
     let encoded = match lease {
-        Some(lease) => lease.into_bytes(data),
+        Some(lease) => hj_core::upload::finish(lease, data),
         None if data.is_empty() => Bytes::new(),
         None => {
             let mut lease = BodyBufferLease::new(budget.clone());
             if !lease.reserve(data.len() as u64) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            lease.into_bytes(data)
+            hj_core::upload::finish(lease, data)
         }
     };
     // Bodyless requests dominate GET traffic. Avoid even probing the header

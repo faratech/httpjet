@@ -390,7 +390,11 @@ pub(super) async fn fast_serve_inner(
     let joined_cookie: Option<Cow<'_, str>> = if !has_cookie {
         None
     } else if !multi_cookie {
-        cookie_hdr.and_then(|c| c.to_str().ok()).map(Cow::Borrowed)
+        // Lossy, as lsphp reads it: one non-ASCII byte must not hide the session
+        // cookies beside it and turn a member into a guest (#360).
+        cookie_hdr
+            .map(hj_core::header_value_lossy)
+            .filter(|c| !c.is_empty())
     } else {
         cookie_header_joined(req.headers())
     };
@@ -734,6 +738,7 @@ pub(super) async fn fast_serve_inner(
                     || entry.key_hash != key_hash
                     || entry.cookie_hash != cookie_hash
                     || entry.https != effective_https
+                    || (seen_ae && !entry.seen_ae)
                     || entry.trusted_proxy != trusted_proxy
                     || entry.host_src != host_src
                     || entry.method != method
@@ -848,18 +853,20 @@ pub(super) async fn fast_serve_inner(
                     let req_host = lscache::request_host(req, &prep.ctx);
                     let host_foreign =
                         !route_exact && !req_host.eq_ignore_ascii_case(&prep.ctx.vhost_name);
-                    *p_slot = Some(Box::new(crate::uring::bridge::PreparedPrefix {
-                        generation: state.generation,
-                        vhost_name: prep.ctx.vhost_name.clone(),
-                        vhost: Arc::clone(&prep.ctx.vhost),
-                        route_kind,
-                        trusted_proxy: prep.ctx.trusted_proxy,
-                        effective_https: prep.ctx.is_tls,
-                        forwarding_trusted: prep.ctx.forwarding_trusted,
-                        client_ip: prep.ctx.client_ip,
-                        req_host,
-                        host_foreign,
-                    }));
+                    *p_slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Checked(
+                        crate::uring::bridge::CheckedPrefix {
+                            generation: state.generation,
+                            vhost_name: prep.ctx.vhost_name.clone(),
+                            vhost: Arc::clone(&prep.ctx.vhost),
+                            route_kind,
+                            trusted_proxy: prep.ctx.trusted_proxy,
+                            effective_https: prep.ctx.is_tls,
+                            forwarding_trusted: prep.ctx.forwarding_trusted,
+                            client_ip: prep.ctx.client_ip,
+                            req_host,
+                            host_foreign,
+                        },
+                    )));
                 }
                 if let Some(slot) = lsapi_out {
                     *slot = Some(prep);
@@ -934,10 +941,20 @@ pub(super) async fn fast_serve_inner(
     } else {
         None
     };
+    let route_hint = |slot: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>, why| {
+        if let Some(route) = super::early_route::EarlyRoute::capture(
+            state, listener, proto, is_tls, req, why, route_key, vhost_name, vhost_cfg, route_kind,
+        ) {
+            *slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Route(route)));
+        }
+    };
     if mode == early_bridge::Mode::Scripts
         && !oncore_script
         && let Some(why) = script_decline
     {
+        if let Some(p) = prefix_out.as_deref_mut() {
+            route_hint(p, why);
+        }
         return bridge(state, why);
     }
     // A cookied request skips the page-cache branch, so only the static branch below can
@@ -1004,6 +1021,9 @@ pub(super) async fn fast_serve_inner(
         };
         if let Some(why) = decline {
             if mode == early_bridge::Mode::On {
+                if let Some(p) = prefix_out.as_deref_mut() {
+                    route_hint(p, why);
+                }
                 return bridge(state, why);
             }
             state.early_bridge.predict(why);
@@ -1412,6 +1432,16 @@ pub(super) async fn fast_serve_inner(
             }
         };
         let local_rewrite = rewritten_query.is_some();
+        let route_chain = if local_rewrite {
+            rewrite_glue::governing_chain(
+                &ctx.vhost.doc_root,
+                &chain_with_dirs,
+                &chain,
+                &route_path,
+            )
+        } else {
+            Cow::Borrowed(&*chain)
+        };
         let route_query = rewritten_query.as_deref().unwrap_or(orig_query);
         let rewritten_query_changed = local_rewrite && route_query != orig_query;
         // dispatch() renders the context's 403/503 (before any cache lookup).
@@ -1464,6 +1494,7 @@ pub(super) async fn fast_serve_inner(
                 &route_path,
                 route_query,
                 &route_rel,
+                &route_chain,
                 host_foreign,
                 proxy_rewrite,
                 local_rewrite,
@@ -1499,7 +1530,7 @@ pub(super) async fn fast_serve_inner(
             && let Some(why) = static_branch_bridge(
                 state,
                 &ctx,
-                &chain,
+                &route_chain,
                 &route_path,
                 &route_rel,
                 method.as_str(),
@@ -1524,6 +1555,7 @@ pub(super) async fn fast_serve_inner(
                     &route_path,
                     route_query,
                     &route_rel,
+                    &route_chain,
                     host_foreign,
                     proxy_rewrite,
                     local_rewrite,
@@ -1632,7 +1664,7 @@ pub(super) async fn fast_serve_inner(
                     let bridges = fast_post_rewrite_bridges(
                         state,
                         &ctx,
-                        &chain,
+                        &route_chain,
                         &route_path,
                         &route_rel,
                         ResourceRequest::new(req, route_query),
@@ -1675,7 +1707,7 @@ pub(super) async fn fast_serve_inner(
                 !fast_post_rewrite_bridges(
                     state,
                     &ctx,
-                    &chain,
+                    &route_chain,
                     &route_path,
                     &route_rel,
                     ResourceRequest::new(req, route_query),
@@ -1687,11 +1719,12 @@ pub(super) async fn fast_serve_inner(
             if !post_rewrite_ok {
                 return bridge(state, FastBridge::PostRewrite);
             }
-            if memo_store_ok
+            if (memo_store_ok || prefix_memo_key.is_some())
                 && !rewritten_target_plain
                 && static_location_override(&ctx, &route_path).is_none()
             {
-                let index_files = htaccess_index_files(&chain).unwrap_or(&ctx.vhost.index_files);
+                let index_files =
+                    htaccess_index_files(&route_chain).unwrap_or(&ctx.vhost.index_files);
                 rewritten_target_plain = rewritten_target_unaliased(
                     state,
                     &ctx.vhost_name,
@@ -1856,6 +1889,8 @@ pub(super) async fn fast_serve_inner(
                         .is_some();
                 let file_page = matches!(resp.body(), Body::File(_));
                 if memo_candidate && matches!(file_io, PageFiles::OnCore(..)) && file_page {
+                    let allow_file_replay =
+                        allow_file_replay || fast_memo::replay_small_plain_page(&resp);
                     Box::pin(fast_memo::serve_plain_page(
                         state,
                         allow_file_replay,
@@ -1924,7 +1959,11 @@ pub(super) async fn fast_serve_inner(
                     && memo_chain_ok
                     && rewrite_env_empty
                     && !rewritten_query_changed
-                    && chain.iter().all(|h| h.cookie_env_is_pure_suffix())
+                    // A hit skips the target's own access chain: only a target that has
+                    // no address or environment rule of its own may be remembered.
+                    && target_policy.memo_ok
+                    && rewritten_target_plain
+                    && hj_rewrite::chain_cookie_env_is_pure_suffix(&chain)
                     && let Some(full_vary) =
                         memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
                 {
@@ -2033,6 +2072,7 @@ pub(super) async fn fast_serve_inner(
                 &route_path,
                 route_query,
                 &route_rel,
+                &route_chain,
                 host_foreign,
                 proxy_rewrite,
                 local_rewrite,
@@ -2068,7 +2108,7 @@ pub(super) async fn fast_serve_inner(
             && let Some(why) = static_branch_bridge(
                 state,
                 &ctx,
-                &chain,
+                &route_chain,
                 &route_path,
                 &route_rel,
                 method.as_str(),
@@ -2093,6 +2133,7 @@ pub(super) async fn fast_serve_inner(
                     &route_path,
                     route_query,
                     &route_rel,
+                    &route_chain,
                     host_foreign,
                     proxy_rewrite,
                     local_rewrite,
@@ -2162,7 +2203,7 @@ pub(super) async fn fast_serve_inner(
                 &ctx,
                 ResourceRequest::new(req, route_query),
                 &route_path,
-                &chain,
+                &route_chain,
                 false,
             );
             if policy.protected {
@@ -2208,7 +2249,7 @@ pub(super) async fn fast_serve_inner(
         let static_overrides = hj_static::StaticRequestOverrides {
             doc_root: static_location_override(&ctx, &route_path)
                 .map(|(root, uri)| (root.as_path(), uri)),
-            index_files: htaccess_index_files(&chain),
+            index_files: htaccess_index_files(&route_chain),
             default_charset: static_charset.as_deref(),
             content_type: static_type.as_ref(),
             file_etag: file_etag.as_ref(),
@@ -2237,7 +2278,7 @@ pub(super) async fn fast_serve_inner(
             // A DENIED sibling falls back to the identity file exactly as dispatch()
             // does; one that only demands auth bridges (only dispatch() can tell
             // whether the client's credentials admit it).
-            let denied = resolved_static_target_denied(&ctx, &state.acl, &chain, &resp);
+            let denied = resolved_static_target_denied(&ctx, &state.acl, &route_chain, &resp);
             let policy = if denied {
                 None
             } else {
@@ -2295,7 +2336,7 @@ pub(super) async fn fast_serve_inner(
             }
             return bridge(state, FastBridge::StaticStatus); // 404/403/416 → the ErrorDocument renders on tokio
         }
-        if resolved_static_target_is_script(state, &ctx, &route_path, &chain, &resp) {
+        if resolved_static_target_is_script(state, &ctx, &route_path, &route_chain, &resp) {
             // The shared static resolver selected the actual DirectoryIndex (or
             // direct/precompressed file). Bridge before buffering any bytes;
             // dispatch returns the fail-closed 503.
@@ -2408,6 +2449,7 @@ pub(super) async fn fast_serve_inner(
             state.serve_config.bandwidth_limit,
             &mut resp,
         );
+        let mut repeated = None;
         if resp.status() == StatusCode::OK && !resp.headers().contains_key(http::header::SET_COOKIE)
         {
             if memo_store_ok && !has_cookie {
@@ -2416,7 +2458,7 @@ pub(super) async fn fast_serve_inner(
                         .iter()
                         .any(|h| h.response_headers_have_status_guards());
                 if let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
-                    && fast_memo::store_until_opts(
+                    && let Some(installed) = fast_memo::install(
                         &fast_memo::MemoKey {
                             generation: state.generation,
                             allow_page_responses,
@@ -2451,6 +2493,7 @@ pub(super) async fn fast_serve_inner(
                         },
                     )
                 {
+                    repeated = installed.repeated;
                     state
                         .metrics
                         .fast_memo_stores
@@ -2472,24 +2515,38 @@ pub(super) async fn fast_serve_inner(
         if early_predicted {
             state.early_bridge.forfeit(early_bridge::Branch::Static);
         }
-        Some(record_fast_serve(state, &ctx, proto, req, req_start, resp))
+        // The ordinary path has resolved this request, read its body and
+        // applied its own response rules. Keep that body and all extensions.
+        // Writers can share only the exact header list checked at install.
+        let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
+        if let Some(fields) = repeated
+            && use_shared_headers
+            && !state.request_id_header
+            && resp.extensions().get::<hj_core::SharedHeaders>().is_none()
+        {
+            let _ = std::mem::take(resp.headers_mut());
+            resp.extensions_mut().insert(fields);
+        }
+        Some(resp)
     })()
     .await;
     if res.is_none()
         && let Some(slot) = prefix_out
     {
-        *slot = Some(Box::new(crate::uring::bridge::PreparedPrefix {
-            generation: state.generation,
-            vhost_name: ctx.vhost_name,
-            vhost: ctx.vhost,
-            route_kind,
-            trusted_proxy: ctx.trusted_proxy,
-            effective_https: ctx.is_tls,
-            forwarding_trusted: ctx.forwarding_trusted,
-            client_ip: ctx.client_ip,
-            req_host,
-            host_foreign,
-        }));
+        *slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Checked(
+            crate::uring::bridge::CheckedPrefix {
+                generation: state.generation,
+                vhost_name: ctx.vhost_name,
+                vhost: ctx.vhost,
+                route_kind,
+                trusted_proxy: ctx.trusted_proxy,
+                effective_https: ctx.is_tls,
+                forwarding_trusted: ctx.forwarding_trusted,
+                client_ip: ctx.client_ip,
+                req_host,
+                host_foreign,
+            },
+        )));
     }
     res
 }

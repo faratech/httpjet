@@ -80,7 +80,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     let token = CancellationToken::new();
-    monoio::spawn(super::run_cancelable_request(token.clone(), work));
+    super::super::connection_task::spawn(super::run_cancelable_request(token.clone(), work));
     token
 }
 

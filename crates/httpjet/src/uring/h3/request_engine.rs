@@ -100,83 +100,102 @@ impl H3RequestEngine {
     pub(super) async fn dispatch_with_raw_qpack(
         &self,
         bridge: &Bridge,
-        request: hj_core::Request,
+        mut request: hj_core::Request,
         context: BridgeCtx,
         raw_qpack: Option<&[u8]>,
     ) -> Option<BridgeResp> {
-        if self.mode != H3EngineMode::Legacy {
-            // The existing H3 bridge owns tracing roots. Preserve those roots
-            // until an on-core H3 tracing boundary is qualified independently.
-            #[cfg(feature = "otel")]
-            let telemetry_active = crate::otel::enabled();
-            #[cfg(not(feature = "otel"))]
-            let telemetry_active = false;
-            if telemetry_active {
-                TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(snapshot) = context.request_generation.as_ref() {
-                if !crate::pipeline::h3_should_early_bridge_script(
-                    &snapshot.0,
-                    &self.listener_name,
-                    &request,
-                ) {
-                    let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
-                        let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
-                            &snapshot.0,
-                            &self.listener_name,
-                            context.peer.ip(),
-                            context.is_tls,
-                            context.client_auth_requested,
-                            context.peer_unix,
-                            context.tls.as_ref(),
-                            request.method(),
-                            request.uri(),
-                            request.headers(),
-                            raw_qpack,
-                        );
-                        if let Some((shared_headers, body)) = memo_hit {
-                            record_on_core_response();
-                            return Some(BridgeResp {
-                                suppress_h2_hints: false,
-                                completion: None,
-                                status: http::StatusCode::OK,
-                                headers: http::HeaderMap::new(),
-                                shared_headers: Some(shared_headers),
-                                body: crate::uring::bridge::BridgeBody::Full(body),
-                                bw_rate: None,
-                            });
-                        }
-                        probed_miss
-                    } else {
-                        false
-                    };
-                    // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
-                    // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
-                    // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
-                    // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
-                    // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
-                    if let Some(response) = super::super::CoreHandler::fast_for_listener(
-                        &self.listener_name,
+        let trace = context
+            .request_generation
+            .as_ref()
+            .and_then(|s| s.0.telemetry.start_path(hj_core::Proto::Http3));
+        hj_core::timing::Trace::scope(trace.clone(), async move {
+            if self.mode != H3EngineMode::Legacy {
+                // The existing H3 bridge owns tracing roots. Preserve those roots
+                // until an on-core H3 tracing boundary is qualified independently.
+                #[cfg(feature = "otel")]
+                let telemetry_active = crate::otel::enabled();
+                #[cfg(not(feature = "otel"))]
+                let telemetry_active = false;
+                if telemetry_active {
+                    TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(snapshot) = context.request_generation.as_ref() {
+                    if !crate::pipeline::h3_should_early_bridge_script(
                         &snapshot.0,
-                        &context,
+                        &self.listener_name,
                         &request,
-                        skip_memo_probe,
-                    )
-                    .await
-                    {
-                        record_on_core_response();
-                        return bridge
-                            .forward_fast_response(response, context.response_budget)
-                            .await;
+                    ) {
+                        let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
+                            let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
+                                &snapshot.0,
+                                &self.listener_name,
+                                context.peer.ip(),
+                                context.is_tls,
+                                context.client_auth_requested,
+                                context.peer_unix,
+                                context.tls.as_ref(),
+                                request.method(),
+                                request.uri(),
+                                request.headers(),
+                                raw_qpack,
+                            );
+                            if let Some((shared_headers, body)) = memo_hit {
+                                record_on_core_response();
+                                let completion = trace.as_ref().map(|t| {
+                                    t.ready(Some(body.len() as u64), false, true);
+                                    t.completion()
+                                });
+                                return Some(BridgeResp {
+                                    suppress_h2_hints: false,
+                                    completion,
+                                    status: http::StatusCode::OK,
+                                    headers: http::HeaderMap::new(),
+                                    shared_headers: Some(shared_headers),
+                                    body: crate::uring::bridge::BridgeBody::Full(body),
+                                    bw_rate: None,
+                                });
+                            }
+                            probed_miss
+                        } else {
+                            false
+                        };
+                        // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
+                        // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
+                        // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
+                        // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
+                        // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
+                        if let Some(mut response) = super::super::CoreHandler::fast_for_listener(
+                            &self.listener_name,
+                            &snapshot.0,
+                            &context,
+                            &request,
+                            skip_memo_probe,
+                        )
+                        .await
+                        {
+                            record_on_core_response();
+                            if let Some(t) = &trace {
+                                t.probed();
+                                t.attach(&mut response);
+                            }
+                            return bridge
+                                .forward_fast_response(response, context.response_budget)
+                                .await;
+                        }
                     }
                 }
+                // A fast-path decline leaves the driver's inline poll before acquiring
+                // bridge admission or waking Tokio. The same pinned request resumes in
+                // its Monoio task with its generation, trust context and guards intact.
+                super::scheduling::defer_bridge_from_inline().await;
             }
-            // A fast-path decline leaves the driver's inline poll before acquiring
-            // bridge admission or waking Tokio. The same pinned request resumes in
-            // its Monoio task with its generation, trust context and guards intact.
-            super::scheduling::defer_bridge_from_inline().await;
-        }
-        BRIDGED_REQUESTS.fetch_add(1, Ordering::Relaxed);
-        bridge.dispatch(request, context).await
+            BRIDGED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = trace {
+                t.probed();
+                request.extensions_mut().insert(t);
+            }
+            bridge.dispatch(request, context).await
+        })
+        .await
     }
 }
 

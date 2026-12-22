@@ -617,6 +617,7 @@ thread_local! {
 
 struct ZstdContext {
     compressor: zstd::bulk::Compressor<'static>,
+    level: i32,
     capped: bool,
     search_log: u32,
 }
@@ -630,7 +631,7 @@ thread_local! {
     /// concurrent-miss allocator contention). `compress()` is one-shot per call
     /// (zstd `compress2`, which resets the session), so the output is byte-identical
     /// to a fresh `zstd::bulk::compress` at the same level — verified by the
-    /// `zstd_bytes_pooled_matches_oneshot` test. The level is (re)set per call
+    /// `zstd_bytes_pooled_matches_oneshot` test. The level is refreshed on changes
     /// because the pooled context outlives any single `Levels`; so is the window
     /// cap (the `bool`: whether [`zstd_window_log`] is applied), which a level
     /// change does not clear.
@@ -681,12 +682,16 @@ fn zstd_into_with_search(
         if slot.is_none() {
             *slot = Some(ZstdContext {
                 compressor: zstd::bulk::Compressor::new(level).ok()?,
+                level,
                 capped: false,
                 search_log: 0,
             });
         }
         let ctx = slot.as_mut()?;
-        ctx.compressor.set_compression_level(level).ok()?;
+        if ctx.level != level {
+            ctx.compressor.set_compression_level(level).ok()?;
+            ctx.level = level;
+        }
         let window = zstd_window_log(level);
         if window.is_some() != ctx.capped {
             ctx.compressor

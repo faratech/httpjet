@@ -1,3 +1,101 @@
+httpjet (0.3.7-5) stable; urgency=medium
+
+  * Apply the logins, token checks, external checks and rate limits of
+    httpjet.toml to every path an .htaccess rewrite passes through. A rewrite
+    into a protected folder whose own rules went on to a backend, a redirect
+    or another file was answered without a login, and the backend's page could
+    be kept in the public cache.
+  * Where a forward_auth rule sets a header such as Authorization, give the
+    visitor's own header to the login checks only, not to rewrite rules, PHP
+    or a backend.
+
+ -- httpjet <mjfara@gmail.com>  Tue, 22 Dec 2026 21:10:18 +0000
+
+httpjet (0.3.7-4) stable; urgency=medium
+
+  * Apply the logins, token checks, external checks and rate limits of
+    httpjet.toml to the page an .htaccess rewrite or DirectoryIndex leads to,
+    not only to the requested path, and keep such pages out of the public
+    cache. Do not show an ErrorDocument behind a login to other visitors.
+    Refuse requests that repeat their credentials.
+  * Check httpjet.toml routes as strictly as the XML configuration: health
+    checks without a mode work, route headers carry their own names, FastCGI
+    routes keep to their path, and strip_prefix keeps to its own route.
+    The configuration check warns about password files that can never work.
+  * Apply only the target's own .htaccess rules after a rewrite, skip
+    <IfModule !mod_x.c> blocks for modules httpjet implements, and render
+    ErrorDocument pages whose path has a query string.
+  * Remove a member's saved pages at a logout during startup, accept cache
+    tags with non-ASCII bytes, and free the records of replaced entries.
+  * Send a request again when a PHP worker closed the connection without
+    reading it, and log acknowledged beacons that fail.
+  * Finish HTTP/2 downloads of clients that stop sending or read slowly.
+    Keep the last packet of large HTTP/3 uploads, and keep long HTTP/3
+    connections open.
+  * Keep gRPC calls that only listen open for longer than 30 seconds.
+  * Resume certificate renewal after the authority stalls, and keep serving
+    the current certificate while names are added. Re-read renewed
+    certificates when a configuration reload is rejected.
+  * Use one writer for a log file that several sites share, so rotation
+    loses no lines.
+  * Correct the cache-miss, CPU and early-probe metrics, and make fewer
+    system calls on quiet servers.
+
+ -- httpjet <mjfara@gmail.com>  Tue, 22 Dec 2026 15:17:44 +0000
+
+httpjet (0.3.7-3) stable; urgency=medium
+
+  * Run the serving threads with a scheduler slice just below the kernel's,
+    so they no longer wait behind busy PHP workers on their CPU. This lowers
+    p90 and p99 response times on contended hosts. HJ_SERVING_SLICE_US sets
+    another value; 0 keeps the kernel's slice.
+  * Keep logged-in visitors on their own pages when a cookie holds non-ASCII
+    bytes, and apply access rules, cookie variables and rule-set variables
+    from .htaccess on every remembered route.
+  * Stop an UnsetEnv HTTPS line in .htaccess from aborting the server.
+  * Stop closing connections of slow clients that are still receiving data,
+    and deliver final responses completely before closing.
+  * Send PHP responses once their declared length is complete, and drop old
+    PHP workers from every pool after a reload.
+  * Bound memory for HTTP/3 peers that withhold acknowledgements, for slow
+    readers of streamed pages and for silent TLS 1.3 connections.
+  * Wait for a connection instead of answering 503 when many cold requests
+    reach one proxied server at once.
+  * Cause fewer page faults on new connections with many headers, and use
+    less CPU for large streamed pages.
+  * Update dependencies.
+
+ -- httpjet <mjfara@gmail.com>  Tue, 22 Dec 2026 11:37:00 +0000
+
+httpjet (0.3.7-2) stable; urgency=medium
+
+  * Reuse validated request and response headers on recurring public GETs.
+    Preserve per-request policy checks, cache keys and request IDs.
+  * Improve HTTP/2 queue fairness and TLS scheduling under contention.
+    Reduce first-use HTTP/3 delays and memory churn on large uploads.
+  * Track response timing and overlapping waits on the same request.
+    Bound cache publication work and reduce redundant stream copies.
+  * Budget dense access-log batches separately so ordinary records and
+    partial batches retain room during a temporary writer stall.
+  * Update Tokio to 1.55.0 and extend native PGO training and verification.
+
+ -- httpjet <mjfara@gmail.com>  Mon, 21 Dec 2026 20:45:28 +0000
+
+httpjet (0.3.7-1) stable; urgency=medium
+
+  * Preserve access records and request counts across idle connections,
+    configuration reloads and shutdown. Measure response processing and
+    transport completion separately.
+  * Reclaim expired response bodies while idle and reduce eviction churn
+    when the working set exceeds the response memo capacity.
+  * Reuse small signed cache hits on multiplexed ARM HTTP/2 connections.
+    Read resident files without waiting for a blocking worker when possible.
+    Keep an exact fallback read and yield during multi-worker ARM fills.
+  * Add opt-in early delivery for selected proxy routes and improve
+    compression and cache storage efficiency.
+
+ -- httpjet <mjfara@gmail.com>  Sun, 20 Dec 2026 08:00:00 +0000
+
 httpjet (0.3.6-2) stable; urgency=medium
 
   * Fix intermittent HTTP/3 connection closures when browsers reuse a

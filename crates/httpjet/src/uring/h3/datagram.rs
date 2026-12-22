@@ -3,7 +3,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use monoio::net::udp::UdpSocket;
 use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
@@ -151,8 +152,49 @@ pub(super) fn segment_cap(kernel_limit: usize, requested: GsoSegments, remaining
     kernel_limit.max(1).min(requested as usize).min(remaining)
 }
 
+/// The sockets of one SO_REUSEPORT group among which the kernel picks by connection ID
+/// (`attach_quic_dcid_reuseport_cbpf`), one clone per worker.
+///
+/// UDP_GRO merges the packets of one client socket before that pick, so a client that runs
+/// several connections over one socket can get packets of two workers merged, and all of
+/// them delivered to the first one's worker. Such a client is rare and merging makes
+/// ordinary uploads much cheaper, so the group merges until it sees the first mixed batch.
+#[derive(Clone)]
+pub(super) struct Steering {
+    workers: u8,
+    mixed: Arc<AtomicBool>,
+}
+
+impl Steering {
+    /// `workers` as passed to the kernel program, which takes 2 to 255.
+    pub(super) fn new(workers: usize) -> Option<Self> {
+        Some(Self {
+            workers: u8::try_from(workers).ok().filter(|workers| *workers > 1)?,
+            mixed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// The worker the kernel program picks for a packet; `None` when it goes by flow hash.
+    fn worker_of(&self, packet: &[u8]) -> Option<u8> {
+        let id = match packet {
+            [first, id, ..] if first & 0x80 == 0 => id,
+            [_, _, _, _, _, len, id, ..] if *len > 0 => id,
+            _ => return None,
+        };
+        Some(id % self.workers)
+    }
+
+    fn is_mixed(&self, message: &[u8], stride: usize) -> bool {
+        let mut owners = message.chunks(stride).map(|packet| self.worker_of(packet));
+        let first = owners.next().flatten();
+        owners.any(|owner| owner != first)
+    }
+}
+
 pub(super) struct IoUringDatagram {
     socket: UdpSocket,
+    /// `Some` while this socket still merges receives.
+    merging: RefCell<Option<Steering>>,
     state: UdpSocketState,
     segment_limit: GsoSegments,
     send_queue: Option<RefCell<SendQueue>>,
@@ -170,7 +212,7 @@ pub(super) enum SendOutcome {
 }
 
 impl IoUringDatagram {
-    pub(super) fn new(socket: UdpSocket) -> io::Result<Self> {
+    pub(super) fn new(socket: UdpSocket, steering: Option<Steering>) -> io::Result<Self> {
         // SAFETY: the owned socket outlives the temporary borrowed descriptor.
         let fd = unsafe { BorrowedFd::borrow_raw(socket.as_raw_fd()) };
         let state = UdpSocketState::new(UdpSockRef::from(&fd))?;
@@ -183,6 +225,7 @@ impl IoUringDatagram {
             };
         Ok(Self {
             socket,
+            merging: RefCell::new(steering),
             state,
             segment_limit: configured_segments(),
             send_queue: match configured_send_batch() {
@@ -205,6 +248,7 @@ impl IoUringDatagram {
     ) -> Self {
         Self {
             socket,
+            merging: RefCell::new(None),
             state,
             segment_limit,
             send_queue: match send_batch {
@@ -215,6 +259,37 @@ impl IoUringDatagram {
             fixed_fd: None,
             #[cfg(test)]
             force_batch_would_block: Cell::new(false),
+        }
+    }
+
+    /// Stop merging receives once any worker of the group received a mixed batch. The
+    /// packets already delivered to the wrong worker are lost, and QUIC sends them again.
+    pub(super) fn watch_merged(&self, message: &[u8], stride: usize) {
+        let mut merging = self.merging.borrow_mut();
+        let Some(steering) = merging.as_ref() else {
+            return;
+        };
+        if stride < message.len() && steering.is_mixed(message, stride) {
+            let known = steering.mixed.swap(true, Ordering::Relaxed);
+            if !known {
+                tracing::info!(
+                    "one client socket carries HTTP/3 connections of several workers: receive merging is off for this listener"
+                );
+            }
+        }
+        if steering.mixed.load(Ordering::Relaxed) {
+            let off: libc::c_int = 0;
+            // SAFETY: `self.socket` owns the descriptor, and `off` outlives the call.
+            unsafe {
+                libc::setsockopt(
+                    self.socket.as_raw_fd(),
+                    libc::SOL_UDP,
+                    libc::UDP_GRO,
+                    std::ptr::from_ref(&off).cast(),
+                    std::mem::size_of_val(&off) as libc::socklen_t,
+                );
+            }
+            *merging = None;
         }
     }
 
@@ -351,10 +426,20 @@ impl IoUringDatagram {
         if std::env::var_os("HJ_H3_PBUF_RING").as_deref() == Some(std::ffi::OsStr::new("0")) {
             return None;
         }
-        // 256 x 64 KiB (16 MiB per H3 worker) accommodates full UDP_GRO
-        // super-packets while doubling slot headroom so 96-conn bursts do not
-        // exhaust the ring and trigger ENOBUFS multishot termination.
-        let ring = monoio::buf_ring::ProvidedBufRing::register(256, 65_536, 1).ok()?;
+        // A 64 KiB UDP_GRO super-packet, and one page for what the kernel writes in
+        // front of it (its header, the peer address and the control data, 272 bytes).
+        // 256 slots (17 MiB per H3 worker) keep 96-conn bursts from exhausting the
+        // ring and triggering ENOBUFS multishot termination.
+        const SLOT: usize = 65_536 + 4096;
+        // Pre-touch the common single-datagram path in each slot. Large
+        // GRO receives can fault in their remaining pages on first use.
+        let hot_bytes = if crate::memtrim::full_transport_reserve() {
+            SLOT
+        } else {
+            4096
+        };
+        let ring =
+            monoio::buf_ring::ProvidedBufRing::register_prefault(256, SLOT, 1, hot_bytes).ok()?;
         let stream = self.open_recvmsg_multi_on(&ring)?;
         Some((ring, stream))
     }
@@ -516,6 +601,114 @@ fn parse_sockaddr(bytes: &[u8]) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on_uring<T>(run: impl AsyncFnOnce() -> T) -> T {
+        monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap()
+            .block_on(run())
+    }
+
+    fn set_udp_option(socket: &std::net::UdpSocket, name: libc::c_int, value: libc::c_int) {
+        // SAFETY: a live descriptor and a c_int that outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_UDP,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// #1499: the largest train of full-size packets must fit one receive buffer with the
+    /// kernel's own header, address and control data in front of it.
+    #[test]
+    fn a_full_merged_receive_keeps_its_last_packet() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let address = server.local_addr().unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for packet in [1452usize, 1200] {
+            let train: Vec<u8> = (0..65_507 / packet * packet).map(|i| i as u8).collect();
+            set_udp_option(&client, libc::UDP_SEGMENT, packet as libc::c_int);
+            let server = server.try_clone().unwrap();
+            let client = client.try_clone().unwrap();
+            on_uring(async move || {
+                let udp = IoUringDatagram::new(UdpSocket::from_std(server).unwrap(), None).unwrap();
+                let (_ring, mut stream) = udp.try_open_recvmsg_multi().unwrap();
+                client.send_to(&train, address).unwrap();
+                let received =
+                    monoio::time::timeout(std::time::Duration::from_secs(5), stream.next_msg())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                let parsed = parse_recvmsg_multi(&received, stream.msghdr()).unwrap();
+                assert_eq!(parsed.stride, packet);
+                assert_eq!(parsed.payload.len(), train.len());
+                assert!(parsed.payload == train);
+            });
+        }
+    }
+
+    /// #1498: receive merging runs before the kernel picks a worker, so packets of two
+    /// connections on one client socket can all reach the first one's worker.
+    #[test]
+    fn a_batch_of_two_workers_ends_merging_for_the_whole_group() {
+        let short = |worker: u8| vec![0x40, worker, 1, 2, 3, 4, 5, 6];
+        let long = |id: u8| vec![0xc0, 0, 0, 0, 1, 8, id, 9];
+        let steering = Steering::new(2).unwrap();
+        for (batch, mixed) in [
+            ([short(0), short(0), short(2)].concat(), false),
+            ([short(1), long(3), long(1)].concat(), false),
+            ([short(1), short(1), short(0)].concat(), true),
+            ([long(4), long(5)].concat(), true),
+        ] {
+            assert_eq!(steering.is_mixed(&batch, 8), mixed, "{batch:?}");
+        }
+        assert!(Steering::new(1).is_none());
+
+        on_uring(async move || {
+            let open = || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let watched = socket.try_clone().unwrap();
+                let udp = IoUringDatagram::new(
+                    UdpSocket::from_std(socket).unwrap(),
+                    Some(steering.clone()),
+                );
+                (udp.unwrap(), watched)
+            };
+            let merges = |socket: &std::net::UdpSocket| {
+                let mut value: libc::c_int = -1;
+                let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+                // SAFETY: a live descriptor, and out-parameters of the sizes given.
+                let result = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_UDP,
+                        libc::UDP_GRO,
+                        std::ptr::from_mut(&mut value).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(result, 0);
+                value == 1
+            };
+            let ((first, first_fd), (second, second_fd)) = (open(), open());
+            let own = [short(1), short(1)].concat();
+            first.watch_merged(&own, 8);
+            assert!(merges(&first_fd) && merges(&second_fd));
+            first.watch_merged(&[short(1), short(0)].concat(), 8);
+            assert!(!merges(&first_fd));
+            second.watch_merged(&short(1), 8);
+            assert!(!merges(&second_fd));
+        });
+    }
 
     #[test]
     fn requested_cap_and_remaining_flush_budget_both_bound_gso() {

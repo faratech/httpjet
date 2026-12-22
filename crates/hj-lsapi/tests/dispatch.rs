@@ -5002,6 +5002,8 @@ async fn get_retries_on_a_fresh_dial_past_marked_idle_workers() {
 enum WarmNext {
     /// A worker its master marked to retire: exits on the first byte, the rest unread.
     DropUnread,
+    /// lsapilib over its busy-worker limit: says CONN_CLOSE and closes without reading.
+    CloseNotice,
     /// Reads the whole request, then dies before answering.
     ReadThenDie,
     /// Reads the whole request, acknowledges it the way lsphp does on a reused
@@ -5058,6 +5060,13 @@ async fn dispatch_past_warm_worker(
                         WarmNext::DropUnread => {
                             let mut first = [0u8; 1];
                             let _ = s.read(&mut first).await;
+                        }
+                        WarmNext::CloseNotice => {
+                            let mut first = [0u8; 1];
+                            let _ = s.read(&mut first).await;
+                            let mut out = BytesMut::new();
+                            put_packet(&mut out, PacketType::ConnClose, b"");
+                            s.write_all(&out).await.unwrap();
                         }
                         WarmNext::ReadThenDie => {
                             let _ = read_packet(&mut s).await.unwrap();
@@ -5160,6 +5169,30 @@ async fn post_dropped_unread_by_a_retiring_worker_is_replayed() {
         (stats.reset_replays, stats.reset_replay_exhaustions),
         (1, 0)
     );
+}
+
+/// #1509: a worker that gives a kept-alive connection up between two requests says so
+/// before it closes. It has not read the request that arrives on that connection.
+#[tokio::test]
+async fn requests_that_meet_a_close_notice_are_replayed() {
+    let get = http::Request::builder()
+        .uri("/index.php")
+        .header("Host", "test")
+        .body(empty_incoming())
+        .unwrap();
+    let form = Some("application/x-www-form-urlencoded");
+    for (name, req, body) in [
+        ("notice-get", get, &b""[..]),
+        ("notice-empty-post", post(None, b""), b""),
+        ("notice-post", post(form, b"a=1&b=2"), b"a=1&b=2"),
+    ] {
+        let (result, served, seen, stats) =
+            dispatch_past_warm_worker(name, WarmNext::CloseNotice, req, body.len()).await;
+        let resp = result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(resp.headers().get("x-worker").unwrap(), "fresh", "{name}");
+        assert_eq!((served, &seen[..]), (1, body), "{name}");
+        assert_eq!(stats.reset_replays, 1, "{name}");
+    }
 }
 
 #[tokio::test]

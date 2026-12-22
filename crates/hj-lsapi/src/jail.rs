@@ -227,8 +227,7 @@ impl JailConfig {
 
         // --- Resolve credentials in the PARENT ---
         let cred = if iso.from_docroot_owner {
-            // UID_DOCROOT: take the doc-root's owner uid/gid.
-            let md = std::fs::metadata(doc_root).map_err(|e| {
+            let md = docroot_metadata(doc_root).map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!(
@@ -299,6 +298,37 @@ impl JailConfig {
             gid_min: policy.gid_min,
         })
     }
+}
+
+/// The path used to choose credentials must not redirect through a symlink.
+/// Read the owner from the final pinned directory, without reopening its name.
+fn docroot_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    use rustix::fs::{CWD, Mode, OFlags};
+    use std::path::Component;
+    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(invalid("suexec: invalid document root"));
+    }
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    match rustix::fs::openat2(
+        CWD,
+        path,
+        flags,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => return std::fs::File::from(fd).metadata(),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let start = if path.is_absolute() { "/" } else { "." };
+    let mut dir = rustix::fs::openat(CWD, start, flags, Mode::empty())?;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            dir = rustix::fs::openat(&dir, name, flags, Mode::empty())?;
+        }
+    }
+    std::fs::File::from(dir).metadata()
 }
 
 /// Validate a chroot target in the parent: must exist, be a directory, be
@@ -924,6 +954,23 @@ mod tests {
         std::fs::create_dir(root.join("jail")).unwrap();
         assert_eq!(pinned.metadata().unwrap().ino(), inode);
         assert_ne!(std::fs::metadata(root.join("jail")).unwrap().ino(), inode);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn document_root_credentials_require_real_directory_components() {
+        let root = std::env::temp_dir().join(format!("hj-credential-root-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("site");
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        let real = docroot_metadata(&dir).unwrap();
+        assert_eq!(real.ino(), std::fs::metadata(&dir).unwrap().ino());
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert!(docroot_metadata(&alias).is_err());
+        assert!(docroot_metadata(&alias.join("public")).is_err());
+        assert!(docroot_metadata(&dir.join("../site")).is_err());
+        assert!(docroot_metadata(Path::new("")).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

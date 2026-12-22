@@ -101,9 +101,61 @@ pub struct InflightLeader {
     /// `false` for a request whose hash collided with another identity's flight: it
     /// renders on its own and owns no registry slot.
     registered: bool,
+    public_request: bool,
+    buffered_only: bool,
+    observe_length: bool,
 }
 
 impl InflightLeader {
+    /// Unknown-length responses can still outgrow the admission budget.
+    /// Only track early eligible sightings on the selected public hosts.
+    pub(crate) fn track_stream(&mut self, state: &super::ServerState, vhost: &str) -> bool {
+        self.observe_length = false;
+        if !self.registered || self.waiter_count() != 0 {
+            return false;
+        }
+        let Some(store) = state.page_cache.as_ref() else {
+            return false;
+        };
+        let cfg = store.config();
+        if !cfg.streams_fill(vhost)
+            || !cfg
+                .stream_fill_second_sighting_vhosts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(vhost))
+        {
+            return false;
+        }
+        let seen = state.page_cache_admission.estimate(self.key_hash);
+        let base = state.page_cache_admit_base.max(2);
+        self.observe_length =
+            super::fill_chunks::in_range(seen, base) && hj_lsapi::slabs::predictive();
+        super::fill_chunks::defer(seen, base, self.observed_tag(self.key_hash))
+    }
+
+    pub(super) fn observed_tag(&self, hash: u64) -> Option<u64> {
+        (self.observe_length && self.key_hash == hash && self.waiter_count() == 0)
+            .then_some(self.state.tag)
+    }
+
+    /// An anonymous normal GET which actually owns its cache flight. Other
+    /// producers, including background refreshes, keep synchronous publication.
+    pub(crate) fn allow_publication(&mut self) {
+        self.public_request = self.registered;
+    }
+    /// Static misses historically kept their flight outside cache_store.
+    /// Allow the approved publication to inherit it, without introducing
+    /// follower frequency bumps or changing inspection/stream ownership.
+    pub(crate) fn offer_buffered_only(&mut self) -> bool {
+        self.buffered_only = self.public_request;
+        self.buffered_only
+    }
+    pub(super) fn buffered_only(&self) -> bool {
+        self.buffered_only
+    }
+    pub(super) fn owns_publication(&self, hash: u64) -> bool {
+        self.public_request && self.key_hash == hash
+    }
     /// Number of followers that joined this flight.
     #[inline]
     pub fn waiter_count(&self) -> u32 {
@@ -134,6 +186,9 @@ impl InflightRegistry {
                 key_hash,
                 state: Arc::new(InflightState::new(tag)),
                 registered: false,
+                public_request: false,
+                buffered_only: false,
+                observe_length: false,
             }),
             Entry::Vacant(e) => {
                 let state = Arc::new(InflightState::new(tag));
@@ -143,6 +198,9 @@ impl InflightRegistry {
                     key_hash,
                     state,
                     registered: true,
+                    public_request: false,
+                    buffered_only: false,
+                    observe_length: false,
                 })
             }
         }

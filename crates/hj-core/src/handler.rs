@@ -13,6 +13,25 @@ pub type Request = http::Request<IncomingBody>;
 /// A response a handler produces.
 pub type Response = http::Response<Body>;
 
+/// Internal provenance of a server error accepted from an upstream response
+/// head. The pipeline can replace the response or change its status, so a
+/// consumer must still compare the final status. This never goes on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamServerError {
+    Lsapi(http::StatusCode),
+    Proxy(http::StatusCode),
+}
+
+impl UpstreamServerError {
+    #[inline]
+    pub fn attach(self, extensions: &mut http::Extensions) {
+        let (Self::Lsapi(status) | Self::Proxy(status)) = self;
+        if status.is_server_error() {
+            extensions.insert(self);
+        }
+    }
+}
+
 /// The opened directory selected for an optional directory listing.
 #[derive(Debug)]
 pub struct DirectoryListingTarget {

@@ -259,7 +259,7 @@ impl H3FrameCounter {
                             .trailers
                             .get_or_insert_default()
                             .extend_from_slice(payload),
-                        PayloadSink::Body => body.extend_from_slice(payload),
+                        PayloadSink::Body => hj_core::upload::append(body, payload),
                         PayloadSink::Discard => {}
                     }
                     pos += consumed;
@@ -358,7 +358,7 @@ impl H3FrameCounter {
                 // wire bytes stay reserved for the body's lifetime.
                 Some(mut lease) => {
                     lease.release(self.head_footprint as u64);
-                    lease.into_bytes(body)
+                    hj_core::upload::finish(lease, body)
                 }
                 None => Bytes::from(body),
             }
@@ -515,10 +515,12 @@ pub(super) struct ControlStreamParser {
     pub(super) settings: Option<SettingsParser>,
     pub(super) completed_settings: Option<PeerSettings>,
     pub(super) no_progress_frames: u32,
+    /// Requests the connection had opened when the count above last started.
+    requests: u64,
 }
 
-/// Cap consecutive non-SETTINGS control frames (e.g. empty unknown/GREASE frames)
-/// on the HTTP/3 control stream, matching `H3FrameCounter` (#1318).
+/// Cap non-SETTINGS control frames (PRIORITY_UPDATE, empty unknown/GREASE frames)
+/// between two requests on the HTTP/3 control stream, matching `H3FrameCounter` (#1318).
 const H3_CONTROL_NO_PROGRESS_LIMIT: u32 = 10_000;
 
 #[derive(Clone, Copy, Default)]
@@ -530,6 +532,14 @@ pub(super) enum ControlFramePhase {
 }
 
 impl ControlStreamParser {
+    /// Tell the parser how many requests the connection has opened so far.
+    pub(super) fn note_requests(&mut self, requests: u64) {
+        if self.requests != requests {
+            self.requests = requests;
+            self.no_progress_frames = 0;
+        }
+    }
+
     fn finish_payload(&mut self) -> Result<(), H3ConnectionError> {
         if self.frame_type == 0x04 {
             let settings = self.settings.take().unwrap_or_default().finish()?;

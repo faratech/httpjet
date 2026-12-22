@@ -40,6 +40,16 @@ else
   { echo '```'; grep -vE '^\s*(Fetching|Loaded|Updating|Scanning)' "$report.audit"; echo '```'; } >>"$report"
 fi
 
+# The gather writer and rustls must link the same AWS-LC build. A direct
+# dependency can lag a minor version without triggering the update check.
+if grep -qx 'name = "hj-gcm"' Cargo.lock; then
+  count=$(awk '$0 == "name = \"aws-lc-sys\"" {n++} END {print n+0}' Cargo.lock)
+  if [ "$count" -ne 1 ]; then
+    findings=1
+    printf '\nExpected one aws-lc-sys version in Cargo.lock, found %s. Check hj-gcm and aws-lc-rs.\n' "$count" >>"$report"
+  fi
+fi
+
 # The forks under vendor/ are path dependencies, which cargo audit and cargo update skip in
 # the workspace lockfile. Their crates.io releases are pinned in tools/vendor-pins and scanned
 # there. The two ignored notices are "unmaintained" dependencies of the upstream pprof release

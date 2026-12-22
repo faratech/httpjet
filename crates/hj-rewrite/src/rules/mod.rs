@@ -103,10 +103,23 @@ pub struct RuleSet {
     /// or discards the query string via `[QSD]`. When false, the rewrite outcome
     /// is provably independent of the query string and passes it through verbatim.
     pub uses_query_string: bool,
+    /// Some rule may set or unset a variable of [`PER_REQUEST_ENV`].
+    pub(crate) sets_per_request_env: bool,
     /// Every possible substitution is a fixed local path or a no-op,
     /// with no query, redirect, proxy or environment effects. The outcome
     /// cache can then carry the current query through a cached local route.
     pub literal_routes: bool,
+}
+
+/// Variables whose value a route memo takes from each request it answers. The memo cannot
+/// replay a rule that writes one, even when it wrote what the first request had sent.
+pub(crate) const PER_REQUEST_ENV: [&str; 2] = ["HTTP_ACCEPT_ENCODING", "QUERY_STRING"];
+
+/// Whether an assignment to `name` (`!NAME` unsets) may write a [`PER_REQUEST_ENV`]
+/// variable. A name built from a template may be any.
+pub(crate) fn may_write_per_request_env(name: &str) -> bool {
+    let name = name.strip_prefix('!').unwrap_or(name);
+    name.contains(['$', '%']) || PER_REQUEST_ENV.contains(&name)
 }
 
 /// Monotonic id source for [`RuleSet::id`] (0 is reserved for `RuleSet::default()`,
@@ -124,6 +137,11 @@ impl RuleSet {
     /// The explicit `RewriteEngine` state, or `None` to inherit the parent's.
     pub fn engine_state(&self) -> Option<bool> {
         self.engine_set.then_some(self.engine_on)
+    }
+
+    /// See [`Htaccess::sets_per_request_env`](crate::Htaccess::sets_per_request_env).
+    pub fn sets_per_request_env(&self) -> bool {
+        self.sets_per_request_env
     }
 
     /// (#857) Whether every input this set can read is covered by the page-cache

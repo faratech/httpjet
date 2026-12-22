@@ -56,6 +56,8 @@ pub enum HotHeadLookup<R> {
 
 /// Number of shards. Power of two so `shard = key.shard_index(SHARDS)` can mask.
 pub const SHARDS: usize = 256;
+/// Stale deadline records a shard may hold beyond twice its entries before it drops them.
+const STALE_DEADLINES_FLOOR: usize = 64;
 
 /// A key usable in the sharded store: hashable + cloneable, with a `NIL` sentinel
 /// that the intrusive LRU lists use as their terminator, and a shard selector.
@@ -282,6 +284,9 @@ struct Shard<K, V> {
     disk_tail: u32,
     ram_used: u64,
     disk_used: u64,
+    /// Soft disk allowance above an even share, always covered by the
+    /// global hard reservation. Only file stores opt into this.
+    disk_spare: u64,
     expiry: BinaryHeap<Reverse<DeadlineEntry<K>>>,
     next_gen: u32,
 }
@@ -298,6 +303,7 @@ impl<K: ShardKey, V: CacheValue> Shard<K, V> {
             disk_tail: NIL,
             ram_used: 0,
             disk_used: 0,
+            disk_spare: 0,
             expiry: BinaryHeap::new(),
             next_gen: 0,
         }
@@ -438,12 +444,30 @@ impl<K: ShardKey, V: CacheValue> Shard<K, V> {
     /// Push a deadline-heap entry for `id` under generation `g` if `deadline` is set.
     fn push_deadline(&mut self, id: &K, deadline: Option<Instant>, g: u32) {
         if let Some(deadline) = deadline {
+            // Replaced and removed nodes leave theirs behind, and the memory budget does
+            // not see them. Dropping them once they outnumber the live ones costs O(1)
+            // per push over time.
+            if self.expiry.len() > 2 * self.map.len() + STALE_DEADLINES_FLOOR {
+                self.drop_stale_deadlines();
+            }
             self.expiry.push(Reverse(DeadlineEntry {
                 deadline,
                 generation: g,
                 key: id.clone(),
             }));
         }
+    }
+
+    fn drop_stale_deadlines(&mut self) {
+        let mut expiry = std::mem::take(&mut self.expiry);
+        expiry.retain(|Reverse(entry)| {
+            self.map
+                .get(&entry.key)
+                .and_then(|&idx| self.node(idx))
+                .is_some_and(|node| node.generation == entry.generation)
+        });
+        expiry.shrink_to(2 * self.map.len() + STALE_DEADLINES_FLOOR);
+        self.expiry = expiry;
     }
 
     /// Bump and return a shard-unique generation for a node version.
@@ -468,6 +492,7 @@ struct GlobalBudget {
     disk_used: u64,
     ram_max: u64,
     disk_max: u64,
+    spare_per_shard: u64,
 }
 
 impl GlobalBudget {
@@ -551,8 +576,19 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 disk_used: 0,
                 ram_max: config.max_ram_bytes,
                 disk_max: disk_total,
+                spare_per_shard: 0,
             }),
         }
+    }
+
+    /// Let an uneven file workload retain more than its local disk share
+    /// while at least half the global disk budget is unused. This never
+    /// increases either hard cap or the RAM share. A caller enabling this
+    /// must run the usual maintenance sweep to return idle excess.
+    #[must_use]
+    pub fn with_spare_disk(self, bytes_per_shard: u64) -> Self {
+        self.global_budget.lock().spare_per_shard = bytes_per_shard.min(self.disk_budget_per_shard);
+        self
     }
 
     /// The configured eviction hook (so a wrapper can reach the captured context).
@@ -724,10 +760,16 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     }
 
     /// Reclaim every node whose deadline has passed (and whose value is no longer
-    /// fresh), draining each shard's deadline heap. Returns the count reclaimed.
+    /// fresh), draining each shard's deadline heap. Return only the count
+    /// of expirations. Disk pressure evictions keep their own accounting.
     pub fn sweep_expired(&self) -> u64 {
         let now = Instant::now();
         let mut swept = 0u64;
+        // Release the global guard before taking any shard lock.
+        let reclaim = {
+            let global = self.global_budget.lock();
+            global.spare_per_shard != 0 && global.disk_used > global.disk_max - global.disk_max / 4
+        };
         for sh in self.shards.iter() {
             let evicted = {
                 let mut s = sh.write();
@@ -757,6 +799,9 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                         acc.teardown_idx(idx, EvictCause::Expired, true);
                         swept += 1;
                     }
+                }
+                if reclaim && acc.shard.disk_spare != 0 {
+                    acc.reclaim_spare();
                 }
                 acc.evicted
             };
@@ -889,6 +934,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 s.ram_tail = NIL;
                 s.disk_head = NIL;
                 s.disk_tail = NIL;
+                s.disk_spare = 0;
                 self.global_budget.lock().release(ram, disk);
                 !drained.is_empty()
             };
@@ -1021,6 +1067,21 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
             let (ram_over, disk_over, impossible) = {
                 let mut global = self.global_budget.lock();
                 if global.try_replace(old_ram, old_disk, new_ram, new_disk) {
+                    // Take this decision at the existing reservation point.
+                    // No additional lock or work on lookup. Above half
+                    // capacity never grow the amount already borrowed.
+                    if global.spare_per_shard != 0 && new_disk > old_disk {
+                        let used = self.shard.disk_used;
+                        self.shard.disk_spare = if global.disk_used <= global.disk_max / 2 {
+                            used.saturating_add(new_disk - old_disk)
+                                .saturating_sub(self.disk_budget_per_shard)
+                                .min(global.spare_per_shard)
+                        } else {
+                            self.shard
+                                .disk_spare
+                                .min(used.saturating_sub(self.disk_budget_per_shard))
+                        };
+                    }
                     return true;
                 }
                 let impossible = new_ram > global.ram_max || new_disk > global.disk_max;
@@ -1237,6 +1298,27 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
         true
     }
 
+    /// Bound each maintenance turn, avoid a sudden burst of unlinks on a
+    /// writer, and preserve the right of one entry to exceed its share.
+    fn reclaim_spare(&mut self) {
+        for _ in 0..8 {
+            let tail = self.shard.disk_tail;
+            if self.shard.disk_used <= self.disk_budget_per_shard
+                || tail == NIL
+                || tail == self.shard.disk_head
+            {
+                self.shard.disk_spare = 0;
+                return;
+            }
+            self.teardown_idx(tail, EvictCause::Disk, true);
+        }
+        self.shard.disk_spare = self.shard.disk_spare.min(
+            self.shard
+                .disk_used
+                .saturating_sub(self.disk_budget_per_shard),
+        );
+    }
+
     /// Pop LRU tails until both per-shard targets are satisfied. `protect` is never
     /// self-evicted: the shared global reservation already guarantees the hard total cap,
     /// while allowing one valid object to exceed its shard's soft target.
@@ -1255,7 +1337,10 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
             }
             self.teardown_idx(t, EvictCause::Size, true);
         }
-        while self.shard.disk_used > self.disk_budget_per_shard {
+        let disk_target = self
+            .disk_budget_per_shard
+            .saturating_add(self.shard.disk_spare);
+        while self.shard.disk_used > disk_target {
             let mut t = self.shard.disk_tail;
             if t != NIL && self.shard.node(t).is_some_and(|n| n.key == *protect) {
                 t = self.shard.node(t).map(|n| n.disk_prev).unwrap_or(NIL);

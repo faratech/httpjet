@@ -18,7 +18,6 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::sync::{Arc, Weak};
@@ -183,26 +182,8 @@ fn encode_date_literal(out: &mut Vec<u8>, raw: &[u8]) {
     });
 }
 
-fn decode_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Cow<'a, [u8]>, Error> {
-    let huff = buf.get(*pos).ok_or(Error::Truncated)? & 0x80 != 0;
-    let len = integer::decode(buf, pos, 7).ok_or(Error::Truncated)? as usize;
-    let end = pos.checked_add(len).ok_or(Error::Truncated)?;
-    let bytes = buf.get(*pos..end).ok_or(Error::Truncated)?;
-    *pos = end;
-    if huff {
-        let decoded = huffman::decode(bytes).ok_or(Error::BadString)?;
-        Ok(Cow::Owned(decoded))
-    } else {
-        Ok(Cow::Borrowed(bytes))
-    }
-}
-
-/// Like [`decode_string`] but a Huffman literal decodes into the caller's reused `scratch` instead
-/// of a fresh `String` — for TRANSIENT fields (a literal-without/never-indexing header that is
-/// emitted and never stored), so a per-request-varying Huffman header (Cookie, `:path`) costs no
-/// per-field allocation. Returns a borrow of `buf` (non-Huffman, zero-copy) or `scratch` (Huffman);
-/// both outlive the single emit call. NOT for the incremental-indexing arm, where the field must be
-/// owned into the dynamic table.
+/// Borrow uncompressed wire bytes or decode a Huffman literal into reusable
+/// scratch space. The incremental-indexing case stores its own copy.
 fn decode_string_into<'s>(
     buf: &'s [u8],
     pos: &mut usize,
@@ -240,58 +221,124 @@ const STATIC_LEN: usize = 61; // static_table::TABLE.len()
 enum SeqList {
     One(u64),
     Many(Vec<u64>),
+    Indexed(Box<ValueIndex>),
+}
+
+// Most names occur once. For a name with many values, keep a hint to
+// the newest live sequence for each fingerprint. No header bytes are
+// duplicated and every match still requires exact octet equality.
+struct ValueIndex {
+    latest: u64,
+    live: usize,
+    newest: FxHashMap<u64, u64>,
+}
+
+impl ValueIndex {
+    const THRESHOLD: usize = 33;
+
+    fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("HJ_H2_FIELD_INDEX").is_none_or(|v| v != "0"))
+    }
+
+    #[inline]
+    fn key(value: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = rustc_hash::FxHasher::default();
+        hash.write(value);
+        hash.finish()
+    }
 }
 
 impl SeqList {
-    #[inline]
-    fn as_slice(&self) -> &[u64] {
-        match self {
-            SeqList::One(s) => std::slice::from_ref(s),
-            SeqList::Many(v) => v.as_slice(),
-        }
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.as_slice().len()
+        match self {
+            SeqList::One(_) => 1,
+            SeqList::Many(v) => v.len(),
+            SeqList::Indexed(index) => index.live,
+        }
     }
 
     #[inline]
     fn newest(&self) -> Option<u64> {
         match self {
-            SeqList::One(s) => Some(*s),
+            SeqList::One(id) => Some(*id),
             SeqList::Many(v) => v.last().copied(),
+            SeqList::Indexed(index) => Some(index.latest),
         }
     }
 
     #[inline]
-    fn push(&mut self, seqno: u64) {
+    fn push(&mut self, seqno: u64, value: &[u8], dynamic: &VecDeque<(Box<str>, Box<[u8]>)>) {
         match self {
             SeqList::One(first) => {
                 *self = SeqList::Many(vec![*first, seqno]);
             }
-            SeqList::Many(v) => v.push(seqno),
+            SeqList::Many(v) => {
+                v.push(seqno);
+                if v.len() == ValueIndex::THRESHOLD && ValueIndex::enabled() {
+                    self.promote(seqno, dynamic);
+                }
+            }
+            SeqList::Indexed(index) => {
+                index.live += 1;
+                index.latest = seqno;
+                index.newest.insert(ValueIndex::key(value), seqno);
+            }
         }
+    }
+
+    #[cold]
+    fn promote(&mut self, newest_seq: u64, dynamic: &VecDeque<(Box<str>, Box<[u8]>)>) {
+        let SeqList::Many(ids) = self else { return };
+        let Some(&latest) = ids.last() else { return };
+        let mut newest = FxHashMap::default();
+        newest.reserve(ids.len());
+        for &id in ids.iter() {
+            let Some((_, v)) = dynamic.get((newest_seq - id) as usize) else {
+                return;
+            };
+            newest.insert(ValueIndex::key(v), id);
+        }
+        *self = SeqList::Indexed(Box::new(ValueIndex {
+            live: ids.len(),
+            latest,
+            newest,
+        }));
     }
 
     /// Remove `seqno` from the list. Returns `true` if the list is now empty.
     #[inline]
-    fn remove(&mut self, seqno: u64) -> bool {
-        match self {
-            SeqList::One(s) => *s == seqno,
-            SeqList::Many(v) => {
-                if let Some(pos) = v.iter().position(|s| *s == seqno) {
-                    v.remove(pos);
+    fn remove(&mut self, seqno: u64, value: &[u8]) -> bool {
+        let v = match self {
+            SeqList::One(s) => return *s == seqno,
+            SeqList::Many(v) => v,
+            SeqList::Indexed(index) => {
+                // Eviction is oldest first. If this is the newest value
+                // for its key, all older duplicates have already gone.
+                let key = ValueIndex::key(value);
+                if index.newest.get(&key) == Some(&seqno) {
+                    index.newest.remove(&key);
                 }
-                if v.len() == 1
-                    && let Some(&only) = v.first()
-                {
-                    *self = SeqList::One(only);
-                    false
-                } else {
-                    v.is_empty()
+                // The newest sequence cannot be evicted before every
+                // older entry. Keep only the count and avoid moving a
+                // vector of IDs on every insertion into a full table.
+                index.live -= 1;
+                if index.live == 1 {
+                    *self = SeqList::One(index.latest);
                 }
+                return false;
             }
+        };
+        if let Some(pos) = v.iter().position(|s| *s == seqno) {
+            v.remove(pos);
+        }
+        if let [only] = v.as_slice() {
+            *self = SeqList::One(*only);
+            false
+        } else {
+            v.is_empty()
         }
     }
 }
@@ -304,9 +351,9 @@ enum DynMatch {
 
 /// HPACK encoder with a connection-scoped dynamic table (incremental indexing), like
 /// lshpack's history mode: headers that repeat across requests on a connection collapse
-/// to a single index byte after their first appearance. Per-message-varying headers
-/// (`date`, `content-length`, validators, … — see `indexable`) and oversized values are
-/// intentionally NOT indexed so they don't churn the table.
+/// to a single index byte after their first appearance. Skip oversized values and
+/// fields that vary per message, such as `date` and `age`. Resource validators and
+/// lengths remain eligible for indexing when the value fits.
 pub struct Encoder {
     /// Values are raw octets: HPACK string literals are byte strings (RFC 7541 §5.2),
     /// and `http::HeaderValue` already guarantees no NUL/CR/LF — so the encoder never
@@ -321,9 +368,9 @@ pub struct Encoder {
     /// Total inserts ever; the next entry's seqno. The front (newest) live entry has
     /// seqno `ins_count - 1`.
     ins_count: u64,
-    /// O(1) lookup replacing the per-header linear scan of `dynamic`: header name →
-    /// the seqnos of its LIVE entries in ascending order (oldest first); a value is
-    /// compared in place in `dynamic`. The `Box<str>` key borrow-looks-up from `&str`
+    /// Map each name to its live sequences, oldest first. Heavily reused
+    /// names may instead index the newest sequence per value fingerprint.
+    /// Compare values in place. The `Box<str>` key borrow-looks-up from `&str`
     /// with no allocation; the per-name list is ~1 entry for distinct-name responses
     /// (the heavy-vhost case). Kept exactly in sync with `dynamic` by eager delete in
     /// [`Self::evict_back`] (so a stale entry can never yield a wrong index → no header
@@ -350,9 +397,7 @@ pub struct Encoder {
     /// is below the currently active `max_size` (RFC 7541 §4.2 intermediate-minimum rule).
     pending_min_size: Option<usize>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    shared_responses: [Option<SharedHeaderBlock>; 16],
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    shared_response_next: usize,
+    shared_responses: SharedResponses,
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -367,10 +412,147 @@ pub(crate) struct TablePosition {
 struct SharedHeaderBlock {
     status: http::StatusCode,
     headers: Weak<http::HeaderMap>,
-    position: TablePosition,
-    /// The 103 Early Hints block sent before `wire`; empty when the response has none.
-    hints: Vec<u8>,
-    wire: Vec<u8>,
+    /// Early Hints, if present, precede the final header block.
+    hints_len: u16,
+    bytes: Vec<u8>,
+}
+
+/// All replayable blocks must belong to the same encoder table position.
+/// Allocate slots only on demand. Short responses can use more entries
+/// within the same 16 × 8 KiB limit on retained wire capacity.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Default)]
+struct SharedResponses {
+    position: Option<TablePosition>,
+    blocks: VecDeque<SharedHeaderBlock>,
+    reserved: usize,
+    keep: u8,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl SharedResponses {
+    const MAX_BLOCK: usize = 8192;
+    const MAX_BYTES: usize = 16 * Self::MAX_BLOCK;
+
+    fn block_limit() -> usize {
+        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LIMIT.get_or_init(|| match std::env::var("HJ_H2_SHORT_HEADERS").as_deref() {
+            Ok("32") => 32,
+            _ => 64,
+        })
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        position: TablePosition,
+        status: http::StatusCode,
+        headers: &Arc<http::HeaderMap>,
+    ) -> Option<(&[u8], &[u8])> {
+        if self.position != Some(position) {
+            return None;
+        }
+        // The Weak keeps this address from being reused. Arc::make_mut
+        // also dissociates it before the headers can change.
+        let ptr = Arc::as_ptr(headers);
+        let hit = self
+            .blocks
+            .iter()
+            .rev()
+            .find(|b| std::ptr::eq(b.headers.as_ptr(), ptr) && b.status == status)?;
+        hit.bytes.split_at_checked(usize::from(hit.hints_len))
+    }
+
+    fn remember(
+        &mut self,
+        position: TablePosition,
+        status: http::StatusCode,
+        headers: &Arc<http::HeaderMap>,
+        hints: &[u8],
+        wire: &[u8],
+    ) {
+        let len = hints.len().saturating_add(wire.len());
+        if len > Self::MAX_BLOCK {
+            return;
+        }
+        if self.position != Some(position) {
+            self.blocks.clear();
+            self.reserved = 0;
+            self.keep = 0;
+            self.position = Some(position);
+        }
+        let mut bytes = Vec::new();
+        if let Some(old) = self.take_slot(headers, status) {
+            self.reserved -= old.bytes.capacity();
+            bytes = old.bytes;
+        }
+        while self.reserved + len > Self::MAX_BYTES {
+            let Some(old) = self.blocks.pop_front() else {
+                return;
+            };
+            self.reserved -= old.bytes.capacity();
+            bytes = old.bytes;
+        }
+        // Charge capacity, including slack when reusing a larger allocation.
+        bytes.clear();
+        // Release an oversized buffer when returning to small blocks.
+        // Otherwise 16 former 8 KiB blocks can consume the entire budget
+        // even after every payload has been replaced with a few bytes.
+        let share = Self::MAX_BYTES / Self::block_limit();
+        if bytes.capacity() < len
+            || (bytes.capacity() > share && len <= share)
+            || self.reserved + bytes.capacity() > Self::MAX_BYTES
+        {
+            bytes = Vec::with_capacity(len);
+        }
+        bytes.extend_from_slice(hints);
+        bytes.extend_from_slice(wire);
+        if bytes.capacity() > Self::MAX_BYTES - self.reserved {
+            return;
+        }
+        self.reserved += bytes.capacity();
+        self.blocks.push_back(SharedHeaderBlock {
+            status,
+            headers: Arc::downgrade(headers),
+            hints_len: hints.len() as u16,
+            bytes,
+        });
+    }
+
+    // Keep the most recent block available even during a scan. At capacity
+    // only one in four new blocks displaces the oldest live entry. Otherwise
+    // a walk just beyond capacity misses every response on every pass.
+    fn take_slot(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        status: http::StatusCode,
+    ) -> Option<SharedHeaderBlock> {
+        let ptr = Arc::as_ptr(headers);
+        if let Some(i) = self
+            .blocks
+            .iter()
+            .position(|b| std::ptr::eq(b.headers.as_ptr(), ptr) && b.status == status)
+        {
+            return self.blocks.remove(i);
+        }
+        let latest = self.blocks.back()?;
+        if latest.headers.strong_count() == 0 {
+            return self.blocks.pop_back();
+        }
+        if self.blocks.len() < Self::block_limit() {
+            return None;
+        }
+        if self.keep > 0
+            && !std::ptr::eq(latest.headers.as_ptr(), ptr)
+            && self.blocks.front()?.headers.strong_count() != 0
+        {
+            self.keep -= 1;
+            self.blocks.pop_back()
+        } else {
+            self.keep = 3;
+            self.blocks.pop_front()
+        }
+    }
 }
 
 impl Default for Encoder {
@@ -387,9 +569,7 @@ impl Default for Encoder {
             pending_size_update: None,
             pending_min_size: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            shared_responses: [const { None }; 16],
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            shared_response_next: 0,
+            shared_responses: SharedResponses::default(),
         }
     }
 }
@@ -446,28 +626,8 @@ impl Encoder {
         status: http::StatusCode,
         headers: &Arc<http::HeaderMap>,
     ) -> Option<(&[u8], &[u8])> {
-        let pos = self.table_position()?;
-        let ptr = Arc::as_ptr(headers);
-        // Fast-path slot 0 before scanning the remaining slots.
-        if let Some(cached) = self.shared_responses[0].as_ref()
-            && cached.status == status
-            && cached.position == pos
-            && std::ptr::eq(cached.headers.as_ptr(), ptr)
-        {
-            return Some((&cached.hints, &cached.wire));
-        }
-        for slot in &self.shared_responses[1..] {
-            if let Some(cached) = slot.as_ref()
-                && cached.status == status
-                && cached.position == pos
-                && std::ptr::eq(cached.headers.as_ptr(), ptr)
-            {
-                // Holding a Weak prevents pointer reuse and forces Arc::make_mut to
-                // dissociate the old allocation before changing that header map.
-                return Some((&cached.hints, &cached.wire));
-            }
-        }
-        None
+        self.shared_responses
+            .lookup(self.table_position()?, status, headers)
     }
 
     #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -496,48 +656,10 @@ impl Encoder {
         hints: &[u8],
         wire: &[u8],
     ) {
-        const MAX_SHARED_REPLAY_BYTES: usize = 8192;
         let Some(position) = before else { return };
-        if self.table_position() != Some(position)
-            || hints.len() + wire.len() > MAX_SHARED_REPLAY_BYTES
-        {
-            return;
-        }
-        let ptr = Arc::as_ptr(headers);
-        for slot in &mut self.shared_responses {
-            if let Some(existing) = slot.as_mut()
-                && existing.status == status
-                && std::ptr::eq(existing.headers.as_ptr(), ptr)
-            {
-                existing.headers = Arc::downgrade(headers);
-                existing.position = position;
-                existing.hints.clear();
-                existing.hints.extend_from_slice(hints);
-                existing.wire.clear();
-                existing.wire.extend_from_slice(wire);
-                return;
-            }
-        }
-        let idx = self.shared_response_next % self.shared_responses.len();
-        self.shared_response_next = self.shared_response_next.wrapping_add(1);
-        if let Some(slot) = self.shared_responses.get_mut(idx) {
-            if let Some(existing) = slot.as_mut() {
-                existing.status = status;
-                existing.headers = Arc::downgrade(headers);
-                existing.position = position;
-                existing.hints.clear();
-                existing.hints.extend_from_slice(hints);
-                existing.wire.clear();
-                existing.wire.extend_from_slice(wire);
-            } else {
-                *slot = Some(SharedHeaderBlock {
-                    status,
-                    headers: Arc::downgrade(headers),
-                    position,
-                    hints: hints.to_vec(),
-                    wire: wire.to_vec(),
-                });
-            }
+        if self.table_position() == Some(position) {
+            self.shared_responses
+                .remember(position, status, headers, hints, wire);
         }
     }
 
@@ -588,7 +710,32 @@ impl Encoder {
             return DynMatch::None;
         };
         if check_value {
-            let slice = list.as_slice();
+            let slice = match list {
+                SeqList::One(id) => std::slice::from_ref(id),
+                SeqList::Many(ids) => ids.as_slice(),
+                SeqList::Indexed(index) => {
+                    let Some(&id) = index.newest.get(&ValueIndex::key(value)) else {
+                        return DynMatch::NameOnly(self.hpack_index(index.latest));
+                    };
+                    let pos = (self.ins_count - 1 - id) as usize;
+                    if let Some((n, v)) = self.dynamic.get(pos)
+                        && n.as_ref() == name
+                        && v.as_ref() == value
+                    {
+                        return DynMatch::Exact(self.hpack_index(id));
+                    }
+                    // A fingerprint conflict needs the original search, in
+                    // table order and with a full name and octet comparison.
+                    return match self
+                        .dynamic
+                        .iter()
+                        .position(|(n, v)| n.as_ref() == name && v.as_ref() == value)
+                    {
+                        Some(pos) => DynMatch::Exact(STATIC_LEN + 1 + pos),
+                        None => DynMatch::NameOnly(self.hpack_index(index.latest)),
+                    };
+                }
+            };
             // Ascending seqno order, so reverse = newest-first = front-most.
             // Length pre-check + slice equality (SIMD memcmp) avoids per-byte FNV hashing
             // on long multi-value headers like XenForo's Link/Origin-Trial sets.
@@ -627,8 +774,8 @@ impl Encoder {
     /// Evict the oldest (back) dynamic entry, keeping `seqnos` and `name_index` in
     /// lock-step with `dynamic`. Returns `false` when the table is already empty.
     /// The evicted entry is the global oldest = the smallest seqno in its name's list
-    /// (its front), so an evicted *older* duplicate never removes the key still holding
-    /// the newer copy — the per-name list holds every live copy, keyed by exact seqno.
+    /// (its front). Removing an older duplicate leaves the newer sequence
+    /// reachable through either representation.
     fn evict_back(&mut self) -> bool {
         let (Some((n, v)), Some(seqno)) = (self.dynamic.pop_back(), self.seqnos.pop_back()) else {
             return false;
@@ -637,7 +784,7 @@ impl Encoder {
         let remove_key = self
             .name_index
             .get_mut(&n)
-            .is_some_and(|list| list.remove(seqno));
+            .is_some_and(|list| list.remove(seqno, &v));
         if remove_key {
             self.name_index.remove(&n);
         }
@@ -661,7 +808,7 @@ impl Encoder {
             self.seqnos.push_front(seqno);
             // Borrow-lookup first so an existing name doesn't allocate a throwaway key.
             match self.name_index.get_mut(name) {
-                Some(list) => list.push(seqno),
+                Some(list) => list.push(seqno, value, &self.dynamic),
                 None => {
                     self.name_index.insert(name.into(), SeqList::One(seqno));
                 }
@@ -864,9 +1011,33 @@ impl DynValue {
     }
 }
 
+type DynTable = VecDeque<(Box<[u8]>, DynValue, Option<http::HeaderName>)>;
+
+/// Entries a decoder's table has room for from its first insert.
+const DYN_TABLE_FIRST: usize = 32;
+/// The largest table a closed connection leaves for the next one (~96 KiB: a full 64 KiB
+/// table of typical request headers), and how many a thread keeps.
+const DYN_TABLE_KEEP_ENTRIES: usize = 1024;
+const DYN_TABLES_KEPT: usize = 4;
+
+std::thread_local! {
+    /// Empty table storage of closed connections. A table that grows by doubling faults in
+    /// every size on the way, once per connection.
+    static DYN_TABLES: std::cell::RefCell<Vec<DynTable>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_dyn_table() -> DynTable {
+    DYN_TABLES
+        .try_with(|tables| tables.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| VecDeque::with_capacity(DYN_TABLE_FIRST))
+}
+
 /// HPACK decoder maintaining the dynamic table per RFC 7541 §2.3.2 / §4.
 pub struct Decoder {
-    dynamic: VecDeque<(Box<[u8]>, DynValue, Option<http::HeaderName>)>,
+    dynamic: DynTable,
     size: usize,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
     table_revision: u64,
@@ -880,6 +1051,23 @@ pub struct Decoder {
     /// "HTTP/2 Bomb" amplification; a block exceeding it is fully consumed (table kept in
     /// sync), emits nothing past the cap, and then fails with `HeaderListTooLarge`.
     max_list_size: usize,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let mut table = std::mem::take(&mut self.dynamic);
+        if table.capacity() == 0 || table.capacity() > DYN_TABLE_KEEP_ENTRIES {
+            return;
+        }
+        table.clear();
+        let _ = DYN_TABLES.try_with(|tables| {
+            if let Ok(mut tables) = tables.try_borrow_mut()
+                && tables.len() < DYN_TABLES_KEPT
+            {
+                tables.push(table);
+            }
+        });
+    }
 }
 
 impl Decoder {
@@ -964,6 +1152,9 @@ impl Decoder {
         self.evict_to(self.max_size.saturating_sub(entry_size));
         if entry_size <= self.max_size {
             self.size += entry_size;
+            if self.dynamic.capacity() == 0 {
+                self.dynamic = take_dyn_table();
+            }
             self.dynamic.push_front((name, dyn_val, hdr_name));
         }
         // If a single entry exceeds max_size, the table ends up empty (RFC §4.4).
@@ -1124,37 +1315,238 @@ impl Decoder {
         }
         Ok(())
     }
-
-    /// Read a literal header field whose name is either an index (`prefix_bits`-wide,
-    /// nonzero) or a following string literal (index 0).
-    fn read_literal<'a>(
-        &'a self,
-        buf: &'a [u8],
-        pos: &mut usize,
-        prefix_bits: u8,
-    ) -> Result<(Cow<'a, [u8]>, Option<http::HeaderName>, Cow<'a, [u8]>), Error> {
-        let name_idx = integer::decode(buf, pos, prefix_bits).ok_or(Error::Truncated)? as usize;
-        // Borrow rather than own: an indexed name borrows the table, a non-Huffman literal
-        // borrows the wire buffer (`decode_string` already returns a `Cow`). The caller owns
-        // (`into_owned`) ONLY on the incremental-indexing arm, where the entry must outlive the
-        // block — the without/never-indexing arms emit straight from the borrow, which is the
-        // per-header allocate-then-drop this avoids for un-indexed (per-request-varying) fields.
-        let (name, hdr) = if name_idx == 0 {
-            let n = decode_string(buf, pos)?;
-            let hdr = validate_request_header_name(&n);
-            (n, hdr)
-        } else {
-            let (n, hdr) = self.entry_name_ref(name_idx).ok_or(Error::BadIndex)?;
-            (Cow::Borrowed(n), hdr)
-        };
-        let value = decode_string(buf, pos)?;
-        Ok((name, hdr, value))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs on a thread of its own, so the pool starts empty.
+    #[test]
+    fn a_decoder_reuses_the_table_storage_of_a_closed_connection() {
+        std::thread::spawn(|| {
+            let kept = || DYN_TABLES.with_borrow(Vec::len);
+            let fill = |n: usize| {
+                let mut dec = Decoder::new(1 << 20, 1 << 20);
+                assert_eq!(dec.dynamic.capacity(), 0);
+                for i in 0..n {
+                    dec.insert_dyn(
+                        format!("x-{i}").into_bytes().into(),
+                        DynValue::from_slice(b"v"),
+                        None,
+                    );
+                }
+                dec
+            };
+            drop(fill(0));
+            assert_eq!(
+                kept(),
+                0,
+                "a connection that indexed nothing leaves nothing"
+            );
+            let first = fill(200);
+            let room = first.dynamic.capacity();
+            assert!(room >= 200);
+            drop(first);
+            assert_eq!(kept(), 1);
+            let next = fill(1);
+            assert_eq!(kept(), 0);
+            assert_eq!(next.dynamic.capacity(), room);
+            assert_eq!(
+                next.dynamic.len(),
+                1,
+                "nothing of the last connection is left"
+            );
+            assert!(next.entry_ref(static_table::TABLE.len() + 2).is_none());
+            drop(next);
+            let many: Vec<_> = (0..DYN_TABLES_KEPT + 3).map(|_| fill(1)).collect();
+            drop(many);
+            assert_eq!(kept(), DYN_TABLES_KEPT);
+            DYN_TABLES.with_borrow_mut(Vec::clear);
+            drop(fill(DYN_TABLE_KEEP_ENTRIES + 1));
+            assert_eq!(kept(), 0, "an outsized table goes back to the allocator");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn shared_header_blocks_allocate_lazily_and_keep_status_hints_and_wire_separate() {
+        use http::StatusCode;
+        let mut enc = Encoder::new();
+        let pos = enc.table_position();
+        assert_eq!(enc.shared_responses.blocks.capacity(), 0);
+        let maps: Vec<_> = (0..=SharedResponses::block_limit())
+            .map(|_| Arc::new(http::HeaderMap::new()))
+            .collect();
+        for (i, map) in maps.iter().take(SharedResponses::block_limit()).enumerate() {
+            let marker = i as u8;
+            enc.remember_shared_response(map, pos, &[marker], &[marker, 99]);
+        }
+        for (i, map) in maps.iter().take(SharedResponses::block_limit()).enumerate() {
+            let (hints, wire) = enc.replay_shared_response_with_hints(map).unwrap();
+            assert_eq!(hints, [i as u8]);
+            assert_eq!(wire, [i as u8, 99]);
+            assert!(
+                enc.replay_shared_response_with_status(StatusCode::FOUND, map)
+                    .is_none()
+            );
+        }
+        let last = maps.last().unwrap();
+        enc.remember_shared_response(last, pos, &[], b"first");
+        assert!(enc.replay_shared_response_with_hints(&maps[0]).is_none());
+        enc.remember_shared_response_with_status(
+            StatusCode::FOUND,
+            last,
+            pos,
+            b"early",
+            b"redirect",
+        );
+        enc.remember_shared_response(last, pos, b"other", b"second");
+        let normal = enc.replay_shared_response_with_hints(last).unwrap();
+        let found = enc
+            .replay_shared_response_with_status(StatusCode::FOUND, last)
+            .unwrap();
+        assert_eq!(normal, (&b"other"[..], &b"second"[..]));
+        assert_eq!(found, (&b"early"[..], &b"redirect"[..]));
+        assert_eq!(
+            enc.shared_responses.blocks.len(),
+            SharedResponses::block_limit()
+        );
+        assert!(enc.replay_shared_response_with_hints(&maps[1]).is_none());
+        assert!(enc.replay_shared_response_with_hints(&maps[2]).is_some());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_single_shared_response_reuses_its_slot_on_a_date_refresh() {
+        let mut encoder = Encoder::new();
+        let mut fields = Arc::new(http::HeaderMap::new());
+        for tick in 0..64u64 {
+            Arc::make_mut(&mut fields).insert("date", http::HeaderValue::from(tick));
+            assert!(encoder.replay_shared_response(&fields).is_none());
+            let bytes = tick.to_be_bytes();
+            encoder.remember_shared_response(&fields, encoder.table_position(), &[], &bytes);
+            assert_eq!(encoder.replay_shared_response(&fields).unwrap(), &bytes);
+            assert_eq!(encoder.shared_responses.blocks.len(), 1);
+            assert_eq!(encoder.shared_responses.reserved, bytes.len());
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn cycling_over_capacity_preserves_replays_and_adapts_to_new_maps() {
+        let mut encoder = Encoder::new();
+        let limit = SharedResponses::block_limit();
+        let pressure = limit + limit / 2;
+        let fields: Vec<_> = (0..pressure + limit)
+            .map(|_| Arc::new(http::HeaderMap::new()))
+            .collect();
+        let mut hits = 0;
+        for i in (0..pressure).cycle().take(10 * pressure) {
+            let bytes = i.to_be_bytes();
+            if let Some(replay) = encoder.replay_shared_response(&fields[i]) {
+                assert_eq!(replay, &bytes);
+                hits += 1;
+            } else {
+                encoder.remember_shared_response(&fields[i], encoder.table_position(), &[], &bytes);
+                assert_eq!(encoder.replay_shared_response(&fields[i]).unwrap(), &bytes);
+            }
+        }
+        assert!(hits > 0);
+        for _ in 0..32 {
+            for (i, map) in fields.iter().enumerate().skip(pressure) {
+                if encoder.replay_shared_response(map).is_none() {
+                    encoder.remember_shared_response(
+                        map,
+                        encoder.table_position(),
+                        &[],
+                        &i.to_be_bytes(),
+                    );
+                }
+            }
+        }
+        for (i, map) in fields.iter().enumerate().skip(pressure) {
+            assert_eq!(
+                encoder.replay_shared_response(map).unwrap(),
+                &i.to_be_bytes()
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn short_responses_recover_capacity_after_large_encoded_headers() {
+        let mut encoder = Encoder::new();
+        let position = encoder.table_position();
+        let large: Vec<_> = (0..16).map(|_| Arc::new(http::HeaderMap::new())).collect();
+        for map in &large {
+            encoder.remember_shared_response(map, position, &[], &[1; SharedResponses::MAX_BLOCK]);
+        }
+        assert_eq!(
+            encoder.shared_responses.reserved,
+            SharedResponses::MAX_BYTES
+        );
+        drop(large);
+        let fields: Vec<_> = (0..SharedResponses::block_limit())
+            .map(|_| Arc::new(http::HeaderMap::new()))
+            .collect();
+        for map in &fields {
+            encoder.remember_shared_response(map, position, &[], b"new");
+        }
+        assert_eq!(
+            encoder.shared_responses.blocks.len(),
+            SharedResponses::block_limit()
+        );
+        for map in &fields {
+            assert_eq!(encoder.replay_shared_response(map).unwrap(), b"new");
+        }
+        assert!(encoder.shared_responses.reserved < SharedResponses::MAX_BLOCK);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn shared_header_blocks_charge_retained_capacity_across_eviction_and_table_changes() {
+        let mut enc = Encoder::new();
+        let pos = enc.table_position();
+        let block = vec![0xab; SharedResponses::MAX_BLOCK];
+        let too_large = Arc::new(http::HeaderMap::new());
+        enc.remember_shared_response(&too_large, pos, b"x", &block);
+        assert_eq!(enc.shared_responses.blocks.capacity(), 0);
+        let mut identities = Vec::new();
+        for len in [block.len(), 1, 5000, 0, 50, 8191] {
+            for _ in 0..36 {
+                let map = Arc::new(http::HeaderMap::new());
+                enc.remember_shared_response(&map, pos, &[], &block[..len]);
+                assert_eq!(enc.replay_shared_response(&map).unwrap(), &block[..len]);
+                let cache = &enc.shared_responses;
+                assert!(cache.blocks.len() <= SharedResponses::block_limit());
+                assert!(cache.reserved <= SharedResponses::MAX_BYTES);
+                assert_eq!(
+                    cache.reserved,
+                    cache
+                        .blocks
+                        .iter()
+                        .map(|v| v.bytes.capacity())
+                        .sum::<usize>()
+                );
+                identities.push(map);
+            }
+        }
+        assert!(enc.replay_shared_response(&identities[0]).is_none());
+        let prev = identities.last().unwrap();
+        assert!(enc.replay_shared_response(prev).is_some());
+        enc.encode_header(&mut Vec::new(), "x-fixture", "value");
+        assert!(enc.replay_shared_response(prev).is_none());
+        enc.remember_shared_response(&too_large, pos, &[], b"changed");
+        assert!(enc.replay_shared_response(&too_large).is_none());
+        enc.remember_shared_response(&too_large, enc.table_position(), &[], b"new");
+        assert_eq!(enc.replay_shared_response(&too_large).unwrap(), b"new");
+        assert_eq!(enc.shared_responses.blocks.len(), 1);
+        assert!(enc.shared_responses.reserved < SharedResponses::MAX_BLOCK);
+        assert!(enc.replay_shared_response(prev).is_none());
+    }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
@@ -1318,6 +1710,119 @@ mod tests {
             .iter()
             .position(|(n, _)| &**n == name)
             .map(|p| STATIC_LEN + 1 + p)
+    }
+
+    #[test]
+    fn short_lists_do_not_allocate_a_value_index_and_shrinking_restores_one() {
+        let mut enc = Encoder::new();
+        for i in 0..32u32 {
+            enc.insert("etag", &i.to_be_bytes());
+        }
+        assert!(matches!(enc.name_index.get("etag"), Some(SeqList::Many(_))));
+        // A duplicate replaces its value hint, then another field becomes
+        // newest globally. Evict down to this one remaining ETag.
+        enc.insert("etag", &0u32.to_be_bytes());
+        let last = enc.ins_count - 1;
+        assert_eq!(
+            matches!(enc.name_index.get("etag"), Some(SeqList::Indexed(_))),
+            ValueIndex::enabled()
+        );
+        enc.insert("vary", b"accept");
+        enc.name_index
+            .get_mut("etag")
+            .unwrap()
+            .promote(enc.ins_count - 1, &enc.dynamic);
+        for expected in (1..=32).rev() {
+            assert!(enc.evict_back());
+            let list = enc.name_index.get("etag").unwrap();
+            assert_eq!(list.len(), expected);
+            assert_eq!(list.newest(), Some(last));
+            assert_eq!(
+                enc.find_dynamic("etag", &0u32.to_be_bytes()),
+                Some(STATIC_LEN + 2)
+            );
+        }
+        assert!(matches!(enc.name_index.get("etag"), Some(SeqList::One(_))));
+        assert!(enc.evict_back());
+        assert!(enc.find_dynamic_name("etag").is_none());
+        assert!(enc.find_dynamic_name("vary").is_some());
+    }
+
+    #[test]
+    fn indexed_values_follow_the_linear_oracle_through_duplicate_eviction() {
+        let mut enc = Encoder::new();
+        for turn in 0..400u32 {
+            let value = (turn % 67).to_be_bytes();
+            enc.insert("etag", &value);
+            if turn % 3 == 0 {
+                enc.insert("content-length", &value);
+            }
+            if turn == 20 {
+                enc.name_index
+                    .get_mut("etag")
+                    .unwrap()
+                    .promote(enc.ins_count - 1, &enc.dynamic);
+            }
+            for query in [0, 1, turn % 67, (turn + 33) % 67, 1000] {
+                let bytes = query.to_be_bytes();
+                assert_eq!(
+                    enc.find_dynamic("etag", &bytes),
+                    fd_linear(&enc, "etag", &bytes)
+                );
+            }
+            assert_eq!(enc.find_dynamic_name("etag"), fdn_linear(&enc, "etag"));
+        }
+        // Simulate a fingerprint that points to a different value.
+        // The lookup must compare the actual header and resolve the
+        // original value from the dynamic table.
+        let Some(SeqList::Indexed(index)) = enc.name_index.get_mut("etag") else {
+            panic!("no index")
+        };
+        let wanted = 20u32.to_be_bytes();
+        index.newest.insert(ValueIndex::key(&wanted), index.latest);
+        assert!(fd_linear(&enc, "etag", &wanted).is_some());
+        assert_eq!(
+            enc.find_dynamic("etag", &wanted),
+            fd_linear(&enc, "etag", &wanted)
+        );
+        while enc.evict_back() {
+            assert_eq!(
+                enc.find_dynamic("etag", &wanted),
+                fd_linear(&enc, "etag", &wanted)
+            );
+            assert_eq!(enc.find_dynamic_name("etag"), fdn_linear(&enc, "etag"));
+        }
+        assert!(enc.name_index.is_empty());
+    }
+
+    #[test]
+    fn varied_validators_round_trip_across_table_resizes() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new(4096, 65536);
+        for i in 0..1024u32 {
+            if i % 128 == 0 {
+                encoder.set_peer_max_size(if i % 256 == 0 { 4096 } else { 512 });
+            }
+            let value = format!("\"asset-{}\"", i % 77);
+            let mut buf = Vec::new();
+            encoder.encode_header(&mut buf, ":status", "200");
+            encoder.encode_header(&mut buf, "etag", &value);
+            let mut fields = Vec::new();
+            decoder
+                .decode(&buf, |k, v| fields.push((k.to_owned(), v.to_owned())))
+                .unwrap();
+            assert_eq!(
+                fields,
+                vec![(":status".into(), "200".into()), ("etag".into(), value)]
+            );
+            if i % 128 == 42 {
+                encoder
+                    .name_index
+                    .get_mut("etag")
+                    .unwrap()
+                    .promote(encoder.ins_count - 1, &encoder.dynamic);
+            }
+        }
     }
 
     #[test]
@@ -1693,9 +2198,7 @@ mod tests {
     #[test]
     fn decoder_literal_without_and_never_indexed_do_not_index() {
         // §6.2.2 (without indexing) and §6.2.3 (never indexed) MUST emit the field but leave the
-        // dynamic table untouched. Exercises the Cow-borrowed `read_literal` path (an indexed name
-        // borrows the static table; a non-Huffman value borrows the wire) that replaced the
-        // throwaway per-header `String` these representations used to allocate-then-drop.
+        // dynamic table untouched. A non-Huffman value can borrow the wire.
         let mut buf = Vec::new();
         // §6.2.2 without indexing, NEW name (4-bit name index 0): raw "x-test" / raw "v".
         buf.push(0x00);

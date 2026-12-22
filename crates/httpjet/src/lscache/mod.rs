@@ -43,7 +43,9 @@ use hj_rewrite::{CacheKeyModifier, Htaccess, chain_cacheable_for_default};
 
 use crate::state::{DictSkip, ServerState, XfCapsuleSafeGetMode};
 
+mod fill_chunks;
 mod hit;
+pub(crate) mod publication;
 mod singleflight;
 
 pub(crate) use hit::PageHitSharedKey;
@@ -454,6 +456,31 @@ fn entry_tags(
     scoped
 }
 
+/// Every line of the tag or purge header `name`. The bytes may be anything, and both
+/// sides are decoded alike, so a purge always finds the tag it names.
+pub(crate) fn tag_header_lines<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> impl Iterator<Item = Cow<'a, str>> {
+    headers
+        .get_all(name)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
+}
+
+/// End the session `owner`: drop its private pages, including one still rendering, which
+/// is not stored when it finishes. The purge runs only when there is something to purge:
+/// the cookie is the client's to invent, and a purge is not free (commit lock, every
+/// worker's memo epoch, a journal record). During the boot scan the saved pages are not
+/// indexed yet, so it always runs then.
+fn end_session(store: &hj_pagecache::PageStore, owner: u64) {
+    note_session_ended(owner);
+    let tag = owner_tag(owner);
+    if store.tag_entry_count(&tag) > 0 || !store.is_warm() {
+        store.purge_tags(&[&tag]);
+    }
+}
+
 /// Execute every `X-LiteSpeed-Purge` directive a response of `vhost_name` carries.
 #[cfg(test)]
 fn execute_purges(store: &hj_pagecache::PageStore, vhost_name: &str, headers: &HeaderMap) {
@@ -469,19 +496,12 @@ fn execute_purges_for(
     headers: &HeaderMap,
     session_owner: Option<u64>,
 ) {
-    for p in headers
-        .get_all(HDR_PURGE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-    {
-        let scoped = hj_pagecache::parse_purge_scoped(p);
+    for p in tag_header_lines(headers, HDR_PURGE) {
+        let scoped = hj_pagecache::parse_purge_scoped(&p);
         if scoped.private_all
             && let Some(owner) = session_owner
         {
-            let tag = owner_tag(owner);
-            if store.tag_entry_count(&tag) > 0 {
-                store.purge_tags(&[&tag]);
-            }
+            end_session(store, owner);
         }
         execute_vhost_purge(store, vhost_name, scoped.purge);
     }
@@ -546,19 +566,6 @@ pub(crate) fn request_session_owner(
     }
     let joined = crate::pipeline::cookie_header_joined(request_headers);
     cookie_value(joined.as_deref(), &cfg.private_session_cookie)
-        .filter(|s| !s.is_empty())
-        .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A))
-}
-
-/// [`request_session_owner`] from one retained `Cookie` header line, for a
-/// terminal that no longer has the request.
-pub(crate) fn cookie_session_owner(state: &ServerState, cookie: &http::HeaderValue) -> Option<u64> {
-    let cfg = state.page_cache.as_ref()?.config();
-    if !cfg.private_enabled {
-        return None;
-    }
-    let cookie = hj_core::header_value_lossy(cookie);
-    cookie_value(Some(&cookie), &cfg.private_session_cookie)
         .filter(|s| !s.is_empty())
         .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A))
 }
@@ -991,27 +998,33 @@ pub(crate) fn record_response_memo_hits_batch(
         return;
     }
     if let Some(store) = state.page_cache.as_ref() {
-        store.record_hits(count);
-        // Sample W-TinyLFU admission bumps on already-admitted response_memo hits
-        // (1 in 16 per thread) to avoid bouncing the hot key's admission cache line
-        // across cores on every cached H2 hit.
-        thread_local! {
-            static ADMIT_STRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-        }
-        let tick = ADMIT_STRIDE.with(|c| {
-            let v = c.get().wrapping_add(count as u8);
-            c.set(v);
-            v
-        });
-        if count >= 16 || (tick & 15) == 0 {
-            state.page_cache_admission.record(key_hash);
-        }
-        state.metrics.pagecache_lookup.record_result_n(2, 0, count);
-        if let Some(counter) = variant_codec
-            .and_then(|index| state.metrics.pagecache_variant_serves.get(index as usize))
-        {
-            counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-        }
+        record_response_memo_counters(
+            store,
+            &state.page_cache_admission,
+            &state.metrics,
+            key_hash,
+            variant_codec,
+            count,
+        );
+    }
+}
+
+pub(crate) fn record_response_memo_counters(
+    store: &hj_pagecache::PageStore,
+    admission: &hj_pagecache::AdmissionFilter,
+    metrics: &crate::state::Metrics,
+    key_hash: u64,
+    variant_codec: Option<u8>,
+    count: u64,
+) {
+    store.record_hits(count);
+    store.shadow_hit(key_hash);
+    record_hit_sightings(admission, key_hash, count);
+    metrics.pagecache_lookup.record_result_n(2, 0, count);
+    if let Some(counter) =
+        variant_codec.and_then(|index| metrics.pagecache_variant_serves.get(index as usize))
+    {
+        counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1616,30 +1629,47 @@ fn lookup(
     }
 }
 
+/// Sightings past which a hit is sampled 1 in 16 instead of counted. A hot page's counter
+/// line would otherwise bounce between the cores on every hit. Below it each hit matters:
+/// the size-weighted admission bar judges a large page again once its entry expires, and
+/// the zstd fills wait for a few sightings.
+const SIGHTINGS_COUNTED: u8 = 64;
+
+/// Record `count` hits of `key_hash` in the admission filter (see [`SIGHTINGS_COUNTED`]).
+fn record_hit_sightings(admission: &hj_pagecache::AdmissionFilter, key_hash: u64, count: u64) {
+    thread_local! {
+        static STRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let seen = admission.estimate(key_hash);
+    if seen < SIGHTINGS_COUNTED {
+        for _ in 0..count.min(u64::from(SIGHTINGS_COUNTED - seen)) {
+            admission.record(key_hash);
+        }
+        return;
+    }
+    let due = STRIDE.with(|c| {
+        let before = u64::from(c.get());
+        let after = before.saturating_add(count);
+        c.set((after % 16) as u8);
+        after >= 16
+    });
+    if due {
+        admission.record(key_hash);
+    }
+}
+
 /// A fast-path hit ends the request, so it is the one lookup that counts: record the
-/// sighting and the hit the full lookup would have recorded. Sample admission 1-in-16
-/// per thread (mirroring `record_response_memo_hits_batch`): the entry is already
-/// admitted and fresh in the store, so per-request admission writes would only bounce
-/// shared frequency-table cache lines.
+/// sighting and the hit the full lookup would have recorded.
 fn record_fast_path_hit(
     state: &ServerState,
     store: &hj_pagecache::PageStore,
     mode: LookupMode,
     key_hash: u64,
 ) {
+    store.shadow_hit(key_hash);
     if mode == LookupMode::FastPath {
         store.record_hit();
-        thread_local! {
-            static FAST_HIT_ADMIT_TICK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-        }
-        let sample = FAST_HIT_ADMIT_TICK.with(|c| {
-            let prev = c.get();
-            c.set(prev.wrapping_add(1));
-            prev & 0x0f == 0
-        });
-        if sample {
-            state.page_cache_admission.record(key_hash);
-        }
+        record_hit_sightings(&state.page_cache_admission, key_hash, 1);
     }
 }
 
@@ -2116,7 +2146,7 @@ fn spawn_finalize(
         // Savings gate: a dict-stored body costs a decode on every AE-mismatch hit and on
         // every variant fill, so the swap must buy real RAM. An incompressible body (already-
         // minified JSON blobs, binary-ish payloads) that shrinks <12.5% stays the identity file.
-        let (input_len, encoded) = {
+        let (input_len, encoded, encoding_ns) = {
             let (store_bg, dict_bg) = (store.clone(), dict.clone());
             match tokio::task::spawn_blocking(move || {
                 let bytes = match body {
@@ -2124,8 +2154,9 @@ fn spawn_finalize(
                     FinalizeBody::Resident(entry) => store_bg.body_bytes_cold(&entry),
                 }?;
                 let len = bytes.len();
+                let cpu = store_bg.shadow().map(|_| thread_ns());
                 let enc = dict_bg.encode(&bytes);
-                Some((len, enc))
+                Some((len, enc, cpu.map(|n| thread_ns().saturating_sub(n))))
             })
             .await
             {
@@ -2136,6 +2167,12 @@ fn spawn_finalize(
                 }
             }
         };
+        if let Some(ns) = encoding_ns {
+            // A single encode can cover multiple destinations. Count its CPU once.
+            if let [target] = targets.as_slice() {
+                store.shadow_encoding(target.key_hash, target.stored_at, ns);
+            }
+        }
         task_metrics
             .input_bytes
             .fetch_add(input_len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2310,13 +2347,8 @@ fn spawn_store_finalize(
     );
 }
 
-/// Stable hash of a page-cache key → the single-flight / refresh coordination id.
-/// (Also the admission-sketch id — the boot warm scan pre-records each loaded key.)
-/// This is the SAME FNV-1a pass `hj_pagecache` uses as the storage id
-/// (`CacheKeyId`), computed once per key here and reused by the store layer — a
-/// former std SipHash pass over the same fields ran alongside it on every lookup
-/// and store. Only a coordination/locator id either way: exact-key Eq + identity
-/// guard decide serving on any collision.
+/// Single-flight, admission and the RAM index share one process-local key.
+/// The boot scan derives it from the stored identity using the current seed.
 pub(crate) fn hash_key(key: &hj_pagecache::PageCacheKey) -> u64 {
     hj_pagecache::key_hash(key)
 }
@@ -3264,12 +3296,7 @@ fn add_tag_once(tags: &mut Vec<Arc<str>>, tag: &'static str) {
 fn capsule_tags(headers: &HeaderMap, base_tags: &[Arc<str>]) -> Vec<Arc<str>> {
     let mut tags = Vec::with_capacity(base_tags.len() + 2);
     tags.extend(base_tags.iter().cloned());
-    for tag in headers
-        .get_all(HDR_XF_CAPSULE_TAGS)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(parse_tags)
-    {
+    for tag in tag_header_lines(headers, HDR_XF_CAPSULE_TAGS).flat_map(|line| parse_tags(&line)) {
         let tag = Arc::<str>::from(tag.as_str());
         if !tags
             .iter()
@@ -4494,22 +4521,11 @@ pub async fn cache_store_leading(
         .map(|session| fnv64(session.as_bytes(), OWNER_BASIS_A));
     execute_purges_for(store, &ctx.vhost_name, &parts.headers, session_owner);
     // A response that changes the login (a new session, a logout) ends the pages
-    // cached for the session the request came with. Only a session that HAS pages:
-    // the cookie is the client's to invent, and a purge is not free (commit lock,
-    // every worker's memo epoch, a journal record).
-    if store.config().private_enabled
+    // cached for the session the request came with.
+    if let Some(owner) = session_owner
         && sets_session_cookie(&parts.headers, store.config())
-        && let Some(session) = cookie_value(cc.cookie, &store.config().private_session_cookie)
-            .filter(|s| !s.is_empty())
     {
-        let owner = fnv64(session.as_bytes(), OWNER_BASIS_A);
-        // Always remembered, so a page of that session still rendering is not
-        // stored when it finishes; purged only when there is something to purge.
-        note_session_ended(owner);
-        let tag = owner_tag(owner);
-        if store.tag_entry_count(&tag) > 0 {
-            store.purge_tags(&[&tag]);
-        }
+        end_session(store, owner);
     }
 
     // Keep the request-side route decision authoritative on the store side too.
@@ -4684,12 +4700,8 @@ pub async fn cache_store_leading(
 
     // 3. Extract tags BEFORE stripping, then buffer the (uncompressed) body. Union the tags
     //    across EVERY `X-LiteSpeed-Tag` line (a backend may split them across headers).
-    let mut tags: Vec<Arc<str>> = parts
-        .headers
-        .get_all(HDR_TAG)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(parse_tags)
+    let mut tags: Vec<Arc<str>> = tag_header_lines(&parts.headers, HDR_TAG)
+        .flat_map(|line| parse_tags(&line))
         .map(|t| Arc::from(t.as_str()))
         .collect();
     let capsule_control = if response_limits.is_none()
@@ -4801,7 +4813,39 @@ pub async fn cache_store_leading(
         } else {
             state.page_cache_admit_base
         };
-        if second_sighting && state.page_cache_admission.estimate(key_hash) < admit_base {
+        // The request opted into observation before touching the upstream.
+        // Confirm ownership and public response policy before recording a size.
+        let observe = leader
+            .as_ref()
+            .and_then(|l| l.observed_tag(key_hash))
+            .filter(|_| {
+                second_sighting
+                    && early_fill_cutoff()
+                    && state.extensions.is_empty()
+                    && publication::anonymous(cc, &parts.headers)
+            });
+        // A completed prelude is a lower bound, even on an unknown-length
+        // stream. Decline before allocating a tap or pinning any chunks when
+        // the bytes already read cannot pass the current admission bar.
+        let too_large = second_sighting
+            && state.extensions.is_empty()
+            && early_fill_cutoff()
+            && !leader.as_ref().is_some_and(|l| l.waiter_count() != 0)
+            && parts
+                .extensions
+                .get::<hj_lsapi::slabs::StreamSlabs>()
+                .is_some_and(|slabs| {
+                    let seen = state.page_cache_admission.estimate(key_hash);
+                    seen >= admit_base
+                        && slabs.read_ahead() as u64 >= admissible_len(seen, admit_base)
+                });
+        if too_large
+            || (second_sighting && state.page_cache_admission.estimate(key_hash) < admit_base)
+        {
+            if too_large {
+                fill_chunks::EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note_fill_end(FillEnd::Admission, 0);
+            }
             state.telemetry.record_cache_admission(false);
             strip_control_headers(&mut parts.headers);
             parts.headers.remove(CONTENT_ENCODING);
@@ -4866,16 +4910,72 @@ pub async fn cache_store_leading(
             .metrics
             .pagecache_stream_fills
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let copy = Arc::new(std::sync::Mutex::new(FillCopy {
-            buf: take_fill_buf(COLLECT_DEFAULT_CAPACITY.max(fill_capacity(
+        // A follower can join while reading the response. Check the current
+        // admission band again before keeping any transport allocations.
+        let demand = state.page_cache_admission.estimate(key_hash);
+        let admit_limit = admissible_len(demand, admit_base);
+        let chunks = (second_sighting
+            && early_fill_cutoff()
+            && !commit
+                .leader
+                .as_ref()
+                .is_some_and(|flight| flight.waiter_count() != 0)
+            && parts
+                .extensions
+                .get::<hj_lsapi::slabs::StreamSlabs>()
+                .is_some()
+            && fill_chunks::defer(demand, admit_base, observe)
+            && commit.entry.url_vary.is_none()
+            && !esi_template
+            && capsule_control.is_none())
+        .then(|| {
+            Box::new(fill_chunks::Chunks::new(
+                parts.extensions.remove::<hj_lsapi::slabs::StreamSlabs>(),
+            ))
+        });
+        let segmented = chunks.is_some();
+        let buf = if segmented {
+            Vec::new()
+        } else {
+            let min = COLLECT_DEFAULT_CAPACITY.max(fill_capacity(
                 &FILL_IDENTITY_HINT,
                 usize::try_from(cfg.max_obj_bytes).unwrap_or(usize::MAX),
-            ))),
+            ));
+            let possible =
+                usize::try_from(admit_limit.min(cfg.max_obj_bytes)).unwrap_or(usize::MAX);
+            if second_sighting
+                && min <= hj_core::BODY_BUF_CAP
+                && possible > hj_core::BODY_BUF_CAP
+                && reuse_large_fills()
+            {
+                // The recent average includes completed stores only.
+                // Rejected large objects can otherwise force a fresh
+                // realloc across the small-pool boundary on every read.
+                take_idle_large(
+                    &FILL_BIG_BUFS,
+                    hj_core::BODY_BUF_CAP + 1,
+                    possible,
+                    0,
+                    &mut lease,
+                )
+                .unwrap_or_else(|| take_fill_buf(min))
+            } else {
+                take_fill_buf(min)
+            }
+        };
+        let copy = Arc::new(std::sync::Mutex::new(FillCopy {
+            buf,
+            identity_floor: if lease.held() > COLLECT_DEFAULT_CAPACITY as u64 {
+                lease.held()
+            } else {
+                0
+            },
+            chunks,
             encoded_len: 0,
             lease: Some(lease),
             max_bytes: cfg.max_obj_bytes,
             dead: false,
-            admit_limit: admissible_len(state.page_cache_admission.estimate(key_hash), admit_base),
+            admit_limit,
             recheck: Some(AdmitRecheck {
                 state: state.clone(),
                 key_hash,
@@ -4885,6 +4985,7 @@ pub async fn cache_store_leading(
         let tap = FillTap {
             inner,
             copy: copy.clone(),
+            length: observe.map(fill_chunks::Length::new),
         };
         let mut resp = Response::from_parts(parts, Body::Stream(tap.boxed()));
         // Where the store keeps the egress zstd encode, the fill makes that encode itself
@@ -4913,6 +5014,9 @@ pub async fn cache_store_leading(
                 source,
                 copy,
                 encoded: encodes.then(|| {
+                    if segmented {
+                        return Vec::new();
+                    }
                     Vec::with_capacity(fill_capacity(
                         &FILL_ENCODED_HINT,
                         usize::try_from(cfg.max_obj_bytes).unwrap_or(usize::MAX),
@@ -4932,6 +5036,8 @@ pub async fn cache_store_leading(
     // several sightings to meet its size-weighted bar. The private tier and the dedicated
     // capsule entry store without that bar, so they still collect.
     let mut admitted_key: Option<StoreKey> = None;
+    let exact_body = matches!(&body,Body::File(f) if f.range.is_none() && f.cached.is_none())
+        && !parts.headers.contains_key(CONTENT_ENCODING);
     if let (Body::File(f), Some(len)) = (&body, known_len)
         && f.cached.is_none()
         && matches!(scope, PageScope::Public)
@@ -4962,11 +5068,18 @@ pub async fn cache_store_leading(
     // and fallback must never reopen a replacement pathname under stale validators.
     // (sampled) How long a streamed body takes to collect before the miss can be served —
     // split by framing, since progressive no-Content-Length output is what this hides.
-    let collect_timer = (matches!(body, Body::Stream(_))
-        && state
-            .telemetry
-            .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE))
-    .then(|| (Instant::now(), parts.headers.contains_key(CONTENT_LENGTH)));
+    let collect_timer = if matches!(body, Body::Stream(_)) {
+        let declared = parts.headers.contains_key(CONTENT_LENGTH);
+        let shard = state.telemetry.shard();
+        let hist = if declared {
+            &shard.phase_collect_cl
+        } else {
+            &shard.phase_collect_nocl
+        };
+        hist.sample().then(|| (Instant::now(), declared))
+    } else {
+        None
+    };
     // A doubling BytesMut would pass through 16/32/64/128/256 KiB for a typical 170 KB page.
     let capacity_hint = known_len.map_or(COLLECT_DEFAULT_CAPACITY, |n| {
         n.min(COLLECT_PRESIZE_CAP).min(cfg.max_obj_bytes) as usize
@@ -5115,7 +5228,9 @@ pub async fn cache_store_leading(
     if store_ok && !uncacheable_body && bytes.len() as u64 <= max_bytes {
         let store_timer = state
             .telemetry
-            .sample_phase(crate::telemetry::PHASE_SAMPLE_RATE)
+            .shard()
+            .phase_store
+            .sample()
             .then(Instant::now);
         // Synthesize a weak validator when the backend gave none (XenForo pages usually
         // don't), so CF can revalidate a stale-but-cacheable page with a conditional GET and
@@ -5125,6 +5240,7 @@ pub async fn cache_store_leading(
         let mut stored_etag: Option<HeaderValue> = None;
         let mut eager_headers: Option<Vec<(HeaderName, HeaderValue)>> = None;
         let mut finalize_targets = Vec::with_capacity(2);
+        let mut submitted = false;
         let content_type = parts
             .headers
             .get(CONTENT_TYPE)
@@ -5273,15 +5389,33 @@ pub async fn cache_store_leading(
                     body: bytes.clone(),
                     content_type: content_type.clone(),
                     esi_template,
-                    _leader: leader.take(),
+                    _leader: leader.take_if(|l| !l.buffered_only()),
                 }));
             } else {
-                if let Some(l) = leader.as_ref() {
+                if let Some(l) = leader.as_ref().filter(|l| !l.buffered_only()) {
                     let extra = l.waiter_count().min(4);
                     for _ in 0..extra {
                         state.page_cache_admission.record(entry.key_hash);
                     }
                 }
+                let offer = ((state.publications.supports(bytes.len())
+                    || store.shadow().is_some())
+                    && leader.is_some()
+                    && !esi_template
+                    && capsule_control.is_none()
+                    && state.extensions.is_empty()
+                    && parts
+                        .extensions
+                        .get::<hj_core::trailers::ForwardTrailers>()
+                        .is_none()
+                    && publication::anonymous(cc, &parts.headers))
+                .then_some(publication::Offer {
+                    leader,
+                    submitted: &mut submitted,
+                    vhost: &ctx.vhost_name,
+                    content_type: &content_type,
+                    exact_body,
+                });
                 finalize_targets.extend(store_admitted(
                     state,
                     store,
@@ -5290,6 +5424,7 @@ pub async fn cache_store_leading(
                     build_headers,
                     inline_at_rest.map_or(AtRest::Background, AtRest::Inline),
                     &mut pre_encoded,
+                    offer,
                 ));
             }
         }
@@ -5300,7 +5435,7 @@ pub async fn cache_store_leading(
                 .phase_store
                 .record(started.elapsed());
         }
-        if !finalize_targets.is_empty() {
+        if submitted || !finalize_targets.is_empty() {
             fill_etag = stored_etag;
         }
         if let Some(encoded) = pre_encoded.take() {
@@ -5427,6 +5562,7 @@ impl InspectedCacheFill {
             || fill.headers,
             AtRest::Background,
             &mut None,
+            None,
         );
         if !fill.esi_template
             && let Some(target) = stored
@@ -5453,17 +5589,30 @@ enum AtRest<'a> {
     Streamed(Bytes),
 }
 
-/// Admit and store `entry` with `bytes` as its body and `headers()` as its stored headers
-/// (built only once the entry is admitted); the finalize target when it was stored.
+/// Read only around synchronous encoding on the same thread.
+fn thread_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    (t.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(t.tv_nsec as u64)
+}
+
+/// Admit and store `entry` with `bytes` as its body. Only build headers after
+/// admission. A queued fill takes responsibility for its own finalization.
+#[allow(clippy::too_many_arguments)]
 fn store_admitted(
     state: &Arc<ServerState>,
     store: &hj_pagecache::PageStore,
-    entry: PendingEntry,
+    mut entry: PendingEntry,
     bytes: &Bytes,
     headers: impl FnOnce() -> Vec<(HeaderName, HeaderValue)>,
     at_rest: AtRest<'_>,
     pre_encoded: &mut Option<Bytes>,
+    offer: Option<publication::Offer<'_>>,
 ) -> Option<FinalizeTarget> {
+    use publication::Phase;
+    let recorder = &state.publications;
+    let sampled = recorder.start();
     // (W-TinyLFU admission) Spend RAM (store) + CPU (precompress) only on keys that show
     // REUSE. The frequency sketch is recorded on every cacheable lookup; admit when the
     // estimate meets a SIZE-WEIGHTED bar (a one-hit-wonder is rejected; a larger object needs
@@ -5487,7 +5636,14 @@ fn store_admitted(
                 >= admission_threshold(entry.admit_base, bytes.len() as u64)
         }
     };
+    let mut decision = if admitted {
+        offer.as_ref().and_then(|o| o.demand(state, &entry))
+    } else {
+        None
+    };
+    let admitted = admitted && !decision.is_some_and(|d| d.refuse);
     state.telemetry.record_cache_admission(admitted);
+    recorder.observe(Phase::Eligibility, sampled);
     if !admitted {
         return None;
     }
@@ -5501,18 +5657,26 @@ fn store_admitted(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
+    let validator = sampled.map(|_| Instant::now());
     let headers = headers();
+    recorder.observe(Phase::Validator, validator);
     // (--page-cache-egress-at-rest-vhosts) The zstd encode this response would get on egress
     // is the stored body too, under the dictionary-less generation, with the same savings
     // gate as the dictionary re-encode. Egress can still use an inline encode that
     // the storage savings gate rejects, since the compression transform selects
     // the same codec and level independently of how the cache stores the body.
     let inline = matches!(&at_rest, AtRest::Inline(_));
+    let encoding = sampled.filter(|_| inline).map(|_| Instant::now());
+    let cpu = (inline && decision.is_some_and(|d| d.opportunity)).then(thread_ns);
     let encoded = match at_rest {
         AtRest::Background => None,
         AtRest::Inline(compress) => compress.encode_full(Encoding::Zstd, bytes),
         AtRest::Streamed(encoded) => Some(encoded),
     };
+    recorder.observe(Phase::Encoding, encoding);
+    if let (Some(start), Some(d)) = (cpu, decision.as_mut()) {
+        d.encoding_ns = thread_ns().saturating_sub(start);
+    }
     let (body, dict_gen) = match encoded {
         Some(c) if c.len() <= bytes.len().saturating_sub(bytes.len() / 8) => {
             *pre_encoded = Some(c.clone());
@@ -5538,31 +5702,52 @@ fn store_admitted(
         PageScope::Public => None,
     };
     let stored_at = Instant::now();
-    let stored = store.store_if_not_purged_since_hashed(
+    let response = CachedResponse {
+        status: entry.status,
+        identity: entry.identity.clone(),
+        headers,
+        prebuilt_headers: None,
+        body,
+        variants: Vec::new(),
+        // Private entries never get the lazy variant fill: per-session
+        // reuse is too low to pay the precompress CPU/RAM.
+        variants_filled: is_private,
+        dict_gen,
+        tags: std::mem::take(&mut entry.tags),
+        vary_cookie_name: String::new(),
+        vary_value: String::new(),
+        scope: entry.scope,
+        stored_at,
+        ttl: entry.ttl,
+        swr: entry.swr,
+        sie: entry.sie,
+    };
+    let offer = offer.filter(|o| {
+        recorder.supports(response.body.len()) && store.has_disk() && o.eligible(&entry)
+    });
+    let fallback_generation = offer.as_ref().map(|_| state.generation);
+    let response = if let Some(offer) = offer {
+        offer.submit(state, &entry, response, !inline, sampled, decision)?
+    } else {
+        response
+    };
+    let mut timing = sampled.map(|_| hj_pagecache::store::StoreTiming::default());
+    let stored = store.store_with_options(
         entry.key_hash,
         entry.key.clone(),
-        CachedResponse {
-            status: entry.status,
-            identity: entry.identity.clone(),
-            headers,
-            prebuilt_headers: None,
-            body,
-            variants: Vec::new(),
-            // Private entries never get the lazy variant fill: per-session
-            // reuse is too low to pay the precompress CPU/RAM.
-            variants_filled: is_private,
-            dict_gen,
-            tags: entry.tags,
-            vary_cookie_name: String::new(),
-            vary_value: String::new(),
-            scope: entry.scope,
-            stored_at,
-            ttl: entry.ttl,
-            swr: entry.swr,
-            sie: entry.sie,
-        },
+        response,
         entry.render_epoch,
+        hj_pagecache::store::StoreOptions {
+            ticket: None,
+            fallback_generation,
+            timing: timing.as_mut(),
+            decision,
+        },
     );
+    if let Some(t) = timing {
+        recorder.disk(t);
+    }
+    recorder.observe(Phase::Settled, sampled);
     // A logout records the session as ended BEFORE it counts that session's entries,
     // and this looks AFTER the entry is committed: whichever way the two interleave,
     // either the logout's purge sees the entry or this check sees the logout. The
@@ -5629,7 +5814,7 @@ struct FillCommit {
 
 impl FillCommit {
     /// `encoded` is the zstd stream the fill sent, when it made the egress encode itself.
-    fn store(self, bytes: Bytes, encoded: Option<Bytes>) {
+    fn store(self, bytes: Bytes, encoded: Option<Bytes>, copied: usize) {
         let FillCommit {
             state,
             entry,
@@ -5648,7 +5833,7 @@ impl FillCommit {
                     empty = bytes.is_empty(),
                     "page-cache: refusing to store empty/error streamed body"
                 );
-                note_fill_end(FillEnd::RefusedBody, bytes.len());
+                note_fill_end(FillEnd::RefusedBody, copied);
             } else {
                 let status = entry.status;
                 // Frames that went out as identity were encoded per frame downstream, so
@@ -5667,8 +5852,11 @@ impl FillCommit {
                     },
                     encoded.map_or(AtRest::Background, AtRest::Streamed),
                     &mut None,
+                    None,
                 );
                 if let Some(target) = stored {
+                    fill_chunks::STORED
+                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     state
                         .metrics
                         .pagecache_stream_fill_stores
@@ -5683,7 +5871,7 @@ impl FillCommit {
                         );
                     }
                 } else {
-                    note_fill_end(FillEnd::NotStored, bytes.len());
+                    note_fill_end(FillEnd::NotStored, copied);
                 }
             }
         }
@@ -5696,7 +5884,7 @@ impl FillCommit {
 const FILL_QUEUE_MAX: u64 = 4 * 1024 * 1024;
 
 /// Recent sizes of finished streamed fills (a moving average, in bytes): the identity copy and
-/// the encoded copy. A new fill sizes its buffers from them, so a body past the pooled 256 KiB
+/// the encoded copy. A new fill sizes its buffers from them, so a body past the pooled 512 KiB
 /// is written into one allocation instead of growing by doubling `realloc`s. Every doubling
 /// copies the body into pages that fault in fresh under the prod allocator's immediate purge.
 static FILL_IDENTITY_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5704,12 +5892,41 @@ static FILL_ENCODED_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 /// Largest buffer a hint asks for up front; bigger bodies grow past it as before.
 const FILL_HINT_MAX: usize = 4 * 1024 * 1024;
 
-/// Identity copies past the pooled 256 KiB are kept in this small pool (two buffers, each at most
+/// Identity copies past the pooled 512 KiB are kept in this small pool (two buffers, each at most
 /// `FILL_HINT_MAX` plus its 1/8 slack: about 9 MiB resident at the very most), so the next large fill writes into pages that
 /// are already resident instead of first-touching a fresh allocation (a fault per 4 KiB under the
 /// prod allocator's immediate purge, ~1,000 per fill for a 2 MB page).
 static FILL_BIG_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 const FILL_BIG_BUFS_KEEP: usize = 2;
+
+fn reuse_large_fills() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HJ_FILL_GROWTH").is_none_or(|v| v != "0"))
+}
+
+/// Take only an existing cleared spare. Prefer the smallest buffer covering
+/// the target, or the largest partial fit. Never block on another fill, take
+/// too much slack, or reserve bytes ahead of a waiting client.
+fn take_idle_large(
+    buffers: &std::sync::Mutex<Vec<Vec<u8>>>,
+    min: usize,
+    target: usize,
+    other: u64,
+    lease: &mut BodyBufferLease,
+) -> Option<Vec<u8>> {
+    let mut pool = buffers.try_lock().ok()?;
+    let upper = target.saturating_mul(2);
+    let (i, buf) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_empty() && (min..=upper).contains(&v.capacity()))
+        .min_by_key(|(_, v)| (v.capacity() < target, v.capacity().abs_diff(target)))?;
+    let needed = other.checked_add(buf.capacity() as u64)?;
+    if needed > lease.held() && !lease.reserve_spare(needed - lease.held()) {
+        return None;
+    }
+    Some(pool.swap_remove(i))
+}
 
 /// An empty buffer with room for `min` bytes: pooled when `min` fits the shared body buffers,
 /// else the smallest big pooled buffer that fits, else a fresh allocation.
@@ -5841,6 +6058,7 @@ fn note_fill_end(why: FillEnd, copied: usize) {
 
 /// Counter lines for `/metrics`.
 pub(crate) fn render_fill_ends(out: &mut String) {
+    fill_chunks::render(out);
     out.push_str("# HELP httpjet_pagecache_stream_fill_ends_total Streamed fills that ended without a store, by reason.\n# TYPE httpjet_pagecache_stream_fill_ends_total counter\n");
     for (i, name) in FILL_END_NAMES.iter().enumerate() {
         out.push_str(&format!(
@@ -5873,7 +6091,11 @@ fn admissible_len(estimate: u8, admit_base: u8) -> u64 {
 
 /// The identity copy of a streamed fill, taken by [`FillTap`] as the backend's frames pass.
 struct FillCopy {
+    chunks: Option<Box<fill_chunks::Chunks>>,
     buf: Vec<u8>,
+    /// Charge an idle spare at its full capacity while receiving. Its
+    /// unused tail cannot serve as credit for the separate encoded copy.
+    identity_floor: u64,
     /// Bytes of the encoded copy [`FillPump`] keeps, charged to the same lease.
     encoded_len: u64,
     /// The fill budget charged for both copies, held until the store is done.
@@ -5891,10 +6113,25 @@ struct FillCopy {
     recheck: Option<AdmitRecheck>,
 }
 
+fn early_fill_cutoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HJ_FILL_ADMIT_ABANDON").is_none_or(|v| v != "0"))
+}
 impl FillCopy {
+    fn len(&self) -> usize {
+        self.buf.len() + self.chunks.as_ref().map_or(0, |c| c.len())
+    }
+
     fn abandon(&mut self, why: FillEnd) {
         if !self.dead {
-            note_fill_end(why, self.buf.len());
+            use std::sync::atomic::Ordering::Relaxed;
+            let copied = self.buf.len() + self.chunks.as_ref().map_or(0, |c| c.copied());
+            if let Some(c) = self.chunks.take() {
+                fill_chunks::SAVED.fetch_add(c.retained() as u64, Relaxed);
+                fill_chunks::RETAINED.fetch_add(c.retained() as u64, Relaxed);
+            }
+            fill_chunks::COPIED.fetch_add(copied as u64, Relaxed);
+            note_fill_end(why, copied);
         }
         self.dead = true;
         self.encoded_len = 0;
@@ -5905,13 +6142,7 @@ impl FillCopy {
     /// False once the body is larger than the URL's sightings can admit at commit.
     /// Kill switch: env `HJ_FILL_ADMIT_ABANDON=0` (read once) copies to the end as before.
     fn admissible(&mut self, len: u64) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if len < self.admit_limit
-            || !*ON.get_or_init(|| {
-                std::env::var_os("HJ_FILL_ADMIT_ABANDON").as_deref()
-                    != Some(std::ffi::OsStr::new("0"))
-            })
-        {
+        if len < self.admit_limit || !early_fill_cutoff() {
             return true;
         }
         if let Some(r) = self.recheck.take() {
@@ -5924,11 +6155,19 @@ impl FillCopy {
     }
 
     /// Charge `more` bytes to the lease; false abandons the copy.
-    fn charge(&mut self, more: u64) -> bool {
+    fn charge(&mut self, more_identity: u64, more_encoded: u64) -> bool {
         if self.dead {
             return false;
         }
-        let need = self.buf.len() as u64 + self.encoded_len + more;
+        let identity = if self.chunks.is_some() {
+            self.buf.capacity()
+        } else {
+            self.buf.len()
+        };
+        let need = (identity as u64 + more_identity).max(self.identity_floor)
+            + self.encoded_len
+            + more_encoded
+            + self.chunks.as_ref().map_or(0, |c| c.held());
         let fits = self.lease.as_mut().is_some_and(|lease| {
             let held = lease.held();
             need <= held || lease.reserve(need - held)
@@ -5939,16 +6178,64 @@ impl FillCopy {
         fits
     }
 
-    fn push(&mut self, data: &[u8]) {
+    fn growth(v: &[u8], capacity: usize, n: usize) -> usize {
+        let need = v.len().saturating_add(n);
+        if need <= capacity {
+            return 0;
+        }
+        capacity.saturating_mul(2).max(need).max(4096) - capacity
+    }
+
+    fn push_encoded(&mut self, encoded: &mut Vec<u8>, data: &Bytes) -> bool {
+        let segmented = self.chunks.is_some();
+        let extra = if segmented {
+            Self::growth(encoded, encoded.capacity(), data.len())
+        } else {
+            data.len()
+        };
+        if !self.charge(0, extra as u64) {
+            return false;
+        }
+        if segmented && extra > 0 {
+            encoded.reserve_exact(encoded.capacity() + extra - encoded.len());
+        }
+        self.encoded_len += extra as u64;
+        encoded.extend_from_slice(data);
+        true
+    }
+    fn push(&mut self, data: &mut Bytes) {
         if self.dead {
             return;
         }
-        let len = (self.buf.len() + data.len()) as u64;
+        let len = (self.len() + data.len()) as u64;
         if len > self.max_bytes {
             self.abandon(FillEnd::OverCap);
         } else if !self.admissible(len) {
             self.abandon(FillEnd::Admission);
-        } else if self.charge(data.len() as u64) {
+        } else if let Some(c) = self.chunks.as_mut()
+            && !c.full()
+        {
+            if !self
+                .lease
+                .as_mut()
+                .is_some_and(|lease| c.push(data, self.encoded_len, lease))
+            {
+                self.abandon(FillEnd::Budget);
+            }
+        } else {
+            let segmented = self.chunks.is_some();
+            let extra = if segmented {
+                Self::growth(&self.buf, self.buf.capacity(), data.len())
+            } else {
+                data.len()
+            };
+            if !self.charge(extra as u64, 0) {
+                return;
+            }
+            if segmented && extra > 0 {
+                self.buf
+                    .reserve_exact(self.buf.capacity() + extra - self.buf.len());
+            }
             self.buf.extend_from_slice(data);
         }
     }
@@ -5963,6 +6250,7 @@ fn fill_copy(copy: &std::sync::Mutex<FillCopy>) -> std::sync::MutexGuard<'_, Fil
 struct FillTap {
     inner: hj_core::StreamBody,
     copy: Arc<std::sync::Mutex<FillCopy>>,
+    length: Option<fill_chunks::Length>,
 }
 
 impl http_body::Body for FillTap {
@@ -5974,11 +6262,25 @@ impl http_body::Body for FillTap {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
-        if let std::task::Poll::Ready(Some(Ok(frame))) = &polled
-            && let Some(data) = frame.data_ref()
-        {
-            fill_copy(&this.copy).push(data);
+        let mut polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if let std::task::Poll::Ready(next) = &mut polled {
+            match next {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_mut() {
+                        // Continue measuring even after abandoning a copy.
+                        if let Some(length) = &mut this.length {
+                            length.add(data.len());
+                        }
+                        fill_copy(&this.copy).push(data);
+                    }
+                }
+                Some(Err(_)) => this.length = None,
+                None => {
+                    if let Some(length) = this.length.take() {
+                        length.completed();
+                    }
+                }
+            }
         }
         polled
     }
@@ -6000,9 +6302,12 @@ struct FillQueue {
     drained: tokio::sync::Notify,
 }
 
-enum FillAddError {
-    ClientQueueFull,
-    GlobalBudgetFull,
+/// The share of one frame in the [`FillQueue`].
+#[derive(Clone, Copy, Default)]
+struct Queued {
+    bytes: u64,
+    /// Whether the bytes are also reserved in the server-wide body budget.
+    leased: bool,
 }
 
 impl FillQueue {
@@ -6012,26 +6317,29 @@ impl FillQueue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn try_add(&self, n: u64) -> Result<(), FillAddError> {
+    /// `None`: the client is behind by the whole queue. With the server-wide budget full
+    /// the bytes still count here, so the client's bound holds then too.
+    fn try_add(&self, n: u64) -> Option<Queued> {
         use std::sync::atomic::Ordering::SeqCst;
         // Use SeqCst on `bytes` so the check pairs with `blocked_writers` and
         // `took()` without AArch64 Relaxed-load reordering (lost wakeup).
         if self.bytes.load(SeqCst).saturating_add(n) > FILL_QUEUE_MAX {
-            return Err(FillAddError::ClientQueueFull);
+            return None;
         }
-        if !self.lease().reserve(n) {
-            return Err(FillAddError::GlobalBudgetFull);
-        }
+        let leased = self.lease().reserve(n);
         self.bytes.fetch_add(n, SeqCst);
-        Ok(())
+        Some(Queued { bytes: n, leased })
     }
 
-    fn took(&self, n: u64) {
-        if n == 0 {
+    fn took(&self, queued: Queued) {
+        if queued.bytes == 0 {
             return;
         }
-        self.lease().release(n);
-        self.bytes.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
+        if queued.leased {
+            self.lease().release(queued.bytes);
+        }
+        self.bytes
+            .fetch_sub(queued.bytes, std::sync::atomic::Ordering::SeqCst);
         if self
             .blocked_writers
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -6044,7 +6352,7 @@ impl FillQueue {
 
 /// A frame for the client and the bytes it holds in the [`FillQueue`]: none for a frame
 /// sent past the queue's bound, to a client that had nothing else waiting.
-type FillFrame = (Result<http_body::Frame<Bytes>, hj_core::BoxError>, u64);
+type FillFrame = (Result<http_body::Frame<Bytes>, hj_core::BoxError>, Queued);
 
 /// A page-cache miss served while the backend is still writing it. The pump reads the
 /// backend at the backend's pace on its own task, queues each frame for the client and
@@ -6079,7 +6387,7 @@ impl FillPump {
                 Some(Ok(frame)) => frame,
                 Some(Err(e)) => {
                     self.abandon(FillEnd::BackendError);
-                    let _ = self.tx.send((Err(e), 0));
+                    let _ = self.tx.send((Err(e), Queued::default()));
                     return;
                 }
                 None => break,
@@ -6087,13 +6395,7 @@ impl FillPump {
             if self.commit.is_some() {
                 let kept = match (&mut self.encoded, frame.data_ref()) {
                     (Some(encoded), Some(data)) => {
-                        let mut copy = fill_copy(&self.copy);
-                        let kept = copy.charge(data.len() as u64);
-                        if kept {
-                            copy.encoded_len += data.len() as u64;
-                            encoded.extend_from_slice(data);
-                        }
-                        kept
+                        fill_copy(&self.copy).push_encoded(encoded, data)
                     }
                     _ => !fill_copy(&self.copy).dead,
                 };
@@ -6117,19 +6419,50 @@ impl FillPump {
         // The client's end-of-stream does not wait for the tmpfs write.
         drop(tx);
         let Some(commit) = commit else { return };
-        let (bytes, lease) = {
+        let (bytes, copied, lease) = {
             let mut copy = fill_copy(&copy);
             if copy.dead {
                 return;
             }
-            fill_observed(&FILL_IDENTITY_HINT, copy.buf.len());
+            let len = copy.len();
+            if copy.chunks.is_some()
+                && commit
+                    .state
+                    .page_cache_admission
+                    .estimate(commit.entry.key_hash)
+                    < admission_threshold(commit.entry.admit_base, len as u64)
+            {
+                commit.state.telemetry.record_cache_admission(false);
+                copy.abandon(FillEnd::Admission);
+                return;
+            }
+            fill_observed(&FILL_IDENTITY_HINT, len);
             if let Some(encoded) = &encoded {
                 fill_observed(&FILL_ENCODED_HINT, encoded.len());
             }
-            (
-                freeze_fill_buf(std::mem::take(&mut copy.buf)),
-                copy.lease.take(),
-            )
+            let tail = std::mem::take(&mut copy.buf);
+            let encoded_charge = copy.encoded_len;
+            let mut lease = copy.lease.take();
+            let (bytes, copied) = if let Some(chunks) = copy.chunks.take() {
+                use std::sync::atomic::Ordering::Relaxed;
+                let retained = chunks.retained();
+                let copied = chunks.copied() + tail.len();
+                fill_chunks::RETAINED.fetch_add(retained as u64, Relaxed);
+                let Some(joined) = lease
+                    .as_mut()
+                    .and_then(|l| chunks.finish(tail, encoded_charge, l))
+                else {
+                    fill_chunks::COPIED.fetch_add(copied as u64, Relaxed);
+                    fill_chunks::SAVED.fetch_add(retained as u64, Relaxed);
+                    note_fill_end(FillEnd::Budget, copied);
+                    return;
+                };
+                joined
+            } else {
+                (freeze_fill_buf(tail), len)
+            };
+            fill_chunks::COPIED.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
+            (bytes, copied, lease)
         };
         commit.store(
             bytes,
@@ -6139,6 +6472,7 @@ impl FillPump {
                 }
                 Bytes::from(v)
             }),
+            copied,
         );
         drop(lease);
     }
@@ -6147,19 +6481,18 @@ impl FillPump {
     /// left to read the backend for.
     async fn forward(&mut self, frame: http_body::Frame<Bytes>) -> bool {
         let len = frame.data_ref().map_or(0, |data| data.len() as u64);
-        let mut queued = 0;
+        let mut queued = Queued::default();
         if !self.tx.is_closed() {
             match self.queue.try_add(len) {
-                Ok(()) => {
-                    queued = len;
+                Some(added) => {
+                    queued = added;
+                    if !added.leased {
+                        // Concurrent requests hold the whole body budget. The copy for the
+                        // cache is the part of this fill that can be given up.
+                        self.abandon(FillEnd::Budget);
+                    }
                 }
-                Err(FillAddError::GlobalBudgetFull) => {
-                    // Global body budget is exhausted by concurrent requests: abandon the
-                    // cache fill under `Budget` rather than misclassifying as `ClientQueue`
-                    // or parking indefinitely on `self.queue.drained`.
-                    self.abandon(FillEnd::Budget);
-                }
-                Err(FillAddError::ClientQueueFull) => {
+                None => {
                     // The client is behind by the whole queue: stop holding the leader for it
                     // and follow its pace, as an unstored stream does.
                     self.abandon(FillEnd::ClientQueue);
@@ -6179,15 +6512,9 @@ impl FillPump {
                         // Register waiter BEFORE the SeqCst queue check so `took()`
                         // can never miss this wakeup on AArch64.
                         drained.as_mut().enable();
-                        match self.queue.try_add(len) {
-                            Ok(()) => {
-                                queued = len;
-                                break;
-                            }
-                            Err(FillAddError::GlobalBudgetFull) => {
-                                break;
-                            }
-                            Err(FillAddError::ClientQueueFull) => {}
+                        if let Some(added) = self.queue.try_add(len) {
+                            queued = added;
+                            break;
                         }
                         if self.queue.bytes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                             break;
@@ -6201,9 +6528,7 @@ impl FillPump {
             }
         }
         if let Err(unsent) = self.tx.send((Ok(frame), queued)) {
-            if unsent.0.1 > 0 {
-                self.queue.took(unsent.0.1);
-            }
+            self.queue.took(unsent.0.1);
             // The client left. The render still completes for the store.
             return self.commit.is_some();
         }
@@ -6228,9 +6553,7 @@ impl http_body::Body for FillReader {
         let this = self.get_mut();
         this.rx.poll_recv(cx).map(|item| {
             item.map(|(frame, queued)| {
-                if queued > 0 {
-                    this.queue.took(queued);
-                }
+                this.queue.took(queued);
                 frame
             })
         })
@@ -6241,9 +6564,7 @@ impl Drop for FillReader {
     fn drop(&mut self) {
         self.rx.close();
         while let Ok((_, queued)) = self.rx.try_recv() {
-            if queued > 0 {
-                self.queue.took(queued);
-            }
+            self.queue.took(queued);
         }
     }
 }
@@ -6482,6 +6803,34 @@ const COLLECT_PRESIZE_CAP: u64 = 1 << 20;
 /// Starting capacity when no length is declared.
 const COLLECT_DEFAULT_CAPACITY: usize = 64 * 1024;
 
+/// Try one bounded read on the descriptor already selected by the resolver.
+/// The caller must reserve the whole body first. Only an exact read commits
+/// bytes. A cold page, short read or unsupported filesystem leaves the same
+/// buffer available for a complete retry on the blocking pool.
+#[cfg(target_os = "linux")]
+fn read_resident_fill(file: &hj_core::FileBody, buf: &mut Vec<u8>) -> bool {
+    const LIMIT: u64 = 64 * 1024;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(fd) = file.file.as_ref() else {
+        return false;
+    };
+    if file.range.is_some()
+        || !(1..=LIMIT).contains(&file.len)
+        || !*ENABLED
+            .get_or_init(|| std::env::var_os("HJ_FILE_FILL_NOWAIT").is_none_or(|v| v != "0"))
+    {
+        return false;
+    }
+    *buf = vec![0; file.len as usize];
+    let read = rustix::io::preadv2(
+        fd,
+        &mut [std::io::IoSliceMut::new(buf)],
+        0,
+        rustix::io::ReadWriteFlags::NOWAIT,
+    );
+    matches!(read, Ok(n) if n == buf.len())
+}
+
 async fn blocking_file_fill(
     lease: BodyBufferLease,
     read: impl FnOnce() -> (Option<Bytes>, hj_core::FileBody) + Send + 'static,
@@ -6577,6 +6926,13 @@ async fn collect_body(
             if !lease.reserve(len) {
                 return Collected::Passthrough(Body::File(f));
             }
+            let mut bytes = Vec::new();
+            #[cfg(target_os = "linux")]
+            if len <= max_obj_bytes && read_resident_fill(&f, &mut bytes) {
+                // The bridge yields between jobs. Finish an exact read without
+                // parking this response with its body budget still charged.
+                return Collected::Buffered(Bytes::from(bytes), Some(lease));
+            }
             blocking_file_fill(lease, move || {
                 if f.file.is_none() {
                     match std::fs::File::open(&f.path) {
@@ -6585,8 +6941,11 @@ async fn collect_body(
                     }
                 }
                 let bytes = usize::try_from(len).ok().and_then(|len| {
-                    let mut bytes = vec![0; len];
                     use std::os::unix::fs::FileExt;
+                    if bytes.is_empty() {
+                        bytes = vec![0; len];
+                    }
+                    debug_assert_eq!(bytes.len(), len);
                     f.file.as_ref()?.read_exact_at(&mut bytes, start).ok()?;
                     Some(Bytes::from(bytes))
                 });

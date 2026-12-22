@@ -9,18 +9,17 @@
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-
 use crate::Msg;
 use crate::fmt;
+
+mod archive;
 
 const WRITER_BUF_CAPACITY: usize = 256 * 1024;
 const GZIP_READ_BUF_CAPACITY: usize = 128 * 1024;
@@ -28,6 +27,8 @@ const MAX_ARCHIVE_JOBS: usize = 4;
 /// A record waits at most this long for company before its flush. Bridged requests log one record
 /// each, so at tens of requests a second a shorter window never batches and costs a flush per line.
 const ACCESS_COALESCE: Duration = Duration::from_millis(250);
+/// A chunk this large comes from a core that is filling them (64 KiB each): the next one is close.
+const BURST_CHUNK_MIN: usize = 32 * 1024;
 const MAX_RETAINED_RECORD_BYTES: usize = 16 * 1024;
 
 pub(crate) struct ArchiveSlots {
@@ -122,6 +123,7 @@ enum WriteError {
 }
 
 impl Writer {
+    #[cfg(test)]
     fn open(cfg: RollConfig) -> io::Result<Self> {
         Self::open_with_archiver(cfg, Arc::new(gzip_file))
     }
@@ -366,27 +368,24 @@ fn with_gz(path: &Path) -> PathBuf {
 /// `SCHED_IDLE` background thread by the caller). The archive name must be free:
 /// an occupant, including a dangling link, fails the roll and leaves `src` in place.
 fn gzip_file(src: &Path) -> io::Result<()> {
-    use std::io::copy;
-
     // Serialize background log-archive compression across vhosts so bursty
     // log rolls never gang-schedule multiple deflate encoders onto serving cores.
-    static GZIP_SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = GZIP_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    static GZIP_SERIALIZE: std::sync::Mutex<Option<archive::Scratch>> = std::sync::Mutex::new(None);
+    let mut guard = GZIP_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
 
     let dst = with_gz(src);
-    let input = OpenOptions::new()
+    let mut input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(src)?;
     let out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
-    // Level 1 + SIMD `zlib-rs` + 128 KiB read/write buffering on a `SCHED_IDLE` thread:
-    // ~16x fewer read/write syscalls and ~4x faster deflate, never preempting serving cores.
-    let mut reader = BufReader::with_capacity(GZIP_READ_BUF_CAPACITY, input);
-    let writer = BufWriter::with_capacity(GZIP_READ_BUF_CAPACITY, out);
-    let mut encoder = GzEncoder::new(writer, Compression::fast());
-    copy(&mut reader, &mut encoder)?;
-    let mut writer = encoder.finish()?;
+    let mut writer = BufWriter::with_capacity(GZIP_READ_BUF_CAPACITY, out);
+    // On an interrupted roll discard the partial encoder state. Return it
+    // to the next job only after finishing and flushing the entire member.
+    let mut scratch = guard.take().unwrap_or_default();
+    scratch.archive(&mut input, &mut writer)?;
     writer.flush()?;
+    *guard = Some(scratch);
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -489,7 +488,6 @@ fn run_with_archiver(
     archiver: Archiver,
     coalesce_access: bool,
 ) {
-    let depth = &state.depth;
     let mut writer = match Writer::open_with_archiver(cfg.clone(), archiver.clone()) {
         Ok(w) => Some(w),
         Err(e) => {
@@ -519,31 +517,36 @@ fn run_with_archiver(
             // depth (#8) and then share the single write path below.
             let mut raw_chunk: Option<Vec<u8>> = None;
             if let Some(queued) = msg.as_ref() {
-                state
-                    .queued_bytes
-                    .fetch_sub(queued.queued_bytes(), Ordering::Relaxed);
+                let lines = match queued {
+                    Msg::Chunk(_, n) => u64::from(*n),
+                    Msg::Line(_) | Msg::Record(..) => 1,
+                    Msg::Reopen | Msg::Shutdown(_) => 0,
+                };
+                if lines != 0 {
+                    state.release(lines, queued.queued_bytes());
+                }
             }
             let to_write: Option<Cow<'_, str>> = match msg.take() {
                 Some(Msg::Line(line)) => {
                     coalesce_until = None;
                     saw_chunk = false;
-                    depth.fetch_sub(1, Ordering::Relaxed);
                     Some(Cow::Owned(line))
                 }
-                Some(Msg::Chunk(bytes, lines)) => {
-                    if writer
+                Some(Msg::Chunk(bytes, _)) => {
+                    let filled = writer
                         .as_ref()
-                        .is_some_and(|w| w.file.buffer().len() >= 64 * 1024)
-                    {
-                        coalesce_until = None;
+                        .is_some_and(|w| w.file.buffer().len() >= 64 * 1024);
+                    if !coalesce_access || filled || bytes.len() >= BURST_CHUNK_MIN {
+                        saw_chunk = true;
+                    } else if coalesce_until.is_none() {
+                        // A few lines from an idle core, not a burst: they wait for
+                        // company as single records do.
+                        coalesce_until = Some(Instant::now() + ACCESS_COALESCE);
                     }
-                    saw_chunk = true;
-                    depth.fetch_sub(u64::from(lines), Ordering::Relaxed);
                     raw_chunk = Some(bytes);
                     None
                 }
                 Some(Msg::Record(record, format, extra)) => {
-                    depth.fetch_sub(1, Ordering::Relaxed);
                     if coalesce_access && coalesce_until.is_none() {
                         coalesce_until = Some(Instant::now() + ACCESS_COALESCE);
                     }
@@ -569,6 +572,7 @@ fn run_with_archiver(
                     None
                 }
                 Some(Msg::Shutdown(ack)) => {
+                    state.close();
                     if let Some(w) = writer.as_mut() {
                         let _ = w.flush();
                         w.finish_archive_jobs();
@@ -950,10 +954,7 @@ mod tests {
         });
 
         let queue = |line: &str| {
-            state
-                .depth
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tx.send(Msg::Line(line.to_string())).unwrap();
+            crate::send_or_warn(&tx, &state, Msg::Line(line.to_string()), "test");
         };
         queue(&"trigger".repeat(12));
         tokio::time::timeout(Duration::from_secs(1), started_rx)
@@ -968,9 +969,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let live = std::fs::read_to_string(&path).unwrap_or_default();
-                if state.depth.load(std::sync::atomic::Ordering::Relaxed) == 0
-                    && live.contains("after one\nafter two\n")
-                {
+                if state.usage() == (0, 0) && live.contains("after one\nafter two\n") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1002,7 +1001,7 @@ mod tests {
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "gz")),
             "the admitted delayed archive is compressed before shutdown returns"
         );
-        assert_eq!(state.depth.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(state.usage(), (0, 0));
         assert_eq!(state.dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -111,6 +111,11 @@ pub(crate) const DEFAULT_LEVEL: u32 = 6;
 #[derive(Clone, Copy, Debug)]
 pub struct ProgressiveBody;
 
+/// Explicit proxy route opt-in. Preserve the original framing separately
+/// because an encoder removes Content-Length before bridge dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct SizedProxyStream(pub u64);
+
 /// Response-extension marker set by the static handler on a bodyless HEAD 200 or
 /// 304 for an identity representation of this many bytes. It lets compression
 /// stamp the headers the matching GET would carry (Content-Encoding, the ETag
@@ -546,7 +551,8 @@ impl Compress {
     fn apply(&self, resp: &mut Response, enc: Encoding) {
         let levels = self.levels();
 
-        let progressive = resp.extensions().get::<ProgressiveBody>().is_some();
+        let progressive = resp.extensions().get::<ProgressiveBody>().is_some()
+            || resp.extensions().get::<SizedProxyStream>().is_some();
         let proxied = resp.extensions().get::<hj_core::ProxiedBody>().is_some();
         // Swap the body out so we can transform it.
         let body = std::mem::replace(resp.body_mut(), Body::Empty);
@@ -571,7 +577,7 @@ impl Compress {
                 }
             },
             Body::Stream(s) => {
-                resp.headers_mut().remove(CONTENT_LENGTH);
+                let declared = resp.headers_mut().remove(CONTENT_LENGTH);
                 let stream = CompressStream::new(s, enc, &levels);
                 let stream = if proxied {
                     // #866 streams this body unbuffered; batching here would hold a
@@ -579,6 +585,17 @@ impl Compress {
                     stream.flush_when_idle()
                 } else if progressive {
                     stream.flush_first_when_idle()
+                } else {
+                    stream
+                };
+                static KNOWN_SIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let stream = if enc == Encoding::Zstd
+                    && *KNOWN_SIZE.get_or_init(|| {
+                        std::env::var_os("HJ_ZSTD_SIZE_HINT").is_some_and(|v| v == "1")
+                    })
+                    && let Some(bytes) = declared.and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                {
+                    stream.with_size_hint(bytes)
                 } else {
                     stream
                 };

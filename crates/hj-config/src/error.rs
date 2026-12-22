@@ -32,3 +32,43 @@ pub enum ConfigError {
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
+
+/// `error` with the causes below it that its own text leaves out. `quick_xml` says "ill-formed
+/// XML" and names the tag only in the error's source.
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let part = error.to_string();
+        if !text.contains(&part) {
+            text = format!("{text}: {part}");
+        }
+        cause = error.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_causes;
+
+    #[test]
+    fn a_malformed_file_names_its_broken_tag() {
+        #[derive(serde::Deserialize, Debug)]
+        struct Any {
+            #[serde(rename = "b")]
+            _b: Option<String>,
+        }
+        for (text, named) in [
+            ("<a><listener></listner></a>", "listner"),
+            ("<a><b>&nosuch;</b></a>", "nosuch"),
+        ] {
+            let error = match quick_xml::de::from_str::<Any>(text) {
+                Err(error) => error,
+                Ok(any) => panic!("{text} parsed as {any:?}"),
+            };
+            let message = with_causes(&error);
+            assert!(message.contains(named), "{text}: {message}");
+        }
+    }
+}

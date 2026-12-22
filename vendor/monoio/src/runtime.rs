@@ -24,6 +24,7 @@ thread_local! {
         unpark_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
         waker_sender_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
         tasks: Default::default(),
+        ready_at_start: std::cell::Cell::new(0),
         time_handle: None,
         blocking_handle: crate::blocking::BlockingHandle::Empty(crate::blocking::BlockingStrategy::Panic),
     };
@@ -31,9 +32,22 @@ thread_local! {
 
 scoped_thread_local!(pub(crate) static CURRENT: Context);
 
+/// Number of runnable tasks when this local dispatch batch began. A hint
+/// for grouping writes only. Tasks can wake while the batch is in flight.
+/// Returns zero outside the local task loop.
+#[inline]
+pub fn ready_batch_size() -> usize {
+    if CURRENT.is_set() {
+        CURRENT.with(|ctx| ctx.ready_at_start.get())
+    } else {
+        0
+    }
+}
+
 pub(crate) struct Context {
     /// Owned task set and local run queue
     pub(crate) tasks: TaskQueue,
+    ready_at_start: std::cell::Cell<usize>,
 
     /// Thread id(not the kernel thread id but a generated unique number)
     pub(crate) thread_id: usize,
@@ -66,6 +80,7 @@ impl Context {
             unpark_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             waker_sender_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             tasks: TaskQueue::default(),
+            ready_at_start: std::cell::Cell::new(0),
             time_handle: None,
             blocking_handle,
         }
@@ -78,6 +93,7 @@ impl Context {
         Self {
             thread_id,
             tasks: TaskQueue::default(),
+            ready_at_start: std::cell::Cell::new(0),
             time_handle: None,
         }
     }
@@ -153,7 +169,9 @@ impl<D> Runtime<D> {
                 loop {
                     loop {
                         // Consume all tasks(with max round to prevent io starvation)
-                        let mut max_round = self.context.tasks.len() * 2;
+                        let ready = self.context.tasks.len();
+                        self.context.ready_at_start.set(ready);
+                        let mut max_round = ready * 2;
                         while let Some(t) = self.context.tasks.pop() {
                             t.run();
                             if max_round == 0 {
@@ -164,6 +182,7 @@ impl<D> Runtime<D> {
                             }
                         }
 
+                        self.context.ready_at_start.set(0);
                         // Check main future
                         while should_poll() {
                             // check if ready

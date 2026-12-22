@@ -6,8 +6,8 @@
 //! `-<seq>` suffix) and the predecessor is unlinked, so a published file's bytes
 //! can never change under a reader — an in-flight hit either reads exactly the
 //! bytes its resident metadata describes or gets a clean `Err` (fail-closed
-//! miss). Publish is `.tmp` + `rename` (atomic on one
-//! filesystem); no fsync — tmpfs has no durability to buy, and the cache is
+//! miss). The temporary file gets a final name with a no-replace rename
+//! or a hard link. There is no fsync because the cache is
 //! disposable on a host reboot anyway.
 //!
 //! Each file is fully self-describing (versioned header + the complete key +
@@ -23,9 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(test)]
-use std::io::{Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -108,10 +106,8 @@ const SCAN_MAX_THREADS: usize = 8;
 /// UNIFORM layout keeps every reader/writer/streaming-offset on one constant.
 const HEADER_LEN: u64 = 80;
 
-/// (#323) Bodies at or above this are served as a zero-copy mmap view of the
-/// immutable container; below it one read(2) into spare capacity is cheaper
-/// than map + minor faults + TLB shootdown on drop.
-const MMAP_BODY_MIN: u64 = 512 * 1024;
+/// Above this size read only the header and the body, skipping the metadata.
+const SINGLE_READ_BODY_LIMIT: u64 = 512 * 1024;
 const TAG_LEN: usize = 16;
 const FLAG_PRIVATE: u16 = 1 << 0;
 const FLAG_STATIC: u16 = 1 << 1;
@@ -209,20 +205,58 @@ pub struct StoredBodyFile {
 pub(crate) struct PreparedEntry {
     leaf: fs::File,
     tmp_name: String,
-    tmp_path: PathBuf,
-    live_tmp_files: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+    boot_registration: Option<TempRegistration>,
     tmp_unlinked: bool,
     dir: PathBuf,
     hex: String,
     final_ext: &'static str,
-    first_seq: u64,
     disk_total: u32,
+}
+
+struct TempRegistration {
+    files: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+enum Publication {
+    Moved,
+    Linked,
+}
+
+impl PreparedEntry {
+    fn publish_name(&self, name: &str, try_rename: bool) -> rustix::io::Result<Publication> {
+        use rustix::fs;
+        #[cfg(target_os = "linux")]
+        if try_rename {
+            use rustix::io::Errno;
+            match fs::renameat_with(
+                &self.leaf,
+                self.tmp_name.as_str(),
+                &self.leaf,
+                name,
+                fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(Publication::Moved),
+                // A filesystem or syscall filter may lack no-replace renames.
+                Err(Errno::NOSYS | Errno::OPNOTSUPP | Errno::INVAL | Errno::PERM) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        fs::linkat(
+            &self.leaf,
+            self.tmp_name.as_str(),
+            &self.leaf,
+            name,
+            fs::AtFlags::empty(),
+        )?;
+        Ok(Publication::Linked)
+    }
 }
 
 impl Drop for PreparedEntry {
     fn drop(&mut self) {
-        if let Some(live_tmp_files) = &self.live_tmp_files {
-            live_tmp_files.lock().remove(&self.tmp_path);
+        if let Some(registration) = &self.boot_registration {
+            registration.files.lock().remove(&registration.path);
         }
         if !self.tmp_unlinked {
             let _ = rustix::fs::unlinkat(
@@ -551,7 +585,13 @@ impl DiskStore {
     }
 
     fn display_dir(&self, hex: &str) -> PathBuf {
-        self.root.join(&hex[0..1]).join(&hex[1..2]).join(&hex[2..3])
+        // Keep room for three directories and a versioned container name.
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + 48);
+        path.push(&self.root);
+        path.push(&hex[0..1]);
+        path.push(&hex[1..2]);
+        path.push(&hex[2..3]);
+        path
     }
 
     /// Attempt one no-symlink open from the pinned root. `None` means this
@@ -680,14 +720,19 @@ impl DiskStore {
         let dir = self.display_dir(&hex);
         let first_seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("{hex}-{first_seq}{final_ext}.tmp");
-        let tmp_path = dir.join(&tmp_name);
-        let (mut tmp_file, live_tmp_files) = if self.boot_scan_pending.load(Ordering::Acquire) {
+        let (mut tmp_file, boot_registration) = if self.boot_scan_pending.load(Ordering::Acquire) {
             let mut live_tmp_files = self.live_tmp_files.lock();
             let tmp_file = create_private_file_at(&leaf, &tmp_name)?;
             if self.boot_scan_pending.load(Ordering::Acquire) {
-                live_tmp_files.insert(tmp_path.clone());
-                drop(live_tmp_files);
-                (tmp_file, Some(self.live_tmp_files.clone()))
+                let path = dir.join(&tmp_name);
+                live_tmp_files.insert(path.clone());
+                (
+                    tmp_file,
+                    Some(TempRegistration {
+                        files: self.live_tmp_files.clone(),
+                        path,
+                    }),
+                )
             } else {
                 (tmp_file, None)
             }
@@ -698,18 +743,16 @@ impl DiskStore {
         let mut prepared = PreparedEntry {
             leaf,
             tmp_name,
-            tmp_path,
-            live_tmp_files,
+            boot_registration,
             tmp_unlinked: false,
             dir,
             hex,
             final_ext,
-            first_seq,
             disk_total: 0,
         };
         write(&mut tmp_file)?;
         // Compute allocated disk bytes (`fstat`) and close the temp fd off-lock
-        // so `publish_entry` under `page_commit` + shard write only does `linkat`+`unlinkat`.
+        // so only publication itself runs under the shard write lock.
         let metadata = tmp_file.metadata()?;
         prepared.disk_total = allocated_bytes_from_metadata(&metadata, logical_total);
         drop(tmp_file);
@@ -853,47 +896,49 @@ impl DiskStore {
 
     /// Atomically publish a prepared entry. A dropped/unpublished preparation
     /// removes only its private temp file.
-    pub(crate) fn publish_entry(&self, mut prepared: PreparedEntry) -> io::Result<(PathBuf, u32)> {
-        // Publish by HARD-LINKING the tmp into its final name, which FAILS if that name already
-        // exists — so a published version file is never silently overwritten (the warm-window bug;
-        // plain `rename` clobbers). Then drop the tmp name. `seq` is seeded past any prior run at
-        // open(), so a collision (hence a retry) is effectively never hit; the loop is a backstop.
-        let disk_total = prepared.disk_total;
-        let mut seq = prepared.first_seq;
+    pub(crate) fn publish_entry(&self, prepared: PreparedEntry) -> io::Result<(PathBuf, u32)> {
+        self.publish_using(prepared, cfg!(target_os = "linux"))
+    }
+
+    fn publish_using(
+        &self,
+        mut prepared: PreparedEntry,
+        try_rename: bool,
+    ) -> io::Result<(PathBuf, u32)> {
+        // The first candidate name is already present in the temporary name. Allocate a
+        // different one only on a collision. Never replace another published version.
+        let mut path = std::mem::take(&mut prepared.dir);
+        let mut name = std::borrow::Cow::Borrowed(
+            prepared
+                .tmp_name
+                .strip_suffix(".tmp")
+                .ok_or_else(|| io::Error::other("invalid temporary cache filename"))?,
+        );
         loop {
-            let final_name = format!("{}-{seq}{}", prepared.hex, prepared.final_ext);
-            let final_path = prepared.dir.join(&final_name);
-            let link_res = if self.boot_scan_pending.load(Ordering::Acquire) {
+            path.push(name.as_ref());
+            let result = if self.boot_scan_pending.load(Ordering::Acquire) {
                 let mut live_files = self.live_files.lock();
-                let res = rustix::fs::linkat(
-                    &prepared.leaf,
-                    prepared.tmp_name.as_str(),
-                    &prepared.leaf,
-                    final_name.as_str(),
-                    rustix::fs::AtFlags::empty(),
-                );
-                if res.is_ok() && self.boot_scan_pending.load(Ordering::Acquire) {
-                    live_files.insert(final_path.clone());
+                let result = prepared.publish_name(&name, try_rename);
+                if result.is_ok() && self.boot_scan_pending.load(Ordering::Acquire) {
+                    live_files.insert(path.clone());
                 }
-                res
+                result
             } else {
-                rustix::fs::linkat(
-                    &prepared.leaf,
-                    prepared.tmp_name.as_str(),
-                    &prepared.leaf,
-                    final_name.as_str(),
-                    rustix::fs::AtFlags::empty(),
-                )
+                prepared.publish_name(&name, try_rename)
             };
-            match link_res {
-                Ok(()) => {
-                    if Self::unlink_at(&prepared.leaf, OsStr::new(&prepared.tmp_name)).is_ok() {
-                        prepared.tmp_unlinked = true;
-                    }
-                    return Ok((final_path, disk_total));
+            match result {
+                Ok(method) => {
+                    prepared.tmp_unlinked = matches!(method, Publication::Moved)
+                        || Self::unlink_at(&prepared.leaf, OsStr::new(&prepared.tmp_name)).is_ok();
+                    return Ok((path, prepared.disk_total));
                 }
                 Err(rustix::io::Errno::EXIST) => {
-                    seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    path.pop();
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    name = std::borrow::Cow::Owned(format!(
+                        "{}-{seq}{}",
+                        prepared.hex, prepared.final_ext
+                    ));
                 }
                 Err(e) => return Err(rustix_io(e)),
             }
@@ -1001,6 +1046,14 @@ impl DiskStore {
         header[6..8].copy_from_slice(&FLAG_STATIC.to_le_bytes());
         header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
         header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        // Static records have no expiry fields. Keep the extra identity in
+        // that authenticated space so existing readers retain their layout.
+        if let Some(change) = file_id.change {
+            header[16..20].copy_from_slice(b"FID1");
+            header[20..28].copy_from_slice(&change.device.to_le_bytes());
+            header[28..36].copy_from_slice(&change.seconds.to_le_bytes());
+            header[36..40].copy_from_slice(&change.nanos.to_le_bytes());
+        }
         // (security #260) Same integrity treatment + uniform tag slot as pages.
         let tag = integrity_tag(&header[..64], &meta);
         header[64..80].copy_from_slice(&tag);
@@ -1017,12 +1070,19 @@ impl DiskStore {
     /// never partial bytes. `expected_len` is the length the index recorded at
     /// persist time; any disagreement is corruption.
     ///
-    /// (#323) Bodies at or above [`MMAP_BODY_MIN`] are memory-mapped instead of
-    /// copied: the returned `Bytes` is a zero-copy view of the tmpfs page-cache
-    /// pages themselves. Smaller bodies stay on the read(2) path (one syscall
-    /// beats map+fault+TLB-shootdown at that size) but skip the zero-fill by
-    /// appending into spare capacity.
+    /// The returned storage must survive changes to the underlying file. A
+    /// private mapping could still fault on access if the file is truncated.
     pub fn read_body(&self, path: &Path, expected_len: u32) -> Result<Bytes, ReadError> {
+        Ok(self.read_body_slice(path, expected_len)?.0)
+    }
+
+    /// [`Self::read_body`], and the size of the buffer that the body is a slice of: a small
+    /// container is read in one call and keeps its metadata alive with the body.
+    pub fn read_body_slice(
+        &self,
+        path: &Path,
+        expected_len: u32,
+    ) -> Result<(Bytes, usize), ReadError> {
         self.read_body_inner(path, expected_len, false)
     }
 
@@ -1030,7 +1090,7 @@ impl DiskStore {
     /// decompression or background compression) using a thread-local pooled
     /// buffer when small, avoiding per-read heap allocation and page faults.
     pub fn read_body_pooled(&self, path: &Path, expected_len: u32) -> Result<Bytes, ReadError> {
-        self.read_body_inner(path, expected_len, true)
+        Ok(self.read_body_inner(path, expected_len, true)?.0)
     }
 
     fn read_body_inner(
@@ -1038,11 +1098,11 @@ impl DiskStore {
         path: &Path,
         expected_len: u32,
         pooled: bool,
-    ) -> Result<Bytes, ReadError> {
+    ) -> Result<(Bytes, usize), ReadError> {
         let (mut f, metadata) = self.open_path_with_metadata(path, false)?;
         let file_len = metadata.len();
-        const SMALL_SINGLE_READ_MAX: u64 = MMAP_BODY_MIN + 4096;
-        if (expected_len as u64) < MMAP_BODY_MIN
+        const SMALL_SINGLE_READ_MAX: u64 = SINGLE_READ_BODY_LIMIT + 4096;
+        if (expected_len as u64) < SINGLE_READ_BODY_LIMIT
             && file_len >= HEADER_LEN
             && file_len <= SMALL_SINGLE_READ_MAX
         {
@@ -1103,12 +1163,13 @@ impl DiskStore {
                 }
                 return Err(ReadError::Corrupt("body shorter than header declared"));
             }
+            let held_bytes = buf.capacity();
             let bytes = if pooled && buf.capacity() <= READ_SCRATCH_MAX {
                 Bytes::from_owner(PooledReadBuf(buf))
             } else {
                 Bytes::from(buf)
             };
-            return Ok(bytes.slice(start..end));
+            return Ok((bytes.slice(start..end), held_bytes));
         }
         let mut header = [0u8; HEADER_LEN as usize];
         f.read_exact(&mut header)?;
@@ -1116,29 +1177,15 @@ impl DiskStore {
         if body_len != expected_len {
             return Err(ReadError::Corrupt("body length disagrees with index"));
         }
-        let body_start = HEADER_LEN + meta_len as u64;
-        if body_len as u64 >= MMAP_BODY_MIN {
-            // SAFETY: an HJPC container is immutable once hard-linked into the
-            // fanout — bodies are written to a `.tmp` then linked, dict
-            // recompression writes a NEW file and unlinks the old one, and
-            // teardown UNLINKS (never truncates), which leaves already-mapped
-            // pages intact until the map drops. `validate_header` has proven
-            // `file_len` covers the mapped range, so no access can fault past
-            // EOF. This rests on httpjet being the only writer of the store root:
-            // another principal truncating a mapped container would raise SIGBUS
-            // on the next access. Keep the root unwritable to anything else (the
-            // lsphp sandbox runbook isolates /dev/shm/jetcache from PHP workers).
-            //
-            // Populated at map time: every reader (the egress copy, an encoder, the
-            // hot tier) walks the whole body, so mapping it up front replaces one
-            // fault per touched fault-around window with a single kernel pass.
-            let map = unsafe { memmap2::MmapOptions::new().populate().map(&f) }?;
-            let start = body_start as usize;
-            return Ok(Bytes::from_owner(map).slice(start..start + body_len as usize));
+        f.seek(SeekFrom::Start(HEADER_LEN + u64::from(meta_len)))?;
+        let mut body = Vec::new();
+        body.try_reserve_exact((body_len as usize).saturating_add(1))
+            .map_err(io::Error::other)?;
+        if f.take(u64::from(body_len)).read_to_end(&mut body)? != body_len as usize {
+            return Err(ReadError::Corrupt("container body truncated"));
         }
-        let mut body = vec![0u8; body_len as usize];
-        std::os::unix::fs::FileExt::read_exact_at(&f, &mut body, body_start)?;
-        Ok(Bytes::from(body))
+        let held_bytes = body.capacity();
+        Ok((Bytes::from(body), held_bytes))
     }
 
     /// Resolve the immutable cache file and byte range that contains the body
@@ -1891,6 +1938,19 @@ fn read_static_meta_file_with_metadata(
         mtime_secs: c.u64()?,
         mtime_nanos: c.u32()?,
         inode: c.u64()?,
+        change: if &header[16..20] == b"FID1" {
+            let mut stamp = Cursor {
+                buf: &header[20..40],
+                pos: 0,
+            };
+            Some(crate::store::FileChange {
+                device: stamp.u64()?,
+                seconds: stamp.u64()? as i64,
+                nanos: stamp.u32()?,
+            })
+        } else {
+            None
+        },
     };
     let content_type = Arc::<str>::from(c.string()?);
     let etag = c.string()?;
@@ -2001,7 +2061,37 @@ fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>
             "tag/header count over format bound",
         ));
     }
-    let mut m = Vec::with_capacity(512);
+    // Compute the exact encoded length before copying. This also rejects an
+    // oversized entry without growing a multi-megabyte scratch allocation.
+    let fixed = 4 + 1 + 2 + 2;
+    let fields = [
+        key.host.len(),
+        key.path.len(),
+        key.normalized_query.len(),
+        key.vary_value.len(),
+        entry.identity.len(),
+        entry.vary_cookie_name.len(),
+        entry.vary_value.len(),
+    ];
+    let length = fields
+        .into_iter()
+        .chain(entry.tags.iter().map(|s| s.len()))
+        .chain(
+            entry
+                .headers
+                .iter()
+                .flat_map(|(n, v)| [n.as_str().len(), v.len()]),
+        )
+        .fold(fixed as usize, |sum, n| {
+            sum.saturating_add(4).saturating_add(n)
+        });
+    if length > MAX_META_LEN as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "meta block over format bound",
+        ));
+    }
+    let mut m = Vec::with_capacity(length);
     m.extend_from_slice(&key.vhost_id.to_le_bytes());
     m.push(key.secure as u8);
     push_lp(&mut m, key.host.as_bytes());
@@ -2020,12 +2110,7 @@ fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>
         push_lp(&mut m, n.as_str().as_bytes());
         push_lp(&mut m, v.as_bytes());
     }
-    if m.len() as u64 > MAX_META_LEN as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "meta block over format bound",
-        ));
-    }
+    debug_assert_eq!(m.len(), length);
     Ok(m)
 }
 
@@ -2080,7 +2165,12 @@ fn validate_header(header: &[u8], hlen: u64, file_len: u64) -> Result<(u32, u32)
 /// Process-lifetime integrity key (security #260). Installed once at startup from
 /// a 0600 keyfile; when absent (tests / opt-out) tags are written as ZEROS and
 /// verification is skipped, preserving the old behavior for ephemeral test stores.
-static INTEGRITY_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+type IntegrityMac = aws_lc_rs::hmac::Key;
+static INTEGRITY_KEY: std::sync::OnceLock<IntegrityMac> = std::sync::OnceLock::new();
+
+fn keyed_mac(key: &[u8; 32]) -> IntegrityMac {
+    IntegrityMac::new(aws_lc_rs::hmac::HMAC_SHA256, key)
+}
 
 /// Install the 32-byte jetcache integrity key from an already-validated reader.
 /// Until a key is installed, containers carry zero tags and verification accepts
@@ -2088,7 +2178,7 @@ static INTEGRITY_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new()
 pub fn install_integrity_key(mut reader: impl std::io::Read) -> std::io::Result<()> {
     let mut key = [0u8; 32];
     reader.read_exact(&mut key)?;
-    let _ = INTEGRITY_KEY.set(key);
+    let _ = INTEGRITY_KEY.set(keyed_mac(&key));
     Ok(())
 }
 
@@ -2115,23 +2205,27 @@ pub fn create_integrity_key(path: &std::path::Path) -> std::io::Result<()> {
         .open(path)?;
     f.write_all(&key)?;
     let _ = f.sync_all();
-    let _ = INTEGRITY_KEY.set(key);
+    let _ = INTEGRITY_KEY.set(keyed_mac(&key));
     Ok(())
 }
 
 /// Truncated HMAC-SHA256 over (header_fields || meta). Zeros when no key installed.
 fn integrity_tag(prefix: &[u8], meta: &[u8]) -> [u8; TAG_LEN] {
-    let Some(key) = INTEGRITY_KEY.get() else {
+    let Some(template) = INTEGRITY_KEY.get() else {
         return [0u8; TAG_LEN];
     };
-    use hmac::{KeyInit, Mac, SimpleHmac};
-    type HmacSha256 = SimpleHmac<sha2::Sha256>;
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("hmac accepts any key len");
+    sign_metadata(template, prefix, meta)
+}
+
+fn sign_metadata(template: &IntegrityMac, prefix: &[u8], meta: &[u8]) -> [u8; TAG_LEN] {
+    // Keep the exact persisted input and tag format. Each container gets
+    // its own context from the process key, including during a boot scan.
+    let mut mac = aws_lc_rs::hmac::Context::with_key(template);
     mac.update(prefix);
     mac.update(meta);
-    let out = mac.finalize().into_bytes();
+    let out = mac.sign();
     let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&out[..TAG_LEN]);
+    tag.copy_from_slice(&out.as_ref()[..TAG_LEN]);
     tag
 }
 
@@ -2239,6 +2333,25 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_integrity_context_matches_fresh_tags_across_containers() {
+        use hmac::{KeyInit, Mac};
+        let key = [17u8; 32];
+        let template = super::keyed_mac(&key);
+        for n in [0usize, 1, 127, 8192, 1024, 0] {
+            let header = [n as u8; 64];
+            let meta = vec![n as u8; n];
+            let mut fresh = hmac::SimpleHmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+            fresh.update(&header);
+            fresh.update(&meta);
+            let expected = fresh.finalize().into_bytes();
+            assert_eq!(
+                super::sign_metadata(&template, &header, &meta).as_slice(),
+                &expected[..super::TAG_LEN]
+            );
+        }
+    }
+
     use super::*;
     use std::time::Instant;
 
@@ -2301,14 +2414,14 @@ mod tests {
                 .unwrap();
             fs::OpenOptions::new()
                 .write(true)
-                .open(&prepared.tmp_path)
+                .open(&prepared.boot_registration.as_ref().unwrap().path)
                 .unwrap()
                 .set_modified(SystemTime::UNIX_EPOCH)
                 .unwrap();
             assert_eq!(store.scan(|_| true).tmp_removed, 0);
             assert_eq!(store.scan_static(|_| true).tmp_removed, 0);
-            assert!(prepared.tmp_path.exists());
-            let temporary = prepared.tmp_path.clone();
+            let temporary = prepared.boot_registration.as_ref().unwrap().path.clone();
+            assert!(temporary.exists());
             let (published, _) = store.publish_entry(prepared).unwrap();
             assert!(published.exists());
             assert!(!temporary.exists());
@@ -2623,8 +2736,45 @@ mod tests {
         let restarted = DiskStore::open(td.path()).unwrap();
         for _ in 0..2 {
             assert_eq!(restarted.scan(|_| true).loaded, 1);
-            assert_eq!(restarted.scan_static(|_| true).loaded, 1);
+            assert_eq!(
+                restarted
+                    .scan_static(|e| {
+                        assert_eq!(e.file_id, FileId::stat(&e.source_path).unwrap());
+                        true
+                    })
+                    .loaded,
+                1
+            );
         }
+    }
+
+    #[test]
+    fn legacy_static_record_without_change_time_is_stale_on_scan() {
+        let (td, disk) = store();
+        let source = td.path().join("legacy.css");
+        fs::write(&source, b"current").unwrap();
+        let mut old = FileId::stat(&source).unwrap();
+        old.change = None;
+        disk.write_static_entry(
+            1,
+            "/legacy.css",
+            &source,
+            old,
+            "text/css",
+            "etag",
+            "date",
+            b"earlier",
+        )
+        .unwrap();
+        drop(disk);
+        let restarted = DiskStore::open(td.path()).unwrap();
+        let scanned = restarted.scan_static(|entry| {
+            assert!(entry.file_id.change.is_none());
+            entry.file_id == FileId::stat(&entry.source_path).unwrap()
+        });
+        assert_eq!(scanned.loaded, 0);
+        assert_eq!(scanned.rejected, 1);
+        assert_eq!(scanned.corrupt_removed, 0);
     }
 
     #[test]
@@ -2778,17 +2928,12 @@ mod tests {
         assert_eq!(&bytes[..], body);
     }
 
-    /// (#323) A body at/above `MMAP_BODY_MIN` is served as an mmap view of the
-    /// immutable container: it must round-trip exactly, reject a length
-    /// disagreement, and stay readable after the file is UNLINKED while the
-    /// `Bytes` is still held (the teardown funnel unlinks; POSIX keeps mapped
-    /// pages alive until the map drops).
     #[test]
-    fn read_body_mmap_path_round_trips_and_survives_unlink() {
+    fn large_body_is_owned_and_survives_truncation_and_unlink() {
         let (_td, ds) = store();
         let k = key();
         let e = entry(PageScope::Public);
-        let body: Vec<u8> = (0..(MMAP_BODY_MIN as usize + 4096))
+        let body: Vec<u8> = (0..(SINGLE_READ_BODY_LIMIT as usize + 4096))
             .map(|i| (i * 31 % 251) as u8)
             .collect();
         let (path, _disk_total) = ds.write_entry(&k, &e, 0, &body, 1_750_000_000_123).unwrap();
@@ -2800,8 +2945,18 @@ mod tests {
         let bytes = ds.read_body(&path, body.len() as u32).expect("read_body");
         assert_eq!(&bytes[..], &body[..]);
 
+        let pooled = ds.read_body_pooled(&path, body.len() as u32).unwrap();
+        assert!(bytes.is_unique() && pooled.is_unique());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(ds.read_body(&path, body.len() as u32).is_err());
         fs::remove_file(&path).unwrap();
-        assert_eq!(&bytes[..], &body[..], "mapped view survives the unlink");
+        assert_eq!(&bytes[..], &body[..]);
+        assert_eq!(&pooled[..], &body[..]);
     }
 
     #[test]
@@ -2996,8 +3151,7 @@ mod tests {
     fn never_overwrites_a_published_version_file() {
         // Regression (#2): a write whose filename seq aliases an already-published file — the
         // warm-scan-window race where a fresh boot's counter restarts low — must NOT clobber the
-        // existing bytes. write_entry hard-links into the final name (refusing an existing one) and
-        // routes the colliding write to a fresh path.
+        // existing bytes. A collision routes the write to a fresh path.
         let (_td, ds) = store();
         let k = key();
         let e = entry(PageScope::Public);
@@ -3020,6 +3174,28 @@ mod tests {
         // Both files exist with their own bytes — the published version was never clobbered.
         assert_eq!(&ds.read_body(&p1, 3).unwrap()[..], b"OLD");
         assert_eq!(&ds.read_body(&p2, 3).unwrap()[..], b"NEW");
+    }
+
+    #[test]
+    fn hard_link_fallback_preserves_a_collision_after_the_boot_scan() {
+        let (_td, ds) = store();
+        ds.finish_boot_scan();
+        let write = |bytes: &[u8]| {
+            ds.seq.store(100, Ordering::Relaxed);
+            let prepared = ds
+                .prepare_entry(&key(), &entry(PageScope::Public), 0, bytes, 10)
+                .unwrap();
+            assert!(prepared.boot_registration.is_none());
+            let tmp = prepared.dir.join(&prepared.tmp_name);
+            let (path, _) = ds.publish_using(prepared, false).unwrap();
+            assert!(!tmp.exists());
+            path
+        };
+        let first = write(b"old");
+        let second = write(b"new");
+        assert_ne!(first, second);
+        assert_eq!(&ds.read_body(&first, 3).unwrap()[..], b"old");
+        assert_eq!(&ds.read_body(&second, 3).unwrap()[..], b"new");
     }
 
     #[test]

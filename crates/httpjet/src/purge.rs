@@ -196,13 +196,9 @@ fn classify(
 }
 
 /// Combine all `X-LiteSpeed-Purge` header lines into one directive string
-/// (non-UTF8 lines are skipped, as on the backend-response path).
+/// (decoded as on the backend-response path).
 fn combined_purge_directive(headers: &http::HeaderMap) -> Option<String> {
-    let parts: Vec<&str> = headers
-        .get_all(PURGE_HEADER)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
+    let parts: Vec<_> = crate::lscache::tag_header_lines(headers, PURGE_HEADER).collect();
     // Each line is its own command group, so one line's scope never covers another's.
     (!parts.is_empty()).then(|| parts.join(";"))
 }

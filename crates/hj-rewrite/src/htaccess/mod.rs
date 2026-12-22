@@ -17,6 +17,7 @@ mod mod_access;
 mod parse;
 pub use parse::HeaderCompatibilityDiagnostic;
 pub use parse::allowed_echo_header;
+pub use parse::chain_cookie_env_is_pure_suffix;
 mod php;
 mod scope_index;
 
@@ -1013,6 +1014,9 @@ pub struct Htaccess {
     /// Some `set_env_if` attribute reads `Query_String`, so route memoization
     /// cannot treat this `.htaccess` as query-agnostic.
     pub set_env_if_reads_query: bool,
+    /// Some directive or rewrite rule may set or unset `HTTP_ACCEPT_ENCODING` or
+    /// `QUERY_STRING`, which a route memo takes from each request it answers.
+    pub sets_per_request_env: bool,
     /// Some `Allow from`/`Deny from` operand is `env=NAME`, so this file's access
     /// verdict depends on the request env.
     pub(crate) access_reads_env: bool,
@@ -1104,6 +1108,9 @@ pub struct Htaccess {
     pub(crate) header_memo: [access_memo::AccessMatchMemo; 2],
     /// Some header directive has a scope or `expr=` matcher, so the memo pays off.
     pub(crate) header_memo_useful: bool,
+    /// Some header directive has an `expr=` matcher, the only one that reads the requested
+    /// URL. Without one the pages of a front controller share a single memo entry.
+    pub(crate) header_memo_by_url: bool,
 }
 
 #[derive(Debug, Clone)]

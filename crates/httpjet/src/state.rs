@@ -274,6 +274,7 @@ pub struct ServerState {
     /// gzip response compression (type-gated).
     pub compress: Arc<Compress>,
     pub buffered_work: Arc<crate::buffered_work::BufferedWork>,
+    pub proxy_first_byte_routes: Arc<[crate::pipeline::FirstByteRoute]>,
     /// Host-owned expires transform state; invoked directly by
     /// `pipeline::apply_response_transforms` alongside the other fixed host
     /// stages (cache-small-static → expires → sub_filter → compress →
@@ -324,6 +325,7 @@ pub struct ServerState {
     /// Origin full-page cache (LSCache equivalent). `None` unless the operator
     /// passed `--page-cache`; when `None` the pipeline cache hooks are inert.
     pub page_cache: Option<Arc<hj_pagecache::PageStore>>,
+    pub(crate) publications: Arc<crate::lscache::publication::Publisher>,
     /// (dedup) Per-vhost zstd dictionaries (+ optional global fallback) for INTERNALLY storing
     /// cached bodies far smaller (`--page-cache-dict-vhost`, `--page-cache-dict`). A vhost with no
     /// matching dict and no fallback stores identity (today's behaviour). When a dict resolves,
@@ -782,6 +784,103 @@ pub(crate) fn redirect_log_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// The log writers by the file they write.
+///
+/// Sites may name one log file. Each writer counts what it wrote and rotates the file by
+/// that count, so two on one file would let it outgrow its limit, and the one that did
+/// not rotate would go on writing to the archive, which may be compressed and deleted.
+#[derive(Default)]
+struct LogWriters(HashMap<std::path::PathBuf, AccessLogger>);
+
+impl LogWriters {
+    fn open(
+        &mut self,
+        path: &std::path::Path,
+        format: LogFormat,
+        spawn: impl FnOnce(&std::path::Path) -> AccessLogger,
+    ) -> Arc<AccessLogger> {
+        let path = log_file_identity(path);
+        let writer = self.0.entry(path).or_insert_with_key(|path| spawn(path));
+        Arc::new(writer.with_format(format))
+    }
+}
+
+fn distinct_writers<'a>(
+    loggers: impl Iterator<Item = &'a Arc<AccessLogger>>,
+) -> Vec<&'a AccessLogger> {
+    let mut writers: Vec<&AccessLogger> = Vec::new();
+    for logger in loggers {
+        if !writers.iter().any(|known| known.same_writer(logger)) {
+            writers.push(logger);
+        }
+    }
+    writers
+}
+
+/// The file behind a configured log path: redirected, with its directory's links resolved.
+fn log_file_identity(path: &std::path::Path) -> std::path::PathBuf {
+    let path = redirect_log_path(path);
+    match (
+        path.parent().map(std::path::Path::canonicalize),
+        path.file_name(),
+    ) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path,
+    }
+}
+
+/// The server's access log, for vhosts that declare none: its path, and the size and the
+/// days it is kept to. It carries the access record of every vhost without its own file
+/// (#248); at the former 10 MB x 7 days it was too thin for incident forensics.
+fn unified_access_log(server: &ServerConfig) -> (std::path::PathBuf, (u64, u64)) {
+    let setting = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default)
+    };
+    (
+        server.server_root.join("logs/httpjet_access.log"),
+        (
+            setting("HTTPJET_ACCESS_ROLLING_BYTES", 50 * 1024 * 1024),
+            setting("HTTPJET_ACCESS_KEEP_DAYS", 30),
+        ),
+    )
+}
+
+/// Vhosts whose log file the server or another vhost already writes with other rotation
+/// settings. One writer serves the file, with the settings of the first.
+pub(crate) fn conflicting_log_files(server: &ServerConfig) -> Vec<String> {
+    let (unified, settings) = unified_access_log(server);
+    let mut declared = HashMap::from([(
+        log_file_identity(&unified),
+        ("the server's access log".to_string(), settings),
+    )]);
+    let mut conflicts = Vec::new();
+    for (name, decl) in &server.vhosts {
+        let Some(config) = decl.config.as_deref() else {
+            continue;
+        };
+        for log in [&config.error_log_file, &config.access_log_file]
+            .into_iter()
+            .flatten()
+        {
+            let settings = (log.rolling_bytes, log.keep_days);
+            let path = log_file_identity(&log.path);
+            let (first, used) = declared
+                .entry(path)
+                .or_insert_with(|| (format!("vhost '{name}'"), settings));
+            if *used != settings {
+                conflicts.push(format!(
+                    "vhost '{name}' and {first} write {} with different rollingSize or keepDays: those of {first} apply",
+                    log.path.display()
+                ));
+            }
+        }
+    }
+    conflicts
+}
+
 /// The config-derived half of [`ServerState`] — everything rebuilt from a parsed
 /// `ServerConfig`. A SIGHUP reload recomputes exactly this and carries the runtime
 /// half (caches, pools, logger, counters, shutdown) over unchanged.
@@ -1212,6 +1311,20 @@ impl ServerState {
             .or(self.access_log.as_ref())
     }
 
+    /// Every access-log writer once, though several vhosts may write one file.
+    pub fn access_log_writers(&self) -> Vec<&AccessLogger> {
+        distinct_writers(
+            self.access_log
+                .iter()
+                .chain(self.vhost_access_logs.values().map(|log| &log.logger)),
+        )
+    }
+
+    /// Every error-log writer once; see [`Self::access_log_writers`].
+    pub fn error_log_writers(&self) -> Vec<&AccessLogger> {
+        distinct_writers(self.vhost_error_logs.values())
+    }
+
     /// (#248) The vhost's own error-log writer, if its `<logging><log>` declares one.
     #[inline]
     pub fn vhost_error_logger(&self, vhost_name: &str) -> Option<&Arc<AccessLogger>> {
@@ -1246,35 +1359,20 @@ impl ServerState {
         });
 
         // Spawn the access logger (we are inside the tokio runtime here).
-        // keep_days=7: this is by far the highest-volume log (~GBs/day at prod
-        // traffic); forensic value past a week is low, and disk headroom on the
-        // single node matters more than deep access history.
+        let mut log_writers = LogWriters::default();
         let access_log = {
-            let path = redirect_log_path(&server.server_root.join("logs/httpjet_access.log"));
-            // This combined log is the unified access record for every vhost that
-            // does not declare its OWN <logging><accessLog> (#248), and it rolled
-            // at just 10MB x 7 days — too thin for incident forensics
-            // (cache-poisoning reports, Cloudflare disputes). Defaults raised;
-            // env-overridable without a CLI surface change.
-            let rolling_bytes = std::env::var("HTTPJET_ACCESS_ROLLING_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(50 * 1024 * 1024);
-            let keep_days = std::env::var("HTTPJET_ACCESS_KEEP_DAYS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30);
-            Some(Arc::new(AccessLogger::spawn_coalesced(
-                path,
-                crate::state::access_log_format(),
-                rolling_bytes,
-                keep_days,
-                true,
-                build_syslog_tap(&server),
-            )))
+            let (path, (rolling_bytes, keep_days)) = unified_access_log(&server);
+            let format = crate::state::access_log_format();
+            Some(log_writers.open(&path, format, |path| {
+                let syslog = build_syslog_tap(&server);
+                AccessLogger::spawn_coalesced(path, format, rolling_bytes, keep_days, true, syslog)
+            }))
         };
 
-        // (#248) One rolling writer per vhost declaring its own access file.
+        for conflict in conflicting_log_files(&server) {
+            tracing::warn!("{conflict}");
+        }
+        // (#248) A handle on the rolling writer of each vhost's own access file.
         let mut vhost_access_logs: HashMap<String, VhostAccessLogger> = HashMap::new();
         let mut vhost_error_logs: HashMap<String, Arc<AccessLogger>> = HashMap::new();
         for (name, decl) in &server.vhosts {
@@ -1284,15 +1382,12 @@ impl ServerState {
             // (#248) The per-vhost error file (rolling writer reused for arbitrary
             // error lines) is independent of whether an access file is declared.
             if let Some(err) = cfg.error_log_file.as_ref() {
+                let format = crate::state::access_log_format();
                 vhost_error_logs.insert(
                     name.clone(),
-                    Arc::new(AccessLogger::spawn(
-                        &redirect_log_path(&err.path),
-                        crate::state::access_log_format(),
-                        err.rolling_bytes,
-                        err.keep_days,
-                        false,
-                    )),
+                    log_writers.open(&err.path, format, |path| {
+                        AccessLogger::spawn(path, format, err.rolling_bytes, err.keep_days, false)
+                    }),
                 );
             }
             let Some(spec) = cfg.access_log_file.as_ref() else {
@@ -1303,19 +1398,18 @@ impl ServerState {
                 path = %spec.path.display(),
                 "per-vhost access log active (LSWS <logging><accessLog useServer=0>)"
             );
-            vhost_access_logs.insert(
-                name.clone(),
-                VhostAccessLogger {
-                    logger: Arc::new(AccessLogger::spawn_coalesced(
-                        &redirect_log_path(&spec.path),
-                        vhost_access_log_format(spec.log_headers),
-                        spec.rolling_bytes,
-                        spec.keep_days,
-                        false,
-                        None,
-                    )),
-                },
-            );
+            let format = vhost_access_log_format(spec.log_headers);
+            let logger = log_writers.open(&spec.path, format, |path| {
+                AccessLogger::spawn_coalesced(
+                    path,
+                    format,
+                    spec.rolling_bytes,
+                    spec.keep_days,
+                    false,
+                    None,
+                )
+            });
+            vhost_access_logs.insert(name.clone(), VhostAccessLogger { logger });
         }
 
         // Parse Alt-Svc once (unparseable degrades to none) and build the transform pipeline.
@@ -1406,6 +1500,7 @@ impl ServerState {
             geo,
             compress: cd.compress,
             buffered_work: Arc::default(),
+            proxy_first_byte_routes: Arc::default(),
             expires_transform,
             access_log,
             vhost_access_logs,
@@ -1423,6 +1518,7 @@ impl ServerState {
             listener_mode: None,
             mtls_required_vhosts: cd.mtls_required_vhosts,
             page_cache,
+            publications: Arc::default(),
             page_cache_dicts,
             purge,
             metrics: Arc::new(Metrics::default()),
@@ -1583,6 +1679,7 @@ impl ServerState {
             geo,
             compress: cd.compress,
             buffered_work: old.buffered_work.clone(),
+            proxy_first_byte_routes: old.proxy_first_byte_routes.clone(),
             expires_transform,
             mtls_required_vhosts: cd.mtls_required_vhosts,
             // ---- runtime half: carried forward (proxy filtered to new config) ----
@@ -1609,6 +1706,7 @@ impl ServerState {
             vhost_access_logs: old.vhost_access_logs.clone(),
             vhost_error_logs: old.vhost_error_logs.clone(),
             page_cache: old.page_cache.clone(),
+            publications: old.publications.clone(),
             page_cache_dicts: old.page_cache_dicts.clone(),
             page_cache_inflight: old.page_cache_inflight.clone(),
             page_cache_refresh: old.page_cache_refresh.clone(),
@@ -1638,8 +1736,8 @@ impl ServerState {
     pub fn allow_route_rate(
         &self,
         vhost: &str,
-        path: &str,
         client_ip: std::net::IpAddr,
+        applies: impl Fn(&hj_core::config::RouteRateLimit) -> bool,
     ) -> Result<(), u64> {
         if self.route_throttles.is_empty() {
             return Ok(());
@@ -1648,7 +1746,7 @@ impl ServerState {
             return Ok(());
         };
         for (rule, throttle) in rules {
-            if rule.matches_path(path) && !throttle.allow(client_ip) {
+            if applies(rule) && !throttle.allow(client_ip) {
                 self.metrics
                     .native_auth
                     .route_throttle_rejected

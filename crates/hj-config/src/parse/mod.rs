@@ -82,11 +82,12 @@ pub fn load_report(server_root: impl AsRef<Path>) -> Result<(ServerConfig, Vec<S
 /// Load a declarative `httpjet.toml` configuration file directly.
 pub fn load_toml(config_path: impl AsRef<Path>) -> Result<ServerConfig> {
     let config_path = config_path.as_ref();
+    let config_path = &std::path::absolute(config_path).map_err(|source| ConfigError::Io {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
     let text = read_config_file(config_path, MAX_CONFIG_FILE_BYTES)?;
-    let server_root = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let server_root = config_path.parent().unwrap_or_else(|| Path::new("/"));
     let mut cfg = toml::parse_toml_config(server_root, config_path, &text)?;
     if cfg.mime.by_suffix.is_empty() {
         for candidate in [
@@ -283,7 +284,7 @@ fn parse_server_parts(
     let text = xmlnorm::normalize(text, path);
     let mut raw: RawServer = quick_xml::de::from_str(&text).map_err(|e| ConfigError::Xml {
         path: path.to_path_buf(),
-        msg: e.to_string(),
+        msg: crate::error::with_causes(&e),
     })?;
     reject_template_members(path, raw.vh_template_list.as_ref())?;
     vhost::reject_apache_conf(path, "server", raw.apache_conf.as_deref())?;

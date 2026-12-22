@@ -1211,6 +1211,39 @@ pub(super) const MAX_INTERNAL_REDIRECTS: usize = 10;
 /// [`MAX_INTERNAL_REDIRECTS`].
 pub(super) const INTERNAL_REDIRECT_LIMIT: &str = "internal redirect limit exceeded";
 
+/// Whether the access file in `dir`, one of the directories above some requested path,
+/// also governs `path`. A directory outside the docroot is taken to.
+fn dir_governs(doc_root: &Path, dir: &Path, path: &str) -> bool {
+    dir.strip_prefix(doc_root).map_or(true, |dir| {
+        Path::new(path.trim_start_matches('/')).starts_with(dir)
+    })
+}
+
+/// The files of `chain`, the request's own, that govern `path`, which a rewrite reached
+/// in a directory above. The directories in between no longer apply, as after Apache's
+/// internal redirect: not their access rules, handlers, index files or PHP settings.
+/// (The response still carries their headers, as from OLS.)
+pub(super) fn governing_chain<'a>(
+    doc_root: &Path,
+    chain_with_dirs: &[(PathBuf, Arc<Htaccess>)],
+    chain: &'a [Arc<Htaccess>],
+    path: &str,
+) -> Cow<'a, [Arc<Htaccess>]> {
+    if chain_with_dirs
+        .iter()
+        .all(|(dir, _)| dir_governs(doc_root, dir, path))
+    {
+        return Cow::Borrowed(chain);
+    }
+    Cow::Owned(
+        chain_with_dirs
+            .iter()
+            .filter(|(dir, _)| dir_governs(doc_root, dir, path))
+            .map(|(_, ht)| Arc::clone(ht))
+            .collect(),
+    )
+}
+
 /// The `.htaccess` chain for `path` after a rewrite moved the request out of
 /// `cur_path` (whose chain is `cur_chain`). `None` means the destination chain
 /// holds exactly the directories already evaluated, so OLS stays in the same
@@ -1226,18 +1259,14 @@ fn destination_chain(
 ) -> Option<Vec<(PathBuf, Arc<Htaccess>)>> {
     let dest_dir = url_parent_dir(path);
     if url_parent_dir(cur_path).starts_with(dest_dir) {
-        let target = ctx.vhost.doc_root.join(dest_dir.trim_start_matches('/'));
-        let kept = cur_chain
-            .iter()
-            .filter(|(dir, _)| target.starts_with(dir))
-            .count();
-        if kept == cur_chain.len() {
+        let governs = |dir: &Path| dir_governs(&ctx.vhost.doc_root, dir, dest_dir);
+        if cur_chain.iter().all(|(dir, _)| governs(dir)) {
             return None;
         }
         return Some(
             cur_chain
                 .iter()
-                .filter(|(dir, _)| target.starts_with(dir))
+                .filter(|(dir, _)| governs(dir))
                 .cloned()
                 .collect(),
         );

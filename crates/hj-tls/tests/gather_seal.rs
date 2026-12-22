@@ -15,17 +15,29 @@ fn pair() -> (ClientConnection, ServerConnection) {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert = CertificateDer::from(ck.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
-    let mut server = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
+    let mut server = ServerConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
     // No tickets: the server's first application-key record is then our data.
     server.send_tls13_tickets = 0;
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
-    let client = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     (
         ClientConnection::new(Arc::new(client), ServerName::try_from("localhost").unwrap())
             .unwrap(),

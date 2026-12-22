@@ -587,7 +587,7 @@ fn parse_vhost(
     let text = super::xmlnorm::normalize(text, &config_path);
     let raw: RawVHostConfig = quick_xml::de::from_str(&text).map_err(|e| ConfigError::Xml {
         path: config_path.clone(),
-        msg: e.to_string(),
+        msg: crate::error::with_causes(&e),
     })?;
 
     reject_unenforced_vhost_security(&config_path, &raw)?;
@@ -1111,6 +1111,7 @@ fn parse_vhost(
         forward_auth: Vec::new(),
         jwt_auth: Vec::new(),
         route_rate_limits: Vec::new(),
+        route_headers: Vec::new(),
         force_https: false,
         spa_fallback: None,
         redirects: Vec::new(),
@@ -1292,6 +1293,7 @@ pub(super) fn convert_script_handlers(
                 suffix: part.to_string(),
                 kind,
                 handler: handler.clone(),
+                path_prefix: String::new(),
             });
         }
     }

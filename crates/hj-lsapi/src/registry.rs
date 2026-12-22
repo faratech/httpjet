@@ -329,6 +329,8 @@ pub struct LsapiRegistry {
     default_monoio_cache: std::sync::OnceLock<Arc<MonoioPoolTarget>>,
     /// Private directory holding the sockets of jailed pools, made on first use.
     jail_socket_dir: Mutex<Option<PathBuf>>,
+    jail_sweeper: std::sync::OnceLock<()>,
+    retire_lock: tokio::sync::Mutex<()>,
 }
 
 /// Per-key slot guarding lazy async start. The map's write lock inserts the slot
@@ -339,6 +341,21 @@ struct EntrySlot {
     key: PoolKey,
     socket_path: PathBuf,
     cell: tokio::sync::OnceCell<PoolEntry>,
+    recently_used: AtomicBool,
+    retiring: std::sync::OnceLock<CancellationToken>,
+}
+
+impl EntrySlot {
+    /// Whether anything still uses this pool. Asked under the registry's write lock,
+    /// which excludes a new checkout: slot owners cover startup and handoff, handlers
+    /// cover running requests, and a streamed reply can still hold a connection.
+    fn is_active(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1
+            || self
+                .cell
+                .get()
+                .is_some_and(|e| Arc::strong_count(&e.handler) > 1 || e.pool.inflight() > 0)
+    }
 }
 
 impl LsapiRegistry {
@@ -399,6 +416,8 @@ impl LsapiRegistry {
             listen_fd: Mutex::new(None),
             default_monoio_cache: std::sync::OnceLock::new(),
             jail_socket_dir: Mutex::new(None),
+            jail_sweeper: std::sync::OnceLock::new(),
+            retire_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -614,44 +633,26 @@ impl LsapiRegistry {
             ));
         }
 
-        // 1. Read fast-path: slot already present?
-        let slot = {
-            let guard = self.entries.read();
-            guard.get(&key).cloned()
-        };
-        let slot = match slot {
-            Some(slot) => slot,
-            None => {
-                // 2. Insert the slot under the write lock (double-checked). This
-                //    is synchronous and cheap — no async work under the lock.
-                let socket_path = self.socket_for(&key);
-                let mut guard = self.entries.write();
-                // Re-check presence under the write lock (a concurrent first-
-                // request may have inserted it) before consulting `draining`.
-                if let Some(existing) = guard.get(&key) {
-                    existing.clone()
-                } else {
-                    // SHUTDOWN GUARD: if drain_all has begun, refuse to insert a
-                    // NEW slot. Both this check and drain_all's `draining` store
-                    // happen under this same write lock, so once drain_all has
-                    // flipped the flag no later first-request can spawn a pool
-                    // that drain_all would miss — closing the orphaned
-                    // lsphp/Monitor race on shutdown.
-                    if self.draining.load(Ordering::Acquire) {
-                        return Err(std::io::Error::other(
-                            "lsphp registry is draining (server shutting down)",
-                        ));
-                    }
-                    let slot = Arc::new(EntrySlot {
-                        key: key.clone(),
-                        socket_path,
-                        cell: tokio::sync::OnceCell::new(),
-                    });
-                    guard.insert(key.clone(), slot.clone());
-                    slot
-                }
+        let slot = loop {
+            let slot = self.get_slot(&key)?;
+            if key.is_default() {
+                break slot;
             }
+            if let Some(done) = slot.retiring.get().cloned() {
+                // Another pool for this key would reuse its socket path.
+                drop(slot);
+                done.cancelled().await;
+                continue;
+            }
+            slot.recently_used.store(true, Ordering::Relaxed);
+            self.start_jail_sweeper();
+            break slot;
         };
+        if slot.cell.get().is_none() && self.draining.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "lsphp registry is draining (server shutting down)",
+            ));
+        }
 
         // 3. Start the pool once via the slot's OnceCell (no map lock held). A
         //    failed start leaves the cell un-initialized so a later request can
@@ -661,6 +662,97 @@ impl LsapiRegistry {
             .get_or_try_init(|| self.build_entry(vhost_name, &slot.key, jail, &slot.socket_path))
             .await?;
         Ok(entry.handler.clone())
+    }
+
+    fn get_slot(&self, key: &PoolKey) -> std::io::Result<Arc<EntrySlot>> {
+        if let Some(slot) = self.entries.read().get(key).cloned() {
+            return Ok(slot);
+        }
+        let socket_path = self.socket_for(key);
+        let mut entries = self.entries.write();
+        if let Some(slot) = entries.get(key) {
+            return Ok(slot.clone());
+        }
+        // Serialize insertion with the final drain snapshot.
+        if self.draining.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "lsphp registry is draining (server shutting down)",
+            ));
+        }
+        let slot = Arc::new(EntrySlot {
+            key: key.clone(),
+            socket_path,
+            cell: tokio::sync::OnceCell::new(),
+            recently_used: AtomicBool::new(true),
+            retiring: std::sync::OnceLock::new(),
+        });
+        entries.insert(key.clone(), slot.clone());
+        Ok(slot)
+    }
+
+    fn start_jail_sweeper(self: &Arc<Self>) {
+        self.jail_sweeper.get_or_init(|| {
+            let weak = Arc::downgrade(self);
+            let period = self.params.idle_ttl.max(Duration::from_secs(60));
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(period).await;
+                    let Some(registry) = weak.upgrade() else {
+                        return;
+                    };
+                    if registry.draining.load(Ordering::Acquire) {
+                        return;
+                    }
+                    registry.retire_idle_jails().await;
+                }
+            });
+        });
+    }
+
+    async fn retire_idle_jails(&self) {
+        let _retiring = self.retire_lock.lock().await;
+        if self.draining.load(Ordering::Acquire) {
+            return;
+        }
+        let idle: Vec<PoolKey> = {
+            let entries = self.entries.write();
+            entries
+                .values()
+                .filter(|slot| !slot.key.is_default())
+                .filter(|slot| {
+                    let active = slot.is_active();
+                    !slot.recently_used.swap(active, Ordering::Relaxed) && !active
+                })
+                .map(|slot| slot.key.clone())
+                .collect()
+        };
+        // One drain can take as long as a pool's shutdown grace. A pool is marked only
+        // when its own turn comes: requests for a marked one wait until it is gone.
+        for key in idle {
+            let done = CancellationToken::new();
+            let slot = {
+                let entries = self.entries.write();
+                let Some(slot) = entries.get(&key) else {
+                    continue;
+                };
+                if slot.is_active()
+                    || slot.recently_used.load(Ordering::Relaxed)
+                    || slot.retiring.set(done.clone()).is_err()
+                {
+                    continue;
+                }
+                slot.clone()
+            };
+            if let Some(entry) = slot.cell.get() {
+                entry.pool.clear();
+                if let Err(error) = Self::drain_entry(&slot, entry).await {
+                    tracing::warn!(%error, "failed to drain idle jailed pool");
+                }
+            }
+            self.entries.write().remove(&key);
+            drop(slot);
+            done.cancel();
+        }
     }
 
     /// Compute the socket path for a key. The default key reuses the template's
@@ -782,11 +874,15 @@ impl LsapiRegistry {
         } else {
             false
         };
-        let pool = Arc::new(
+        let mut pool =
             LsapiPool::from_uds(socket_path, self.params.max_conns, self.params.init_timeout)
                 .idle_ttl(self.params.idle_ttl)
-                .retry_timeout(self.params.retry_timeout),
-        );
+                .retry_timeout(self.params.retry_timeout);
+        if !key.is_default() {
+            // The supervisor owns listen(2) before the worker drops privileges.
+            pool = pool.with_listener_uid(rustix::process::geteuid().as_raw());
+        }
+        let pool = Arc::new(pool);
         let owner_hook = key
             .is_default()
             .then(|| self.default_promotion_hook.read().clone())
@@ -860,6 +956,7 @@ impl LsapiRegistry {
     /// next pass drains it) or errors out. The loop terminates because the set of
     /// slots is fixed once `draining` is set (no new inserts) and is bounded.
     pub async fn drain_all(&self) -> std::io::Result<()> {
+        let _retiring = self.retire_lock.lock().await;
         // Flip the draining flag under the write lock. After this, handler_for
         // cannot insert a NEW slot (it checks `draining` under the same lock),
         // so the slot set is now frozen — only already-inserted slots remain,
@@ -902,83 +999,21 @@ impl LsapiRegistry {
                 if drained.contains(&slot.key) {
                     continue;
                 }
-                // Only started slots have a PoolEntry. An un-started slot is
-                // either (a) never going to start (handler_for already rejected
-                // it, or its start failed and won't retry now that we're
-                // draining) or (b) a first-request still inside
-                // get_or_try_init that will finish imminently. We can't tell the
-                // two apart from here, so we note that a start MIGHT still be
-                // pending and re-snapshot after this pass. The `draining` flag
-                // guarantees no NEW slot appears, so this loop is bounded.
-                let Some(entry) = slot.cell.get() else {
+                // A failed initialization with no owner cannot restart during drain.
+                if slot.cell.get().is_none() && Arc::strong_count(&slot) > 2 {
+                    // A caller still owns this slot in addition to the map
+                    // and our snapshot. It may be starting the supervisor.
                     pending_start = true;
+                    continue;
+                }
+                let Some(entry) = slot.cell.get() else {
                     continue;
                 };
                 drained.insert(slot.key.clone());
                 made_progress = true;
 
-                if let Some(watcher) = entry.external_generation_watcher.as_ref() {
-                    if let Err(error) = watcher.stop().await {
-                        tracing::warn!(%error, "external lsphp generation watcher failed to stop");
-                        first_error.get_or_insert(error);
-                    }
-                }
-
-                // External pools have no supervisor/monitor of ours to drain (the
-                // separate httpjet-lsphp process owns the master + its lifecycle).
-                let Some(sup) = entry.supervised.as_ref() else {
-                    tracing::debug!(socket = %slot.socket_path.display(), "external lsphp pool: nothing to drain");
-                    continue;
-                };
-
-                // 1. Cancel the ticker BEFORE draining so the monitor does not
-                //    fight the intentional stop with a restart.
-                sup.cancel.cancel();
-                // 2. JOIN the ticker (bounded) so an in-flight do_restart/
-                //    kill_and_restart cannot race drain() — which could otherwise
-                //    orphan/double-spawn lsphp or clobber NotStarted. Cancellation
-                //    is only observed at the ticker's select! point, so a restart
-                //    already in flight runs to completion first. Bounded so a
-                //    wedged restart cannot hang shutdown forever; the supervisor's
-                //    own Drop is the final backstop for the child.
-                // Take the JoinHandle out (dropping the guard immediately) so the
-                // parking_lot guard is never held across the join `.await`.
-                let ticker = sup.ticker.lock().take();
-                if let Some(ticker) = ticker {
-                    let join_budget = Duration::from_secs(30);
-                    match tokio::time::timeout(join_budget, ticker).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!(error = %e, "lsphp monitor ticker join error"),
-                        Err(_) => {
-                            let error = std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                format!("lsphp monitor did not quiesce within {join_budget:?}"),
-                            );
-                            tracing::warn!(%error, "draining supervisor anyway");
-                            first_error.get_or_insert(error);
-                        }
-                    }
-                }
-                // 3. Drain the supervisor (graceful SIGUSR1 then reap). Use drain_graceful:
-                //    the shutdown token was fired in step 1 to stop the ticker, so plain
-                //    drain() would observe it and SIGKILL immediately, skipping the worker's
-                //    grace for in-flight requests (#29 regression). The ticker is already
-                //    joined here, so nothing races this final drain.
-                match sup.supervisor.drain_graceful().await {
-                    Ok(()) => tracing::info!(
-                        socket = %slot.socket_path.display(),
-                        default_pool = slot.key.is_default(),
-                        "lsphp pool drained"
-                    ),
-                    Err(error) => {
-                        tracing::error!(
-                            socket = %slot.socket_path.display(),
-                            default_pool = slot.key.is_default(),
-                            %error,
-                            "lsphp pool failed to drain completely"
-                        );
-                        first_error.get_or_insert(error);
-                    }
+                if let Err(error) = Self::drain_entry(&slot, entry).await {
+                    first_error.get_or_insert(error);
                 }
             }
 
@@ -1018,6 +1053,76 @@ impl LsapiRegistry {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             } else {
                 tokio::task::yield_now().await;
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn drain_entry(slot: &EntrySlot, entry: &PoolEntry) -> std::io::Result<()> {
+        let mut first_error = None;
+        if let Some(watcher) = entry.external_generation_watcher.as_ref() {
+            if let Err(error) = watcher.stop().await {
+                tracing::warn!(%error, "external lsphp generation watcher failed to stop");
+                first_error.get_or_insert(error);
+            }
+        }
+
+        // External pools have no supervisor/monitor of ours to drain (the
+        // separate httpjet-lsphp process owns the master + its lifecycle).
+        let Some(sup) = entry.supervised.as_ref() else {
+            tracing::debug!(socket = %slot.socket_path.display(), "external lsphp pool: nothing to drain");
+            return first_error.map_or(Ok(()), Err);
+        };
+
+        // 1. Cancel the ticker BEFORE draining so the monitor does not
+        //    fight the intentional stop with a restart.
+        sup.cancel.cancel();
+        // 2. JOIN the ticker (bounded) so an in-flight do_restart/
+        //    kill_and_restart cannot race drain() — which could otherwise
+        //    orphan/double-spawn lsphp or clobber NotStarted. Cancellation
+        //    is only observed at the ticker's select! point, so a restart
+        //    already in flight runs to completion first. Bounded so a
+        //    wedged restart cannot hang shutdown forever; the supervisor's
+        //    own Drop is the final backstop for the child.
+        // Take the JoinHandle out (dropping the guard immediately) so the
+        // parking_lot guard is never held across the join `.await`.
+        let ticker = sup.ticker.lock().take();
+        if let Some(mut ticker) = ticker {
+            let join_budget = Duration::from_secs(30);
+            match tokio::time::timeout(join_budget, &mut ticker).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "lsphp monitor ticker join error"),
+                Err(_) => {
+                    ticker.abort();
+                    let _ = ticker.await;
+                    let error = std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("lsphp monitor did not quiesce within {join_budget:?}"),
+                    );
+                    tracing::warn!(%error, "draining supervisor anyway");
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        // 3. Drain the supervisor (graceful SIGUSR1 then reap). Use drain_graceful:
+        //    the shutdown token was fired in step 1 to stop the ticker, so plain
+        //    drain() would observe it and SIGKILL immediately, skipping the worker's
+        //    grace for in-flight requests (#29 regression). The ticker is already
+        //    joined here, so nothing races this final drain.
+        match sup.supervisor.drain_graceful().await {
+            Ok(()) => tracing::info!(
+                socket = %slot.socket_path.display(),
+                default_pool = slot.key.is_default(),
+                "lsphp pool drained"
+            ),
+            Err(error) => {
+                tracing::error!(
+                    socket = %slot.socket_path.display(),
+                    default_pool = slot.key.is_default(),
+                    %error,
+                    "lsphp pool failed to drain completely"
+                );
+                first_error.get_or_insert(error);
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -1336,10 +1441,160 @@ mod tests {
         );
     }
 
-    /// A key that already has a slot present is still served from the existing
-    /// slot during draining (no new insert needed); the guard only blocks NEW
-    /// keys. Here the cell is never started so we only assert the slot-presence
-    /// path is taken (no `draining` rejection for an existing slot).
+    #[tokio::test]
+    async fn idle_jail_retirement_protects_active_handlers_and_the_default_pool() {
+        let reg = test_registry();
+        let jail = JailConfig {
+            credentials: Some(Credentials {
+                uid: 1201,
+                gid: 1201,
+            }),
+            ..Default::default()
+        };
+        let key = PoolKey::from_jail(&reg.template.command, &jail);
+        let slot = reg.get_slot(&key).unwrap();
+        let pool = Arc::new(LsapiPool::from_uds(
+            &slot.socket_path,
+            2,
+            Duration::from_secs(1),
+        ));
+        let handler = Arc::new(Lsapi::new(pool.clone()));
+        let weak = Arc::downgrade(&handler);
+        assert!(
+            slot.cell
+                .set(PoolEntry {
+                    pool,
+                    handler,
+                    external_generation_watcher: None,
+                    supervised: None,
+                })
+                .is_ok()
+        );
+        drop(slot);
+        let live = reg.handler_for("test", &jail).await.unwrap();
+        let default_key = PoolKey::default();
+        drop(reg.get_slot(&default_key).unwrap());
+        reg.retire_idle_jails().await;
+        reg.retire_idle_jails().await;
+        assert!(reg.entries.read().contains_key(&key));
+        drop(live);
+        reg.retire_idle_jails().await;
+        assert!(reg.entries.read().contains_key(&key));
+        reg.retire_idle_jails().await;
+        assert!(weak.upgrade().is_none());
+        assert!(!reg.entries.read().contains_key(&key));
+        assert!(reg.entries.read().contains_key(&default_key));
+        tokio::time::timeout(Duration::from_secs(1), reg.drain_all())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Pools are drained one after another, each for up to its shutdown grace. A request
+    /// for one whose turn has not come is served, not held until all of them are gone.
+    #[tokio::test]
+    async fn a_pool_waiting_for_its_retirement_still_serves() {
+        let reg = test_registry();
+        let gate = CancellationToken::new();
+        let jails = [1203, 1204].map(|uid| JailConfig {
+            credentials: Some(Credentials { uid, gid: uid }),
+            ..Default::default()
+        });
+        for jail in &jails {
+            let key = PoolKey::from_jail(&reg.template.command, jail);
+            let slot = reg.get_slot(&key).unwrap();
+            let pool = Arc::new(LsapiPool::from_uds(
+                &slot.socket_path,
+                2,
+                Duration::from_secs(1),
+            ));
+            let gate = gate.clone();
+            let slow_drain = ExternalGenerationWatcher {
+                cancel: CancellationToken::new(),
+                task: parking_lot::Mutex::new(Some(tokio::spawn(async move {
+                    gate.cancelled().await;
+                }))),
+            };
+            assert!(
+                slot.cell
+                    .set(PoolEntry {
+                        handler: Arc::new(Lsapi::new(pool.clone())),
+                        pool,
+                        external_generation_watcher: Some(slow_drain),
+                        supervised: None,
+                    })
+                    .is_ok()
+            );
+        }
+        reg.retire_idle_jails().await;
+        let retiring = {
+            let reg = reg.clone();
+            tokio::spawn(async move { reg.retire_idle_jails().await })
+        };
+        let marked = |jail: &JailConfig| {
+            let key = PoolKey::from_jail(&reg.template.command, jail);
+            reg.entries
+                .read()
+                .get(&key)
+                .is_some_and(|slot| slot.retiring.get().is_some())
+        };
+        while !jails.iter().any(marked) {
+            tokio::task::yield_now().await;
+        }
+        let waiting = jails
+            .iter()
+            .find(|jail| !marked(jail))
+            .expect("one pool is marked at a time");
+        let handler =
+            tokio::time::timeout(Duration::from_secs(1), reg.handler_for("test", waiting))
+                .await
+                .expect("the request does not wait for the other pool's drain")
+                .unwrap();
+        gate.cancel();
+        retiring.await.unwrap();
+        let key = PoolKey::from_jail(&reg.template.command, waiting);
+        assert!(reg.entries.read().contains_key(&key), "in use again: kept");
+        assert_eq!(
+            reg.entries
+                .read()
+                .keys()
+                .filter(|k| !k.is_default())
+                .count(),
+            1,
+            "the idle one is gone"
+        );
+        drop(handler);
+    }
+
+    #[tokio::test]
+    async fn jail_retirement_skips_slots_in_handoff_and_reaps_abandoned_starts() {
+        let reg = test_registry();
+        let jail = JailConfig {
+            credentials: Some(Credentials {
+                uid: 1202,
+                gid: 1202,
+            }),
+            ..Default::default()
+        };
+        let key = PoolKey::from_jail(&reg.template.command, &jail);
+        let pending = reg.get_slot(&key).unwrap();
+        reg.retire_idle_jails().await;
+        reg.retire_idle_jails().await;
+        assert!(Arc::ptr_eq(&pending, &reg.get_slot(&key).unwrap()));
+        drop(pending);
+        reg.retire_idle_jails().await;
+        reg.retire_idle_jails().await;
+        assert!(!reg.entries.read().contains_key(&key));
+        let slot = reg.get_slot(&key).unwrap();
+        assert!(slot.retiring.get().is_none());
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(1), reg.drain_all())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reg.handler_for("test", &jail).await.is_err());
+    }
+
     #[tokio::test]
     async fn drain_all_sets_flag_and_is_idempotent_when_empty() {
         let reg = test_registry();

@@ -27,7 +27,7 @@ panic = "warn"
 unreachable = "warn"
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 publish = false
 rust-version = "1.100.0"
@@ -89,16 +89,16 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 httpdate = "1"
 
 # tls
-rustls = "=0.23.46"
+rustls = "=0.23.49"
 tokio-rustls = "0.26"
 rustls-pki-types = "1"
 webpki-roots = "1.0"
 
 # config / parsing
-quick-xml = "0.42"
-toml = "0.8"
+quick-xml = "0.43"
+toml = "1.2"
 serde = { version = "1", features = ["derive"] }
-fancy-regex = "0.20"
+fancy-regex = "0.22"
 regex = "1"
 regex-automata = "0.4"
 ipnet = "2"

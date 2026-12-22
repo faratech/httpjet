@@ -5,7 +5,7 @@
 //! non-cookie `SetEnvIf`, 128-rule `run_rewrite_traced`, `target_policy`,
 //! `fast_post_rewrite_bridges`, and `page_cache_header_vary` (`BTreeSet` + `Vec`).
 //!
-//! When `memo_chain_ok && rewrite_env_empty && chain.iter().all(|h| h.cookie_env_is_pure_suffix())`,
+//! When `memo_chain_ok && rewrite_env_empty && chain_cookie_env_is_pure_suffix(chain)`,
 //! every step up to the cookie-dependent `SetEnvIf` overlay and `lscache::lookup`
 //! is a pure function of `(key, non_cookie_vary)`. This module caches that prefix
 //! per worker thread for up to 1 second (clamped to `policy_deadline` and invalidated
@@ -14,7 +14,6 @@
 
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -38,8 +37,6 @@ pub(crate) enum Mode {
     On = 2,
 }
 
-static MODE: AtomicU8 = AtomicU8::new(u8::MAX);
-
 fn parse_env_mode() -> Mode {
     match std::env::var("HJ_PREFIX_MEMO").as_deref() {
         Ok("off") | Ok("0") => Mode::Off,
@@ -51,22 +48,8 @@ fn parse_env_mode() -> Mode {
 
 #[inline]
 pub(crate) fn mode() -> Mode {
-    let raw = MODE.load(Ordering::Relaxed);
-    match raw {
-        0 => Mode::Off,
-        1 => Mode::Shadow,
-        2 => Mode::On,
-        _ => {
-            let m = parse_env_mode();
-            let _ = MODE.compare_exchange(u8::MAX, m as u8, Ordering::Relaxed, Ordering::Relaxed);
-            m
-        }
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn set_mode(m: Mode) {
-    MODE.store(m as u8, Ordering::Relaxed);
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(parse_env_mode)
 }
 
 #[derive(Clone, Copy)]
@@ -122,7 +105,7 @@ struct PrefixMemoEntry {
     /// Holding a `Weak<ServerState>` keeps the old `ArcInner` address reserved
     /// so a newly allocated `Arc<ServerState>` can never ABA-collide with a
     /// dropped state in the same thread-local slot.
-    state_weak: Weak<ServerState>,
+    _state_weak: Weak<ServerState>,
     state_ptr: usize,
     generation: u64,
     https: bool,
@@ -197,7 +180,7 @@ pub(super) fn store(
     let slot_idx = (key_hash as usize) & (PREFIX_MEMO_SLOTS - 1);
     let entry = PrefixMemoEntry {
         key_hash,
-        state_weak: Arc::downgrade(state),
+        _state_weak: Arc::downgrade(state),
         state_ptr: key.state_ptr,
         generation: key.generation,
         https: key.https,
@@ -227,15 +210,10 @@ pub(super) fn store(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn clear_thread_local() {
-    PREFIX_MEMO.with(|cell| cell.borrow_mut().clear());
-}
-
 /// Overlay `Cookie`-dependent `SetEnvIf` directives onto `ctx.env` and build the
 /// final `header_vary` string in a single pass over `chain`, byte-identical to
-/// `apply_set_env_scoped` + `page_cache_header_vary` when every file satisfies
-/// `Htaccess::cookie_env_is_pure_suffix`.
+/// `apply_set_env_scoped` + `page_cache_header_vary` when the chain satisfies
+/// `hj_rewrite::chain_cookie_env_is_pure_suffix`.
 pub(crate) fn apply_cookie_env_and_vary(
     ctx: &mut ReqCtx,
     chain: &[Arc<Htaccess>],
@@ -371,6 +349,24 @@ mod tests {
         )
         .unwrap();
         assert!(!scoped.cookie_env_is_pure_suffix());
+
+        // Each file is fine alone, but the child's rule runs after the parent's Cookie
+        // rule and decides the variable; an overlay applied last would reverse that.
+        let chain = |parent: &str, child: &str| {
+            let files = [parent, child].map(|text| Arc::new(Htaccess::parse(text).unwrap()));
+            assert!(files.iter().all(|h| h.cookie_env_is_pure_suffix()));
+            hj_rewrite::chain_cookie_env_is_pure_suffix(&files)
+        };
+        let cookie_rule = "SetEnvIfNoCase Cookie xf_session_admin Cache-Control=no-cache\n";
+        assert!(!chain(
+            cookie_rule,
+            "SetEnvIf Request_URI ^/ Cache-Control=public\n"
+        ));
+        assert!(chain(
+            "SetEnvIf Request_URI ^/ Cache-Control=public\n",
+            cookie_rule
+        ));
+        assert!(chain(cookie_rule, "SetEnvIf Request_URI ^/ OTHER=1\n"));
     }
 
     #[test]
@@ -398,7 +394,6 @@ mod tests {
             Some("origin:fedcba9876543210;")
         );
 
-        let now = Instant::now();
         let hit = PrefixMemoHit {
             chain: Arc::from([ht]),
             orig_path: "/threads/test.1/".into(),

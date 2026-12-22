@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn response_header_reuse_keeps_order_and_sensitivity_for_every_value() {
+    use http::{HeaderMap, HeaderValue};
+    let mut original = HeaderMap::new();
+    original.append("x-variant", HeaderValue::from_static("one"));
+    original.append("x-variant", HeaderValue::from_static("two"));
+    let mut candidate = original.clone();
+    assert!(header_maps_exact_eq(&original, &candidate));
+    let mut second = HeaderValue::from_static("two");
+    second.set_sensitive(true);
+    candidate.insert("x-variant", HeaderValue::from_static("one"));
+    candidate.append("x-variant", second.clone());
+    assert!(!header_maps_exact_eq(&original, &candidate));
+    assert!(!header_maps_exact_eq(&candidate, &original));
+    original.insert("x-variant", second);
+    original.append("x-variant", HeaderValue::from_static("one"));
+    assert!(!header_maps_exact_eq(&original, &candidate));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_encodings_reuse_only_the_unmodified_body_under_current_policy() {
     let root = std::env::temp_dir().join(format!("hj-static-variants-{}", std::process::id()));
@@ -842,6 +861,7 @@ fn php_suffixes_per_vhost_override() {
         suffix: suffix.to_string(),
         kind,
         handler: String::new(),
+        path_prefix: String::new(),
     };
 
     // No per-vhost handlers -> borrow the global set unchanged (fast path).
@@ -896,16 +916,19 @@ fn fastcgi_suffix_mapping_is_explicit_case_insensitive_and_last_wins() {
             suffix: "FCGI".into(),
             kind: ContextKind::Cgi,
             handler: "old".into(),
+            path_prefix: String::new(),
         },
         ScriptHandler {
             suffix: "fcgi".into(),
             kind: ContextKind::Cgi,
             handler: "app".into(),
+            path_prefix: String::new(),
         },
         ScriptHandler {
             suffix: "php".into(),
             kind: ContextKind::Lsapi,
             handler: "php".into(),
+            path_prefix: String::new(),
         },
     ];
     ctx.vhost = Arc::new(vhost);
@@ -924,6 +947,7 @@ fn fastcgi_suffix_mapping_is_explicit_case_insensitive_and_last_wins() {
             suffix: "fcgi".into(),
             kind: ContextKind::Lsapi,
             handler: "php".into(),
+            path_prefix: String::new(),
         });
     assert_eq!(
         fastcgi_handler_for_script(&ctx, std::path::Path::new("/srv/app.fcgi")),
@@ -1939,7 +1963,7 @@ fn h1_memo_hint_never_served_without_matching_slot() {
                 ),
                 &mut req,
                 false,
-                0,
+                Default::default(),
                 &mut resume,
                 &mut prefix,
             )

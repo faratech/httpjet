@@ -13,6 +13,86 @@ use crate::uring::bridge::{UringUpgradeIo, UringUpgradeRequest};
 
 use super::error_page;
 
+/// Configured vhost and canonical path segment prefix. Only the resolved
+/// proxy route can opt in, never an incoming request header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirstByteRoute {
+    pub(crate) host: String,
+    path: String,
+}
+impl std::str::FromStr for FirstByteRoute {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (host, path) = s.split_once('=').ok_or("expected VHOST=/path")?;
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            || !path.starts_with('/')
+            || path.contains("//")
+            || path.split('/').any(|s| matches!(s, "." | ".."))
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+        {
+            return Err("expected an exact vhost and canonical path prefix".into());
+        }
+        Ok(Self {
+            host: host.to_ascii_lowercase(),
+            path: path.trim_end_matches('/').into(),
+        })
+    }
+}
+
+impl FirstByteRoute {
+    fn matches(&self, host: &str, path: &str) -> bool {
+        self.host == host
+            && path
+                .strip_prefix(&self.path)
+                .is_some_and(|s| s.is_empty() || s.starts_with('/'))
+    }
+}
+
+pub(super) fn early_delivery(state: &ServerState, ctx: &ReqCtx, path: &str, req: &Request) -> bool {
+    !state.proxy_first_byte_routes.is_empty()
+        && req.method() == http::Method::GET
+        && !req.headers().contains_key(http::header::RANGE)
+        && state.waf.is_none()
+        && state.extensions.is_empty()
+        && state
+            .proxy_first_byte_routes
+            .iter()
+            .any(|r| r.matches(&ctx.vhost_name, path))
+}
+
+fn mark_sized_stream(resp: &mut Response) {
+    let h = resp.headers();
+    if resp.status() != StatusCode::OK
+        || !matches!(resp.body(), hj_core::Body::Stream(_))
+        || resp
+            .extensions()
+            .get::<hj_core::trailers::ForwardTrailers>()
+            .is_some()
+        || h.contains_key("x-accel-buffering")
+        || h.contains_key(http::header::CONTENT_RANGE)
+        || h.contains_key(http::header::TRAILER)
+        || h.get(http::header::CONTENT_TYPE).is_some_and(|ct| {
+            ct.as_bytes()
+                .split(|b| *b == b';')
+                .next()
+                .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+        })
+    {
+        return;
+    }
+    if let Some(len) = crate::uring::bridge::declared_stream_len(h)
+        && len > 0
+    {
+        resp.extensions_mut()
+            .insert(hj_compress::SizedProxyStream(len));
+    }
+}
+
 /// Terminal [`Handler`] for a resolved reverse-proxy target. Binds the
 /// [`ProxyTarget`] (which `Handler::handle` cannot carry as an argument) so proxy
 /// contexts flow through the same `run_handler` path as the static + LSAPI
@@ -20,6 +100,7 @@ use super::error_page;
 /// upstream-authority correlation log the generic `run_handler` 5xx line lacks —
 /// so `handle` never surfaces `Err`.
 pub(super) struct ProxyHandler {
+    pub early_delivery: bool,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     pub response_timeout_override: Option<u64>,
     pub proxy: Arc<Proxy>,
@@ -42,13 +123,21 @@ impl Handler for ProxyHandler {
         let path = req.uri().path().to_string();
         // (Tier 1.5) Upstream forward latency: checkout through response head — the
         // reverse-proxy's one observable so backend degradation is visible in metrics.
+        self.telemetry.shard().phase_upstream.eligible();
         let upstream_t0 = std::time::Instant::now();
-        match self
-            .proxy
-            .forward(ctx, req, &self.target, self.response_timeout_override)
-            .await
+        match hj_core::timing::Trace::upstream(self.proxy.forward(
+            ctx,
+            req,
+            &self.target,
+            self.response_timeout_override,
+        ))
+        .await
         {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                hj_core::timing::Trace::with_current(|t| t.upstream_stream(&mut resp));
+                if self.early_delivery {
+                    mark_sized_stream(&mut resp);
+                }
                 self.telemetry
                     .shard()
                     .phase_upstream
@@ -653,5 +742,26 @@ mod tests {
         }
         assert_eq!(semaphore.available_permits(), 1, "maxConns permit released");
         drop(upstream_peer);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn early_proxy_route_uses_exact_vhost_and_path_boundaries() {
+    let rule: FirstByteRoute = "EXAMPLE.ORG=/feed/".parse().unwrap();
+    assert!(rule.matches("example.org", "/feed"));
+    assert!(rule.matches("example.org", "/feed/sub"));
+    assert!(!rule.matches("example.org", "/feedback"));
+    assert!(!rule.matches("other.org", "/feed"));
+    for bad in [
+        "x",
+        "=/path",
+        "x=feed",
+        "x=//feed",
+        "x=/../feed",
+        "x=/feed%2F",
+        "x=/feed?x",
+    ] {
+        assert!(bad.parse::<FirstByteRoute>().is_err());
     }
 }

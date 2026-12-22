@@ -11,10 +11,10 @@ documentation.workspace = true
 
 [dependencies]
 # The aws-lc build aws-lc-rs already links (same version: one aws-lc in the binary).
-aws-lc-sys = "0.47"
+aws-lc-sys = "0.48"
 
 [dev-dependencies]
-aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 
 [lints]
 workspace = true

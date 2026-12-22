@@ -17,7 +17,9 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io;
 use std::os::unix::io::{FromRawFd, IntoRawFd};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -25,7 +27,10 @@ use bytes::{Bytes, BytesMut};
 use hj_core::{Body, ReqCtx, Request, Response};
 use hj_lsapi::handler::{MONOIO_INLINE_BODY_CAP, log_lsapi_stderr, parse_inline_response_head_raw};
 use hj_lsapi::proto::HOST_LSAPI_ENDIAN;
-use hj_lsapi::{LsapiScript, MonoioPoolTarget, PACKET_HEADER_LEN, PacketType};
+use hj_lsapi::{
+    LsapiPool, LsapiScript, MonoioPermit, MonoioPoolTarget, MonoioRelease, MonoioWorker,
+    PACKET_HEADER_LEN, PacketType, PoolPermit,
+};
 use monoio::buf::IoBufMut;
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
 use monoio::net::UnixStream;
@@ -64,6 +69,8 @@ unsafe impl IoBufMut for AppendVecBuf {
 const BEGIN_BUF_KEEP_CAP: usize = 16 * 1024;
 /// Read buffer size per LSAPI response read.
 const READ_BUF_SIZE: usize = 64 * 1024;
+/// Spare room per read while draining what follows a complete response.
+const TAIL_READ_SIZE: usize = 512;
 /// Maximum number of buffers/slots pooled per worker thread.
 const POOL_CAP: usize = 16;
 /// Maximum response body size collected inline on-core (256 KiB).
@@ -282,8 +289,9 @@ fn try_parse_packet(
 }
 
 enum AttemptResult {
-    /// Complete inline response and its measured TTFB (`RespHeader` arrival minus `sent_at`).
-    Response(Response, Duration),
+    /// Complete inline response, its measured TTFB (`RespHeader` arrival minus `sent_at`)
+    /// and what becomes of its connection.
+    Response(Response, Duration, After),
     /// Clean pre-header EOF/reset on a reused idle socket: safe to retry once on a fresh dial.
     RetryFresh,
     /// The request was not sent: the full Tokio pipeline serves it.
@@ -291,6 +299,26 @@ enum AttemptResult {
     /// BEGIN_REQUEST reached lsphp in full, so the script ran for this request. The
     /// pipeline finishes this result; the request is never sent again.
     Executed(Executed),
+}
+
+/// The connection behind a complete response.
+enum After {
+    /// Not reusable: the backend closed it or left it out of step.
+    Close,
+    /// `RESP_END` was read and nothing followed it.
+    Release(UnixStream),
+    /// The declared length arrived and the script is still running. Whoever waits for the
+    /// response does not wait for that (#987); the rest is read by [`drain_tail`].
+    Drain(UnixStream, Tail),
+}
+
+struct Tail {
+    /// Bytes read past the last whole packet.
+    unparsed: Vec<u8>,
+    /// More than the declared length arrived: the socket is not reused.
+    over_delivered: bool,
+    read_timeout: Duration,
+    abs_deadline: Option<Instant>,
 }
 
 /// What a sent request left behind for the pipeline.
@@ -497,14 +525,15 @@ async fn dispatch_inline(
     };
     let shard = worker_lsapi_shard();
     for attempt in 0..2u8 {
-        let (stream, reused) = if attempt == 0 {
-            if let Some(std_s) = target.pool.pop_monoio_idle_sharded(shard, generation, now)
+        let (stream, worker, reused) = if attempt == 0 {
+            if let Some((std_s, worker)) =
+                target.pool.pop_monoio_idle_sharded(shard, generation, now)
                 && let Ok(s) = UnixStream::from_std(std_s)
             {
-                (s, true)
+                (s, worker, true)
             } else {
                 match connect_with_eagain_retry(&target.socket_path).await {
-                    Ok(s) => (s, false),
+                    Ok(s) => (s, MonoioWorker::default(), false),
                     Err(_) => {
                         return_begin_buf(begin);
                         return InlineDispatch::NotSent;
@@ -513,7 +542,7 @@ async fn dispatch_inline(
             }
         } else {
             match connect_with_eagain_retry(&target.socket_path).await {
-                Ok(s) => (s, false),
+                Ok(s) => (s, MonoioWorker::default(), false),
                 Err(_) => {
                     return_begin_buf(begin);
                     return InlineDispatch::NotSent;
@@ -521,7 +550,6 @@ async fn dispatch_inline(
             }
         };
         let (result, returned_buf) = run_once(
-            shard,
             stream,
             reused,
             begin,
@@ -530,7 +558,6 @@ async fn dispatch_inline(
             now,
             read_timeout,
             max_process_time,
-            target,
             generation,
             acquire,
             pooled_slot.as_mut(),
@@ -539,8 +566,33 @@ async fn dispatch_inline(
         .await;
         begin = returned_buf;
         match result {
-            AttemptResult::Response(resp, ttfb) => {
+            AttemptResult::Response(resp, ttfb, after) => {
                 return_begin_buf(begin);
+                let carried_body = body.is_some();
+                let release = move |stream| MonoioRelease {
+                    stream,
+                    worker,
+                    generation,
+                    shard,
+                    carried_body,
+                };
+                match after {
+                    After::Close => {}
+                    After::Release(stream) => target.pool.release_monoio(
+                        release(into_std_stream(stream)),
+                        MonoioPermit::Borrowed(_permit),
+                    ),
+                    After::Drain(stream, tail) => {
+                        target.pool.note_monoio_tail();
+                        super::connection_task::spawn(drain_tail(
+                            stream,
+                            tail,
+                            Arc::clone(&target.pool),
+                            target.pool.keep_monoio_permit(_permit),
+                            release,
+                        ));
+                    }
+                }
                 return InlineDispatch::Response(resp, now, acquire, ttfb);
             }
             AttemptResult::RetryFresh if reused && attempt == 0 && !begin.is_empty() => continue,
@@ -573,9 +625,98 @@ fn finish_executed(
     }
 }
 
+fn into_std_stream(stream: UnixStream) -> StdUnixStream {
+    let raw_fd = stream.into_raw_fd();
+    // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
+    unsafe { StdUnixStream::from_raw_fd(raw_fd) }
+}
+
+/// Append what is already readable to `buf`, without waiting. `None`: nothing is (or
+/// `buf` is full).
+fn recv_now(stream: &UnixStream, buf: &mut Vec<u8>) -> Option<io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    let spare = buf.capacity() - buf.len();
+    if spare == 0 {
+        return None;
+    }
+    // SAFETY: `stream` owns an open UDS fd, and `buf.as_mut_ptr().add(buf.len())`
+    // points to `spare` writable bytes within `buf`'s allocation.
+    let rc = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            buf.as_mut_ptr().add(buf.len()).cast(),
+            spare,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if let Ok(n) = usize::try_from(rc) {
+        // SAFETY: `recv` initialized `n <= spare` bytes starting at `buf.len()`.
+        unsafe { buf.set_len(buf.len() + n) };
+        return Some(Ok(n));
+    }
+    let err = io::Error::last_os_error();
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => None,
+        _ => Some(Err(err)),
+    }
+}
+
+/// Read a complete response's connection up to `RESP_END` and give it back. The pool slot
+/// stays taken until then: the lsphp worker is busy with the script for exactly that long.
+async fn drain_tail(
+    mut stream: UnixStream,
+    tail: Tail,
+    pool: Arc<LsapiPool>,
+    permit: PoolPermit,
+    release: impl FnOnce(StdUnixStream) -> MonoioRelease,
+) {
+    let Tail {
+        unparsed: mut buf,
+        mut over_delivered,
+        read_timeout,
+        abs_deadline,
+    } = tail;
+    let mut slot = PooledSlot::new();
+    let mut pos = 0;
+    loop {
+        match try_parse_packet(&buf, pos) {
+            Ok(Some((ptype, _, body_start, next_pos))) => {
+                pos = next_pos;
+                match ptype {
+                    PacketType::RespStream => over_delivered |= next_pos > body_start,
+                    PacketType::StderrStream => {
+                        log_lsapi_stderr(buf.get(body_start..next_pos).unwrap_or_default());
+                    }
+                    PacketType::RespEnd => break,
+                    PacketType::ConnClose | PacketType::InternalError => return,
+                    _ => {}
+                }
+            }
+            Ok(None) => {
+                buf.drain(..pos);
+                pos = 0;
+                buf.reserve(TAIL_READ_SIZE);
+                let idle = super::write_watch::coarse_now() + read_timeout;
+                let deadline = abs_deadline.map_or(idle, |abs| idle.min(abs));
+                let read = stream.read(AppendVecBuf(std::mem::take(&mut buf)));
+                match with_slot(slot.as_mut(), deadline, read).await {
+                    Ok((Ok(n), AppendVecBuf(filled))) if n > 0 => buf = filled,
+                    _ => return,
+                }
+            }
+            Err(()) => return,
+        }
+    }
+    if !over_delivered && pos == buf.len() {
+        pool.release_monoio(
+            release(into_std_stream(stream)),
+            MonoioPermit::Owned(permit),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_once(
-    shard: usize,
     mut stream: UnixStream,
     reused: bool,
     begin_buf: BytesMut,
@@ -584,7 +725,6 @@ async fn run_once(
     sent_at: Instant,
     read_timeout: Duration,
     max_process_time: Option<Duration>,
-    target: &MonoioPoolTarget,
     generation: u64,
     acquire: Duration,
     slot: &mut Slot,
@@ -839,38 +979,8 @@ async fn run_once(
         if acc.capacity().saturating_sub(acc.len()) < 4096 {
             acc.reserve(READ_BUF_SIZE);
         }
-        if try_nonblocking {
-            use std::os::fd::AsRawFd;
-            let spare = acc.capacity().saturating_sub(acc.len());
-            if spare > 0 {
-                // SAFETY: `stream` owns an open UDS fd, and `acc.as_mut_ptr().add(acc.len())`
-                // points to `spare` writable bytes within `acc`'s allocation.
-                let rc = unsafe {
-                    libc::recv(
-                        stream.as_raw_fd(),
-                        acc.as_mut_ptr().add(acc.len()).cast(),
-                        spare,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                if rc > 0 {
-                    let n = rc as usize;
-                    // SAFETY: `recv` initialized `n <= spare` bytes starting at `acc.len()`.
-                    unsafe {
-                        acc.set_len(acc.len() + n);
-                    }
-                    return Ok(Ok(n));
-                }
-                if rc == 0 {
-                    return Ok(Ok(0));
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::WouldBlock
-                    && err.kind() != io::ErrorKind::Interrupted
-                {
-                    return Ok(Err(err));
-                }
-            }
+        if try_nonblocking && let Some(read) = recv_now(stream, acc) {
+            return Ok(read);
         }
         let buf = AppendVecBuf(std::mem::take(acc));
         let res = with_slot(slot, deadline, stream.read(buf)).await;
@@ -889,7 +999,7 @@ async fn run_once(
         head_from = pos;
         match try_parse_packet(&acc, pos) {
             Ok(Some((ptype, little_endian, body_start, next_pos))) => {
-                saw_packet = true;
+                let first_packet = !std::mem::replace(&mut saw_packet, true);
                 let body_slice = acc.get(body_start..next_pos).unwrap_or_default();
                 match ptype {
                     PacketType::RespHeader => {
@@ -932,6 +1042,11 @@ async fn run_once(
                     }
                     PacketType::ConnClose | PacketType::RespEnd => {
                         return_read_buf(acc);
+                        // lsapilib closing a kept-alive connection between two requests:
+                        // it has not read this one.
+                        if ptype == PacketType::ConnClose && first_packet && reused {
+                            return (AttemptResult::RetryFresh, begin_buf);
+                        }
                         return (failed("lsapi response ended before headers"), begin_buf);
                     }
                     _ => {
@@ -1002,11 +1117,15 @@ async fn run_once(
         let consumed_body = match body_acc {
             BodyAcc::Empty => Bytes::new(),
             BodyAcc::One(bytes) => bytes,
+            // A resumed unknown-length stream may already have its entire
+            // admission window in this allocation. Transfer the Vec so the
+            // fill can recover the true capacity instead of copying it again.
+            BodyAcc::Multi(buf) if hj_lsapi::slabs::enabled() && enforced_len.is_none() => {
+                Bytes::from(buf)
+            }
             BodyAcc::Multi(buf) => hj_core::BODY_BUFS.freeze(buf, hj_core::BODY_BUF_CAP),
         };
-        let raw_fd = stream.into_raw_fd();
-        // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
-        let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
+        let socket = into_std_stream(stream);
         AttemptResult::Executed(Executed::Live(LiveParts {
             socket,
             generation,
@@ -1037,9 +1156,18 @@ async fn run_once(
         One(Bytes),
         Multi(Vec<u8>),
     }
+    enum BodyEnd {
+        /// `RESP_END`.
+        Clean,
+        /// The backend closed the connection.
+        Closed,
+        /// The declared length arrived; `RESP_END` has not.
+        Running,
+    }
     let mut body_acc = BodyAcc::Empty;
     let mut body_len: usize = 0;
-    let clean_end = loop {
+    let mut probed_for_end = false;
+    let end = loop {
         match try_parse_packet(&acc, pos) {
             Ok(Some((ptype, _, body_start, next_pos))) => {
                 let body_slice = acc.get(body_start..next_pos).unwrap_or_default();
@@ -1099,11 +1227,11 @@ async fn run_once(
                     }
                     PacketType::RespEnd => {
                         pos = next_pos;
-                        break true;
+                        break BodyEnd::Clean;
                     }
                     PacketType::ConnClose => {
                         pos = next_pos;
-                        break false;
+                        break BodyEnd::Closed;
                     }
                     PacketType::InternalError => {
                         // Same verdict as the Tokio reader gives its own responses.
@@ -1117,6 +1245,19 @@ async fn run_once(
                 }
             }
             Ok(None) => {
+                if enforced_len.is_some_and(|len| body_len as u64 >= len) {
+                    // Most scripts end with their last body byte, so `RESP_END` is
+                    // usually readable by now: one look saves the tail task.
+                    if !probed_for_end {
+                        probed_for_end = true;
+                        match recv_now(&stream, &mut acc) {
+                            Some(Ok(n)) if n > 0 => continue,
+                            Some(_) => break BodyEnd::Closed,
+                            None => {}
+                        }
+                    }
+                    break BodyEnd::Running;
+                }
                 match read_more(
                     &mut stream,
                     &mut acc,
@@ -1129,7 +1270,7 @@ async fn run_once(
                 )
                 .await
                 {
-                    Ok(Ok(0)) => break false,
+                    Ok(Ok(0)) => break BodyEnd::Closed,
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
                         return_read_buf(acc);
@@ -1150,16 +1291,29 @@ async fn run_once(
     // The response is over (RESP_END, CONN_CLOSE or EOF were consumed here), so a body
     // without RESP_END or short of its declared length is decided now: a handover would
     // leave the Tokio reader waiting on a socket that has nothing more to say.
-    if (!clean_end && enforced_len.is_none())
+    if (!matches!(end, BodyEnd::Clean) && enforced_len.is_none())
         || enforced_len.is_some_and(|len| (body_len as u64) < len)
     {
         return_read_buf(acc);
         return (failed("lsapi response body truncated"), begin_buf);
     }
-    let trailing = pos < acc.len();
+    let unparsed = acc.get(pos..).unwrap_or_default();
+    let over_delivered = enforced_len.is_some_and(|len| body_len as u64 > len);
+    let after = match end {
+        BodyEnd::Clean if !over_delivered && unparsed.is_empty() => After::Release(stream),
+        BodyEnd::Clean | BodyEnd::Closed => After::Close,
+        BodyEnd::Running => After::Drain(
+            stream,
+            Tail {
+                unparsed: unparsed.to_vec(),
+                over_delivered,
+                read_timeout,
+                abs_deadline,
+            },
+        ),
+    };
     return_read_buf(acc);
 
-    let over_delivered = enforced_len.is_some_and(|len| body_len as u64 > len);
     let final_len = enforced_len.map_or(body_len, |len| len as usize);
     let body = match body_acc {
         BodyAcc::Empty => Bytes::new(),
@@ -1173,34 +1327,13 @@ async fn run_once(
         }
     };
 
-    // Return the clean UDS socket to the shared per-worker sharded idle pool if
-    // generation is unchanged so every monoio worker and Tokio share all lsphp
-    // children symmetrically without child-pinning stalls (#896).
-    if clean_end && !over_delivered && !trailing && target.pool.generation() == generation {
-        let raw_fd = stream.into_raw_fd();
-        // SAFETY: `into_raw_fd` transfers unique ownership of the open UDS fd.
-        let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
-        let now = super::write_watch::coarse_now();
-        if request_body.is_some() {
-            // Only once lsphp has taken every byte of the body: what it left queued
-            // would be read as the next request on this socket.
-            target
-                .pool
-                .push_monoio_idle_after_body_sharded(shard, std_stream, generation, now);
-        } else {
-            target
-                .pool
-                .push_monoio_idle_sharded(shard, std_stream, generation, now);
-        }
-    }
-
     *response.body_mut() = if is_head {
         Body::Empty
     } else {
         Body::Full(body)
     };
     let ttfb = head_at.saturating_duration_since(sent_at);
-    (AttemptResult::Response(response, ttfb), begin_buf)
+    (AttemptResult::Response(response, ttfb, after), begin_buf)
 }
 
 #[cfg(test)]
@@ -1720,6 +1853,83 @@ mod tests {
         });
     }
 
+    /// A script may flush its page and keep working. The response is complete at its
+    /// declared length, so it is not held until `RESP_END`; the connection is, together
+    /// with its pool slot, and is reused only once the script has ended.
+    #[test]
+    fn a_declared_body_is_returned_before_the_script_ends() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            const WORK: Duration = Duration::from_millis(250);
+            let backend = mock_lsphp("tail", |n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Length", "4")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"page");
+                conn.send(&out);
+                std::thread::sleep(WORK);
+                let mut out = Vec::new();
+                put_packet(&mut out, PacketType::StderrStream, b"late notice");
+                if n == 2 {
+                    put_packet(&mut out, PacketType::RespStream, b"extra");
+                }
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            for round in 1..=3 {
+                let started = Instant::now();
+                let result = dispatch(&target, "GET").await;
+                assert!(started.elapsed() < WORK / 2, "round {round} waited");
+                let InlineDispatch::Response(response, _, _, _) = &result else {
+                    panic!("round {round}: got {}", describe(&result));
+                };
+                match response.body() {
+                    Body::Full(body) => assert_eq!(&body[..], b"page"),
+                    _ => panic!("round {round}: unexpected body kind"),
+                }
+                assert_eq!(target.pool.inflight(), 1, "the worker is still busy");
+                assert_eq!(target.pool.stats().inline_tail_drains, round);
+                monoio::time::sleep(WORK + Duration::from_millis(100)).await;
+                assert_eq!(target.pool.inflight(), 0, "round {round}: slot given back");
+            }
+            // Round 1's connection served round 2, whose extra bytes made it unusable.
+            assert_eq!(backend.report(), (2, 3));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// The usual script ends with its last body byte: no tail task, same connection.
+    #[test]
+    fn a_declared_body_that_ends_with_the_script_needs_no_tail() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("no-tail", |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Length", "4")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"page");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            for _ in 0..3 {
+                let result = dispatch(&target, "GET").await;
+                assert!(matches!(result, InlineDispatch::Response(..)));
+                assert_eq!(target.pool.inflight(), 0);
+            }
+            assert_eq!(target.pool.stats().inline_tail_drains, 0);
+            assert_eq!(backend.report(), (1, 3));
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
     /// A BEGIN_REQUEST write that stalls past its deadline may still be completed by the
     /// kernel, so lsphp may hold the whole request: it is a final 504, never sent again.
     #[test]
@@ -1738,11 +1948,15 @@ mod tests {
             socket.set_send_buffer_size(4096).unwrap();
             let capacity = socket.send_buffer_size().unwrap();
             let target = target(&path);
-            target.pool.push_monoio_idle_sharded(
-                worker_lsapi_shard(),
-                client,
-                target.pool.generation(),
-                Instant::now(),
+            target.pool.release_monoio(
+                MonoioRelease {
+                    stream: client,
+                    worker: MonoioWorker::default(),
+                    generation: target.pool.generation(),
+                    shard: worker_lsapi_shard(),
+                    carried_body: false,
+                },
+                MonoioPermit::Borrowed(target.pool.try_acquire_monoio_permit().unwrap()),
             );
             let script = LsapiScript {
                 script: PathBuf::from("/web/test/index.php"),
@@ -1895,6 +2109,8 @@ mod tests {
         AnswerThenClose,
         /// Read BEGIN_REQUEST and the body, then close without a byte.
         ReadThenClose,
+        /// Send CONN_CLOSE and close, as a worker does that has not read the request.
+        CloseNotice,
         /// Read BEGIN_REQUEST and the body, wait 200 ms, answer 200, keep the connection.
         AnswerLate,
     }
@@ -1957,6 +2173,12 @@ mod tests {
                         let step = steps.get(requests).copied().unwrap_or(PostStep::Answer);
                         requests += 1;
                         if step == PostStep::ReadThenClose {
+                            return false;
+                        }
+                        if step == PostStep::CloseNotice {
+                            let mut out = Vec::new();
+                            put_packet(&mut out, PacketType::ConnClose, b"");
+                            MockConn(stream).send(&out);
                             return false;
                         }
                         if step == PostStep::AnswerLate {
@@ -2176,6 +2398,35 @@ mod tests {
             );
             let (connections, requests, _) = backend.report.recv().expect("report");
             assert_eq!((connections, requests), (2, 2), "each request ran once");
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// #1509: CONN_CLOSE as the first answer on a pooled socket is a worker giving the
+    /// connection up between two requests, not a failed script.
+    #[test]
+    fn a_post_that_meets_a_close_notice_is_sent_again() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_post_lsphp(
+                "post-notice",
+                vec![PostStep::Answer, PostStep::CloseNotice, PostStep::Answer],
+            );
+            let target = target(&backend.path);
+            for _ in 0..2 {
+                let result = post(&target, POST_BODY).await;
+                assert!(
+                    matches!(&result, InlineDispatch::Response(r, _, _, _) if r.status() == 200),
+                    "got {}",
+                    describe(&result)
+                );
+            }
+            let (connections, requests, _) = backend.report.recv().expect("report");
+            assert_eq!(
+                (connections, requests),
+                (2, 3),
+                "one of the three was refused"
+            );
             let _ = std::fs::remove_file(&backend.path);
         });
     }

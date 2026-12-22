@@ -21,6 +21,7 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 # Default-OFF so plain `cargo build`/CI stays lean; the PGO/prod build opts in
 # with `--features profiling`. Zero runtime cost until the endpoint is hit.
 profiling = ["dep:pprof"]
+experimental-h2-scheduling = ["hj-h2/experimental-h2-scheduling"]
 # Wrap the global allocator to COUNT allocation calls (h2 alloc-reduction campaign
 # measurement harness). Read/reset via the loopback /__alloc-count route. Default-OFF
 # (one Relaxed atomic per alloc); measurement builds only, never PGO/prod.
@@ -47,7 +48,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
-base64 = "0.22"
+base64 = "0.23"
 bcrypt = "0.19"
 subtle = "2.6"
 serde = { workspace = true }
@@ -129,8 +130,9 @@ dashmap = { workspace = true }
 arc-swap = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+pin-project-lite = "0.2"
 socket2 = { workspace = true }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "thread", "time"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 http-body = { workspace = true }

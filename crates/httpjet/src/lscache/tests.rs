@@ -1177,7 +1177,11 @@ fn all_keys_for(
 
 fn render_keys(keys: &[hj_pagecache::PageCacheKey]) -> String {
     keys.iter()
-        .map(|k| format!("{:016x}:{k:?}", hash_key(k)))
+        .map(|k| {
+            assert_eq!(hash_key(k), hj_pagecache::key_hash_ref(&k.as_ref()));
+            // The golden bytes address files across process restarts.
+            format!("{:016x}:{k:?}", hj_pagecache::diskstore::key_hash(k))
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1306,6 +1310,91 @@ fn fill_capacity_follows_the_recent_average_with_headroom() {
         fill_capacity(&hint, 10_000) <= 10_000,
         "the limit always wins"
     );
+}
+
+#[test]
+fn idle_fill_reuse_charges_capacity_and_falls_back_without_waiting() {
+    use super::*;
+    let small = hj_core::BODY_BUF_CAP;
+    let large = small * 2;
+    let budget = Arc::new(BodyBufferBudget::new(large as u64));
+    let mut lease = BodyBufferLease::new(budget.clone());
+    assert!(lease.reserve(65536));
+    let mut spare = vec![8u8; large];
+    let address = spare.as_ptr();
+    spare.clear();
+    let buffers = std::sync::Mutex::new(vec![Vec::with_capacity(large * 2), spare]);
+    {
+        let _busy = buffers.lock().unwrap();
+        assert!(take_idle_large(&buffers, small + 1, large, 0, &mut lease).is_none());
+    }
+    // The original lease and pool both survive a failed reservation.
+    assert!(take_idle_large(&buffers, small + 1, large, 1, &mut lease).is_none());
+    assert_eq!(lease.held(), 65536);
+    assert_eq!(budget.rejected(), 0);
+    assert_eq!(buffers.lock().unwrap().len(), 2);
+    let mut selected = take_idle_large(&buffers, small + 1, large, 0, &mut lease).unwrap();
+    assert_eq!(selected.as_ptr(), address);
+    assert!(selected.is_empty());
+    assert_eq!(budget.in_flight(), large as u64);
+    selected.extend_from_slice(b"valid bytes");
+    assert_eq!(selected, b"valid bytes");
+    drop(selected);
+    drop(lease);
+    assert_eq!(budget.in_flight(), 0);
+}
+
+#[test]
+fn moves_only_empty_large_spares_within_the_requested_range() {
+    use super::*;
+    let budget = Arc::new(BodyBufferBudget::new(16 * 1024 * 1024));
+    let mut lease = BodyBufferLease::new(budget.clone());
+    let mb = 1024 * 1024;
+    let make = |n| Vec::<u8>::with_capacity(n);
+    let buffers = std::sync::Mutex::new(vec![make(mb), make(3 * mb), vec![7; 2 * mb]]);
+    // The copied input spans still occupy their original reservation.
+    assert!(lease.reserve((2 * mb) as u64));
+    assert!(take_idle_large(&buffers, mb + 1, mb, 0, &mut lease).is_none());
+    let buf = take_idle_large(&buffers, mb + 1, 2 * mb, (2 * mb) as u64, &mut lease).unwrap();
+    assert_eq!(buf.capacity(), 3 * mb);
+    assert_eq!(lease.held(), (5 * mb) as u64);
+    drop((buf, lease));
+    let mut lease = BodyBufferLease::new(budget.clone());
+    let partial = take_idle_large(&buffers, mb, 2 * mb, 0, &mut lease).unwrap();
+    assert_eq!(partial.capacity(), mb);
+    assert_eq!(buffers.lock().unwrap().len(), 1);
+    drop((partial, lease));
+    assert_eq!(budget.in_flight(), 0);
+}
+
+#[test]
+fn an_idle_identity_spare_cannot_fund_the_encoded_copy() {
+    use super::*;
+    let budget = Arc::new(BodyBufferBudget::new(4096 + 24));
+    let mut lease = BodyBufferLease::new(budget.clone());
+    assert!(lease.reserve(4096));
+    let mut copy = FillCopy {
+        chunks: None,
+        buf: Vec::with_capacity(4096),
+        identity_floor: 4096,
+        encoded_len: 0,
+        lease: Some(lease),
+        max_bytes: 8192,
+        dead: false,
+        admit_limit: 8192,
+        recheck: None,
+    };
+    let mut encoded = Vec::new();
+    let mut part = Bytes::from_static(b"the original");
+    copy.push(&mut part);
+    assert_eq!(copy.buf, b"the original");
+    assert_eq!(budget.in_flight(), 4096);
+    assert!(copy.push_encoded(&mut encoded, &Bytes::from_static(b"compressed")));
+    assert_eq!(budget.in_flight(), 4106);
+    assert!(!copy.push_encoded(&mut encoded, &Bytes::from_static(b"larger than spare")));
+    assert!(copy.dead);
+    assert_eq!(budget.in_flight(), 0);
+    assert_eq!(encoded, b"compressed");
 }
 
 #[test]
@@ -2003,6 +2092,158 @@ async fn a_page_rendering_across_a_logout_is_not_stored() {
     assert_eq!(store.entry_count(), 1);
 }
 
+fn member_vhost() -> Arc<hj_core::config::VHostConfig> {
+    Arc::new(hj_core::config::VHostConfig {
+        cache_policy: Some(hj_core::config::VhostCachePolicy {
+            enable_cache: true,
+            enable_public: true,
+            enable_private: true,
+        }),
+        ..Default::default()
+    })
+}
+
+fn member_page() -> Response {
+    http::Response::builder()
+        .status(200)
+        .header(CONTENT_TYPE, "text/html")
+        .header(HDR_CACHE_CONTROL, "private,max-age=60")
+        .body(Body::Full(Bytes::from_static(b"<p>member</p>")))
+        .unwrap()
+}
+
+/// #1485: right after a restart the saved pages of a session are not indexed yet, so a
+/// logout found nothing to purge and the boot scan then brought its page back.
+#[tokio::test]
+async fn a_logout_during_the_boot_scan_ends_the_saved_pages() {
+    for logs_out in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "httpjet_boot_scan_{}_{logs_out}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let boot = || {
+            let (state, mut ctx, store) =
+                cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                    cfg.private_enabled = true;
+                    cfg.store_path = Some(dir.clone());
+                });
+            ctx.vhost = member_vhost();
+            (state, ctx, store)
+        };
+        let (get, post) = (Method::GET, Method::POST);
+        {
+            let (state, ctx, store) = boot();
+            store.load_from_disk(|_| {});
+            let page = CacheCtx {
+                cookie: Some("xf_user=1; xf_session=bootscan"),
+                ..page_cc(
+                    &get,
+                    "/kept/",
+                    "https\nforum.example\n/kept/",
+                    store.purge_epoch(),
+                )
+            };
+            let _ = cache_store(&state, &ctx, &page, member_page()).await;
+            assert_eq!(store.entry_count(), 1);
+        }
+        let (state, ctx, store) = boot();
+        assert!(!store.is_warm());
+        if logs_out {
+            let logout = CacheCtx {
+                cookie: Some("xf_user=1; xf_session=bootscan"),
+                ..page_cc(
+                    &post,
+                    "/logout/",
+                    "https\nforum.example\n/logout/",
+                    store.purge_epoch(),
+                )
+            };
+            let gone = http::Response::builder()
+                .status(303)
+                .header(SET_COOKIE, "xf_user=deleted; Max-Age=0; Path=/")
+                .body(Body::Empty)
+                .unwrap();
+            let _ = cache_store(&state, &ctx, &logout, gone).await;
+        }
+        store.load_from_disk(|_| {});
+        assert_eq!(store.entry_count(), u64::from(!logs_out));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// #1507: `private, *` ends the session's pages as a logout does, one that is still
+/// rendering included.
+#[tokio::test]
+async fn a_private_purge_covers_a_page_still_rendering() {
+    let (state, mut ctx, store) =
+        cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+            cfg.private_enabled = true;
+        });
+    ctx.vhost = member_vhost();
+    let (get, post) = (Method::GET, Method::POST);
+    let member = |path: &'static str, identity: &'static str| CacheCtx {
+        cookie: Some("xf_user=1; xf_session=privatestar"),
+        ..page_cc(&get, path, identity, store.purge_epoch())
+    };
+    ctx.request_time = std::time::SystemTime::now() - Duration::from_secs(2);
+    let purge = CacheCtx {
+        method: &post,
+        ..member("/save/", "https\nforum.example\n/save/")
+    };
+    let saved = http::Response::builder()
+        .status(200)
+        .header(HDR_PURGE, "private, *")
+        .body(Body::Empty)
+        .unwrap();
+    let _ = cache_store(&state, &ctx, &purge, saved).await;
+    let slow = member("/slow/", "https\nforum.example\n/slow/");
+    let _ = cache_store(&state, &ctx, &slow, member_page()).await;
+    assert_eq!(store.entry_count(), 0, "the page began before the purge");
+    ctx.request_time = std::time::SystemTime::now() + Duration::from_secs(1);
+    let _ = cache_store(&state, &ctx, &slow, member_page()).await;
+    assert_eq!(store.entry_count(), 1);
+}
+
+/// #1506: one byte outside ASCII discarded the whole line, so the page kept no tag at
+/// all, or the purge named nothing.
+#[tokio::test]
+async fn a_tag_line_with_non_ascii_bytes_still_purges() {
+    for purge in [
+        &b"tag=T123"[..],
+        b"tag=gr\xc3\xb6\xc3\x9fe",
+        b"tag=caf\xe9, tag=T123",
+    ] {
+        let (state, ctx, store) = cache_test_ctx();
+        let get = Method::GET;
+        let cc = page_cc(
+            &get,
+            "/t/",
+            "https\nforum.example\n/t/",
+            store.purge_epoch(),
+        );
+        for _ in 0..3 {
+            let _ = cache_lookup(&state, &ctx, &cc, None, false, None);
+        }
+        let page = http::Response::builder()
+            .status(200)
+            .header(CONTENT_TYPE, "text/html")
+            .header(HDR_CACHE_CONTROL, "public,max-age=60")
+            .header(
+                HDR_TAG,
+                HeaderValue::from_bytes(b"T123, gr\xc3\xb6\xc3\x9fe, caf\xe9").unwrap(),
+            )
+            .body(Body::Full(Bytes::from_static(b"<p>page</p>")))
+            .unwrap();
+        let _ = cache_store(&state, &ctx, &cc, page).await;
+        assert_eq!(store.entry_count(), 1);
+        let mut headers = HeaderMap::new();
+        headers.insert(HDR_PURGE, HeaderValue::from_bytes(purge).unwrap());
+        execute_purges(&store, "forum.example", &headers);
+        assert_eq!(store.entry_count(), 0, "{}", purge.escape_ascii());
+    }
+}
+
 /// A response whose body ended at the upstream's close is never stored: it cannot
 /// be told from one that was cut short.
 #[tokio::test]
@@ -2288,6 +2529,180 @@ fn page_cc<'a>(method: &'a Method, path: &'a str, identity: &'a str, epoch: u64)
     }
 }
 
+#[test]
+fn public_publication_returns_before_install_and_holds_the_leader_until_settled() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for cancel in ["none", "purge", "reload", "saturated"] {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("hj-queued-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let (mut state, ctx, store) =
+                cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                    cfg.store_path = Some(root.clone());
+                    cfg.max_mem_bytes = 8 << 20;
+                    cfg.max_disk_bytes = 8 << 20;
+                    cfg.max_obj_bytes = 1 << 20;
+                });
+            let mutable = Arc::get_mut(&mut state).unwrap();
+            mutable.publications = Arc::new(publication::Publisher::new(true));
+            if cancel == "saturated" {
+                mutable.body_budget = Arc::new(BodyBufferBudget::new(1));
+            }
+            store.load_from_disk(|_| {});
+            let method = Method::GET;
+            let cc = page_cc(
+                &method,
+                "/public",
+                "https\nforum.example\n/public",
+                store.purge_epoch(),
+            );
+            let CacheOutcome::Miss(hash) = cache_lookup(&state, &ctx, &cc, None, false, None)
+            else {
+                panic!("expected miss");
+            };
+            let Enter::Leader(mut guard) = state.page_cache_inflight.enter(hash, 0) else {
+                panic!("expected leader");
+            };
+            guard.allow_publication();
+            let Enter::Follower(waiter) = state.page_cache_inflight.enter(hash, 0) else {
+                panic!("expected follower");
+            };
+            let mut leader = Some(guard);
+            // The only blocking thread is parked, so client progress cannot
+            // depend on disk work. Drop of the sender also releases on unwind.
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+            ready.await.unwrap();
+            let mut r = Response::new(Body::Full(Bytes::from_static(b"public response")));
+            r.headers_mut().insert(
+                HDR_CACHE_CONTROL,
+                HeaderValue::from_static("public,max-age=600"),
+            );
+            r.headers_mut()
+                .insert(HDR_TAG, HeaderValue::from_static("queued"));
+            r.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let reply = cache_store_leading(&state, &ctx, &cc, r, &mut leader).await;
+            assert!(reply.headers().contains_key(ETAG));
+            assert!(!reply.headers().contains_key(HDR_TAG));
+            assert!(matches!(reply.body(),Body::Full(b) if b.as_ref()==b"public response"));
+            if cancel == "saturated" {
+                assert!(leader.is_some());
+                assert_eq!(store.entry_count(), 1);
+                drop(leader);
+            } else {
+                assert!(leader.is_none());
+                assert!(!waiter.is_completed());
+                assert!(state.body_budget.in_flight() > 0);
+                assert_eq!(store.entry_count(), 0);
+                if cancel == "purge" {
+                    store.purge_all();
+                }
+                if cancel == "reload" {
+                    store.activate_generation(state.generation + 1);
+                }
+            }
+            drop(release);
+            blocker.await.unwrap();
+            assert!(
+                state
+                    .publications
+                    .close_and_drain(Duration::from_secs(3))
+                    .await
+            );
+            assert!(waiter.is_completed());
+            assert_eq!(state.body_budget.in_flight(), 0);
+            assert_eq!(
+                store.entry_count(),
+                u64::from(matches!(cancel, "none" | "saturated"))
+            );
+            if cancel == "none" {
+                assert!(matches!(
+                    cache_lookup(&state, &ctx, &cc, None, false, None),
+                    CacheOutcome::Hit(_)
+                ));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    });
+}
+
+#[test]
+fn publication_rejects_cookies_conditions_and_personalized_variants() {
+    let m = Method::GET;
+    let mut cc = page_cc(&m, "/", "id", 1);
+    assert!(publication::anonymous(&cc, &HeaderMap::new()));
+    for (k, v) in [
+        ("set-cookie", "x=y"),
+        ("www-authenticate", "Basic"),
+        ("vary", "Cookie"),
+        ("cache-control", "public, private"),
+        ("content-range", "bytes 1-2/3"),
+    ] {
+        assert!(!publication::anonymous(&cc, &hdrs(&[(k, v)])));
+    }
+    cc.cookie = Some("x=y");
+    assert!(!publication::anonymous(&cc, &HeaderMap::new()));
+    cc.cookie = None;
+    cc.has_range = true;
+    assert!(!publication::anonymous(&cc, &HeaderMap::new()));
+    cc.has_range = false;
+    cc.header_vary = Some("x");
+    assert!(!publication::anonymous(&cc, &HeaderMap::new()));
+}
+
+#[tokio::test]
+async fn observing_static_followers_never_changes_the_configured_threshold() {
+    let (mut state, ctx, store) = cache_test_ctx();
+    let mutable = Arc::get_mut(&mut state).unwrap();
+    mutable.page_cache_admit_base = 2;
+    mutable.publications = Arc::new(publication::Publisher::new(true));
+    let method = Method::GET;
+    let cc = page_cc(
+        &method,
+        "/static",
+        "https\nforum.example\n/static",
+        store.purge_epoch(),
+    );
+    let CacheOutcome::Miss(hash) = cache_lookup(&state, &ctx, &cc, None, false, None) else {
+        panic!("expected miss")
+    };
+    assert_eq!(state.page_cache_admission.estimate(hash), 1);
+    let Enter::Leader(mut guard) = state.page_cache_inflight.enter(hash, 0) else {
+        panic!("expected leader")
+    };
+    let Enter::Follower(follower) = state.page_cache_inflight.enter(hash, 0) else {
+        panic!("expected follower")
+    };
+    guard.allow_publication();
+    assert!(guard.offer_buffered_only());
+    let mut leader = Some(guard);
+    let mut r = Response::new(Body::Full(Bytes::from_static(b"content")));
+    r.headers_mut().insert(
+        HDR_CACHE_CONTROL,
+        HeaderValue::from_static("public,max-age=600"),
+    );
+    let _ = cache_store_leading(&state, &ctx, &cc, r, &mut leader).await;
+    assert_eq!(state.page_cache_admission.estimate(hash), 1);
+    assert_eq!(store.entry_count(), 0);
+    assert!(!follower.is_completed());
+    drop(leader);
+    assert!(follower.is_completed());
+}
+
 async fn next_data(body: &mut hj_core::StreamBody) -> Option<Bytes> {
     loop {
         match body.frame().await? {
@@ -2403,6 +2818,50 @@ async fn streamed_miss_is_forwarded_early_and_stored_at_the_end() {
 }
 
 #[tokio::test]
+async fn size_history_needs_clean_eof_even_when_the_copy_is_already_dead() {
+    let tag = 0x8e5b_d7f1_6064_4591;
+    for end in ["cancel", "error", "clean"] {
+        let (feed, response) = fed_page(None);
+        let Body::Stream(inner) = response.into_body() else {
+            panic!("missing stream");
+        };
+        let mut tap = FillTap {
+            inner,
+            copy: Arc::new(std::sync::Mutex::new(FillCopy {
+                chunks: None,
+                buf: Vec::new(),
+                identity_floor: 0,
+                encoded_len: 0,
+                lease: None,
+                max_bytes: 0,
+                dead: true,
+                admit_limit: 0,
+                recheck: None,
+            })),
+            length: Some(fill_chunks::Length::new(tag)),
+        };
+        let frame = Bytes::from(vec![7; 128 * 1024]);
+        for _ in 0..4 {
+            feed.send(Ok(frame.clone())).unwrap();
+            let data = tap.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(data.as_ptr(), frame.as_ptr());
+        }
+        assert!(!fill_chunks::defer(3, 2, Some(tag)));
+        if end == "error" {
+            feed.send(Err("truncated upstream".into())).unwrap();
+            assert!(tap.frame().await.unwrap().is_err());
+        }
+        drop(feed);
+        if end != "cancel" {
+            assert!(tap.frame().await.is_none());
+        }
+        drop(tap);
+        assert_eq!(fill_chunks::defer(3, 2, Some(tag)), end == "clean");
+        assert!(!fill_chunks::defer(4, 2, Some(tag)));
+    }
+}
+
+#[tokio::test]
 async fn progressive_fill_waits_for_second_sighting_before_capturing() {
     let (state, ctx, store) =
         cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
@@ -2420,9 +2879,11 @@ async fn progressive_fill_waits_for_second_sighting_before_capturing() {
         let CacheOutcome::Miss(key) = cache_lookup(&state, &ctx, &cc, None, false, None) else {
             panic!("expected a miss");
         };
-        let Enter::Leader(guard) = state.page_cache_inflight.enter(key, 0) else {
+        let Enter::Leader(mut guard) = state.page_cache_inflight.enter(key, 0) else {
             panic!("expected an available leader slot");
         };
+        assert_eq!(guard.track_stream(&state, &ctx.vhost_name), attempt == 1);
+        assert!(!guard.track_stream(&state, "unconfigured.example"));
         let (feed, resp) = fed_page(None);
         let resp = cache_store_leading(&state, &ctx, &cc, resp, &mut Some(guard)).await;
         assert!(
@@ -2784,6 +3245,73 @@ async fn reader_behind_by_the_whole_queue_ends_the_store_and_is_paced() {
     assert_eq!(state.body_budget.in_flight(), 0, "every lease is returned");
 }
 
+/// The per-client bound does not depend on the server-wide body budget: with that budget
+/// full a stalled client used to be sent the whole backend body into memory.
+#[tokio::test]
+async fn a_stalled_reader_is_paced_while_the_body_budget_is_full() {
+    let (mut state, ctx, store) =
+        cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+            cfg.stream_fill_vhosts = vec!["forum.example".into()];
+        });
+    let budget = Arc::new(BodyBufferBudget::new(COLLECT_DEFAULT_CAPACITY as u64 + 10));
+    Arc::get_mut(&mut state)
+        .expect("the test state is unshared")
+        .body_budget = budget.clone();
+    let method = Method::GET;
+    let identity = "https\nforum.example\n/full".to_string();
+    let cc = page_cc(&method, "/full", &identity, store.purge_epoch());
+    /// A backend that always has its next frame ready, counting the ones read from it.
+    struct Eager {
+        frame: Bytes,
+        left: usize,
+        read: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl http_body::Body for Eager {
+        type Data = Bytes;
+        type Error = hj_core::BoxError;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            if self.left == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            self.left -= 1;
+            self.read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok(http_body::Frame::data(self.frame.clone()))))
+        }
+    }
+    let frame = Bytes::from(vec![b'q'; 256 * 1024]);
+    let frames = 8 * FILL_QUEUE_MAX as usize / frame.len();
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_feed, page) = fed_page(None);
+    let page = page.map(|_| {
+        Body::Stream(
+            Eager {
+                frame: frame.clone(),
+                left: frames,
+                read: read.clone(),
+            }
+            .boxed(),
+        )
+    });
+    let resp = cache_store(&state, &ctx, &cc, page).await;
+    let Body::Stream(mut body) = resp.into_body() else {
+        panic!("a no-Content-Length miss streams");
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let taken = read.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        taken * frame.len() <= FILL_QUEUE_MAX as usize + frame.len(),
+        "{taken} frames were read for a client that took none"
+    );
+    for _ in 0..frames {
+        assert_eq!(next_data(&mut body).await.unwrap().len(), frame.len());
+    }
+    assert!(next_data(&mut body).await.is_none());
+    assert_eq!(budget.in_flight(), 0, "every lease is returned");
+}
+
 /// On an egress-at-rest vhost a streamed miss served as zstd is encoded once: the
 /// frames the client got are the stored body, a zstd hit replays them, and any other
 /// client gets the identity back.
@@ -3004,6 +3532,56 @@ async fn fast_path_probe_counts_only_the_hits_it_serves() {
     assert_eq!(store.stats().hits, hits_before + 1);
     assert_eq!(store.stats().misses, 1);
     assert_eq!(state.page_cache_admission.estimate(key_hash), 2);
+}
+
+/// The admission bar grows with the body, so a large page is judged on its demand again
+/// each time its entry expires. Hits served on the core are most of that demand.
+#[tokio::test]
+async fn hits_on_the_core_keep_a_large_page_admitted_after_it_expires() {
+    let (state, ctx, store) =
+        cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+            cfg.max_obj_bytes = 4 << 20;
+        });
+    let method = Method::GET;
+    let identity = "https\nforum.example\n/large".to_string();
+    let cc = page_cc(&method, "/large", &identity, store.purge_epoch());
+    let body = Bytes::from(vec![b'p'; 1_300_000]);
+    let bar = admission_threshold(state.page_cache_admit_base, body.len() as u64);
+    assert!(bar > 4);
+    let key_hash = hash_key(&configuration_key(
+        &state,
+        build_cache_key(&ctx, &cc, &store, &PrivateRoute::Public),
+    ));
+    let admission = &state.page_cache_admission;
+    for _ in 0..bar {
+        admission.record(key_hash);
+    }
+    let response = http::Response::builder()
+        .status(200)
+        .header(CONTENT_TYPE, "text/plain")
+        .header(HDR_CACHE_CONTROL, "public,max-age=600")
+        .body(Body::Full(body))
+        .unwrap();
+    let _ = cache_store(&state, &ctx, &cc, response).await;
+    for _ in 0..12 {
+        assert!(matches!(
+            cache_lookup_fast_path(&state, &ctx, &cc, None),
+            CacheOutcome::Hit(_)
+        ));
+    }
+    let passes = admission.aging_passes();
+    let mut other = 0u64;
+    while admission.aging_passes() == passes {
+        other += 1;
+        admission.record(other.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
+    admission.drain_aging();
+    admission.record(key_hash);
+    assert!(
+        admission.estimate(key_hash) >= bar,
+        "the miss after the entry expired is refused: {} of {bar}",
+        admission.estimate(key_hash)
+    );
 }
 
 #[tokio::test]
@@ -5250,6 +5828,139 @@ async fn collect_file_requires_exact_advertised_length() {
         _ => panic!("a short EOF must never become cacheable buffered bytes"),
     }
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_fill_fixture(data: &[u8]) -> hj_core::FileBody {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("hj-fill-{}-{stamp}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file.write_all(data).unwrap();
+    hj_core::FileBody {
+        path,
+        file: Some(file),
+        len: data.len() as u64,
+        range: None,
+        cached: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resident_fill_skips_ranges_missing_descriptors_and_oversized_bodies() {
+    let mut f = pinned_fill_fixture(b"selected");
+    let mut scratch = Vec::new();
+    f.range = Some((2, 5));
+    assert!(!read_resident_fill(&f, &mut scratch));
+    f.range = None;
+    for len in [0, 65537, u64::MAX] {
+        f.len = len;
+        assert!(!read_resident_fill(&f, &mut scratch));
+    }
+    f.len = 8;
+    f.file = None;
+    assert!(!read_resident_fill(&f, &mut scratch));
+    assert_eq!(scratch.capacity(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resident_fill_rejects_an_incomplete_read_and_preserves_the_offset() {
+    use std::io::Seek;
+    let mut f = pinned_fill_fixture(b"inode");
+    let mut buf = Vec::new();
+    f.len = 7;
+    assert!(!read_resident_fill(&f, &mut buf));
+    f.len = 5;
+    // A filesystem can decline NOWAIT even for a recently written file.
+    if read_resident_fill(&f, &mut buf) {
+        assert_eq!(buf, b"inode");
+    }
+    assert_eq!(f.file.as_mut().unwrap().stream_position().unwrap(), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_fill_releases_a_collected_file_on_consumer_cancellation() {
+    let budget = Arc::new(BodyBufferBudget::new(4));
+    let worker_budget = budget.clone();
+    let file = pinned_fill_fixture(b"body");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let body = collect_body(Body::File(file), 4, 0, &worker_budget).await;
+        let Collected::Buffered(bytes, Some(lease)) = body else {
+            panic!("missing completed file or lease");
+        };
+        assert_eq!(bytes.as_ref(), b"body");
+        tx.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop((bytes, lease));
+    });
+    rx.await.unwrap();
+    assert_eq!(budget.in_flight(), 4);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.in_flight(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn resident_fill_does_not_release_another_request_budget() {
+    let budget = Arc::new(BodyBufferBudget::new(4));
+    let first = pinned_fill_fixture(b"body");
+    let second = pinned_fill_fixture(b"next");
+    let held = collect_body(Body::File(first), 4, 0, &budget).await;
+    assert_eq!(budget.in_flight(), 4);
+    let next = collect_body(Body::File(second), 4, 0, &budget).await;
+    let Collected::Passthrough(Body::File(file)) = next else {
+        panic!("a full budget must pass the selected file through");
+    };
+    assert_eq!(budget.in_flight(), 4);
+    drop(held);
+    let next = collect_body(Body::File(file), 4, 0, &budget).await;
+    let Collected::Buffered(bytes, Some(lease)) = next else {
+        panic!("the original descriptor must still be readable");
+    };
+    assert_eq!(bytes.as_ref(), b"next");
+    assert_eq!(budget.in_flight(), 4);
+    drop((bytes, lease));
+    assert_eq!(budget.in_flight(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn resident_fill_preserves_budget_and_exact_contents_across_the_cutoff() {
+    for len in [1, 4096, 65536, 65537] {
+        let data = vec![0xab; len];
+        let budget = Arc::new(BodyBufferBudget::new(len as u64));
+        let file = pinned_fill_fixture(&data);
+        let body = collect_body(Body::File(file), 65537, 0, &budget).await;
+        let Collected::Buffered(bytes, Some(lease)) = body else {
+            panic!("expected complete pinned file and its reservation");
+        };
+        assert_eq!(budget.in_flight(), len as u64);
+        assert_eq!(bytes.as_ref(), data);
+        let next = Body::File(pinned_fill_fixture(&data));
+        assert!(matches!(
+            collect_body(next, 65537, 0, &budget).await,
+            Collected::Passthrough(Body::File(f)) if f.file.is_some()
+        ));
+        assert_eq!(budget.in_flight(), len as u64);
+        drop((bytes, lease));
+        assert_eq!(budget.in_flight(), 0);
+    }
 }
 
 #[tokio::test]

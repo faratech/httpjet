@@ -569,10 +569,10 @@ impl Routes {
             .redirect
             .as_ref()
             .is_some_and(|published| Arc::ptr_eq(published, rule))
-            || !active
-                .key
-                .as_ref()
-                .is_some_and(|key| key.expires_unix() > now)
+            || !active.served().is_some_and(|(key, domains)| {
+                key.expires_unix() > now
+                    && (active.key.is_some() || domains.iter().any(|name| covers(name, host)))
+            })
             || !state
                 .handles
                 .iter()
@@ -584,11 +584,9 @@ impl Routes {
         if !active.domains.iter().any(|domain| domain == host)
             && state.sites.values().any(|site| {
                 site.listeners.contains(&rule.tls)
-                    && site.domains.iter().any(|domain| domain == host)
-                    && site
-                        .key
-                        .as_ref()
-                        .is_some_and(|key| key.expires_unix() <= now)
+                    && site.served().is_some_and(|(key, domains)| {
+                        key.expires_unix() <= now && domains.iter().any(|domain| domain == host)
+                    })
             })
         {
             return None;
@@ -641,14 +639,90 @@ impl Routes {
     }
 }
 
+/// Whether a certificate issued for `name` (exact, or a wildcard for one label) is valid
+/// for `host`, which may be a wildcard itself.
+fn covers(name: &str, host: &str) -> bool {
+    name == host
+        || name.strip_prefix("*.").is_some_and(|suffix| {
+            host.split_once('.')
+                .is_some_and(|(label, parent)| label != "*" && parent == suffix)
+        })
+}
+
 #[derive(Clone)]
 struct TargetSite {
     lease: Arc<()>,
+    store: PathBuf,
     domains: Vec<String>,
     listeners: Vec<String>,
     key: Option<Key>,
+    /// Serves until `key` is installed for the first time.
+    interim: Option<Interim>,
     redirect: Option<Arc<HttpsRedirect>>,
     defaultless: bool,
+}
+
+/// The certificate of an earlier account profile, for the names of the site it still
+/// covers. A changed identifier set gets a new profile, and its first issuance can take
+/// minutes or fail for days; a name both sets share must not lose its certificate then.
+#[derive(Clone)]
+struct Interim {
+    key: Key,
+    /// Names the certificate was issued for, and the store it came from.
+    issued: Vec<String>,
+    store: PathBuf,
+    /// The site's names among them.
+    domains: Vec<String>,
+}
+
+impl Interim {
+    fn new(key: Key, issued: &[String], store: &Path, wanted: &[String]) -> Option<Self> {
+        let now = rustls::pki_types::UnixTime::now().as_secs();
+        let domains: Vec<_> = wanted
+            .iter()
+            .filter(|wanted| issued.iter().any(|name| covers(name, wanted)))
+            .cloned()
+            .collect();
+        (!domains.is_empty() && key.expires_unix() > now).then(|| Self {
+            key,
+            issued: issued.to_vec(),
+            store: store.to_path_buf(),
+            domains,
+        })
+    }
+
+    /// The one that covers most of the site's names, then the one valid longest.
+    fn best(candidates: impl IntoIterator<Item = Self>) -> Option<Self> {
+        candidates
+            .into_iter()
+            .max_by_key(|c| (c.domains.len(), c.key.expires_unix()))
+    }
+}
+
+impl TargetSite {
+    /// The certificate this site serves, and the names it serves it for.
+    fn served(&self) -> Option<(&Key, &[String])> {
+        match (&self.key, &self.interim) {
+            (Some(key), _) => Some((key, &self.domains)),
+            (None, Some(interim)) => Some((&interim.key, &interim.domains)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether it serves the certificate of the profile in `store` in place of its own first one.
+    fn borrows(&self, store: &Path) -> bool {
+        self.key.is_none() && self.interim.as_ref().is_some_and(|i| i.store == store)
+    }
+
+    /// This site's own certificate, or the one it borrows, for `names` of another profile.
+    fn interim_for(&self, names: &[String]) -> Option<Interim> {
+        let (key, issued, store) = match (&self.key, &self.interim) {
+            (Some(key), _) => (key, &self.domains, &self.store),
+            (None, Some(interim)) => (&interim.key, &interim.issued, &interim.store),
+            (None, None) => return None,
+        };
+        Interim::new(key.clone(), issued, store, names)
+    }
 }
 
 #[derive(Default)]
@@ -688,10 +762,11 @@ impl CertificateTargets {
                         .any(|listener| listener == name.as_ref())
                 })
                 .filter_map(|site| {
-                    site.key.as_ref().map(|key| hj_tls::ManagedCertificate {
-                        domains: site.domains.clone(),
-                        key: key.certified_key(),
-                    })
+                    site.served()
+                        .map(|(key, domains)| hj_tls::ManagedCertificate {
+                            domains: domains.to_vec(),
+                            key: key.certified_key(),
+                        })
                 })
                 .collect();
             listeners.push((name.clone(), handle.prepare_managed_set(&certificates)?));
@@ -721,6 +796,15 @@ impl CertificateTargets {
             {
                 site.key = previous.key.clone().or_else(|| site.key.clone());
             }
+            if site.key.is_none() {
+                site.interim = Interim::best(
+                    state
+                        .sites
+                        .values()
+                        .filter_map(|previous| previous.interim_for(&site.domains))
+                        .chain(site.interim.take()),
+                );
+            }
         }
         self.prepare_locked(state, sites, handles)
     }
@@ -741,11 +825,50 @@ impl CertificateTargets {
         else {
             return Ok(());
         };
-        site.key = Some(key);
+        site.key = Some(key.clone());
+        site.interim = None;
         site.defaultless = true;
+        let (issued, store) = (site.domains.clone(), site.store.clone());
+        for borrower in sites.values_mut() {
+            if borrower.borrows(&store) {
+                borrower.interim = Interim::new(key.clone(), &issued, &store, &borrower.domains);
+            }
+        }
         let handles = state.handles.clone();
         self.prepare_locked(state, sites, handles)?.publish();
         Ok(())
+    }
+
+    /// Stop serving borrowed certificates that have expired: another one, managed or from
+    /// a file, may cover their names.
+    fn drop_expired(&self) -> anyhow::Result<()> {
+        let now = rustls::pki_types::UnixTime::now().as_secs();
+        let state = self.state.lock();
+        let expired = |site: &TargetSite| {
+            site.interim
+                .as_ref()
+                .is_some_and(|i| i.key.expires_unix() <= now)
+        };
+        if !state.sites.values().any(expired) {
+            return Ok(());
+        }
+        let mut sites = state.sites.clone();
+        for site in sites.values_mut().filter(|site| expired(site)) {
+            site.interim = None;
+        }
+        let handles = state.handles.clone();
+        self.prepare_locked(state, sites, handles)?.publish();
+        Ok(())
+    }
+
+    /// Whether a site still serves the certificate of the profile in `store` in place of its
+    /// own first one.
+    fn borrows_from(&self, store: &Path) -> bool {
+        self.state
+            .lock()
+            .sites
+            .values()
+            .any(|site| site.borrows(store))
     }
 
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
@@ -822,6 +945,18 @@ impl Slot {
                 retry_after: None,
             }),
         }))
+    }
+
+    /// The certificate this slot's store holds, while its worker has not started.
+    fn installed(&self) -> Option<Key> {
+        let worker = self.worker.lock();
+        match worker.prepared.as_ref()?.installed() {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(site = %self.spec.id, %error, "stored managed certificate requires renewal");
+                None
+            }
+        }
     }
 
     fn reusable(&self) -> bool {
@@ -1050,23 +1185,13 @@ fn select(
             Some(slot) => slot.clone(),
             None => Slot::open(spec, false)?,
         };
-        let key = if let Some(worker) = slot.worker.lock().prepared.as_ref() {
-            match worker.installed() {
-                Ok(key) => key,
-                Err(error) => {
-                    tracing::warn!(site = %id, %error, "stored managed certificate requires renewal");
-                    None
-                }
-            }
-        } else {
-            targets
-                .state
-                .lock()
-                .sites
-                .values()
+        let key = slot.installed().or_else(|| {
+            let state = targets.state.lock();
+            let mut sites = state.sites.values();
+            sites
                 .find(|site| Arc::ptr_eq(&site.lease, &slot.lease))
                 .and_then(|site| site.key.clone())
-        };
+        });
         let history = slot.history.load(Ordering::Acquire);
         anyhow::ensure!(
             legacy || spec.bootstrap || history || key.is_some(),
@@ -1128,9 +1253,11 @@ fn select(
             id.clone(),
             TargetSite {
                 lease: slot.lease.clone(),
+                store: spec.store.clone(),
                 domains: spec.domains.clone(),
                 listeners: spec.tls_listeners.clone(),
                 key,
+                interim: None,
                 redirect,
                 defaultless: spec.bootstrap || !legacy && history,
             },
@@ -1254,8 +1381,8 @@ impl Prepared {
         );
         provision_named_stores(&source, &specs)?;
         let targets = CertificateTargets::default();
-        let (selected, target_sites) = select(specs, None, &server, &plan, &targets, legacy)?;
-        let mut retired = Vec::new();
+        let (selected, mut target_sites) = select(specs, None, &server, &plan, &targets, legacy)?;
+        let mut retired: Vec<Arc<Slot>> = Vec::new();
         if let Some(journal) = &journal {
             if let Some(bytes) = journal.lock().read()? {
                 let recorded: Journal = serde_json::from_slice(&bytes)?;
@@ -1286,6 +1413,15 @@ impl Prepared {
                     .map(|slot| slot.spec.clone())
                     .chain(selected.sites.values().cloned()),
             )?;
+        }
+        let earlier: Vec<_> = retired
+            .iter()
+            .filter_map(|slot| Some((slot.installed()?, &slot.spec)))
+            .collect();
+        for site in target_sites.values_mut() {
+            site.interim = Interim::best(earlier.iter().filter_map(|(key, spec)| {
+                Interim::new(key.clone(), &spec.domains, &spec.store, &site.domains)
+            }));
         }
         targets.prepare(target_sites, None)?.publish();
         let routing = selected.routes.clone();
@@ -1462,10 +1598,16 @@ impl Control {
     }
 
     fn reap(&self) -> anyhow::Result<()> {
+        self.0.targets.drop_expired()?;
         let mut state = self.0.state.lock();
         let mut retained = Vec::new();
         for slot in &state.retired {
             if slot.finished() && slot.cleaned.load(Ordering::Acquire) {
+                // Its certificate still serves in place of a successor's first one: keep the
+                // profile in the journal, so a restart finds it.
+                if self.0.targets.borrows_from(&slot.spec.store) {
+                    retained.push(slot.clone());
+                }
                 continue;
             }
             if slot.finished() {
@@ -1639,6 +1781,206 @@ mod tests {
         assert!(expanded[0].vhost.is_none());
         enrolled.vhost = Some("unmapped.test".into());
         assert!(expand_vhosts(vec![enrolled], &server).is_err());
+    }
+
+    /// #1494: a name added to an enrolled vhost starts a new account profile, and the valid
+    /// certificate for the names it had was dropped until the first issuance succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_added_hostname_keeps_the_certificate_of_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hj-acme-interim-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = |names: &[&str]| {
+            let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/litespeed");
+            let mut server = hj_config::load(&examples).unwrap();
+            server.listeners[0].vhost_map[0].domains =
+                names.iter().map(|name| (*name).to_string()).collect();
+            let mut tls = server.listeners[0].clone();
+            tls.name = "TLS".into();
+            tls.secure = true;
+            tls.address = "127.0.0.1:8443".into();
+            server.listeners.push(tls);
+            Arc::new(server)
+        };
+        let launch = TcpLaunchPolicy {
+            mode: crate::listener_plan::ListenerMode::Xml,
+            http: "127.0.0.1:0".parse().unwrap(),
+            https: None,
+        };
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["example.test".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let issuer = root.join("issuer.pem");
+        std::fs::write(&issuer, certificate.pem()).unwrap();
+        // Nothing listens there: every issuance fails.
+        let directory = "http://127.0.0.1:1/dir";
+        let args = AcmeArgs {
+            acme_directory: Some(directory.into()),
+            acme_vhosts: vec!["example.test".into()],
+            acme_enroll_store: Some(root.join("enrolled")),
+            acme_accept_terms: true,
+            acme_test_mode: true,
+            acme_test_issuer_root: Some(issuer),
+            ..Default::default()
+        };
+        let served = |targets: &CertificateTargets| {
+            let state = targets.state.lock();
+            assert_eq!(state.sites.len(), 1);
+            let site = state.sites.values().next().unwrap();
+            site.served().map(|(_, names)| names.to_vec())
+        };
+
+        let (one, two) = (
+            config(&["example.test"]),
+            config(&["example.test", "www.example.test"]),
+        );
+        let account = {
+            let prepared = Prepared::open(&args, one.clone(), launch).unwrap().unwrap();
+            assert_eq!(served(&prepared.certificate_targets()), None);
+            let state = prepared.control.0.state.lock();
+            state.selected.sites.values().next().unwrap().store.clone()
+        };
+        let mut manager = hj_acme::AcmeManager::open(
+            hj_acme::AcmeConfig::new(
+                hj_acme::Directory::parse(directory, true).unwrap(),
+                &["example.test"],
+                account.clone(),
+                true,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let validator =
+            hj_acme::CertificateValidator::new(Some(certificate.pem().as_bytes())).unwrap();
+        let issued = hj_acme::IssuedCertificate {
+            certificate_pem: certificate.pem(),
+            private_key_pem: key.serialize_pem(),
+        };
+        manager.install(issued, &validator).unwrap();
+        drop(manager);
+
+        let prepared = Prepared::open(&args, one, launch).unwrap().unwrap();
+        let (control, targets) = (prepared.control(), prepared.certificate_targets());
+        let first = Some(vec!["example.test".to_owned()]);
+        assert_eq!(served(&targets), first);
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn(prepared.run(shutdown.clone()));
+        while control.0.state.lock().runtime.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        control.activate();
+        let update = control.prepare_reload(two.clone()).unwrap();
+        let routes = update.routing();
+        let mut commit = update.prepare_commit(&two, None).unwrap();
+        commit.publish_catalog();
+        commit.finish();
+        assert_eq!(served(&targets), first, "after the reload");
+        // The old profile's worker has ended: it leaves the journal only once the new
+        // certificate is there.
+        let retired = || control.0.state.lock().retired.clone();
+        for _ in 0..200 {
+            if retired().iter().all(|slot| slot.finished()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        control.reap().unwrap();
+        assert_eq!(retired().len(), 1);
+        assert_eq!(retired()[0].spec.store, account);
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
+        drop((update, routes, targets, control));
+
+        let prepared = Prepared::open(&args, two, launch).unwrap().unwrap();
+        let (control, targets) = (prepared.control(), prepared.certificate_targets());
+        assert_eq!(served(&targets), first, "after a restart");
+        let own = {
+            let state = targets.state.lock();
+            let site = state.sites.values().next().unwrap();
+            (site.lease.clone(), site.served().unwrap().0.clone())
+        };
+        targets.install(&own.0, own.1).unwrap();
+        let all = Some(vec!["example.test".to_owned(), "www.example.test".into()]);
+        assert_eq!(served(&targets), all);
+        assert!(!targets.borrows_from(&account));
+        drop((prepared, control, targets));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #1520: a site went on serving its copy of another profile's certificate after that
+    /// one was renewed, and after the copy had expired.
+    #[test]
+    fn a_borrowed_certificate_is_renewed_and_expires_with_its_owner() {
+        let issue = |names: &[String], valid: Duration| -> Key {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(names.to_vec()).unwrap();
+            params.not_after = (std::time::SystemTime::now() + valid).into();
+            let certificate = params.self_signed(&key).unwrap().pem();
+            let config = hj_acme::AcmeConfig::new(
+                hj_acme::Directory::parse("https://ca.test/dir", false).unwrap(),
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                "/tmp/not-opened".into(),
+                true,
+            )
+            .unwrap();
+            let issued = hj_acme::IssuedCertificate {
+                certificate_pem: certificate.clone(),
+                private_key_pem: key.serialize_pem(),
+            };
+            let validator =
+                hj_acme::CertificateValidator::new(Some(certificate.as_bytes())).unwrap();
+            Arc::new(validator.validate(&issued, &config).unwrap())
+        };
+        let site = |store: &str, names: &[&str]| TargetSite {
+            lease: Arc::new(()),
+            store: store.into(),
+            domains: names.iter().map(|name| (*name).to_owned()).collect(),
+            listeners: Vec::new(),
+            key: None,
+            interim: None,
+            redirect: None,
+            defaultless: false,
+        };
+        let mut owner = site("/owner", &["a.test", "www.a.test"]);
+        let mut borrower = site("/borrower", &["www.a.test", "new.a.test"]);
+        owner.key = Some(issue(&owner.domains, Duration::from_secs(3600)));
+        borrower.interim = owner.interim_for(&borrower.domains);
+        let targets = CertificateTargets::default();
+        let install = |key: &Key| {
+            targets.install(&owner.lease, key.clone()).unwrap();
+            let state = targets.state.lock();
+            let (served, names) = state.sites["borrower"].served().unwrap();
+            assert_eq!(names, ["www.a.test"]);
+            assert!(Arc::ptr_eq(served, key), "the old certificate is served");
+        };
+        targets.state.lock().sites = BTreeMap::from([
+            ("owner".to_owned(), owner.clone()),
+            ("borrower".to_owned(), borrower),
+        ]);
+        install(&issue(&owner.domains, Duration::from_secs(7200)));
+        targets.drop_expired().unwrap();
+        assert!(targets.borrows_from(Path::new("/owner")));
+
+        install(&issue(&owner.domains, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_secs(2));
+        targets.drop_expired().unwrap();
+        assert!(targets.state.lock().sites["borrower"].served().is_none());
+        assert!(!targets.borrows_from(Path::new("/owner")));
+    }
+
+    #[test]
+    fn a_certificate_covers_its_names_and_one_wildcard_label() {
+        assert!(covers("a.test", "a.test"));
+        assert!(covers("*.a.test", "www.a.test"));
+        assert!(covers("*.a.test", "*.a.test"));
+        for host in ["a.test", "b.www.a.test", "*.www.a.test", "www.b.test"] {
+            assert!(!covers("*.a.test", host), "{host}");
+        }
+        assert!(!covers("www.a.test", "*.a.test"));
     }
 
     #[test]

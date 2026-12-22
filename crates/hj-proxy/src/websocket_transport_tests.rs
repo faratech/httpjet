@@ -62,10 +62,14 @@ async fn wss_upgrade_verifies_issuer_and_name_and_preserves_buffered_bytes() {
         let leaf = certificate.cert.der().clone();
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf.clone()], key.into())
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.clone()], key.into())
+        .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

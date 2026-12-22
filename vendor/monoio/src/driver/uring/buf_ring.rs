@@ -44,6 +44,18 @@ impl ProvidedBufRing {
     /// `ring_entries` must be a non-zero power of two (`<= 32768`), and
     /// `buf_size` must be non-zero.
     pub fn register(ring_entries: u16, buf_size: usize, bgid: u16) -> io::Result<Rc<Self>> {
+        Self::register_prefault(ring_entries, buf_size, bgid, buf_size)
+    }
+
+    /// Register the same full-size buffers, pre-touching only the first
+    /// `hot_bytes` of each slot. The full backing remains initialized for
+    /// the lifetime of the ring. The kernel may fill the entire slot.
+    pub fn register_prefault(
+        ring_entries: u16,
+        buf_size: usize,
+        bgid: u16,
+        hot_bytes: usize,
+    ) -> io::Result<Rc<Self>> {
         if ring_entries == 0 || !ring_entries.is_power_of_two() || ring_entries > 32768 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -94,10 +106,12 @@ impl ProvidedBufRing {
             .checked_mul(buf_size)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "backing size overflow"))?;
         let mut backing = vec![0u8; total_backing].into_boxed_slice();
-        // Pre-touch every 4 KiB page once at worker startup so kernel `io_recvmsg_multishot`
-        // (`_copy_to_iter`) never triggers minor page faults on live QUIC RX bursts.
-        for off in (0..backing.len()).step_by(4096) {
-            backing[off] = 0;
+        // Short receives use the front of a slot. A large TCP read or
+        // GRO burst can still fill the rest without changing descriptors.
+        for slot in backing.chunks_exact_mut(buf_size) {
+            for off in (0..hot_bytes.min(buf_size)).step_by(4096) {
+                slot[off] = 0;
+            }
         }
         let ring = Rc::new(Self {
             ring_ptr,

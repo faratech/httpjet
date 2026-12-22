@@ -116,8 +116,10 @@ pub(super) fn eval_non_cookie_set_env_scoped(
 ) -> Result<Vec<(String, String)>, &'static str> {
     let mut scratch = ctx_template.clone();
     scratch.env.clear();
+    // No rule can write this value, so one that touches the variable always shows.
+    scratch.set_env("HTTP_ACCEPT_ENCODING", "\0");
     super::seed_server_env(&mut scratch);
-    let base_len = scratch.env.len();
+    let seeded = scratch.env.clone();
     apply_set_env_iter_with_headers_inner(
         &mut scratch,
         chain.iter().map(AsRef::as_ref),
@@ -128,7 +130,12 @@ pub(super) fn eval_non_cookie_set_env_scoped(
         scope_basename,
         true,
     )?;
-    Ok(scratch.env.split_off(base_len))
+    // The caller replays only what follows the seeded entries, on top of a fresh seed. A
+    // rule that removed or changed one (`UnsetEnv HTTPS`) cannot be expressed that way.
+    if !scratch.env.starts_with(&seeded) {
+        return Err("SetEnv changes a server-seeded variable");
+    }
+    Ok(scratch.env.split_off(seeded.len()))
 }
 
 /// Merge the chain's `SetEnv`/`UnsetEnv` (mod_env) and then its `SetEnvIf`
@@ -1196,6 +1203,36 @@ mod tests {
         assert!(access_deny_dir(&acl, docroot, "/sub/.htpasswd"));
         assert!(!access_deny_dir(&acl, docroot, "/index.php"));
         assert!(!access_deny_dir(&acl, docroot, "/assets/app.js"));
+    }
+
+    /// A rule that removes the seeded `HTTPS` once made the routed-prefix memo's store
+    /// panic, and one that changes it was undone by the next hit.
+    #[test]
+    fn non_cookie_env_declines_rules_that_change_a_seeded_variable() {
+        let ctx = super::super::tests::bare_ctx_for_headers();
+        assert!(ctx.is_tls);
+        let req = http::Request::builder()
+            .uri("/page")
+            .body(hj_core::empty_incoming())
+            .unwrap();
+        let env_for = |rule: &str| {
+            let chain = [Arc::new(Htaccess::parse(rule).unwrap())];
+            eval_non_cookie_set_env_scoped(&ctx, &chain, &req, "/page", "", None)
+        };
+        assert_eq!(
+            env_for("SetEnv APP live\n").unwrap(),
+            [("APP".to_string(), "live".to_string())]
+        );
+        for rule in [
+            "UnsetEnv HTTPS\n",
+            "UnsetEnv HTTPS\nSetEnv APP live\n",
+            "SetEnvIf Request_URI ^/ !HTTPS\n",
+            "SetEnv HTTPS off\n",
+            "UnsetEnv HTTP_ACCEPT_ENCODING\n",
+            "SetEnv HTTP_ACCEPT_ENCODING identity\n",
+        ] {
+            assert!(env_for(rule).is_err(), "{rule:?}");
+        }
     }
 
     #[test]

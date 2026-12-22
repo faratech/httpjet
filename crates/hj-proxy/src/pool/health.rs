@@ -286,10 +286,14 @@ mod tests {
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
                 generated.signing_key.serialize_der(),
             ));
-            let mut tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key)
-                .unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
             if h2_alpn {
                 tls.alpn_protocols = vec![b"h2".to_vec()];
             }
@@ -320,9 +324,13 @@ mod tests {
                 roots.add(cert).unwrap();
             }
             let client = with_upstream_alpn(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
+                rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
                 true,
             );
             let mut up = Upstream::new(&target, 1, Duration::from_secs(5), Duration::from_secs(1));

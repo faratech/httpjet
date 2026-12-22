@@ -141,36 +141,130 @@ pub(crate) async fn pre_dispatch(
     None
 }
 
+/// Runs the rate limits and login rules that guard `targets`, where a rewrite or a
+/// directory's index file led a request for `requested`. Everything matching
+/// `requested` ran before dispatch.
+pub(crate) async fn enforce_rewrite_target(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    req: &mut Request,
+    requested: &str,
+    targets: &[&str],
+    host_foreign: bool,
+) -> Option<Response> {
+    let mut unset = super::forward_auth::release_credentials(req);
+    let refusal = judge_rewrite_target(
+        state,
+        ctx,
+        req,
+        requested,
+        targets,
+        host_foreign,
+        &mut unset,
+    )
+    .await;
+    super::forward_auth::hold_credentials(req, unset);
+    refusal
+}
+
+async fn judge_rewrite_target(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    req: &mut Request,
+    requested: &str,
+    targets: &[&str],
+    host_foreign: bool,
+    unset: &mut Vec<http::HeaderName>,
+) -> Option<Response> {
+    // A background refresh runs for the server, not for the visitor whose request started it.
+    if req.extensions().get::<super::RefreshMode>().is_none()
+        && let Err(retry_secs) =
+            state.allow_route_rate(&ctx.vhost_name, ctx.client_ip, |rule: &_| {
+                targets
+                    .iter()
+                    .any(|target| rule.entered_by_rewrite(requested, target))
+            })
+    {
+        return Some(route_rate_limited(retry_secs));
+    }
+    for rule in &ctx.vhost.basic_auth {
+        if targets
+            .iter()
+            .any(|target| rule.entered_by_rewrite(requested, target))
+            && let Err(resp) = check_basic_auth(state, ctx, req, rule).await
+        {
+            return Some(resp);
+        }
+    }
+    super::forward_auth::enforce_rewrite_target(
+        state,
+        ctx,
+        req,
+        requested,
+        targets,
+        host_foreign,
+        unset,
+    )
+    .await
+}
+
+/// Whether a login rule guards one of `targets` that a request for `requested` was
+/// not judged by before dispatch.
+pub(crate) fn enters_login_area(vhost: &VHostConfig, requested: &str, targets: &[&str]) -> bool {
+    targets.iter().any(|target| {
+        vhost
+            .forward_auth
+            .iter()
+            .any(|r| r.entered_by_rewrite(requested, target))
+            || vhost
+                .jwt_auth
+                .iter()
+                .any(|r| r.entered_by_rewrite(requested, target))
+            || vhost
+                .basic_auth
+                .iter()
+                .any(|r| r.entered_by_rewrite(requested, target))
+    })
+}
+
+/// Whether a login rule judged this request, on the requested path or on one of the
+/// `targets` it was led to.
+pub(crate) fn auth_guarded(vhost: &VHostConfig, requested: &str, targets: &[&str]) -> bool {
+    vhost.forward_auth.iter().any(|r| r.matches_path(requested))
+        || vhost.jwt_auth.iter().any(|r| r.matches_path(requested))
+        || vhost.basic_auth.iter().any(|r| r.matches_path(requested))
+        || enters_login_area(vhost, requested, targets)
+}
+
+pub(crate) fn route_rate_limited(retry_secs: u64) -> Response {
+    let mut resp = super::error_page(StatusCode::TOO_MANY_REQUESTS);
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_secs));
+    resp
+}
+
 // ---------------------------------------------------------------------------
 // F1: Proxy strip_prefix helper (applied to proxy contexts)
 // ---------------------------------------------------------------------------
 
+/// Take the prefix of the proxy route `route`, which matched the request, off its path.
 pub(crate) fn strip_prefix_if_configured(
     vhost: &VHostConfig,
+    route: &str,
     req: &mut Request,
 ) -> Result<(), StatusCode> {
-    if vhost.strip_prefix_routes.is_empty() {
+    let prefix = route.trim_end_matches('/');
+    if prefix.is_empty() || !vhost.strip_prefix_routes.iter().any(|p| p == route) {
         return Ok(());
     }
     let Some(decoded) = super::rewrite_glue::decode_request_path(req.uri().path()) else {
         return Err(StatusCode::BAD_REQUEST);
     };
     let path = super::rewrite_glue::normalized_request_path(&decoded);
-    let best = vhost
-        .strip_prefix_routes
-        .iter()
-        .filter(|p| {
-            let norm = p.trim_end_matches('/');
-            !norm.is_empty()
-                && path
-                    .strip_prefix(norm)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
-        .max_by_key(|p| p.trim_end_matches('/').len());
-
-    let Some(prefix) = best else { return Ok(()) };
-    let norm = prefix.trim_end_matches('/');
-    let stripped = path.strip_prefix(norm).unwrap_or(&path);
+    let stripped = match path.strip_prefix(prefix) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+        _ => return Ok(()),
+    };
     let new_path = if stripped.is_empty() { "/" } else { stripped };
     let encoded_path = super::rewrite_glue::percent_encode_path(new_path);
     let new_pq = match req.uri().query() {
@@ -183,6 +277,23 @@ pub(crate) fn strip_prefix_if_configured(
     let new_uri = http::Uri::from_parts(parts).map_err(|_| StatusCode::BAD_REQUEST)?;
     *req.uri_mut() = new_uri;
     Ok(())
+}
+
+/// Set the `headers` of the proxy and FastCGI routes around `path` on a response one of
+/// them served, outermost route first.
+pub(crate) fn apply_route_headers(vhost: &VHostConfig, path: &str, resp: &mut Response) {
+    if vhost.route_headers.is_empty() {
+        return;
+    }
+    let mut routes: Vec<_> = vhost
+        .route_headers
+        .iter()
+        .filter(|(prefix, _)| super::context_uri_matches(path, prefix))
+        .collect();
+    routes.sort_by_key(|(prefix, _)| prefix.len());
+    for (_, headers) in routes {
+        super::response_util::apply_static_context_headers(headers, resp);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +593,17 @@ async fn check_basic_auth(
     req: &Request,
     rule: &BasicAuthConfig,
 ) -> Result<(), Response> {
+    let count_deny = || {
+        state
+            .metrics
+            .native_auth
+            .basic_auth_deny
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    if repeated_field(req, header::AUTHORIZATION.as_str()) {
+        count_deny();
+        return Err(super::error_page(StatusCode::BAD_REQUEST));
+    }
     let creds = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -509,11 +631,7 @@ async fn check_basic_auth(
         let Some(mut attempt) =
             super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ctx.client_ip)
         else {
-            state
-                .metrics
-                .native_auth
-                .basic_auth_deny
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            count_deny();
             return Err(http::Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header(header::RETRY_AFTER, "1")
@@ -521,58 +639,35 @@ async fn check_basic_auth(
                 .body(Body::Full(Bytes::from_static(b"Too Many Requests\n")))
                 .unwrap_or_else(|_| empty_status_resp(StatusCode::TOO_MANY_REQUESTS)));
         };
-        let _slot = match attempt.client_slot().await {
-            Ok(s) => s,
-            Err(resp) => {
-                state
-                    .metrics
-                    .native_auth
-                    .basic_auth_deny
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(resp);
-            }
-        };
+        let permits = async {
+            Ok::<_, Response>((
+                attempt.client_slot().await?,
+                super::scoped_auth::vhost_auth_share(&ctx.vhost_name).await?,
+                super::scoped_auth::auth_permit().await?,
+            ))
+        }
+        .await
+        .inspect_err(|_| {
+            count_deny();
+        })?;
         let user = user.to_string();
         let pass = pass.to_string();
         let users = rule.users.clone();
         let htpasswd_file = rule.htpasswd_file.clone();
         let ok = tokio::task::spawn_blocking(move || {
-            let mut matched_user = false;
-            let mut cost = None;
-            for (u, hash) in &users {
-                cost = cost.max(bcrypt_cost(hash));
-                if *u == user {
-                    matched_user = true;
-                    if verify_bcrypt_hash(&pass, hash) {
-                        return true;
-                    }
-                }
+            // Held by the hash, not by the request: a client that gives up must not
+            // free its slot while the work it started still runs.
+            let _permits = permits;
+            let ok = verify_basic(&user, &pass, &users, htpasswd_file.as_deref());
+            if ok {
+                attempt.authenticated();
             }
-            if let Some(file_path) = htpasswd_file
-                && let Some(entries) = load_htpasswd_cached(&file_path)
-            {
-                for (u, hash) in entries.iter() {
-                    cost = cost.max(bcrypt_cost(hash));
-                    if *u == user {
-                        matched_user = true;
-                        if verify_bcrypt_hash(&pass, hash) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            // An unknown user is verified against a hash of the realm's own cost, so
-            // the response time does not tell known from unknown users.
-            if !matched_user && let Some(dummy) = dummy_bcrypt_hash(cost.unwrap_or(10)) {
-                let _ = verify_bcrypt_hash(&pass, &dummy);
-            }
-            false
+            ok
         })
         .await
         .unwrap_or(false);
 
         if ok {
-            attempt.authenticated();
             state
                 .metrics
                 .native_auth
@@ -582,11 +677,7 @@ async fn check_basic_auth(
         }
     }
 
-    state
-        .metrics
-        .native_auth
-        .basic_auth_deny
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_deny();
     let safe_realm = rule.realm.replace(['"', '\r', '\n'], "");
     Err(http::Response::builder()
         .status(StatusCode::UNAUTHORIZED)
@@ -598,6 +689,41 @@ async fn check_basic_auth(
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::Full(Bytes::from_static(b"Unauthorized\n")))
         .unwrap_or_else(|_| empty_status_resp(StatusCode::UNAUTHORIZED)))
+}
+
+fn verify_basic(
+    user: &str,
+    pass: &str,
+    users: &[(String, String)],
+    htpasswd_file: Option<&Path>,
+) -> bool {
+    let mut matched_user = false;
+    let mut cost = None;
+    let file_entries = htpasswd_file.and_then(load_htpasswd_cached);
+    for (u, hash) in users
+        .iter()
+        .chain(file_entries.iter().flat_map(|e| e.iter()))
+    {
+        cost = cost.max(bcrypt_cost(hash));
+        if u == user {
+            matched_user = true;
+            if verify_bcrypt_hash(pass, hash) {
+                return true;
+            }
+        }
+    }
+    // An unknown user is verified against a hash of the realm's own cost, so
+    // the response time does not tell known from unknown users.
+    if !matched_user && let Some(dummy) = dummy_bcrypt_hash(cost.unwrap_or(10)) {
+        let _ = verify_bcrypt_hash(pass, &dummy);
+    }
+    false
+}
+
+/// Whether `name` was sent more than once. httpjet judges the first field while
+/// PHP and other backends may use the last, so repeated credentials are refused.
+pub(super) fn repeated_field(req: &Request, name: &str) -> bool {
+    req.headers().get_all(name).iter().nth(1).is_some()
 }
 
 /// The highest cost the unknown-user dummy verify is run at: one typo'd or hostile
@@ -950,7 +1076,7 @@ mod tests {
             .uri("/api/v1/users?page=2")
             .body(hj_core::empty_incoming())
             .unwrap();
-        strip_prefix_if_configured(&vh, &mut req).unwrap();
+        strip_prefix_if_configured(&vh, "/api/v1/", &mut req).unwrap();
         assert_eq!(req.uri().to_string(), "/users?page=2");
     }
 
@@ -1268,14 +1394,14 @@ mod tests {
             .uri("/%61pi/v1/users?x=1")
             .body(hj_core::empty_incoming())
             .unwrap();
-        strip_prefix_if_configured(&vh, &mut req).unwrap();
+        strip_prefix_if_configured(&vh, "/api/v1/", &mut req).unwrap();
         assert_eq!(req.uri().to_string(), "/users?x=1");
 
         let mut req2 = http::Request::builder()
             .uri("/public/../api/v1/items")
             .body(hj_core::empty_incoming())
             .unwrap();
-        strip_prefix_if_configured(&vh, &mut req2).unwrap();
+        strip_prefix_if_configured(&vh, "/api/v1/", &mut req2).unwrap();
         assert_eq!(req2.uri().to_string(), "/items");
 
         // V2: resolve_cors_origin must NEVER reflect arbitrary origin for "*" + credentials.
@@ -1338,6 +1464,75 @@ mod tests {
                 .is_ok(),
             "credential-less challenges must not use up the attempt budget"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn auth_fixture(cost: u32) -> (Arc<ServerState>, PathBuf, BasicAuthConfig, ReqCtx) {
+        let dir = std::env::temp_dir().join(format!("hj-ba-{}", hj_core::reqid::next()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::pipeline::e2e::build_state(dir.clone());
+        let rule = BasicAuthConfig {
+            path_prefix: "/admin/".into(),
+            exclude_prefixes: vec![],
+            realm: "r".into(),
+            users: vec![("alice".into(), bcrypt::hash("pw", cost).unwrap())],
+            htpasswd_file: None,
+        };
+        (state, dir, rule, ctx_with_vhost(VHostConfig::default()))
+    }
+
+    fn authorized(values: &[&str]) -> Request {
+        let mut builder = http::Request::builder().uri("/admin/");
+        for value in values {
+            builder = builder.header(header::AUTHORIZATION, *value);
+        }
+        builder.body(hj_core::body::empty_incoming()).unwrap()
+    }
+
+    /// #1489: the check read the first field while PHP fills `PHP_AUTH_USER` from
+    /// the last, so a valid login could present another name to the application.
+    #[tokio::test]
+    async fn basic_auth_refuses_repeated_authorization_fields() {
+        let (state, dir, rule, ctx) = auth_fixture(4);
+        let alice = format!("Basic {}", B64_STD.encode("alice:pw"));
+        let other = format!("Basic {}", B64_STD.encode("admin:x"));
+        let refused = check_basic_auth(&state, &ctx, &authorized(&[&alice, &other]), &rule)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            check_basic_auth(&state, &ctx, &authorized(&[&alice]), &rule)
+                .await
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #1489: a client that gives up must keep its slot until the hash it started
+    /// has finished, or it can keep every blocking thread busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_basic_auth_check_keeps_its_slot_until_the_hash_ends() {
+        let (state, dir, rule, ctx) = auth_fixture(10);
+        let ip = ctx.client_ip;
+        let alice = format!("Basic {}", B64_STD.encode("alice:pw"));
+        let request = authorized(&[&alice]);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                check_basic_auth(&state, &ctx, &request, &rule),
+            )
+            .await
+            .is_err(),
+            "the hash must outlast the client for this test to mean anything"
+        );
+        let next = super::super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ip).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), next.client_slot())
+                .await
+                .is_err(),
+            "the abandoned hash must still hold the client's slot"
+        );
+        assert!(next.client_slot().await.is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 

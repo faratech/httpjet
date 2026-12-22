@@ -821,6 +821,9 @@ impl Transaction<'_> {
         if let Some(commit) = managed_commit.as_mut() {
             commit.publish_catalog();
         }
+        if let Some(cache) = &next.page_cache {
+            cache.activate_generation(next.generation);
+        }
         self.owner.holder.store(next.clone());
         self.owner
             .epoch

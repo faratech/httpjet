@@ -29,9 +29,19 @@ mod balance;
 mod health;
 pub use balance::{PeerSnapshot, RequestReservation};
 
+/// A client configuration on the crypto provider `hj-tls` installed at server startup.
+pub fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>
+{
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports TLS 1.2 or 1.3")
+}
+
 /// Process-shared rustls client config for upstream TLS, built once on first use: the webpki
-/// (Mozilla) root store, server-auth only, no client certificate. The default crypto provider
-/// (aws-lc-rs) is installed at server startup by `hj-tls`, so `builder()` resolves it.
+/// (Mozilla) root store, server-auth only, no client certificate.
 fn client_tls_config(http2: bool) -> Arc<rustls::ClientConfig> {
     static H1_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     static H2_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -39,7 +49,7 @@ fn client_tls_config(http2: bool) -> Arc<rustls::ClientConfig> {
     slot.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
+        let config = client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         Arc::new(with_upstream_alpn(config, http2))
@@ -91,7 +101,7 @@ fn upstream_tls_config(
     }
     let roots = upstream_roots(ca_path)
         .map_err(|error| format!("invalid upstream TLS CA bundle: {error}"))?;
-    let config = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let config = client_config_builder().with_root_certificates(roots);
     let config = if let Some((cert_path, key_path)) = cert_path.zip(key_path) {
         let load = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             let certs: Vec<_> =
@@ -317,6 +327,7 @@ pub struct Upstream {
     /// A dial to a stalled upstream holds a global permit for up to its timeout per
     /// phase; without this one upstream could hold all of them.
     dials: Arc<Semaphore>,
+    dial_waiters: Semaphore,
     /// Set for a request-built upstream: the budget all of them share.
     dynamic_dials: Option<Arc<Semaphore>>,
     /// Idle keep-alive lifetime; connections idle longer than this are dropped.
@@ -417,6 +428,7 @@ impl Upstream {
             sem: Arc::new(Semaphore::new(max_conns as usize)),
             relay_sem: Arc::new(Semaphore::new((max_conns as usize / 2).max(1))),
             dials,
+            dial_waiters: Semaphore::new(MAX_DIALS_PER_UPSTREAM),
             dynamic_dials,
             max_conns,
             keep_alive,
@@ -596,62 +608,69 @@ impl Upstream {
         if let Some(sender) = self.take_idle() {
             return Ok(sender);
         }
-        if self.requires_h2 {
-            // Single-flight cold H2 dial: serialize concurrent cold misses so
-            // one multiplexed H2 connection is established and shared immediately.
-            let _dial_guard = tokio::time::timeout(self.dial_timeout(), self.h2_dial_lock.lock())
+        let _h2_guard = if self.requires_h2 {
+            // A single cold HTTP/2 connection can serve the other waiters.
+            let guard = tokio::time::timeout(self.dial_timeout(), self.h2_dial_lock.lock())
                 .await
                 .map_err(|_| ProxyError::ConnectTimeout)?;
             if let Some(sender) = self.take_idle() {
                 return Ok(sender);
             }
-            let permit = match dial_budget().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    let permit = wait_for_dial(&DIAL_WAITERS, self.dial_timeout()).await?;
-                    match self.breaker_gate() {
-                        BreakerGate::Open => return Err(ProxyError::CircuitOpen),
-                        BreakerGate::Closed => {
-                            if let Some(sender) = self.take_idle() {
-                                return Ok(sender);
-                            }
-                        }
-                        BreakerGate::HalfOpenTrial => {}
-                    }
-                    permit
-                }
-            };
-            let sender = self.dial_admitted(permit).await?;
-            if let AnySender::H2 { id, ref sender } = sender {
-                self.h2_active.store(Some(Arc::new(ActiveH2 {
-                    id,
-                    sender: sender.clone(),
-                    last_active_ms: AtomicU64::new(now_epoch_ms()),
-                })));
-            }
-            return Ok(sender);
-        }
-        let permit = match dial_budget().try_acquire_owned() {
+            Some(guard)
+        } else {
+            None
+        };
+        // A slow origin must not reserve process-wide capacity while its own
+        // share is full. One additional wave of ordinary checkouts may wait for as
+        // long as a dial may take. A burst past that gets the grace in which a healthy
+        // origin turns several rounds of dials over.
+        let mut waited = false;
+        let local = match self.dials.try_acquire() {
             Ok(permit) => permit,
             Err(_) => {
-                // An empty pool can need more connections in a single
-                // scheduler turn than the global dial budget allows. Give
-                // existing dials a brief chance to finish. Recheck both
-                // the breaker and reuse before opening another socket.
-                let permit = wait_for_dial(&DIAL_WAITERS, self.dial_timeout()).await?;
-                match self.breaker_gate() {
-                    BreakerGate::Open => return Err(ProxyError::CircuitOpen),
-                    BreakerGate::Closed => {
-                        if let Some(sender) = self.take_idle() {
-                            return Ok(sender);
-                        }
-                    }
-                    BreakerGate::HalfOpenTrial => {}
+                let waiting = self.dial_waiters.try_acquire();
+                let budget = if self.dynamic_dials.is_some() {
+                    self.dial_timeout().min(DIAL_GRACE)
+                } else if waiting.is_err() {
+                    self.dial_timeout().min(DIAL_OVERFLOW_GRACE)
+                } else {
+                    self.dial_timeout()
+                };
+                waited = true;
+                match tokio::time::timeout(budget, self.dials.acquire()).await {
+                    Ok(permit) => permit.map_err(|_| ProxyError::DialBusy)?,
+                    Err(_) => return self.take_idle().ok_or(ProxyError::DialBusy),
                 }
-                permit
             }
         };
-        self.dial_admitted(permit).await
+        let _permit = match dial_budget().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                waited = true;
+                wait_for_dial(&DIAL_WAITERS, self.dial_timeout()).await?
+            }
+        };
+        if waited {
+            match self.breaker_gate() {
+                BreakerGate::Open => return Err(ProxyError::CircuitOpen),
+                BreakerGate::Closed => {
+                    if let Some(sender) = self.take_idle() {
+                        return Ok(sender);
+                    }
+                }
+                BreakerGate::HalfOpenTrial => {}
+            }
+        }
+        let result = self.dial_reserved(ProxyHandshake(None), local).await;
+        let sender = self.account_dial(result)?;
+        if let AnySender::H2 { id, ref sender } = sender {
+            self.h2_active.store(Some(Arc::new(ActiveH2 {
+                id,
+                sender: sender.clone(),
+                last_active_ms: AtomicU64::new(now_epoch_ms()),
+            })));
+        }
+        Ok(sender)
     }
 
     fn take_idle(&self) -> Option<AnySender> {
@@ -737,7 +756,11 @@ impl Upstream {
         &self,
         _permit: OwnedSemaphorePermit,
     ) -> Result<AnySender, ProxyError> {
-        match self.dial().await {
+        self.account_dial(self.dial_inner(None).await)
+    }
+
+    fn account_dial(&self, result: Result<AnySender, ProxyError>) -> Result<AnySender, ProxyError> {
+        match result {
             Ok(sender) => {
                 self.note_dial_success();
                 Ok(sender)
@@ -749,13 +772,6 @@ impl Upstream {
                 Err(e)
             }
         }
-    }
-
-    /// Establish a fresh connection, spawn its background driver task, and
-    /// return the request sender. The driver task differs per transport (its
-    /// `Connection` type is IO-specific), so each arm spawns its own.
-    async fn dial(&self) -> Result<AnySender, ProxyError> {
-        self.dial_inner(None).await
     }
 
     pub(crate) async fn checkout_dedicated(&self) -> Result<DedicatedConnection, ProxyError> {
@@ -834,18 +850,24 @@ impl Upstream {
         &self,
         handshake: H,
     ) -> Result<H::Output, ProxyError> {
-        // Request-built upstreams also stay inside their common budget, so the
-        // per-vhost shares together cannot take the dials of configured upstreams.
-        let _dynamic = match &self.dynamic_dials {
-            Some(all) => Some(all.try_acquire().map_err(|_| ProxyError::DialBusy)?),
-            None => None,
-        };
-        let _dialing = match self.dials.try_acquire() {
+        let local = match self.dials.try_acquire() {
             Ok(permit) => permit,
             Err(_) => tokio::time::timeout(DIAL_GRACE, self.dials.acquire())
                 .await
                 .map_err(|_| ProxyError::DialBusy)?
                 .map_err(|_| ProxyError::DialBusy)?,
+        };
+        self.dial_reserved(handshake, local).await
+    }
+
+    async fn dial_reserved<H: DialHandshake>(
+        &self,
+        handshake: H,
+        _local: tokio::sync::SemaphorePermit<'_>,
+    ) -> Result<H::Output, ProxyError> {
+        let _dynamic = match &self.dynamic_dials {
+            Some(all) => Some(all.try_acquire().map_err(|_| ProxyError::DialBusy)?),
+            None => None,
         };
         match &self.transport {
             TargetTransport::Tcp(hostport) => {
@@ -1100,6 +1122,9 @@ static GLOBAL_DIALS: std::sync::LazyLock<Arc<Semaphore>> =
 // Retries, half-open probes, upgrades and RPCs retain immediate admission.
 static DIAL_WAITERS: Semaphore = Semaphore::const_new(MAX_DIALS);
 const DIAL_GRACE: Duration = Duration::from_millis(2);
+/// The wait of a configured upstream's checkouts past its waiting wave: room for a few
+/// rounds of TLS dials to another host, while an origin that hangs parks them only briefly.
+const DIAL_OVERFLOW_GRACE: Duration = Duration::from_millis(250);
 /// Concurrent dials one vhost's request-built `[P]` upstreams may hold.
 const DYNAMIC_DIALS_PER_SCOPE: usize = MAX_DIALS_PER_UPSTREAM / 2;
 static SCOPED_DYNAMIC_DIALS: std::sync::LazyLock<
@@ -1825,6 +1850,112 @@ mod tests {
                 assert_eq!(budget.available_permits(), 1);
             })
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_dial_burst_waits_locally_and_respects_the_breaker() {
+        let target = ProxyTarget::parse_url("http://127.0.0.1:1").unwrap();
+        let up = Upstream::new(&target, 64, Duration::from_secs(2), Duration::from_secs(1));
+        let budget = Arc::new(Semaphore::new(1));
+        TEST_DIAL_BUDGET
+            .scope(budget.clone(), async {
+                let first = up
+                    .dials
+                    .try_acquire_many(MAX_DIALS_PER_UPSTREAM as u32)
+                    .unwrap();
+                let mut next = Box::pin(up.checkout());
+                tokio::select! {
+                    biased;
+                    _ = &mut next => panic!("ordinary miss must queue locally"),
+                    () = tokio::time::sleep(DIAL_GRACE * 4) => {}
+                }
+                assert_eq!(budget.available_permits(), 1);
+                assert_eq!(
+                    up.dial_waiters.available_permits(),
+                    MAX_DIALS_PER_UPSTREAM - 1
+                );
+                let rest = up
+                    .dial_waiters
+                    .try_acquire_many((MAX_DIALS_PER_UPSTREAM - 1) as u32)
+                    .unwrap();
+                let at = tokio::time::Instant::now();
+                assert!(matches!(up.checkout().await, Err(ProxyError::DialBusy)));
+                assert!((DIAL_OVERFLOW_GRACE..DIAL_OVERFLOW_GRACE * 2).contains(&at.elapsed()));
+                drop(rest);
+                for _ in 0..CB_THRESHOLD {
+                    up.note_dial_failure();
+                }
+                drop(first);
+                assert!(matches!(next.await, Err(ProxyError::CircuitOpen)));
+                assert_eq!(budget.available_permits(), 1);
+                assert_eq!(up.dials.available_permits(), MAX_DIALS_PER_UPSTREAM);
+                assert_eq!(up.dial_waiters.available_permits(), MAX_DIALS_PER_UPSTREAM);
+            })
+            .await;
+    }
+
+    /// `maxConns` admits more requests than may dial or queue at once. When the pool is
+    /// empty the rest used to be answered 503 on the spot, even by an idle origin.
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_burst_past_the_waiting_wave_is_not_refused_at_once() {
+        let target = ProxyTarget::parse_url("http://127.0.0.1:1").unwrap();
+        let up = Upstream::new(&target, 64, Duration::from_secs(2), Duration::from_secs(1));
+        let dialing = up
+            .dials
+            .try_acquire_many(MAX_DIALS_PER_UPSTREAM as u32)
+            .unwrap();
+        let wave = up
+            .dial_waiters
+            .try_acquire_many(MAX_DIALS_PER_UPSTREAM as u32)
+            .unwrap();
+        let mut late = Box::pin(up.checkout());
+        tokio::select! {
+            biased;
+            _ = &mut late => panic!("refused while dials were turning over"),
+            () = tokio::time::sleep(Duration::from_millis(40)) => {}
+        }
+        drop(dialing);
+        drop(wave);
+        let dialed = late.await;
+        assert!(
+            matches!(
+                dialed,
+                Err(ProxyError::Connect(_) | ProxyError::ConnectTimeout)
+            ),
+            "the late request got a dial of its own (nothing listens there)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_dial_wait_times_out_or_cancels_without_a_global_slot() {
+        let target = ProxyTarget::parse_url("http://127.0.0.1:1").unwrap();
+        let up = Upstream::new(
+            &target,
+            64,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        );
+        let _all = up
+            .dials
+            .try_acquire_many(MAX_DIALS_PER_UPSTREAM as u32)
+            .unwrap();
+        let mut queued = Box::pin(up.checkout());
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("no local slots"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            up.dial_waiters.available_permits(),
+            MAX_DIALS_PER_UPSTREAM - 1
+        );
+        drop(queued);
+        assert_eq!(up.dial_waiters.available_permits(), MAX_DIALS_PER_UPSTREAM);
+        let at = tokio::time::Instant::now();
+        assert!(matches!(up.checkout().await, Err(ProxyError::DialBusy)));
+        assert!(at.elapsed() >= up.dial_timeout());
+        assert_eq!(up.dial_waiters.available_permits(), MAX_DIALS_PER_UPSTREAM);
+        assert!(matches!(up.breaker_gate(), BreakerGate::Closed));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2739,10 +2870,14 @@ mod tests {
             generated.signing_key.serialize_der(),
         ));
 
-        let mut server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der)
-            .expect("server TLS config");
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .expect("server TLS config");
         server_config.alpn_protocols = vec![b"h2".to_vec()];
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2768,9 +2903,13 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).expect("trust fixture certificate");
         let client_config = with_upstream_alpn(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
             true,
         );
         let tcp = tokio::net::TcpStream::connect(addr)

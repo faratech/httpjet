@@ -19,6 +19,9 @@ use super::state::{PeerSettings, Recv, StreamState};
 use super::{Inflight, OutQueue};
 use crate::frame::{self, FrameHeader, error_code, flags, kind, settings};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+mod paths;
+
 /// Hard cap on per-stream buffering of an untrusted HEADERS+CONTINUATION block, bounding a
 /// memory-DoS from a peer that opens up to `max_concurrent_streams` streams and floods them.
 /// An over-cap header block fails the connection (COMPRESSION error — the HPACK state is
@@ -47,7 +50,7 @@ const HEADER_COUNT_HINT_MAX: usize = 64;
 
 // Bound per-connection RequestHeadTemplate admission while allowing standard
 // multi-header browser / split-Cookie GET heads (up to ~16 small headers);
-// `prepare_borrowed_headers` independently enforces its 2 KiB raw+borrowed cap.
+// `prepare_borrowed_headers` independently caps raw and borrowed headers at 6 KiB.
 const TEMPLATE_HEADER_CHARGE_MAX: u32 = 4096
     + (std::mem::size_of::<Option<Box<super::streaming::Input>>>()
         + std::mem::size_of::<Option<Box<http::HeaderMap>>>()) as u32;
@@ -324,6 +327,11 @@ where
     // the rest of its body is then ignored unbuffered (§5.1).
     macro_rules! reject_too_large {
         ($sid:expr_2021, $status:literal, $client_open:expr_2021) => {{
+            // The trailers of a request already handed to its handler, whose response may
+            // have started: a stream carries one response head (#1505).
+            if streams.get(&$sid).is_some_and(|st| st.streaming.is_some()) {
+                rst!($sid, error_code::ENHANCE_YOUR_CALM);
+            }
             let client_open = $client_open;
             let mut block = Vec::with_capacity(8);
             enc.encode_header(&mut block, ":status", $status);
@@ -843,7 +851,10 @@ where
                                 Some(*ctx.batch_now.get_or_insert_with(std::time::Instant::now));
                         }
                         let tid = head.template_id;
+                        let mut response_len = 0;
+                        let started = hj_core::timing::probe_start();
                         let hit = (probe.0)(&head, &mut |headers, body, batch_eligible| {
+                            response_len = body.len();
                             if let Some(ctx) = inline_send.as_mut()
                                 && let Some((hints, wire)) =
                                     enc.replay_shared_response_with_hints(headers)
@@ -1079,6 +1090,28 @@ where
                             false
                         });
                         if hit {
+                            if let Some(done) = out.replay_completion(started, response_len) {
+                                if let Some((id, _, response)) = ready.last_mut()
+                                    && *id == sid
+                                    && let super::ReadyResponse::SharedFull(shared) = response
+                                {
+                                    let mut sampled = hj_core::Response::new(hj_core::Body::Full(
+                                        shared.body.clone(),
+                                    ));
+                                    sampled
+                                        .extensions_mut()
+                                        .insert(hj_core::SharedHeaders(shared.headers.clone()));
+                                    done.attach(sampled.extensions_mut());
+                                    *response = super::ReadyResponse::Ordinary(sampled);
+                                } else {
+                                    out.replay_ready(
+                                        done,
+                                        inline_send
+                                            .as_mut()
+                                            .and_then(|ctx| ctx.outstreams.get_mut(&sid)),
+                                    );
+                                }
+                            }
                             recv.header_count_hint = hint;
                             recv.no_progress_frames = 0;
                             return FrameOutcome::Continue;
@@ -1110,12 +1143,8 @@ where
                     #[cfg(target_arch = "x86_64")]
                     recv.stable_request.prepare_borrowed_latest();
                     #[cfg(target_arch = "aarch64")]
-                    if let Some(head) = recv
-                        .sampled_request
-                        .as_mut()
-                        .and_then(|s| s.head.as_deref_mut())
-                    {
-                        head.prepare_borrowed_headers();
+                    if let Some(sampled) = recv.sampled_request.as_mut() {
+                        sampled.prepare_borrowed_latest();
                     }
                 }
                 match decoded {
@@ -1374,7 +1403,7 @@ where
                 }
             }
             recv.total_buffered = recv.total_buffered.saturating_add(data.len());
-            st.body.extend_from_slice(data);
+            hj_core::upload::append(&mut st.body, data);
             // Refresh the PER-STREAM window (§5.2.2) so a single upload can exceed
             // SETTINGS_INITIAL_WINDOW_SIZE without stalling — batched like the connection
             // window above. Skip it once the stream has ended (no further DATA will arrive).
@@ -1519,18 +1548,19 @@ fn decode_discard_header_block(dec: &mut Decoder, block: &[u8]) -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 const STABLE_HEAD_BYTES: usize = 256;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 const STABLE_HEAD_SLOTS: usize = 4;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 struct StableHeadSlot {
     block: [u8; STABLE_HEAD_BYTES],
     len: usize,
     template: Box<RequestHeadTemplate>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(super) struct StableRequestHead {
+    paths: paths::Paths,
     slots: [Option<StableHeadSlot>; STABLE_HEAD_SLOTS],
     next_evict: usize,
     last_slot: Option<usize>,
@@ -1539,10 +1569,11 @@ pub(super) struct StableRequestHead {
     last_hash_next: usize,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 impl Default for StableRequestHead {
     fn default() -> Self {
         Self {
+            paths: paths::Paths::default(),
             slots: [const { None }; STABLE_HEAD_SLOTS],
             next_evict: 0,
             last_slot: None,
@@ -1690,9 +1721,14 @@ impl RequestHeadTemplate {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 impl StableRequestHead {
     fn clear_slots(&mut self) {
+        self.paths.reset();
+        self.clear_templates();
+    }
+
+    fn clear_templates(&mut self) {
         for slot in &mut self.slots {
             *slot = None;
         }
@@ -1733,6 +1769,9 @@ impl StableRequestHead {
         {
             return None;
         }
+        if self.paths.active() {
+            return self.paths.borrowed(wire);
+        }
         for slot in self.slots.iter().flatten() {
             if slot.len == wire.len()
                 && slot.template.borrowed_headers.is_some()
@@ -1755,6 +1794,9 @@ impl StableRequestHead {
         let revision = dec.table_revision();
         let table_unchanged = revision == self.table_revision;
         if table_unchanged && !block.is_empty() && block.len() <= STABLE_HEAD_BYTES {
+            if self.paths.restore(block, st) {
+                return Decoded::Ok;
+            }
             for (idx, slot) in self.slots.iter().enumerate() {
                 if let Some(slot) = slot.as_ref()
                     && slot.len == block.len()
@@ -1784,6 +1826,7 @@ impl StableRequestHead {
             || block.len() > STABLE_HEAD_BYTES
             || post_revision != revision
         {
+            self.paths.reset();
             return result;
         }
 
@@ -1798,6 +1841,13 @@ impl StableRequestHead {
         // streams so first-flight bursts enter `borrowed_headers` and batch replay.
         let seen_recently = table_unchanged && self.last_hashes.contains(&hash);
         let repeated = seen_recently || (table_unchanged && revision > 0 && sid <= 3);
+        let sharing = self.paths.active();
+        if self.paths.observe(st, block, hash, repeated, sid) {
+            if !sharing {
+                self.clear_templates();
+            }
+            return result;
+        }
         self.last_hashes[self.last_hash_next] = hash;
         self.last_hash_next = (self.last_hash_next + 1) % STABLE_HEAD_SLOTS;
         self.table_revision = revision;
@@ -1846,6 +1896,7 @@ impl StableRequestHead {
 /// ARM request-head reuse with bounded work on changing header blocks.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(super) struct SampledRequestHead {
+    short: Option<Box<StableRequestHead>>,
     wire: [u8; STABLE_HEAD_BYTES],
     len: usize,
     revision: u64,
@@ -1857,6 +1908,7 @@ pub(super) struct SampledRequestHead {
 impl Default for SampledRequestHead {
     fn default() -> Self {
         Self {
+            short: None,
             wire: [0; STABLE_HEAD_BYTES],
             len: 0,
             revision: 0,
@@ -1868,12 +1920,23 @@ impl Default for SampledRequestHead {
 
 #[cfg(any(target_arch = "aarch64", test))]
 impl SampledRequestHead {
+    fn prepare_borrowed_latest(&mut self) {
+        if let Some(cache) = &mut self.short {
+            cache.prepare_borrowed_latest();
+        } else if let Some(head) = self.head.as_deref_mut() {
+            head.prepare_borrowed_headers();
+        }
+    }
+
     fn borrowed(
         &self,
         decoder: &Decoder,
         wire: &[u8],
         sid: u32,
     ) -> Option<(super::BorrowedRequestHead<'_>, usize)> {
+        if let Some(cache) = self.short.as_deref() {
+            return cache.borrowed(decoder, wire);
+        }
         let head = self.head.as_deref()?;
         if head.borrowed_headers.is_none() {
             return None;
@@ -1890,13 +1953,16 @@ impl SampledRequestHead {
 
     #[cfg(target_arch = "aarch64")]
     pub(super) fn configured() -> Option<Self> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        ENABLED
-            .get_or_init(|| {
-                std::env::var_os("HJ_H2_REQUEST_REPLAY").as_deref()
-                    != Some(std::ffi::OsStr::new("0"))
-            })
-            .then(Self::default)
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("HJ_H2_REQUEST_REPLAY").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            _ => 4,
+        });
+        (mode != 0).then(|| Self {
+            short: (mode == 4).then(Box::default),
+            ..Self::default()
+        })
     }
 
     fn decode(
@@ -1907,6 +1973,27 @@ impl SampledRequestHead {
         header_count_hint: usize,
         sid: u32,
     ) -> Decoded {
+        if let Some(cache) = self.short.as_deref_mut() {
+            let result = cache.decode(decoder, stream, wire, header_count_hint, sid);
+            // Keep several templates only for short, simple GETs. Drop the
+            // entire trial table before returning an ineligible request.
+            // Thereafter use the existing single-sample policy, including
+            // its cooldown, for the rest of this connection.
+            if !matches!(result, Decoded::Ok)
+                || wire.len() > STABLE_HEAD_BYTES
+                || stream.method != Some(http::Method::GET)
+                || stream.path.as_ref().is_none_or(|p| p.query().is_some())
+                || !stream.headers.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "host" | "accept" | "accept-encoding" | "accept-language" | "user-agent"
+                    )
+                })
+            {
+                self.short = None;
+            }
+            return result;
+        }
         if sid < self.next_probe {
             stream.headers = http::HeaderMap::with_capacity(header_count_hint);
             return decode_block_from(decoder, stream, wire);
@@ -2286,7 +2373,7 @@ mod pseudo_header_tests {
         ])
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn borrowed_h2_head_preserves_host_exact_scope_and_retention_bound() {
         let (mut decoder, block) = borrowed_benchmark_fixture();
@@ -2363,6 +2450,47 @@ mod pseudo_header_tests {
     }
 
     #[test]
+    fn alternating_gets_keep_distinct_heads_only_while_the_table_is_current() {
+        use http::header::COOKIE;
+        let mut decoder = Decoder::new(4096, 8192);
+        let mut sampled = SampledRequestHead {
+            short: Some(Box::default()),
+            ..SampledRequestHead::default()
+        };
+        let a = b"\x82\x87\x01\x0bfirst.local\x04\x02/a";
+        let b = b"\x82\x87\x01\x0bfirst.local\x04\x02/b";
+        for (wire, sid) in [(a, 1), (b, 3), (a, 5), (b, 7)] {
+            let mut st = StreamState::default();
+            assert!(matches!(
+                sampled.decode(&mut decoder, &mut st, wire, 4, sid),
+                Decoded::Ok
+            ));
+            sampled.prepare_borrowed_latest();
+        }
+        let (first, _) = sampled.borrowed(&decoder, a, 9).unwrap();
+        let (second, _) = sampled.borrowed(&decoder, b, 11).unwrap();
+        assert_eq!(first.uri.path(), "/a");
+        assert_eq!(second.uri.path(), "/b");
+        assert_ne!(first.template_id, second.template_id);
+        decoder
+            .decode_octets(b"\x41\x0csecond.local", |_, _| {})
+            .unwrap();
+        assert!(sampled.borrowed(&decoder, a, 13).is_none());
+        let mut private = a.to_vec();
+        private.extend_from_slice(b"\x00\x06cookie\x03a=b");
+        let mut st = StreamState::default();
+        assert!(matches!(
+            sampled.decode(&mut decoder, &mut st, &private, 4, 15),
+            Decoded::Ok
+        ));
+        assert_eq!(st.headers[COOKIE], "a=b");
+        sampled.prepare_borrowed_latest();
+        assert!(sampled.short.is_none());
+        assert!(sampled.borrowed(&decoder, &private, 17).is_none());
+        assert!(sampled.borrowed(&decoder, b, 19).is_none());
+    }
+
+    #[test]
     fn borrowed_h2_sampled_arm_view_uses_real_benchmark_headers() {
         let (mut decoder, block) = borrowed_benchmark_fixture();
         let mut sampled = SampledRequestHead::default();
@@ -2422,7 +2550,6 @@ mod pseudo_header_tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn borrowed_h2_head_admits_split_rfc7540_cookies_and_denies_other_duplicates() {
         let (mut decoder, block) = borrowed_field_fixture(&[
@@ -2512,7 +2639,6 @@ mod pseudo_header_tests {
         assert!(view.headers[http::header::COOKIE].len() > 600);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn stable_request_reuse_tracks_hpack_table_mutations() {
         let mut decoder = Decoder::new(4096, 8192);
@@ -2878,7 +3004,7 @@ fn build_request(mut st: StreamState) -> Option<Request> {
             Some(mut lease) => {
                 // The decoded headers move into the request here; only the body stays charged.
                 lease.release(u64::from(st.header_charge));
-                lease.into_bytes(std::mem::take(&mut st.body))
+                hj_core::upload::finish(lease, std::mem::take(&mut st.body))
             }
             None => Bytes::from(std::mem::take(&mut st.body)),
         };

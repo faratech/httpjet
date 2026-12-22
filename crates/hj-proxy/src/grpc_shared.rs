@@ -135,6 +135,7 @@ pub(crate) async fn send(
         _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
         _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
     };
+    progress.lift_limit();
     response_finished.store(body.is_end_stream(), Ordering::Relaxed);
     let body = Incoming {
         body,

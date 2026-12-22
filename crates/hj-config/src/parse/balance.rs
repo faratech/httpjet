@@ -36,6 +36,102 @@ fn valid_authority(value: &str) -> bool {
         })
 }
 
+/// A refused value and why, shared by the XML and TOML parsers.
+pub(super) type Refusal = (String, &'static str);
+
+pub(super) fn validate_group_addresses<'a>(
+    addresses: impl IntoIterator<Item = &'a str>,
+) -> std::result::Result<(), Refusal> {
+    let mut scheme = None;
+    for address in addresses {
+        let address = address.trim();
+        let unix = address.starts_with("uds://");
+        let (protocol, authority) = address.split_once("://").unwrap_or(("http", address));
+        let protocol = if protocol == "uds" { "http" } else { protocol };
+        if !matches!(protocol, "http" | "https" | "h2" | "h2s")
+            || authority.is_empty()
+            || (!unix && !valid_authority(authority))
+            || authority
+                .bytes()
+                .any(|b| b <= 0x20 || b == b'@' || b == b'?' || b == b'#')
+            || (address.contains("://")
+                && !address.starts_with("uds://")
+                && !address.starts_with("UDS://")
+                && authority.contains('/'))
+        {
+            return Err((
+                address.into(),
+                "group addresses require an authority or Unix socket, not credentials/path/query",
+            ));
+        }
+        if scheme.is_some_and(|s| s != protocol) {
+            return Err((
+                address.into(),
+                "all peers in a group must use the same protocol",
+            ));
+        }
+        scheme = Some(protocol);
+    }
+    Ok(())
+}
+
+pub(super) fn parse_affinity_key(key: &str) -> std::result::Result<AffinityKey, Refusal> {
+    const EXPECTED: &str = "expected client-ip, header:<name>, or cookie:<name>";
+    if key == "client-ip" {
+        return Ok(AffinityKey::ClientIp);
+    }
+    let (kind, name) = key.split_once(':').unwrap_or_default();
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        return Err((key.into(), EXPECTED));
+    }
+    match kind {
+        "header" => Ok(AffinityKey::Header(name.to_ascii_lowercase())),
+        "cookie" => Ok(AffinityKey::Cookie(name.into())),
+        _ => Err((key.into(), EXPECTED)),
+    }
+}
+
+pub(super) fn valid_weight(weight: u16) -> bool {
+    (1..=1000).contains(&weight)
+}
+
+pub(super) fn validate_health_check(h: &HealthCheckConfig) -> std::result::Result<(), Refusal> {
+    if !matches!(h.mode.as_str(), "connect" | "GET" | "HEAD") {
+        return Err((h.mode.clone(), "mode must be connect, GET or HEAD"));
+    }
+    if h.timeout > h.interval {
+        return Err((String::new(), "timeout exceeds interval"));
+    }
+    if !h.path.starts_with('/')
+        || h.path.starts_with("//")
+        || h.path.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
+    {
+        return Err((
+            h.path.clone(),
+            "path must be an ASCII origin-form request target",
+        ));
+    }
+    if h.host.as_ref().is_some_and(|s| {
+        !valid_authority(s)
+            || s.bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'#' | b'?'))
+    }) {
+        return Err((String::new(), "invalid Host override"));
+    }
+    if !(200..=599).contains(&h.expected_status) {
+        return Err((
+            h.expected_status.to_string(),
+            "expectedStatus must be 200..599",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfig> {
     let invalid = |directive, value: String, reason: &str| ConfigError::InvalidValue {
         path: path.to_path_buf(),
@@ -48,38 +144,8 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
         || e.health_check.is_some()
         || e.affinity_key.is_some();
     if specified {
-        let mut scheme = None;
-        for address in &e.address {
-            let address = address.trim();
-            let unix = address.starts_with("uds://");
-            let (protocol, authority) = address.split_once("://").unwrap_or(("http", address));
-            let protocol = if protocol == "uds" { "http" } else { protocol };
-            if !matches!(protocol, "http" | "https" | "h2" | "h2s")
-                || authority.is_empty()
-                || (!unix && !valid_authority(authority))
-                || authority
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == b'@' || b == b'?' || b == b'#')
-                || (address.contains("://")
-                    && !address.starts_with("uds://")
-                    && !address.starts_with("UDS://")
-                    && authority.contains('/'))
-            {
-                return Err(invalid(
-                    "address",
-                    address.into(),
-                    "group addresses require an authority or Unix socket, not credentials/path/query",
-                ));
-            }
-            if scheme.is_some_and(|s| s != protocol) {
-                return Err(invalid(
-                    "address",
-                    address.into(),
-                    "all peers in a group must use the same protocol",
-                ));
-            }
-            scheme = Some(protocol);
-        }
+        validate_group_addresses(e.address.iter().map(String::as_str))
+            .map_err(|(value, reason)| invalid("address", value, reason))?;
     }
     if specified
         && (e.kind.as_deref().is_some_and(|v| v.trim() != "proxy")
@@ -102,35 +168,8 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
         "weighted-round-robin" => LoadBalancePolicy::WeightedRoundRobin,
         "weighted-least-active" => LoadBalancePolicy::WeightedLeastActive,
         "consistent-hash" => {
-            let key = e.affinity_key.as_deref().unwrap_or("").trim();
-            let source = if key == "client-ip" {
-                AffinityKey::ClientIp
-            } else {
-                let (kind, name) = key.split_once(':').unwrap_or_default();
-                if name.is_empty()
-                    || name.len() > 128
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-                {
-                    return Err(invalid(
-                        "affinityKey",
-                        key.into(),
-                        "expected client-ip, header:<name>, or cookie:<name>",
-                    ));
-                }
-                match kind {
-                    "header" => AffinityKey::Header(name.to_ascii_lowercase()),
-                    "cookie" => AffinityKey::Cookie(name.into()),
-                    _ => {
-                        return Err(invalid(
-                            "affinityKey",
-                            key.into(),
-                            "expected client-ip, header:<name>, or cookie:<name>",
-                        ));
-                    }
-                }
-            };
+            let source = parse_affinity_key(e.affinity_key.as_deref().unwrap_or("").trim())
+                .map_err(|(value, reason)| invalid("affinityKey", value, reason))?;
             LoadBalancePolicy::ConsistentHash(source)
         }
         other => return Err(invalid("loadBalancePolicy", other.into(), "unknown policy")),
@@ -151,7 +190,7 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
                     s.trim()
                         .parse::<u16>()
                         .ok()
-                        .filter(|n| (1..=1000).contains(n))
+                        .filter(|n| valid_weight(*n))
                         .ok_or_else(|| {
                             invalid(
                                 "addressWeights",
@@ -192,64 +231,19 @@ pub(super) fn parse(e: &RawExtProcessor, path: &Path) -> Result<LoadBalanceConfi
                         }),
                 }
             };
-            let mode = h.mode.as_deref().unwrap_or("connect").trim().to_owned();
-            if !matches!(mode.as_str(), "connect" | "GET" | "HEAD") {
-                return Err(invalid(
-                    "healthCheck",
-                    mode,
-                    "mode must be connect, GET or HEAD",
-                ));
-            }
-            let interval = Duration::from_secs(u64::from(number(&h.interval, 10, 3600)?));
-            let timeout = Duration::from_secs(u64::from(number(&h.timeout, 2, 3600)?));
-            if timeout > interval {
-                return Err(invalid(
-                    "healthCheck",
-                    String::new(),
-                    "timeout exceeds interval",
-                ));
-            }
-            let path = h.path.clone().unwrap_or_else(|| "/".into());
-            if !path.starts_with('/')
-                || path.starts_with("//")
-                || path.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
-            {
-                return Err(invalid(
-                    "healthCheck",
-                    path,
-                    "path must be an ASCII origin-form request target",
-                ));
-            }
-            if h.host.as_ref().is_some_and(|s| {
-                !valid_authority(s)
-                    || s.bytes().any(|b| {
-                        b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'#' | b'?')
-                    })
-            }) {
-                return Err(invalid(
-                    "healthCheck",
-                    String::new(),
-                    "invalid Host override",
-                ));
-            }
-            let expected_status = number(&h.expected_status, 200, 599)? as u16;
-            if expected_status < 200 {
-                return Err(invalid(
-                    "healthCheck",
-                    expected_status.to_string(),
-                    "expectedStatus must be 200..599",
-                ));
-            }
-            Ok(HealthCheckConfig {
-                mode,
-                interval,
-                timeout,
+            let config = HealthCheckConfig {
+                mode: h.mode.as_deref().unwrap_or("connect").trim().to_owned(),
+                interval: Duration::from_secs(u64::from(number(&h.interval, 10, 3600)?)),
+                timeout: Duration::from_secs(u64::from(number(&h.timeout, 2, 3600)?)),
                 rise: number(&h.rise, 2, 100)?,
                 fall: number(&h.fall, 3, 100)?,
-                path,
+                path: h.path.clone().unwrap_or_else(|| "/".into()),
                 host: h.host.clone(),
-                expected_status,
-            })
+                expected_status: number(&h.expected_status, 200, 599)? as u16,
+            };
+            validate_health_check(&config)
+                .map_err(|(value, reason)| invalid("healthCheck", value, reason))?;
+            Ok(config)
         })
         .transpose()?;
     Ok(LoadBalanceConfig {

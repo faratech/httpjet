@@ -87,9 +87,15 @@ fn handshake_without_client_cert(
         rustls::pki_types::CertificateDer::from_pem_slice(leaf_pem.as_bytes()).unwrap()
     };
     roots.add(leaf_der).unwrap();
-    let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_cfg = ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
 
     let name = ServerName::try_from("forum.example").unwrap();
     let mut client = ClientConnection::new(Arc::new(client_cfg), name).unwrap();

@@ -2,7 +2,11 @@ use std::{collections::VecDeque, ops::Range};
 
 use bytes::{Buf, Bytes};
 
-use crate::{VarInt, range_set::RangeSet};
+use crate::{range_set::RangeSet, VarInt};
+
+// Keep a small descriptor array for the next stream. The connection
+// recycles at most 64 send streams. No payload bytes remain in these slots.
+const REUSABLE_SEGMENTS: usize = 4;
 
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
@@ -33,9 +37,13 @@ impl SendBuffer {
         Self::default()
     }
 
-    /// Reset for pooled stream reuse while keeping `unacked_segments` capacity.
+    /// Keep only small descriptor arrays across pooled stream reuse.
     pub(super) fn clear(&mut self) {
-        self.unacked_segments.clear();
+        if self.unacked_segments.capacity() > REUSABLE_SEGMENTS {
+            self.unacked_segments = VecDeque::new();
+        } else {
+            self.unacked_segments.clear();
+        }
         self.unacked_len = 0;
         self.front_trimmed = 0;
         self.offset = 0;
@@ -58,32 +66,43 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
+        // The common in-order ACK used to allocate a range tree and
+        // remove its only entry immediately. Leave all merging to the
+        // original range set whenever there is a gap or a deferred ACK.
+        if range.start == base_offset && self.acks.is_empty() {
+            self.discard_prefix((range.end - range.start) as usize);
+            return;
+        }
         self.acks.insert(range);
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
+            self.discard_prefix((prefix.end - prefix.start) as usize);
+        }
+    }
 
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
+    fn discard_prefix(&mut self, mut to_advance: usize) {
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
 
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
+            if front.len() <= to_advance {
+                to_advance -= front.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
 
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
-                } else {
-                    front.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
+                if self.unacked_segments.capacity() > REUSABLE_SEGMENTS
+                    && self.unacked_segments.len() * 4 < self.unacked_segments.capacity()
+                {
+                    self.unacked_segments.shrink_to(REUSABLE_SEGMENTS);
                 }
+            } else {
+                front.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
             }
         }
     }
@@ -194,6 +213,12 @@ impl SendBuffer {
     /// begin at
     pub(super) fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// First byte after the contiguous acknowledged prefix. Unlike buffered(),
+    /// a partially consumed allocation counts only its remaining bytes.
+    pub(super) fn acknowledged_offset(&self) -> u64 {
+        self.offset - self.unacked_len as u64
     }
 
     /// Whether all sent data has been acknowledged
@@ -392,6 +417,71 @@ mod tests {
         assert_eq!(buf.poll_transmit(16), (0..8, true));
         buf.ack(0..8);
         assert_eq!(aggregate_unacked(&buf), &MSG[8..]);
+        assert_eq!(buf.acknowledged_offset(), 8);
+    }
+
+    #[test]
+    fn ordered_ack_reuses_descriptors_and_releases_the_complete_backing() {
+        let mut buf = SendBuffer::new();
+        for _ in 0..50 {
+            buf.write(Bytes::from_static(b"abc"));
+            buf.write(Bytes::from_static(b"defgh"));
+            assert_eq!(buf.poll_transmit(64).0, 0..8);
+            buf.ack(0..0);
+            buf.ack(0..2);
+            assert_eq!(buf.acknowledged_offset(), 2);
+            assert_eq!(buf.buffered(), 8);
+            buf.ack(0..1);
+            buf.ack(1..5);
+            assert_eq!(buf.acknowledged_offset(), 5);
+            assert_eq!(buf.buffered(), 5);
+            assert_eq!(aggregate_unacked(&buf), b"fgh");
+            buf.ack(5..8);
+            assert!(buf.acks.is_empty() && buf.is_fully_acked());
+            assert_eq!(buf.buffered(), 0);
+            let slots = buf.unacked_segments.capacity();
+            assert!((2..=REUSABLE_SEGMENTS).contains(&slots));
+            buf.clear();
+            assert_eq!(buf.unacked_segments.capacity(), slots);
+            assert_eq!(buf.acknowledged_offset(), 0);
+        }
+        for _ in 0..256 {
+            buf.write(Bytes::from_static(b"ab"));
+        }
+        assert!(buf.unacked_segments.capacity() > REUSABLE_SEGMENTS);
+        buf.clear();
+        assert!(buf.unacked_segments.capacity() <= REUSABLE_SEGMENTS);
+        assert_eq!(buf.buffered(), 0);
+    }
+
+    #[test]
+    fn reordered_and_overlapping_ack_ranges_match_the_byte_oracle() {
+        let bytes: Vec<_> = (0..221u8).collect();
+        for seed in 1..=32u64 {
+            let mut buf = SendBuffer::new();
+            for chunk in bytes.chunks(13) {
+                buf.write(Bytes::copy_from_slice(chunk));
+            }
+            assert_eq!(buf.poll_transmit(512).0, 0..221);
+            let mut positions: Vec<_> = (0..bytes.len()).collect();
+            let mut state = seed;
+            for i in (1..positions.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                positions.swap(i, (state >> 32) as usize % (i + 1));
+            }
+            let mut done = vec![false; bytes.len()];
+            for i in positions {
+                let stop = (i + 1 + (i % 7)).min(bytes.len());
+                done[i..stop].fill(true);
+                buf.ack(i as u64..stop as u64);
+                let prefix = done.iter().position(|v| !*v).unwrap_or(bytes.len());
+                assert_eq!(buf.acknowledged_offset(), prefix as u64);
+                assert_eq!(aggregate_unacked(&buf), &bytes[prefix..]);
+                assert_eq!(buf.buffered(), (bytes.len() - prefix / 13 * 13) as u64);
+            }
+            assert!(buf.is_fully_acked() && buf.acks.is_empty());
+            assert_eq!(buf.buffered(), 0);
+        }
     }
 
     #[test]
@@ -403,8 +493,10 @@ mod tests {
         assert_eq!(buf.poll_transmit(16), (16..23, true));
         buf.ack(16..23);
         assert_eq!(aggregate_unacked(&buf), MSG);
+        assert_eq!(buf.acknowledged_offset(), 0);
         buf.ack(0..16);
         assert_eq!(aggregate_unacked(&buf), &MSG[23..]);
+        assert_eq!(buf.acknowledged_offset(), 23);
         assert!(buf.acks.is_empty());
     }
 

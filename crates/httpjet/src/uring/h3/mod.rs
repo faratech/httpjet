@@ -14,18 +14,26 @@ pub(crate) use request_engine::{H3EngineMode, configure_engine_mode, engine_coun
 pub(crate) use scheduling::counts as scheduling_counts;
 use scheduling::{InlineBudget, dispatch_work};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+#[cfg(test)]
+use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::collections::HashMap;
 
 const CONN_SLAB_CAP: usize = 65_536;
 
-/// Dense slab-indexed map keyed by `quinn_proto::ConnectionHandle(usize)`.
-/// Replaces `FxHashMap<ConnectionHandle, V>` with O(1) direct indexing and zero hashing,
-/// falling back to a side map only for handles `>= CONN_SLAB_CAP`.
-struct ConnMap<V> {
+// Quinn may keep a high handle alive long after a burst. Grow only its
+// small block and release empty blocks without moving unrelated connections.
+const CONN_BLOCK: usize = 32;
+
+struct ConnBlock<V> {
     slots: Vec<Option<(ConnectionHandle, V)>>,
+    used: usize,
+}
+
+struct ConnMap<V> {
+    blocks: Vec<ConnBlock<V>>,
     overflow: Option<Box<FxHashMap<ConnectionHandle, V>>>,
     len: usize,
 }
@@ -33,7 +41,7 @@ struct ConnMap<V> {
 impl<V> Default for ConnMap<V> {
     fn default() -> Self {
         Self {
-            slots: Vec::new(),
+            blocks: Vec::new(),
             overflow: None,
             len: 0,
         }
@@ -44,24 +52,28 @@ impl<V> ConnMap<V> {
     #[inline]
     fn get(&self, key: &ConnectionHandle) -> Option<&V> {
         if key.0 < CONN_SLAB_CAP {
-            self.slots
-                .get(key.0)
-                .and_then(Option::as_ref)
+            let block = self.blocks.get(key.0 / CONN_BLOCK)?;
+            block
+                .slots
+                .get(key.0 % CONN_BLOCK)?
+                .as_ref()
                 .map(|(_, v)| v)
         } else {
-            self.overflow.as_ref().and_then(|m| m.get(key))
+            self.overflow.as_ref()?.get(key)
         }
     }
 
     #[inline]
     fn get_mut(&mut self, key: &ConnectionHandle) -> Option<&mut V> {
         if key.0 < CONN_SLAB_CAP {
-            self.slots
-                .get_mut(key.0)
-                .and_then(Option::as_mut)
+            let block = self.blocks.get_mut(key.0 / CONN_BLOCK)?;
+            block
+                .slots
+                .get_mut(key.0 % CONN_BLOCK)?
+                .as_mut()
                 .map(|(_, v)| v)
         } else {
-            self.overflow.as_mut().and_then(|m| m.get_mut(key))
+            self.overflow.as_mut()?.get_mut(key)
         }
     }
 
@@ -72,60 +84,68 @@ impl<V> ConnMap<V> {
 
     #[inline]
     fn insert(&mut self, key: ConnectionHandle, value: V) -> Option<V> {
-        if key.0 < CONN_SLAB_CAP {
-            if key.0 >= self.slots.len() {
-                self.slots.resize_with(key.0 + 1, || None);
-            }
-            let Some(slot) = self.slots.get_mut(key.0) else {
-                return None;
-            };
-            let prev = slot.replace((key, value)).map(|(_, v)| v);
-            if prev.is_none() {
-                self.len += 1;
-            }
-            prev
-        } else {
-            let map = self
-                .overflow
-                .get_or_insert_with(|| Box::new(FxHashMap::default()));
-            let prev = map.insert(key, value);
-            if prev.is_none() {
-                self.len += 1;
-            }
-            prev
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, key: &ConnectionHandle) -> Option<V> {
         let prev = if key.0 < CONN_SLAB_CAP {
-            self.slots
-                .get_mut(key.0)
-                .and_then(Option::take)
-                .map(|(_, v)| v)
-        } else {
-            self.overflow.as_mut().and_then(|m| m.remove(key))
-        };
-        if prev.is_some() {
-            self.len -= 1;
-            if key.0 < CONN_SLAB_CAP {
-                while self.slots.last().is_some_and(Option::is_none) {
-                    self.slots.pop();
-                }
-                if self.slots.capacity() > 256 && self.slots.len() * 4 < self.slots.capacity() {
-                    self.slots.shrink_to(self.slots.len().max(64));
-                }
+            let (index, slot) = (key.0 / CONN_BLOCK, key.0 % CONN_BLOCK);
+            if index >= self.blocks.len() {
+                self.blocks.resize_with(index + 1, || ConnBlock {
+                    slots: Vec::new(),
+                    used: 0,
+                });
             }
+            let block = self.blocks.get_mut(index)?;
+            if slot >= block.slots.len() {
+                let want = (slot + 1).next_power_of_two();
+                block.slots.resize_with(want, || None);
+            }
+            let prev = block.slots.get_mut(slot)?.replace((key, value));
+            if prev.is_none() {
+                block.used += 1;
+            }
+            prev.map(|(_, v)| v)
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .insert(key, value)
+        };
+        if prev.is_none() {
+            self.len += 1;
         }
         prev
     }
 
     #[inline]
+    fn remove(&mut self, key: &ConnectionHandle) -> Option<V> {
+        let prev = if key.0 < CONN_SLAB_CAP {
+            let index = key.0 / CONN_BLOCK;
+            let block = self.blocks.get_mut(index)?;
+            let (_, value) = block.slots.get_mut(key.0 % CONN_BLOCK)?.take()?;
+            block.used -= 1;
+            if block.used == 0 {
+                // Keep a small block for churn. Timer entries are tiny and
+                // are routinely removed and reinserted on the same turn.
+                if std::mem::size_of::<V>() > 128 && (index != 0 || block.slots.len() > 4) {
+                    block.slots = Vec::new();
+                } else {
+                    block.slots.clear();
+                }
+            }
+            value
+        } else {
+            let map = self.overflow.as_mut()?;
+            let value = map.remove(key)?;
+            if map.is_empty() {
+                self.overflow = None;
+            }
+            value
+        };
+        self.len -= 1;
+        Some(prev)
+    }
+
+    #[inline]
     fn clear(&mut self) {
-        self.slots.clear();
-        if let Some(m) = self.overflow.as_mut() {
-            m.clear();
-        }
+        self.blocks.clear();
+        self.overflow = None;
         self.len = 0;
     }
 
@@ -141,42 +161,18 @@ impl<V> ConnMap<V> {
 
     #[inline]
     fn keys(&self) -> impl Iterator<Item = &ConnectionHandle> + '_ {
-        self.slots
+        self.blocks
             .iter()
-            .filter_map(|s| s.as_ref().map(|(k, _)| k))
+            .flat_map(|b| b.slots.iter().flatten().map(|(k, _)| k))
             .chain(self.overflow.iter().flat_map(|m| m.keys()))
     }
 
     #[inline]
     fn values(&self) -> impl Iterator<Item = &V> + '_ {
-        self.slots
+        self.blocks
             .iter()
-            .filter_map(|s| s.as_ref().map(|(_, v)| v))
+            .flat_map(|b| b.slots.iter().flatten().map(|(_, v)| v))
             .chain(self.overflow.iter().flat_map(|m| m.values()))
-    }
-
-    #[inline]
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
-        self.slots
-            .iter_mut()
-            .filter_map(|s| s.as_mut().map(|(_, v)| v))
-            .chain(self.overflow.iter_mut().flat_map(|m| m.values_mut()))
-    }
-
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = (&ConnectionHandle, &V)> + '_ {
-        self.slots
-            .iter()
-            .filter_map(|s| s.as_ref().map(|(k, v)| (k, v)))
-            .chain(self.overflow.iter().flat_map(|m| m.iter()))
-    }
-
-    #[inline]
-    fn iter_mut(&mut self) -> impl Iterator<Item = (&ConnectionHandle, &mut V)> + '_ {
-        self.slots
-            .iter_mut()
-            .filter_map(|s| s.as_mut().map(|(k, v)| (&*k, v)))
-            .chain(self.overflow.iter_mut().flat_map(|m| m.iter_mut()))
     }
 }
 
@@ -190,10 +186,18 @@ impl<V> FromIterator<(ConnectionHandle, V)> for ConnMap<V> {
     }
 }
 
+impl<V> IntoIterator for ConnBlock<V> {
+    type Item = Option<(ConnectionHandle, V)>;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.into_iter()
+    }
+}
+
 impl<V> IntoIterator for ConnMap<V> {
     type Item = (ConnectionHandle, V);
     type IntoIter = std::iter::Chain<
-        std::iter::Flatten<std::vec::IntoIter<Option<(ConnectionHandle, V)>>>,
+        std::iter::Flatten<std::iter::Flatten<std::vec::IntoIter<ConnBlock<V>>>>,
         std::iter::FlatMap<
             std::option::IntoIter<Box<FxHashMap<ConnectionHandle, V>>>,
             std::collections::hash_map::IntoIter<ConnectionHandle, V>,
@@ -212,8 +216,9 @@ impl<V> IntoIterator for ConnMap<V> {
         let to_iter: fn(
             Box<FxHashMap<ConnectionHandle, V>>,
         ) -> std::collections::hash_map::IntoIter<ConnectionHandle, V> = into_map_iter;
-        self.slots
+        self.blocks
             .into_iter()
+            .flatten()
             .flatten()
             .chain(self.overflow.into_iter().flat_map(to_iter))
     }
@@ -276,7 +281,9 @@ const RUNQ_LIVE: u8 = 2;
 struct ConnRunQueue {
     queue: std::collections::VecDeque<ConnectionHandle>,
     state: Vec<u8>,
-    overflow: Option<Box<FxHashSet<ConnectionHandle>>>,
+    // None in the map is absent, false is queued but removed, true is
+    // live. Match the slab so revival reuses its original FIFO entry.
+    overflow: Option<Box<FxHashMap<ConnectionHandle, bool>>>,
     live_len: usize,
 }
 
@@ -306,14 +313,15 @@ impl ConnRunQueue {
                 }
             }
         } else {
-            let set = self
+            let map = self
                 .overflow
-                .get_or_insert_with(|| Box::new(FxHashSet::default()));
-            if !set.insert(hd) {
-                return false;
+                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            match map.insert(hd, true) {
+                Some(true) => return false,
+                Some(false) => {}
+                None => self.queue.push_back(hd),
             }
             self.live_len += 1;
-            self.queue.push_back(hd);
             true
         }
     }
@@ -330,8 +338,8 @@ impl ConnRunQueue {
                         return Some(hd);
                     }
                 }
-            } else if let Some(set) = self.overflow.as_mut()
-                && set.remove(&hd)
+            } else if let Some(map) = self.overflow.as_mut()
+                && map.remove(&hd) == Some(true)
             {
                 self.live_len -= 1;
                 return Some(hd);
@@ -345,7 +353,7 @@ impl ConnRunQueue {
         if hd.0 < CONN_SLAB_CAP {
             self.state.get(hd.0).copied() == Some(RUNQ_LIVE)
         } else {
-            self.overflow.as_ref().is_some_and(|s| s.contains(hd))
+            self.overflow.as_ref().and_then(|m| m.get(hd)) == Some(&true)
         }
     }
 
@@ -360,7 +368,10 @@ impl ConnRunQueue {
                 return true;
             }
             false
-        } else if self.overflow.as_mut().is_some_and(|s| s.remove(hd)) {
+        } else if let Some(live) = self.overflow.as_mut().and_then(|map| map.get_mut(hd))
+            && *live
+        {
+            *live = false;
             self.live_len -= 1;
             true
         } else {
@@ -385,8 +396,8 @@ impl ConnRunQueue {
                 if let Some(slot) = self.state.get_mut(hd.0) {
                     *slot = RUNQ_ABSENT;
                 }
-            } else if let Some(set) = self.overflow.as_mut() {
-                set.remove(&hd);
+            } else if let Some(map) = self.overflow.as_mut() {
+                map.remove(&hd);
             }
         }
         self.live_len = 0;
@@ -917,6 +928,7 @@ pub(crate) struct H3RuntimeConfig {
     /// streamed response idle on its backend ends during the drain (#1034).
     shutdown: Option<CancellationToken>,
     policy_reload: Option<QuicReloadHandle>,
+    steering: Option<datagram::Steering>,
 }
 
 impl H3RuntimeConfig {
@@ -936,6 +948,7 @@ impl H3RuntimeConfig {
             body_budget,
             shutdown: None,
             policy_reload: None,
+            steering: None,
         }
     }
 
@@ -1338,10 +1351,14 @@ pub(crate) fn self_signed_config() -> io::Result<Arc<rustls::ServerConfig>> {
     let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key_der = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("key der: {e}")))?;
-    let mut cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("rustls: {e}")))?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("rustls: {e}")))?;
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     cfg.max_early_data_size = 0;
     Ok(Arc::new(cfg))
@@ -2360,14 +2377,44 @@ fn reject_stopped_local_critical_stream(
     ))
 }
 
-async fn run_cancelable_request<F>(cancel: CancellationToken, work: F)
+pin_project_lite::pin_project! {
+    // Keep one copy of the handler, including when a busy worker spills
+    // a full request directly into a task instead of recycling it.
+    struct CancelableRequest<F> {
+        #[pin]
+        cancelled: tokio_util::sync::WaitForCancellationFutureOwned,
+        #[pin]
+        work: Option<F>,
+    }
+}
+
+fn run_cancelable_request<F>(cancel: CancellationToken, work: F) -> CancelableRequest<F>
 where
     F: std::future::Future<Output = ()>,
 {
-    monoio::select! {
-        biased;
-        _ = cancel.cancelled() => {}
-        _ = work => {}
+    CancelableRequest {
+        cancelled: cancel.cancelled_owned(),
+        work: Some(work),
+    }
+}
+
+impl<F: std::future::Future<Output = ()>> std::future::Future for CancelableRequest<F> {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut this = self.project();
+        if let Some(work) = this.work.as_mut().as_pin_mut() {
+            // Preserve the biased select. A reset already observed at
+            // the start of a poll must win even if the handler is ready.
+            if this.cancelled.poll(cx).is_pending() {
+                std::task::ready!(work.poll(cx));
+            }
+            this.work.set(None);
+        }
+        std::task::Poll::Ready(())
     }
 }
 
@@ -3056,6 +3103,9 @@ fn consume_peer_uni(
         stream.kind = register_peer_uni_type(state, id, stream_type)?;
     }
     if stream.kind == PeerUniKind::Control {
+        stream
+            .control
+            .note_requests(state.next_request_stream_index);
         stream.control.consume(&input[pos..])?;
         if let Some(settings) = stream.control.completed_settings.take() {
             state
@@ -3545,6 +3595,7 @@ fn service_conn(
                         snap_ref.config.limits.max_header_bytes,
                     ) {
                         let mut served_inline = false;
+                        let started = hj_core::timing::probe_start();
                         crate::pipeline::probe_borrowed_h3_raw_memo(
                             &req_gen.0,
                             listener_name,
@@ -3561,6 +3612,23 @@ fn service_conn(
                                     return false;
                                 }
                                 if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                                    if let Some(done) = req_gen.0.telemetry.borrowed_path(
+                                        hj_core::Proto::Http3,
+                                        started,
+                                        body.len(),
+                                    ) {
+                                        if let Some(entry) = st.pending.get_mut(&id) {
+                                            if let Some(t) = done.trace() {
+                                                t.credit(true);
+                                            }
+                                            entry.completion = Some(done);
+                                        } else if st.response_fins.contains_key(&id) {
+                                            done.mark_written();
+                                            done.finish(hj_core::ResponseEnd::Complete);
+                                        } else {
+                                            done.finish(hj_core::ResponseEnd::Cancelled);
+                                        }
+                                    }
                                     served_inline = true;
                                     true
                                 } else {
@@ -3797,15 +3865,43 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
 const MAX_TX_DATAGRAMS: usize = 48;
+pub(crate) static MIXED_YIELDS: std::sync::LazyLock<crate::state::PaddedAtomic> =
+    std::sync::LazyLock::new(crate::state::PaddedAtomic::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushMode {
     Standalone,
     Coalesce,
     FirstResponse,
+    Competing(usize),
 }
 
 impl FlushMode {
+    #[inline]
+    fn with_contention(self, competing: bool, limit: usize) -> Self {
+        if competing && limit != 0 && limit < MAX_TX_DATAGRAMS && self != Self::Standalone {
+            Self::Competing(limit)
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    fn turn_limit(self) -> usize {
+        if let Self::Competing(n) = self {
+            n
+        } else {
+            MAX_TX_DATAGRAMS
+        }
+    }
+
+    #[inline]
+    fn note_budget_exhaustion(self) {
+        if matches!(self, Self::Competing(_)) {
+            MIXED_YIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn for_requests(
         accepted: bool,
         conn: &mut quinn_proto::Connection,
@@ -3831,6 +3927,9 @@ impl FlushMode {
     // Let a lone receiver start decrypting while we prepare the rest of
     // the first flight. Keep the full budget on subsequent pump rounds.
     fn first_batch(self, udp: &IoUringDatagram) -> usize {
+        if let Self::Competing(n) = self {
+            return n;
+        }
         if self == Self::FirstResponse
             && !udp.has_pending_sends()
             && udp.transmit_segment_cap(MAX_TX_DATAGRAMS) > MAX_TX_DATAGRAMS / 2
@@ -3873,7 +3972,7 @@ async fn flush_conn_with_mode(
         // Count individual datagrams, not send syscalls. A larger GSO batch
         // never extends the existing cooperative budget, including after an
         // earlier short batch. Quinn still enforces cwnd/pacing per datagram.
-        let seg_cap = udp.transmit_segment_cap(MAX_TX_DATAGRAMS - datagrams);
+        let seg_cap = udp.transmit_segment_cap(mode.turn_limit() - datagrams);
         let Some(t) = conn.poll_transmit(now, seg_cap, tbuf) else {
             return false;
         };
@@ -3892,7 +3991,8 @@ async fn flush_conn_with_mode(
         if udp.send(&transmit).await == SendOutcome::Unavailable {
             return false;
         }
-        if datagrams >= MAX_TX_DATAGRAMS {
+        if datagrams >= mode.turn_limit() {
+            mode.note_budget_exhaustion();
             return true; // more may remain — yield so ACKs are processed before sending more
         }
     }
@@ -3939,12 +4039,17 @@ fn flush_conn_batched(
             .segment_size
             .map_or(1, |size| transmit.size.div_ceil(size));
         udp.queue_transmit(transmit, tbuf);
-        if !udp.batch_has_room() || (batch_end < MAX_TX_DATAGRAMS && datagrams >= batch_end) {
-            if !udp.flush_pending() || datagrams >= MAX_TX_DATAGRAMS {
+        if !udp.batch_has_room() || (batch_end < mode.turn_limit() && datagrams >= batch_end) {
+            if !udp.flush_pending() {
                 return true;
             }
-            batch_end = MAX_TX_DATAGRAMS;
-        } else if datagrams >= MAX_TX_DATAGRAMS {
+            if datagrams >= mode.turn_limit() {
+                mode.note_budget_exhaustion();
+                return true;
+            }
+            batch_end = mode.turn_limit();
+        } else if datagrams >= mode.turn_limit() {
+            mode.note_budget_exhaustion();
             if flush_tail {
                 let _ = udp.flush_pending();
             }
@@ -4015,6 +4120,7 @@ fn pump_stream_capped(
     let Some(entry) = st.pending.get_mut(&id) else {
         return false;
     };
+    credit(&entry.completion, false);
     let mut ss = conn.send_stream(id);
     let mut cancelled = false;
     let mut fin_accepted = false;
@@ -4022,10 +4128,7 @@ fn pump_stream_capped(
     let mut blocked = false;
     let done = loop {
         let Some(part) = entry.parts.front_mut() else {
-            break entry.finish_if_drained(|| {
-                fin_accepted = ss.finish().is_ok();
-                fin_accepted
-            });
+            break false;
         };
         match part.write_capped(&mut ss, &mut sent, cap) {
             Ok(true) => {
@@ -4045,18 +4148,27 @@ fn pump_stream_capped(
             }
         }
     };
-    if sent > 0
-        && let Some(completion) = entry.completion.as_ref()
-    {
-        completion.add_sent(sent);
+    // FIN consumes the completion. Include this turn's final bytes first,
+    // including when the entire stream drained in one writable event.
+    count_sent(&entry.completion, sent);
+    if blocked {
+        credit(&entry.completion, true);
     }
+    let done = done
+        || entry.finish_if_drained(|| {
+            fin_accepted = ss.finish().is_ok();
+            fin_accepted
+        });
     if cancelled {
         cancel_dispatched_request(st, id);
         false
     } else if done {
         st.pending.remove(&id);
         if fin_accepted && id.dir() == Dir::Bi && id.initiator() == quinn_proto::Side::Client {
-            st.insert_response_fin(id, ResponseFin::new(fin_coarse_now(), None));
+            // Only a multi-turn write can have earlier acknowledgements at FIN.
+            let mut fin = ResponseFin::new(fin_coarse_now(), None);
+            fin.acknowledged = ss.acknowledged_offset().unwrap_or_default();
+            st.insert_response_fin(id, fin);
         }
         false
     } else {
@@ -4068,7 +4180,11 @@ fn pump_stream_capped(
 
 /// Reset every response whose send-stall window expired, releasing its bridge
 /// admission slot, backend body and egress leases (the H3 form of h2's #599).
-fn reclaim_stalled_sends(st: &mut H3State, now: Instant) -> Vec<StreamId> {
+fn reclaim_stalled_sends(
+    st: &mut H3State,
+    now: Instant,
+    mut acknowledged: impl FnMut(StreamId) -> Option<u64>,
+) -> Vec<StreamId> {
     let Some(timeout) = st.send_stall_timeout else {
         return Vec::new();
     };
@@ -4092,17 +4208,26 @@ fn reclaim_stalled_sends(st: &mut H3State, now: Instant) -> Vec<StreamId> {
         st.min_fin_dirty = false;
     }
     if st.min_fin_at.is_some_and(|at| at + fin_wait <= now) {
-        let unacked: Vec<StreamId> = st
-            .response_fins
-            .iter()
-            .filter(|(_, fin)| fin.at + fin_wait <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &unacked {
-            H3_SEND_STALL_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            st.remove_response_fin(*id);
-        }
-        expired.extend(unacked);
+        let mut next = None;
+        st.response_fins.retain(|id, fin| {
+            if fin.at + fin_wait <= now {
+                let Some(offset) = acknowledged(*id) else {
+                    // Already retired by QUIC. Do not count a reset.
+                    return false;
+                };
+                if offset.saturating_sub(fin.acknowledged) < SEND_STALL_MIN_PROGRESS {
+                    H3_SEND_STALL_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    expired.push(*id);
+                    return false;
+                }
+                fin.acknowledged = offset;
+                fin.at = now;
+            }
+            next = Some(next.map_or(fin.at, |at: Instant| at.min(fin.at)));
+            true
+        });
+        st.min_fin_at = next;
+        st.min_fin_dirty = false;
     }
     expired
 }
@@ -4130,22 +4255,25 @@ fn fin_coarse_now() -> Instant {
     base + Duration::from_secs(secs)
 }
 
-/// Send-stall windows a finished response's data may wait for the peer's ACK. quinn
-/// may hold a whole send window (16 MiB) of an accepted body: with the 60 s default
-/// a live client must drain that at about 9 KB/s, and the wait is still finite. The
-/// clock does not restart on partial ACKs (quinn reports none per stream).
+/// Preserve the existing FIN grace period. Only check the stream at expiry,
+/// and renew for meaningful progress on the same stream.
 const FIN_ACK_WINDOWS: u32 = 32;
 
 /// A response whose FIN quinn accepted: when, and the egress lease for body bytes
 /// quinn still holds that are not leased through their own `Bytes` owner.
 pub(super) struct ResponseFin {
     pub(super) at: Instant,
+    acknowledged: u64,
     _lease: Option<H3EgressLease>,
 }
 
 impl ResponseFin {
     fn new(at: Instant, lease: Option<H3EgressLease>) -> Self {
-        Self { at, _lease: lease }
+        Self {
+            at,
+            acknowledged: 0,
+            _lease: lease,
+        }
     }
 }
 
@@ -4154,6 +4282,15 @@ impl ResponseFin {
 /// writes parts straight into `conn.send_stream(stream)` without allocating a `VecDeque`
 mod memo_wire;
 use memo_wire::*;
+
+fn credit(completion: &Option<hj_core::ResponseCompletion>, waiting: bool) {
+    if let Some(trace) = completion
+        .as_ref()
+        .and_then(hj_core::ResponseCompletion::trace)
+    {
+        trace.credit(waiting);
+    }
+}
 
 /// or inserting/removing an entry in `st.pending` when the entire response fits in the
 /// initial QUIC stream window (the common case for HTML/JSON/CSS/JS/cached pages).
@@ -4174,6 +4311,7 @@ fn write_direct_or_queue(
         }
         Ok(false) | Err(WriteError::Blocked) => {
             count_sent(&completion, sent);
+            credit(&completion, true);
             let mut parts =
                 std::collections::VecDeque::with_capacity(if second.is_some() { 2 } else { 1 });
             parts.push_back(first);
@@ -4208,6 +4346,7 @@ fn write_direct_or_queue(
             }
             Ok(false) | Err(WriteError::Blocked) => {
                 count_sent(&completion, sent);
+                credit(&completion, true);
                 let mut parts = std::collections::VecDeque::with_capacity(1);
                 parts.push_back(p2);
                 st.pending.insert(
@@ -4232,6 +4371,7 @@ fn write_direct_or_queue(
             }
         }
     }
+    count_sent(&completion, sent);
     let fin_accepted = ss.finish().is_ok();
     if let Some(completion) = completion {
         completion.finish(if fin_accepted {
@@ -4250,6 +4390,7 @@ fn count_sent(completion: &Option<hj_core::ResponseCompletion>, sent: u64) {
     if sent > 0
         && let Some(completion) = completion
     {
+        completion.mark_written();
         completion.add_sent(sent);
     }
 }
@@ -4366,6 +4507,7 @@ fn write_completion(
                     count_sent(&completion, sent);
                 } else if err_cancel {
                     count_sent(&completion, sent);
+                    credit(&completion, true);
                     cancel_dispatched_request(st, stream);
                 } else {
                     count_sent(&completion, sent);
@@ -4560,6 +4702,7 @@ fn write_completion(
                     cancel_dispatched_request(st, stream);
                 } else {
                     count_sent(&completion, sent);
+                    credit(&completion, true);
                     let [head_rem, hdr_rem, body_rem] = chunks;
                     let non_empty = usize::from(!head_rem.is_empty())
                         + usize::from(!hdr_rem.is_empty())
@@ -4926,6 +5069,7 @@ async fn drive_one_conn(
     comp_rx: &LocalCompRx,
     other_work: &mut FxConnSet,
     fallback_request_config: H3RequestConfig,
+    other_connections: bool,
     accepting_requests: bool,
     tx_scratch: &mut Vec<u8>,
 ) -> bool {
@@ -4961,6 +5105,27 @@ async fn drive_one_conn(
         &mut st.coalesce_requests,
     );
 
+    // Bound one busy connection without penalizing an uncontended transfer.
+    // Quinn still owns pacing, congestion credit and retransmission.
+    static MIXED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *MIXED.get_or_init(|| {
+        match std::env::var("HJ_H3_MIXED_DATAGRAMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            Some(n @ (8 | 12 | 16 | 20 | 24 | 32)) => n,
+            _ => 0,
+        }
+    });
+    let flush_mode = if limit == 0 {
+        flush_mode
+    } else {
+        flush_mode.with_contention(
+            other_connections || conn.streams().remote_open_streams(Dir::Bi) > 1,
+            limit,
+        )
+    };
+
     // A live connection can receive traffic on other streams forever, so QUIC's
     // connection-wide idle timer cannot bound an unfinished request. Expire these
     // streams independently and reset both halves to return MAX_STREAMS credit.
@@ -4972,7 +5137,9 @@ async fn drive_one_conn(
     // QUIC's idle timer restarts on any peer packet (a PING), so it cannot bound a
     // response the peer starves of flow-control credit.
     st.send_stall_timeout = fallback_request_config.timeout;
-    for id in reclaim_stalled_sends(st, now) {
+    for id in reclaim_stalled_sends(st, now, |id| {
+        conn.send_stream(id).acknowledged_offset().ok()
+    }) {
         let _ = conn
             .send_stream(id)
             .reset(quinn_proto::VarInt::from_u32(H3_REQUEST_CANCELLED));
@@ -5037,6 +5204,7 @@ async fn drive_one_conn(
         {
             let peer_max_fields = st.peer_max_field_section_size.get();
             let mut served_inline = false;
+            let started = hj_core::timing::probe_start();
             crate::pipeline::probe_borrowed_h3_raw_memo(
                 &snapshot.0,
                 &listener_name,
@@ -5052,6 +5220,23 @@ async fn drive_one_conn(
                         return false;
                     }
                     if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                        if let Some(done) = snapshot.0.telemetry.borrowed_path(
+                            hj_core::Proto::Http3,
+                            started,
+                            body.len(),
+                        ) {
+                            if let Some(entry) = st.pending.get_mut(&id) {
+                                if let Some(t) = done.trace() {
+                                    t.credit(true);
+                                }
+                                entry.completion = Some(done);
+                            } else if st.response_fins.contains_key(&id) {
+                                done.mark_written();
+                                done.finish(hj_core::ResponseEnd::Complete);
+                            } else {
+                                done.finish(hj_core::ResponseEnd::Cancelled);
+                            }
+                        }
                         served_inline = true;
                         true
                     } else {
@@ -5546,6 +5731,7 @@ async fn handle_received_datagram(
     affected: &mut FxConnSet,
 ) {
     let stride = if stride == 0 { message.len() } else { stride };
+    udp.watch_merged(message, stride);
     for raw_seg in message.chunks(stride.max(1)) {
         let seg = stage_rx_segment(raw_seg);
         scratch.clear();
@@ -5888,8 +6074,22 @@ async fn pump<const ROUND_LIMIT: usize>(
             // so one timestamp per round suffices; scalar sends refresh per handle.
             let now = round_now.unwrap_or_else(Instant::now);
             let more_to_send = drive_one_conn(
-                udp, endpoint, conns, h3, hd, now, local, bridge, inflight, comp_tx, comp_rx,
-                &mut next, req_cfg, accepting, tx_scratch,
+                udp,
+                endpoint,
+                conns,
+                h3,
+                hd,
+                now,
+                local,
+                bridge,
+                inflight,
+                comp_tx,
+                comp_rx,
+                &mut next,
+                req_cfg,
+                round_budget > 1,
+                accepting,
+                tx_scratch,
             )
             .await;
             deadlines.sync(hd, connection_deadline(conns, h3, hd));
@@ -6189,7 +6389,7 @@ async fn endpoint_loop_concurrent(
     let handshakes = Arc::new(AtomicU64::new(0));
     // quinn-udp socket state for GSO send (probes UDP_SEGMENT support once per core;
     // flush_conn re-reads the cap it may lower later).
-    let udp = IoUringDatagram::new(udp)?;
+    let udp = IoUringDatagram::new(udp, runtime.steering.clone())?;
     // Prefer direct `io_uring` `IORING_OP_RECVMSG_MULTI` + `ProvidedBufRing`
     // (eliminates `PollAdd` + `recvmmsg` round-trips per wake), falling back
     // seamlessly to `PollAdd` + `recvmmsg` on older kernels or `HJ_H3_PBUF_RING=0`.
@@ -7339,6 +7539,7 @@ async fn handle_h3_request(
             .map_or_else(crate::uring::bridge::connection_response_budget, |budget| {
                 budget.bridge.clone()
             }),
+        tcp_fd: None,
     };
     // A HEAD response must carry no DATA (RFC 9114): even if the pipeline streams a body,
     // emit headers only and don't open a streamed body.
@@ -7604,7 +7805,7 @@ pub(crate) fn serve_h3_pipeline(
     rustls_cfg: Arc<rustls::ServerConfig>,
     bridge: Bridge,
     client_auth: crate::uring::ClientAuth,
-    runtime: H3RuntimeConfig,
+    mut runtime: H3RuntimeConfig,
     inherited: Option<Vec<std::net::UdpSocket>>,
     shutdown: CancellationToken,
 ) -> io::Result<(super::WorkerGroup, QuicReloadHandle)> {
@@ -7619,6 +7820,9 @@ pub(crate) fn serve_h3_pipeline(
     };
     let policy_handle = QuicReloadHandle::new(policy);
     let worker_count = sockets.len();
+    if H3_DCID_CBPF_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        runtime.steering = datagram::Steering::new(worker_count);
+    }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let mut group = match serving_view {
         Some(view) => super::WorkerGroup::for_epoch(&shutdown, view.trust_epoch()),
@@ -7635,7 +7839,7 @@ pub(crate) fn serve_h3_pipeline(
                 .name(format!("hj-uring-h3p-{core}"))
                 .stack_size(crate::RUNTIME_THREAD_STACK_BYTES),
             move |shutdown| {
-                super::maybe_pin_core_thread(core, worker_count);
+                super::place_serving_thread(core, worker_count);
                 per_core_h3_pipeline(
                     core,
                     std_sock,
@@ -7714,8 +7918,7 @@ fn per_core_h3_pipeline(
 ) {
     let _pinned_classes =
         crate::memtrim::pin_size_classes(super::WORKER_PIN_MIN_CLASS, super::WORKER_PIN_MAX_CLASS);
-    let _pinned_h3_burst = crate::memtrim::pin_burst_pages(64, 8192, 8);
-    let _pinned_h3_burst_large = crate::memtrim::pin_burst_pages(16384, 32768, 8);
+    let _pinned_h3_burst = crate::memtrim::worker_burst_pins(crate::memtrim::Transport::Quic);
     let initial_policy = policy_handle.load_full();
     let mut rt = match super::build_h3_core_runtime() {
         Ok(runtime) => runtime,
@@ -7746,9 +7949,8 @@ fn per_core_h3_pipeline(
             static H3_CHUNK_TICKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         if !H3_CHUNK_TICKER.with(|started| started.replace(true)) {
-            monoio::spawn(super::access_chunk_flush_ticker(shutdown.clone()));
+            monoio::spawn(super::access_chunk_flush_ticker(shutdown.clone(), None));
         }
-        let shutdown_view = runtime.serving_view.clone();
         if let Err(e) = endpoint_loop_concurrent(
             udp,
             endpoint,
@@ -7767,12 +7969,10 @@ fn per_core_h3_pipeline(
             let _ = ready.send(Err(format!("prepare or drive QUIC endpoint: {e}")));
             tracing::error!(core, error = %e, "uring h3-pipeline: endpoint loop ended");
         }
+        super::connection_task::abandon_tasks().await;
         // The ticker can stop at the shutdown signal while established streams
         // continue draining. Flush pending batched H3 memo hints and ship final
         // access-log chunks on this same worker before it joins.
-        if let Some(view) = shutdown_view.as_ref() {
-            crate::pipeline::flush_all_h3_raw_memo_hints(&view.load());
-        }
         crate::pipeline::flush_access_chunks();
     });
 }

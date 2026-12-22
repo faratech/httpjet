@@ -688,6 +688,11 @@ pub fn install_crypto_provider() -> Result<()> {
         !matches!(s, rustls::SupportedCipherSuite::Tls13(_))
             || s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
     });
+    // A client sends a key share for the first classical group as well. X25519 costs a dial
+    // to an upstream a fraction of what P-384 does.
+    provider
+        .kx_groups
+        .sort_by_key(|g| g.name() == rustls::NamedGroup::secp384r1);
     if CLASSICAL_KX_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         provider.kx_groups.retain(|g| {
             matches!(
@@ -3499,7 +3504,9 @@ mod tests {
         let mut roots = RootCertStore::empty();
         let leaf_der = CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes()).unwrap();
         roots.add(leaf_der).unwrap();
-        let client_cfg = ClientConfig::builder()
+        let client_cfg = ClientConfig::builder_with_provider(crate::provider().unwrap())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
 
@@ -4156,7 +4163,10 @@ mod resumption_tests {
         let mut roots = RootCertStore::empty();
         let leaf_der = CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes()).unwrap();
         roots.add(leaf_der).unwrap();
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(crate::provider().unwrap())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
         let client_cfg = if with_client_cert {
             let client_key = KeyPair::generate().expect("client key");
             let mut client_params =
@@ -4209,6 +4219,63 @@ mod resumption_tests {
                 }
                 client.process_new_packets().unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn async_receive_preserves_full_record_room_and_interrupted_prefix() {
+        use std::io::{Read, Write};
+
+        let fx = resumption_fixture(true);
+        let mut srv = ServerConnection::new(fx.server_cfg).unwrap();
+        let mut client = ClientConnection::new(fx.client_cfg, fx.name).unwrap();
+        let (initial, limit) = srv.take_read_tls_buf().unwrap().unwrap();
+        assert!(initial.is_empty());
+        assert!(initial.capacity() >= limit);
+        assert!(limit > 16 * 1024);
+        srv.restore_read_tls_buf(initial);
+        settle(&mut client, &mut srv);
+        assert!(!srv.is_handshaking() && !client.is_handshaking());
+        assert!(srv.peer_certificates().is_some_and(|c| !c.is_empty()));
+
+        let mut payload = vec![0x59; 16 * 1024];
+        for round in 0..2 {
+            payload[0] = round;
+            client.writer().write_all(&payload).unwrap();
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            assert!(wire.len() > payload.len());
+            let (mut buf, max) = srv.take_read_tls_buf().unwrap().unwrap();
+            assert!(buf.is_empty());
+            assert_eq!(max, limit);
+            if round == 0 {
+                assert!(buf.capacity() >= limit);
+                let first = 4096;
+                buf.extend_from_slice(&wire[..first]);
+                srv.commit_read_tls_buf(buf, first);
+                assert_eq!(
+                    srv.process_new_packets().unwrap().plaintext_bytes_to_read(),
+                    0
+                );
+                let (pending, bound) = srv.take_read_tls_buf().unwrap().unwrap();
+                assert_eq!(pending, wire[..first]);
+                assert_eq!(bound, limit);
+                assert!(pending.capacity() >= limit);
+                // An interrupted receive returns exactly the same prefix.
+                srv.restore_read_tls_buf(pending);
+                buf = srv.take_read_tls_buf().unwrap().unwrap().0;
+                assert_eq!(buf, wire[..first]);
+            }
+            assert!(buf.capacity().min(max) >= wire.len());
+            let n = wire.len() - buf.len();
+            buf.extend_from_slice(&wire[buf.len()..]);
+            srv.commit_read_tls_buf(buf, n);
+            srv.process_new_packets().unwrap();
+            let mut got = vec![0; payload.len()];
+            srv.reader().read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
         }
     }
 

@@ -464,6 +464,228 @@ fn body_error_reports_error_once() {
 
 #[cfg(feature = "monoio")]
 #[test]
+fn blocked_flush_cannot_spend_unwritten_bytes_as_progress() {
+    use monoio::buf::{IoBuf, IoVecBuf};
+    use std::time::Duration;
+
+    struct Stalled;
+    impl monoio::io::AsyncWriteRent for Stalled {
+        async fn write<T: IoBuf>(&mut self, _buf: T) -> monoio::BufResult<usize, T> {
+            std::future::pending().await
+        }
+        async fn writev<T: IoVecBuf>(&mut self, _buf: T) -> monoio::BufResult<usize, T> {
+            std::future::pending().await
+        }
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut q = OutQueue::default();
+        q.frames(|buf| buf.resize(512 * 1024, 1));
+        let mut timer = FlushTimer::default();
+        let result = monoio::time::timeout(
+            Duration::from_secs(1),
+            bounded_paced_flush(
+                &mut Stalled,
+                &mut q,
+                None,
+                &mut None,
+                Some(Duration::from_millis(80)),
+                &mut timer,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the whole batch must not buy 32 timeout windows");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(timer.armed.is_none());
+    });
+}
+
+#[cfg(feature = "monoio")]
+#[test]
+fn flush_renews_only_for_new_transport_progress() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let window = Duration::from_millis(10);
+        let mut timer = FlushTimer::default();
+        let sampled = Cell::new(false);
+        watch_flush(
+            std::pin::pin!(async { Ok(()) }),
+            window,
+            &mut timer,
+            || {
+                sampled.set(true);
+                0
+            },
+            || {
+                sampled.set(true);
+                None
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !sampled.get(),
+            "an immediate flush needs no progress sample"
+        );
+        assert!(timer.armed.is_none());
+        let progress = WireProgress::default();
+        let writer = progress.clone();
+        let polls = Cell::new(0usize);
+        let result = watch_flush(
+            std::pin::pin!(std::future::pending()),
+            window,
+            &mut timer,
+            || {
+                let count = polls.get();
+                polls.set(count + 1);
+                match count {
+                    0 => writer.wrote(1024 * 1024),
+                    1 => writer.wrote(send::SEND_STALL_MIN_PROGRESS as usize),
+                    _ => writer.wrote(1),
+                }
+                progress.read()
+            },
+            || None,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(polls.get(), 3, "exactly one window renewal");
+        assert!(timer.armed.is_none());
+    });
+}
+
+/// A receiver that opens its window in large steps acknowledges in bursts, which can all
+/// fall early in a window.
+#[cfg(feature = "monoio")]
+#[test]
+fn acknowledgements_count_wherever_in_the_window_they_arrive() {
+    use std::time::Duration;
+    let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let window = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let bursts = [0.25f32, 1.25, 2.25].map(|at| window.mul_f32(at));
+        let result = watch_flush(
+            std::pin::pin!(std::future::pending()),
+            window,
+            &mut FlushTimer::default(),
+            || 0,
+            || {
+                let seen = bursts.iter().filter(|at| started.elapsed() >= **at).count();
+                Some(seen as u64 * send::SEND_STALL_MIN_PROGRESS)
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= window * 3 && took < window * 6, "{took:?}");
+    });
+}
+
+/// A write into a large send buffer completes only once about a third of it has drained.
+/// A peer that reads all along, only not that fast, is not stalled; one that reads nothing is.
+#[cfg(feature = "monoio")]
+#[test]
+fn a_reader_draining_a_large_send_buffer_is_not_cut_off() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let window = Duration::from_millis(400);
+    let set = |fd, name, bytes: libc::c_int| {
+        // SAFETY: the option value is a live c_int of the length passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                std::ptr::from_ref(&bytes).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+    };
+    let run = |reads: bool| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        set(listener.as_raw_fd(), libc::SO_SNDBUF, 3 << 20);
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut chunk = vec![0; 32 * 1024];
+            while stop.recv_timeout(Duration::from_millis(40))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                if reads && stream.read_exact(&mut chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let (result, took) = runtime.block_on(async {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let fd = stream.as_raw_fd();
+            let mut q = OutQueue::default();
+            for _ in 0..64 {
+                q.body(Bytes::from(vec![b'x'; 1 << 20]));
+            }
+            let started = Instant::now();
+            let result = monoio::time::timeout(
+                window * 5,
+                bounded_paced_flush(
+                    &mut stream,
+                    &mut q,
+                    None,
+                    &mut None,
+                    Some(window),
+                    &mut FlushTimer::default(),
+                    None,
+                    Some(fd),
+                ),
+            )
+            .await;
+            (result, started.elapsed())
+        });
+        drop(done);
+        client.join().unwrap();
+        (result, took)
+    };
+    let (reading, _) = run(true);
+    assert!(
+        reading.is_err(),
+        "still sending when the test ends: {reading:?}"
+    );
+    let (silent, took) = run(false);
+    let silent = silent.expect("cut off before the test ends");
+    assert_eq!(silent.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(took < window * 3, "{took:?}");
+}
+
+#[cfg(feature = "monoio")]
+#[test]
 fn monoio_flush_completes_only_after_writing_final_batch() {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1317,5 +1539,60 @@ mod borrowed_h2_wire_regressions {
             hits.load(Ordering::Relaxed),
             committed.load(Ordering::Relaxed),
         );
+    }
+}
+
+/// WINDOW_UPDATE may precede the response. An empty replayed response sends no DATA, but
+/// the credit is its stream's: kept, it would stay for the connection's life and hold
+/// later requests off the batched replay path, which requires an empty map.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn an_empty_replayed_response_takes_its_early_window_credit() {
+    if std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return;
+    }
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_LENGTH,
+        http::HeaderValue::from_static("0"),
+    );
+    let headers = Arc::new(headers);
+    for shared_full in [true, false] {
+        let mut encoder = Encoder::new();
+        for index in 0..4u32 {
+            let sid = 1 + 2 * index;
+            let response = if shared_full {
+                ReadyResponse::SharedFull(SharedFullResponse {
+                    headers: headers.clone(),
+                    body: Bytes::new(),
+                })
+            } else {
+                let mut response = Response::new(Body::Empty);
+                response
+                    .extensions_mut()
+                    .insert(hj_core::SharedHeaders(headers.clone()));
+                ReadyResponse::Ordinary(response)
+            };
+            let mut pending_window = FxHashMap::default();
+            pending_window.insert(sid, 100);
+            send::begin_ready_response(
+                sid,
+                false,
+                response,
+                &mut encoder,
+                &mut OutQueue::default(),
+                &mut FxHashMap::default(),
+                &mut SendSchedule::default(),
+                &mut pending_window,
+                &mut 65535,
+                &PeerSettings::default(),
+                &mut Vec::new(),
+            );
+            assert!(
+                pending_window.is_empty(),
+                "shared_full={shared_full} response {index} left {pending_window:?}"
+            );
+        }
+        assert!(encoder.replay_shared_response(&headers).is_some());
     }
 }

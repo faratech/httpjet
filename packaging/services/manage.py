@@ -849,6 +849,9 @@ class Manager:
                     target.unlink(missing_ok=True)
                 else:
                     self.replace_file(target, body, 0o644 if target.suffix == ".service" else 0o755)
+            if state["init"] == "systemd":
+                # Else systemd starts the previous version from the failed one's unit.
+                run(["systemctl", "daemon-reload"], check=False)
             if previous and previous.get("current"):
                 self.pointer(previous["current"])
                 previous["versions"] = state["versions"]

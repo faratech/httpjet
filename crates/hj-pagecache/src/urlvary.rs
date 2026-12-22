@@ -127,9 +127,7 @@ pub fn split(key: &PageCacheKey) -> Option<(PageCacheKey, Vec<String>)> {
     Some((base, names))
 }
 
-/// An independent fingerprint of the base key, so a 64-bit base-hash collision (FNV is not
-/// collision-resistant) never applies one URL's spec to another. `DefaultHasher::new()` is
-/// fixed-seed SipHash: stable within and across processes.
+/// Independently check the base identity before applying a URL's spec.
 fn base_check(base: &PageCacheKey) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

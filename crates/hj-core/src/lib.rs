@@ -16,6 +16,8 @@ pub mod router;
 
 pub use body::{Body, BoxError, CountingBody, FileBody, IncomingBody, StreamBody, empty_incoming};
 pub use completion::{ResponseCompletion, ResponseEnd};
+pub mod timing;
+pub mod upload;
 
 /// Response policy that suppresses synthesized HTTP/2 103 headers.
 #[derive(Clone, Copy)]
