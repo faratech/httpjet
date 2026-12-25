@@ -1020,6 +1020,7 @@ impl H3RuntimeConfig {
             body_budget: Some(self.body_budget.clone()),
             egress_budget: Some(H3EgressBudget::new(self.body_budget.clone())),
             shutdown: self.shutdown.clone(),
+            _served: Some(super::idle_poll::Served::here()),
             ..Default::default()
         }
     }
@@ -1484,6 +1485,7 @@ struct InflightRequest {
 #[derive(Default)]
 struct H3State {
     _connection_permit: Option<super::ConnectionPermit>,
+    _served: Option<super::idle_poll::Served>,
     pending_budget: Option<PendingConnectionBudget>,
     /// Released when the handshake completes or the connection is rejected; the
     /// per-core count of these is the Retry/refuse pressure signal.
@@ -3392,7 +3394,7 @@ fn service_conn(
                     st.client_leaf = leaf;
                     st.server_name = h3_handshake_server_name(conn);
                     st.connected = true;
-                    tracing::info!("uring h3: QUIC handshake complete (Connected)");
+                    tracing::debug!("uring h3: QUIC handshake complete (Connected)");
                 } else {
                     H3_REFUSED_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     st.rejected = true;
@@ -3857,16 +3859,69 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
     !certificates.is_empty()
 }
 
-/// Datagrams per cooperative flush, matching Quinn's driver budget. GSO grouping
+/// Datagrams per cooperative flush (Quinn's driver takes 48). GSO grouping
 /// is selected at startup (default10, experimental20). Draining the
 /// WHOLE congestion window in one synchronous burst (our old behavior, GSO
 /// 64, loop-until-None) starves incoming ACK processing, so quinn-proto's loss detection
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
 /// a bounded chunk then RETURNING lets the loop process ACKs (recv arm) before sending more,
 /// exactly like quinn's send/yield interleave. Returns true if more remains (caller re-drives).
-const MAX_TX_DATAGRAMS: usize = 48;
+/// Two full GSO messages: with one, a connection alone on its core paid a system call for each,
+/// and with three the p99 of 64 KB files rose.
+const MAX_TX_DATAGRAMS: usize = 96;
+/// The turn while other connections of the core have work too: with the full one, small files
+/// beside large downloads had a 20% higher p99.
+const SHARED_TX_DATAGRAMS: usize = 48;
+/// What a lone first response sends before the rest of its turn.
+const FIRST_RESPONSE_DATAGRAMS: usize = 24;
+
+/// The part of a `turn` that fills whole GSO messages of `segments` datagrams, when what is left
+/// over would make a message under half that size (45 + 3 at a 1,452-byte MTU). A short message
+/// costs the kernel and the peer about as much as a full one; its datagrams open the next turn.
+fn whole_messages(turn: usize, segments: usize) -> usize {
+    let rest = turn % segments.max(1);
+    if turn > segments && rest * 2 < segments {
+        turn - rest
+    } else {
+        turn
+    }
+}
+
+/// `HJ_H3_WHOLE_GSO=0` always sends the full turn.
+static WHOLE_GSO: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("HJ_H3_WHOLE_GSO").is_none_or(|v| v != "0"));
+
 pub(crate) static MIXED_YIELDS: std::sync::LazyLock<crate::state::PaddedAtomic> =
     std::sync::LazyLock::new(crate::state::PaddedAtomic::default);
+
+/// Flushes that ended with data left to send, by what they waited for.
+#[derive(Default)]
+pub(crate) struct SendWaits {
+    pub congestion: crate::state::PaddedAtomic,
+    pub pacing: crate::state::PaddedAtomic,
+    pub pacing_micros: crate::state::PaddedAtomic,
+    /// The turn's datagram budget: the connection yields to the others and to incoming ACKs.
+    pub turn: crate::state::PaddedAtomic,
+}
+
+pub(crate) static SEND_WAITS: std::sync::LazyLock<SendWaits> =
+    std::sync::LazyLock::new(SendWaits::default);
+
+#[inline]
+fn note_send_wait(conn: &quinn_proto::Connection, now: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match conn.send_wait() {
+        None => {}
+        Some(quinn_proto::SendWait::Congestion) => {
+            SEND_WAITS.congestion.fetch_add(1, Relaxed);
+        }
+        Some(quinn_proto::SendWait::Pacing(until)) => {
+            SEND_WAITS.pacing.fetch_add(1, Relaxed);
+            let micros = until.saturating_duration_since(now).as_micros() as u64;
+            SEND_WAITS.pacing_micros.fetch_add(micros, Relaxed);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushMode {
@@ -3897,6 +3952,9 @@ impl FlushMode {
 
     #[inline]
     fn note_budget_exhaustion(self) {
+        SEND_WAITS
+            .turn
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if matches!(self, Self::Competing(_)) {
             MIXED_YIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3932,9 +3990,9 @@ impl FlushMode {
         }
         if self == Self::FirstResponse
             && !udp.has_pending_sends()
-            && udp.transmit_segment_cap(MAX_TX_DATAGRAMS) > MAX_TX_DATAGRAMS / 2
+            && udp.transmit_segment_cap(MAX_TX_DATAGRAMS) > FIRST_RESPONSE_DATAGRAMS
         {
-            MAX_TX_DATAGRAMS / 2
+            FIRST_RESPONSE_DATAGRAMS
         } else {
             MAX_TX_DATAGRAMS
         }
@@ -3974,6 +4032,7 @@ async fn flush_conn_with_mode(
         // earlier short batch. Quinn still enforces cwnd/pacing per datagram.
         let seg_cap = udp.transmit_segment_cap(mode.turn_limit() - datagrams);
         let Some(t) = conn.poll_transmit(now, seg_cap, tbuf) else {
+            note_send_wait(conn, now);
             return false;
         };
         datagrams += t.segment_size.map_or(1, |s| t.size.div_ceil(s));
@@ -4017,7 +4076,17 @@ fn flush_conn_batched(
     }
     let mut datagrams = 0;
     let mut conn = conns.get_mut(&hd);
-    let mut batch_end = mode.first_batch(udp);
+    let mut turn = mode.turn_limit();
+    let mut batch_end = mode.first_batch(udp).min(turn);
+    // A first response goes out in two even messages already.
+    if *WHOLE_GSO
+        && batch_end == turn
+        && let Some(conn) = conn.as_deref()
+    {
+        let by_size = MAX_DATAGRAM / usize::from(conn.current_mtu()).max(1);
+        turn = whole_messages(turn, udp.transmit_segment_cap(turn).min(by_size));
+        batch_end = turn;
+    }
     loop {
         tbuf.clear();
         let cap = udp.transmit_segment_cap(batch_end - datagrams);
@@ -4028,6 +4097,9 @@ fn flush_conn_batched(
             conn.poll_transmit(now, cap.max(1), tbuf)
         });
         let Some(transmit) = transmit else {
+            if let Some(conn) = conn.as_deref() {
+                note_send_wait(conn, now);
+            }
             if flush_tail {
                 // Flush a short batch promptly when called outside a multi-connection
                 // pump round.
@@ -4039,16 +4111,29 @@ fn flush_conn_batched(
             .segment_size
             .map_or(1, |size| transmit.size.div_ceil(size));
         udp.queue_transmit(transmit, tbuf);
-        if !udp.batch_has_room() || (batch_end < mode.turn_limit() && datagrams >= batch_end) {
+        // The last few datagrams of a reply go now rather than after everyone else's turn.
+        let spare = mode.turn_limit() - datagrams.min(mode.turn_limit());
+        if datagrams >= turn
+            && spare > 0
+            && conn
+                .as_deref()
+                .is_some_and(|conn| conn.finishes_within(spare))
+        {
+            turn = mode.turn_limit();
+            if batch_end >= datagrams {
+                batch_end = turn;
+            }
+        }
+        if !udp.batch_has_room() || (batch_end < turn && datagrams >= batch_end) {
             if !udp.flush_pending() {
                 return true;
             }
-            if datagrams >= mode.turn_limit() {
+            if datagrams >= turn {
                 mode.note_budget_exhaustion();
                 return true;
             }
-            batch_end = mode.turn_limit();
-        } else if datagrams >= mode.turn_limit() {
+            batch_end = turn;
+        } else if datagrams >= turn {
             mode.note_budget_exhaustion();
             if flush_tail {
                 let _ = udp.flush_pending();
@@ -5095,7 +5180,7 @@ async fn drive_one_conn(
     if st.rejected {
         cancel_all_dispatched_requests(st);
         reclaim_buffered_requests(st);
-        return flush_conn(udp, conns, hd, now, tx_scratch).await;
+        return flush_conn_with_mode(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce).await;
     }
     let epoch = st.epoch;
     let client_auth = st.client_auth;
@@ -5118,7 +5203,7 @@ async fn drive_one_conn(
         }
     });
     let flush_mode = if limit == 0 {
-        flush_mode
+        flush_mode.with_contention(other_connections, SHARED_TX_DATAGRAMS)
     } else {
         flush_mode.with_contention(
             other_connections || conn.streams().remote_open_streams(Dir::Bi) > 1,
@@ -5151,7 +5236,7 @@ async fn drive_one_conn(
         }
         cancel_all_dispatched_requests(st);
         reclaim_buffered_requests(st);
-        return flush_conn(udp, conns, hd, now, tx_scratch).await;
+        return flush_conn_with_mode(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce).await;
     }
     let mut inline_budget = InlineBudget::default();
     for id in finished {

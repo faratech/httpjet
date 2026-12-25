@@ -751,7 +751,7 @@ async fn oncore_rewritten_front_controller_post_cgi_parity_and_nocache_finish() 
         let prep = lsapi_out.expect("POST prep");
         crate::pipeline::oncore_lsapi::finish_fast_lsapi(
             &state,
-            *prep,
+            prep.into_inner(),
             &req,
             resp,
             std::time::Instant::now(),
@@ -974,7 +974,7 @@ async fn oncore_member_script_memo_isolated_from_guest_and_flips_cleanly() {
         }
         crate::pipeline::oncore_lsapi::finish_fast_lsapi_inner(
             &state,
-            *preps.pop().unwrap(),
+            preps.pop().unwrap().into_inner(),
             &req,
             response
                 .body(Body::Full(bytes::Bytes::from(vec![b'x'; 64 * 1024])))
@@ -1129,7 +1129,7 @@ async fn query_agnostic_script_route_memo_promotes_and_injects_live_query() {
         assert!(
             crate::pipeline::oncore_lsapi::finish_fast_lsapi(
                 &state,
-                *prep,
+                prep.into_inner(),
                 &req,
                 plain_resp,
                 std::time::Instant::now(),
@@ -1262,7 +1262,10 @@ async fn script_route_memo_keeps_a_rules_change_to_a_server_variable() {
         )
         .await;
         assert!(resp.is_none());
-        let ctx = lsapi_out.expect("prepared for the serving core").ctx;
+        let ctx = lsapi_out
+            .expect("prepared for the serving core")
+            .into_inner()
+            .ctx;
         assert_eq!(ctx.get_env("APP"), Some("live"), "round {round}");
         assert_eq!(ctx.get_env("HTTPS"), None, "round {round}");
         assert_eq!(ctx.get_env("HTTP_ACCEPT_ENCODING"), None, "round {round}");
@@ -1318,7 +1321,10 @@ async fn script_route_memo_keeps_a_rules_own_value_for_later_requests() {
             )
             .await;
             assert!(resp.is_none());
-            let ctx = lsapi_out.expect("prepared for the serving core").ctx;
+            let ctx = lsapi_out
+                .expect("prepared for the serving core")
+                .into_inner()
+                .ctx;
             let got = ["HTTP_ACCEPT_ENCODING", "QUERY_STRING"].map(|k| ctx.get_env(k));
             assert_eq!(
                 got,

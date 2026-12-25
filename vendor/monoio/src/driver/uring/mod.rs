@@ -108,6 +108,169 @@ fn no_iowait_allowed(supported: bool, configured: bool) -> bool {
     supported && configured
 }
 
+/// httpjet patch: poll for a short while before sleeping. A sleep and the wake that ends it
+/// cost more than a small request does. At most `HJ_PARK_SPIN_US` microseconds (15; 0 turns it
+/// off), not while the owner holds it, and only while it pays: see [`Luck`].
+mod park_spin {
+    use std::cell::Cell;
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+
+    static LIMIT: LazyLock<Duration> = LazyLock::new(|| {
+        let micros = std::env::var("HJ_PARK_SPIN_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15u64);
+        Duration::from_micros(micros.min(100))
+    });
+
+    /// Whether polling pays on this thread, judged by what the last polls found and by how often
+    /// another program took the CPU meanwhile. A client that shares this CPU can answer only once
+    /// the thread sleeps, so there every poll is wasted: such a thread may try one poll in
+    /// [`Luck::REST`] waits. One that shares the machine's CPUs finds them taken by the polling.
+    #[derive(Clone, Copy)]
+    pub(super) struct Luck {
+        score: u8,
+        /// Waits left before the next poll, and how many the next miss costs.
+        rest: u16,
+        next_rest: u16,
+    }
+
+    impl Luck {
+        const BEST: u8 = 12;
+        /// A miss weighs three finds: it wastes the whole limit, a find saves one sleep.
+        const MISS: u8 = 3;
+        const FIRST_REST: u16 = 8;
+        const REST: u16 = 1024;
+
+        pub(super) const fn new() -> Self {
+            Self {
+                score: 0,
+                rest: 0,
+                next_rest: Self::FIRST_REST,
+            }
+        }
+
+        pub(super) fn may_poll(&mut self) -> bool {
+            let ready = self.rest == 0;
+            self.rest = self.rest.saturating_sub(1);
+            ready
+        }
+
+        pub(super) fn polled(&mut self, found: bool) {
+            if found {
+                self.score = (self.score + 1).min(Self::BEST);
+                if self.score >= Self::MISS {
+                    self.next_rest = Self::FIRST_REST;
+                }
+            } else if self.score >= Self::MISS {
+                self.score -= Self::MISS;
+            } else {
+                self.score = 0;
+                self.rest = self.next_rest;
+                self.next_rest = (self.next_rest * 2).min(Self::REST);
+            }
+        }
+
+        /// Other programs took the CPU `lost` times in the last [`Luck::LOOK`] polls.
+        pub(super) fn looked(&mut self, lost: i64) {
+            if lost >= Self::CROWDED {
+                self.rest = Self::CROWDED_REST;
+            }
+        }
+
+        pub(super) const LOOK: u16 = 256;
+        const CROWDED: i64 = 4;
+        const CROWDED_REST: u16 = 8192;
+    }
+
+    /// How often this thread was taken off its CPU while it wanted to go on.
+    fn preemptions() -> i64 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage writes one rusage into the buffer; zeroed is a valid value of it.
+        unsafe {
+            libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr());
+            usage.assume_init().ru_nivcsw as i64
+        }
+    }
+
+    thread_local! {
+        /// Polls since the last look at [`preemptions`], and what it said.
+        static LOOKED: Cell<(u16, i64)> = const { Cell::new((0, i64::MAX)) };
+        static HELD: Cell<bool> = const { Cell::new(false) };
+        static LUCK: Cell<Luck> = const { Cell::new(Luck::new()) };
+    }
+
+    /// While held, this thread sleeps at once: something it waits for needs the CPU.
+    pub fn hold_park_spin(held: bool) {
+        HELD.with(|h| h.set(held));
+    }
+
+    pub(super) fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+        let limit = *LIMIT;
+        if limit.is_zero() || HELD.with(Cell::get) || timeout.is_some_and(|t| t <= limit) {
+            return None;
+        }
+        let mut luck = LUCK.with(Cell::get);
+        let may = luck.may_poll();
+        LUCK.with(|l| l.set(luck));
+        may.then(|| Instant::now() + limit)
+    }
+
+    pub(super) fn polled(found: bool) {
+        LUCK.with(|l| {
+            let mut luck = l.get();
+            luck.polled(found);
+            let (polls, before) = LOOKED.with(Cell::get);
+            if polls + 1 < Luck::LOOK {
+                LOOKED.with(|k| k.set((polls + 1, before)));
+            } else {
+                let now = preemptions();
+                luck.looked(now - before);
+                LOOKED.with(|k| k.set((0, now)));
+            }
+            l.set(luck);
+        });
+    }
+}
+pub use park_spin::hold_park_spin;
+
+/// Whether an event arrived before `deadline`. Leaves it in its queue.
+fn poll_before_sleep(inner: &mut UringInner, deadline: std::time::Instant) -> bool {
+    // Requests already answered are waiting in the submission queue.
+    if !inner.uring.submission().is_empty() && inner.uring.submit().is_err() {
+        return false;
+    }
+    let mut waited = false;
+    loop {
+        #[cfg(feature = "sync")]
+        let woken = !inner.waker_receiver.is_empty();
+        #[cfg(not(feature = "sync"))]
+        let woken = false;
+        if woken || !inner.uring.completion().is_empty() {
+            // What was there at once says nothing about polling.
+            if waited {
+                park_spin::polled(true);
+            }
+            return true;
+        }
+        if inner.uring.submission().taskrun() {
+            if inner.uring.submit().is_err() {
+                return false;
+            }
+            if !inner.uring.completion().is_empty() {
+                continue;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            park_spin::polled(false);
+            return false;
+        }
+        waited = true;
+        std::hint::spin_loop();
+    }
+}
+
 fn submit_event_wait(
     inner: &mut UringInner,
     args: Option<&io_uring::types::SubmitArgs<'_, '_>>,
@@ -149,6 +312,65 @@ fn submit_no_iowait(
         None => unsafe {
             uring.submitter().enter::<libc::sigset_t>(len as u32, 1, flags.bits(), None)
         },
+    }
+}
+
+#[cfg(test)]
+mod park_spin_tests {
+    use super::park_spin::Luck;
+
+    /// Polls taken in 100,000 waits when the polls `missed` names find nothing.
+    fn polls(missed: impl Fn(usize) -> bool) -> usize {
+        let (mut luck, mut polls) = (Luck::new(), 0);
+        for _ in 0..100_000 {
+            if luck.may_poll() {
+                luck.polled(!missed(polls));
+                polls += 1;
+            }
+        }
+        polls
+    }
+
+    #[test]
+    fn a_thread_polls_while_it_pays() {
+        assert_eq!(polls(|_| false), 100_000);
+        assert_eq!(polls(|n| n % 10 == 9), 100_000);
+        assert!(polls(|_| true) < 120, "a poll in a thousand waits remains");
+        assert!(polls(|n| n % 2 == 0) < 400);
+    }
+
+    #[test]
+    fn a_thread_whose_cpu_is_wanted_sleeps_instead() {
+        let mut luck = Luck::new();
+        let mut polls = 0;
+        for _ in 0..100_000 {
+            if luck.may_poll() {
+                luck.polled(true);
+                polls += 1;
+                if polls % usize::from(Luck::LOOK) == 0 {
+                    luck.looked(4);
+                }
+            }
+        }
+        assert!(polls < 4_000, "{polls}");
+        luck.looked(0);
+        assert!((0..8193).any(|_| luck.may_poll()));
+    }
+
+    #[test]
+    fn a_thread_that_stopped_polling_starts_again() {
+        let mut luck = Luck::new();
+        for _ in 0..50_000 {
+            if luck.may_poll() {
+                luck.polled(false);
+            }
+        }
+        let waits = (0..).find(|_| luck.may_poll()).unwrap();
+        assert!(waits < 1024);
+        for _ in 0..100 {
+            luck.polled(true);
+            assert!(luck.may_poll());
+        }
     }
 }
 
@@ -314,7 +536,8 @@ impl IoUringDriver {
         inner.clear_retired_fixed();
 
         #[allow(unused_mut)]
-        let mut need_wait = true;
+        let mut need_wait = !park_spin::deadline(timeout)
+            .is_some_and(|deadline| poll_before_sleep(inner, deadline));
 
         #[cfg(feature = "sync")]
         {

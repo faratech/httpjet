@@ -109,6 +109,10 @@ const BURST_BYTES: u64 = 3 * (MAX_QUEUED_BYTES / 4);
 const DENSE_SHIFT: u32 = 17;
 const BYTE_SHIFT: u32 = 37;
 const WRITER_GONE: u64 = u64::MAX;
+/// A backlog that reaches either of these ends the writer's nap early (`writer::nap`), long before
+/// the limits above would shed lines.
+const WAKE_LINES: u64 = MAX_QUEUED_LINES / 8;
+const WAKE_BYTES: u64 = MAX_QUEUED_BYTES / 8;
 const _: () = {
     assert!(MAX_QUEUED_LINES < 1 << DENSE_SHIFT);
     assert!(BURST_LINES < 1 << (BYTE_SHIFT - DENSE_SHIFT));
@@ -118,6 +122,20 @@ const _: () = {
 pub(crate) const RECYCLED_CHUNK_MIN_CAP: usize = 64 * 1024;
 pub(crate) const RECYCLED_CHUNK_MAX_CAP: usize = 256 * 1024;
 const CHUNK_POOL_SLOTS: usize = 128;
+
+/// What one access line usually needs.
+const LINE_BUF_CAP: usize = 256;
+/// A buffer that a long line grew past this is freed, not kept.
+const LINE_BUF_MAX_CAP: usize = 1024;
+/// Line buffers a logger keeps: as many as can wait while the writer naps.
+const LINE_POOL_SLOTS: usize = WAKE_LINES as usize;
+/// Line buffers moved per lock, by a thread that logs and by the writer.
+pub(crate) const LINE_BUF_BATCH: usize = 32;
+
+thread_local! {
+    /// Line buffers this thread took from a logger's pool and has not used yet.
+    static LINE_BUFS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Keep frequently updated counters on separate cache lines.
 #[repr(align(64))]
@@ -140,8 +158,13 @@ pub(crate) struct LoggerStateInner {
     pub dropped: CachePadded<AtomicU64>,
     burst: AtomicU64,
     compact_bursts: bool,
+    /// The writer thread, once it runs: see [`Self::wake_writer`].
+    pub(crate) writer: std::sync::OnceLock<std::thread::Thread>,
     pub chunk_tx: flume::Sender<Vec<u8>>,
     pub chunk_rx: flume::Receiver<Vec<u8>>,
+    /// Buffers of single lines the writer is done with. It frees up to a quarter second of
+    /// lines in one go, which would hand their pages back to the kernel each time.
+    line_bufs: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 impl LoggerStateInner {
@@ -152,9 +175,50 @@ impl LoggerStateInner {
             dropped: CachePadded(AtomicU64::new(0)),
             burst: AtomicU64::new(0),
             compact_bursts: std::env::var_os("HJ_LOG_COMPACT_BURSTS").is_none_or(|v| v != "0"),
+            writer: std::sync::OnceLock::new(),
             chunk_tx,
             chunk_rx,
+            line_bufs: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn is_line_buf(buf: &Vec<u8>) -> bool {
+        (LINE_BUF_CAP..=LINE_BUF_MAX_CAP).contains(&buf.capacity())
+    }
+
+    /// Keep the writer's used line buffers; those past the pool's limit are freed.
+    pub(crate) fn give_line_bufs(&self, spent: &mut Vec<Vec<u8>>) {
+        if spent.is_empty() {
+            return;
+        }
+        {
+            let mut pool = self
+                .line_bufs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let room = LINE_POOL_SLOTS.saturating_sub(pool.len());
+            pool.extend(spent.drain(..room.min(spent.len())));
+        }
+        spent.clear();
+    }
+
+    fn take_line_buf(&self) -> Vec<u8> {
+        LINE_BUFS
+            .try_with(|own| {
+                let mut own = own.try_borrow_mut().ok()?;
+                if own.is_empty() {
+                    let mut pool = self
+                        .line_bufs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let at = pool.len().saturating_sub(LINE_BUF_BATCH);
+                    own.extend(pool.drain(at..));
+                }
+                own.pop()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Vec::with_capacity(LINE_BUF_CAP))
     }
 
     #[inline]
@@ -213,7 +277,12 @@ impl LoggerStateInner {
             });
         match reservation {
             Ok(previous) => {
-                let (count, _) = Self::totals(previous);
+                let (count, size) = Self::totals(previous);
+                if (count < WAKE_LINES && count + lines >= WAKE_LINES)
+                    || (size < WAKE_BYTES && size + bytes >= WAKE_BYTES)
+                {
+                    self.wake_writer();
+                }
                 if batch != 0 && count + lines > MAX_QUEUED_LINES {
                     self.burst.fetch_add(lines, Ordering::Relaxed);
                 }
@@ -244,6 +313,13 @@ impl LoggerStateInner {
                         | ordinary.checked_sub(single)?,
                 )
             });
+    }
+
+    /// End the writer's nap between two batches of lines. A queued message alone does not.
+    pub(crate) fn wake_writer(&self) {
+        if let Some(writer) = self.writer.get() {
+            writer.unpark();
+        }
     }
 
     /// Return a pre-faulted chunk buffer to the logger's pool when its capacity
@@ -1168,6 +1244,11 @@ impl AccessLogger {
         Vec::with_capacity(min_cap)
     }
 
+    /// An empty buffer for one line, to be handed back with [`AccessLogger::log_chunk`].
+    pub fn take_line_buf(&self) -> Vec<u8> {
+        self.state.take_line_buf()
+    }
+
     /// Admit a chunk before swapping the caller's warm buffer. Returns `false`
     /// (after incrementing `dropped`) when the writer queue is full, allowing the
     /// caller to clear its existing buffer in-place with zero allocation and zero
@@ -1211,6 +1292,7 @@ impl AccessLogger {
     /// or after `logrotate` moves the file. Non-blocking.
     pub fn reopen(&self) {
         let _ = self.tx.send(Msg::Reopen);
+        self.state.wake_writer();
     }
 
     /// The active line format.
@@ -1246,6 +1328,7 @@ impl AccessLogger {
     pub async fn shutdown(self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self.tx.send(Msg::Shutdown(ack_tx)).is_ok() {
+            self.state.wake_writer();
             let _ = ack_rx.await;
         }
     }
@@ -1376,6 +1459,7 @@ impl ErrorLogger {
     /// Re-open the underlying file (logrotate / SIGUSR1). Non-blocking.
     pub fn reopen(&self) {
         let _ = self.tx.send(Msg::Reopen);
+        self.state.wake_writer();
     }
 
     /// Number of records shed because the writer queue was full or gone.
@@ -1387,6 +1471,7 @@ impl ErrorLogger {
     pub async fn shutdown(self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self.tx.send(Msg::Shutdown(ack_tx)).is_ok() {
+            self.state.wake_writer();
             let _ = ack_rx.await;
         }
     }
@@ -1938,6 +2023,53 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn line_buffers_come_back_from_the_writer() {
+        let dir = std::env::temp_dir().join(format!("hj-log-linebuf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("access.log");
+        let logger = AccessLogger::spawn(&path, LogFormat::Common, 0, 0, false);
+        let mut sent = std::collections::HashSet::new();
+        for n in 0..3 * LINE_BUF_BATCH {
+            let mut buf = logger.take_line_buf();
+            assert!(buf.is_empty());
+            buf.extend_from_slice(format!("line {n}\n").as_bytes());
+            sent.insert(buf.as_ptr() as usize);
+            logger.log_chunk(buf, 1);
+        }
+        let mut long = logger.take_line_buf();
+        long.resize(2 * LINE_BUF_MAX_CAP, b'x');
+        logger.log_chunk(long, 1);
+        let state = logger.state.clone();
+        logger.shutdown().await;
+
+        let pool = std::mem::take(&mut *state.line_bufs.lock().unwrap());
+        assert_eq!(
+            pool.len(),
+            sent.len(),
+            "every line's buffer, not the long one"
+        );
+        assert!(pool.iter().all(|buf| buf.is_empty()
+            && buf.capacity() <= LINE_BUF_MAX_CAP
+            && sent.contains(&(buf.as_ptr() as usize))));
+        let written = std::fs::read_to_string(&path).unwrap();
+        for n in 0..3 * LINE_BUF_BATCH {
+            assert!(written.contains(&format!("line {n}\n")));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_full_line_pool_frees_what_is_left() {
+        let state = LoggerStateInner::new();
+        let mut spent: Vec<_> = (0..LINE_POOL_SLOTS + 5)
+            .map(|_| Vec::with_capacity(LINE_BUF_CAP))
+            .collect();
+        state.give_line_bufs(&mut spent);
+        assert!(spent.is_empty());
+        assert_eq!(state.line_bufs.lock().unwrap().len(), LINE_POOL_SLOTS);
+    }
+
     #[test]
     fn ordinary_access_logger_works_without_a_time_driver() {
         let dir = std::env::temp_dir().join(format!("hj-log-no-timer-{}", std::process::id()));
@@ -2057,6 +2189,105 @@ mod tests {
         .await
         .expect("all three lines are on disk without a shutdown");
         logger.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line that arrives while the writer waits out its window must not wake it; a reopen, a
+    /// shutdown and a filling queue must.
+    #[test]
+    fn only_what_cannot_wait_ends_the_writers_nap() {
+        let switches = |tid: i32| {
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("hj-log-nap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("access.log");
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::new(LoggerStateInner::new());
+        let logger = AccessLogger {
+            tx,
+            format: LogFormat::Common,
+            state: state.clone(),
+        };
+        let cfg = RollConfig {
+            path: live.clone(),
+            rolling_size: 0,
+            keep_days: 0,
+            compress_archive: false,
+        };
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            writer::run_access(cfg, rx, state, None, true);
+        });
+        let tid = tid_rx.recv().unwrap();
+        let queued = |limit: u64| {
+            let started = std::time::Instant::now();
+            while logger.state.usage().0 >= limit {
+                assert!(
+                    started.elapsed() < Duration::from_millis(150),
+                    "still asleep"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        logger.log_chunk(b"first\n".to_vec(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        let window = std::time::Instant::now();
+        let before = switches(tid);
+        for _ in 0..20 {
+            logger.log_chunk(b"line\n".to_vec(), 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let woken = switches(tid) - before;
+        if window.elapsed() < Duration::from_millis(200) {
+            assert_eq!(woken, 0, "lines woke the writer");
+        }
+
+        std::thread::sleep(Duration::from_millis(300));
+        logger.log_chunk(b"next window\n".to_vec(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        logger.log_chunk(vec![b'\n'; WAKE_LINES as usize], WAKE_LINES as u32);
+        queued(1);
+
+        std::thread::sleep(Duration::from_millis(300));
+        logger.log_chunk(b"before the reopen\n".to_vec(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        let rolled = dir.join("rolled.log");
+        std::fs::rename(&live, &rolled).unwrap();
+        let started = std::time::Instant::now();
+        logger.reopen();
+        while !live.exists() {
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "late reopen"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let text = std::fs::read_to_string(&rolled).unwrap();
+        assert!(text.starts_with("first\n") && text.ends_with("before the reopen\n"));
+        assert_eq!(text.matches("line\n").count(), 20);
+
+        logger.log_chunk(b"last\n".to_vec(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(logger.shutdown());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "late shutdown"
+        );
+        writer.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), "last\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

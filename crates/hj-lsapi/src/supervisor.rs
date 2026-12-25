@@ -59,6 +59,15 @@ struct SpawnJob {
     reply: std::sync::mpsc::SyncSender<io::Result<Child>>,
 }
 
+static SPAWNER_START: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Run `hook` on the lsphp spawner thread when it starts. That thread inherits the CPUs and
+/// scheduler slice of whichever thread spawns first, and every lsphp inherits them from it. Only
+/// the first hook counts.
+pub fn on_spawner_start(hook: impl Fn() + Send + Sync + 'static) {
+    let _ = SPAWNER_START.set(Box::new(hook));
+}
+
 /// Fork every lsphp master from one thread that lives for the whole process.
 ///
 /// `PR_SET_PDEATHSIG` fires when the forking THREAD exits, not the process. A
@@ -74,6 +83,9 @@ fn spawn_on_spawner_thread(cmd: Command) -> io::Result<Child> {
             std::thread::Builder::new()
                 .name("hj-lsphp-spawn".into())
                 .spawn(move || {
+                    if let Some(hook) = SPAWNER_START.get() {
+                        hook();
+                    }
                     for mut job in rx {
                         // tokio::process registers the child with the caller's
                         // runtime (reaper, kill_on_drop), so enter it for the spawn.

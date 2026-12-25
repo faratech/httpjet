@@ -672,7 +672,7 @@ fn target_policy_inner(
             .join(resolved_rel_path(path).trim_start_matches('/'))
     });
     for (_, lexical) in candidates {
-        let opened = opened_target_path(&lexical).ok();
+        let opened = opened_target(state, &lexical).ok();
         let same_as_req = req_lexical
             .as_ref()
             .is_some_and(|rl| opened.as_ref() == Some(rl));
@@ -914,7 +914,7 @@ pub(super) async fn enforce_mapped_resources(
     for (resource, target) in static_candidates(state, ctx, path, chain) {
         last.resource(state, ctx, request, &resource, original, authenticated)
             .await?;
-        if let Ok(resolved) = opened_target_path(&target) {
+        if let Ok(resolved) = opened_target(state, &target) {
             last.target(state, ctx, request, &resolved, original, authenticated)
                 .await?;
         }

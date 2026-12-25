@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http_body_util::channel::Channel;
+use hj_core::channel::Channel;
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -1392,7 +1392,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// a `Channel` body fed `chunk_count` chunks of `chunk` from a spawned task.
 /// Returns the body plus the full bytes it will yield (for the expected hash).
 fn streaming_body(chunk: &[u8], chunk_count: usize) -> (hj_core::IncomingBody, Vec<u8>) {
-    let (mut tx, channel) = Channel::<Bytes, hj_core::BoxError>::new(64 * 1024);
+    let (mut tx, channel) = Channel::new(64 * 1024);
     let chunk = Bytes::copy_from_slice(chunk);
     let mut full = Vec::with_capacity(chunk.len() * chunk_count);
     for _ in 0..chunk_count {
@@ -1600,7 +1600,7 @@ async fn declared_content_length_over_cap_is_early_413() {
     // Use a streaming body that would block forever if read — proving the handler
     // returns before reading or connecting. Keep `_tx` alive so the channel body
     // simply stalls rather than ending.
-    let (_tx, channel) = Channel::<Bytes, hj_core::BoxError>::new(8);
+    let (_tx, channel) = Channel::new(8);
     let body: hj_core::IncomingBody = BoxBody::new(channel);
     let req = http::Request::builder()
         .method("POST")
@@ -2603,7 +2603,7 @@ async fn inline_tail_cancels_a_stalled_upload_and_closes_the_socket() {
     // The client sends 50 of the 100 declared bytes and then holds the body open. The
     // body has no Content-Type, so PHP does not pre-read it and it streams; its
     // embedded-request scan holds back only a short tail.
-    let (mut upload, body) = Channel::<Bytes, hj_core::BoxError>::new(1);
+    let (mut upload, body) = Channel::new(1);
     upload
         .send_data(Bytes::from_static(&[b'a'; 50]))
         .await
@@ -2670,7 +2670,7 @@ async fn preread_post_reaches_the_worker_once_its_upload_completes() {
         (body, closed_before(&mut s, done_rx).await)
     });
 
-    let (mut upload, body) = Channel::<Bytes, hj_core::BoxError>::new(1);
+    let (mut upload, body) = Channel::new(1);
     upload.send_data(Bytes::from_static(b"ab")).await.unwrap();
     let pool = Arc::new(plain_pool(&path));
     let handler = Arc::new(Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(5)));
@@ -3293,7 +3293,7 @@ fn forged_begin_request() -> Bytes {
 
 /// A request body fed as separate frames, split at `cuts`.
 fn framed_body(body: &[u8], cuts: &[usize]) -> hj_core::IncomingBody {
-    let (mut tx, channel) = Channel::<Bytes, hj_core::BoxError>::new(1);
+    let (mut tx, channel) = Channel::new(1);
     let mut chunks = Vec::new();
     let mut at = 0;
     for &cut in cuts.iter().chain([&body.len()]) {
@@ -4000,7 +4000,7 @@ async fn unframed_response_ending_before_resp_end_is_an_error() {
 /// Streams `chunks` one byte-chunk at a time, `gap` apart, then (if `stall`)
 /// holds the body open without ending it.
 fn dripping_body(chunks: usize, gap: Duration, stall: bool) -> hj_core::IncomingBody {
-    let (mut tx, channel) = Channel::<Bytes, hj_core::BoxError>::new(1);
+    let (mut tx, channel) = Channel::new(1);
     tokio::spawn(async move {
         for i in 0..chunks {
             tokio::time::sleep(gap).await;

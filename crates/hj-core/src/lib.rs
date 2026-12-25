@@ -5,6 +5,7 @@
 pub mod body;
 pub mod body_deadline;
 pub mod budget;
+pub mod channel;
 pub mod completion;
 pub mod context;
 pub mod handler;

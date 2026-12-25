@@ -33,7 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::key::PageCacheKey;
 use crate::store::{CachedResponse, FileId, PageScope};
@@ -203,7 +203,7 @@ pub struct StoredBodyFile {
 }
 
 pub(crate) struct PreparedEntry {
-    leaf: fs::File,
+    leaf: Arc<fs::File>,
     tmp_name: String,
     boot_registration: Option<TempRegistration>,
     tmp_unlinked: bool,
@@ -318,6 +318,21 @@ pub struct DiskStore {
     seq: AtomicU64,
     /// Leaf fanout chains a persist found removed (externally) and recreated.
     fanout_recreations: AtomicU64,
+    /// Leaf directories opened so far, by the first three hash digits: a store and a removal
+    /// would otherwise open and close one each. Empty when the process may open few files.
+    leaves: Box<[RwLock<Option<Arc<fs::File>>>]>,
+}
+
+const LEAVES: usize = 16 * 16 * 16;
+
+fn leaf_slots() -> Box<[RwLock<Option<Arc<fs::File>>>]> {
+    let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let slots = if files.is_none_or(|n| n >= 8 * LEAVES as u64) {
+        LEAVES
+    } else {
+        0
+    };
+    (0..slots).map(|_| RwLock::new(None)).collect()
 }
 
 fn rustix_io(error: rustix::io::Errno) -> io::Error {
@@ -573,6 +588,7 @@ impl DiskStore {
             boot_scan_pending: AtomicBool::new(true),
             seq: AtomicU64::new(seed),
             fanout_recreations: AtomicU64::new(0),
+            leaves: leaf_slots(),
         })
     }
 
@@ -669,16 +685,57 @@ impl DiskStore {
         open_dir_at(&d1, names[2])
     }
 
-    fn open_leaf(&self, hex: &str) -> io::Result<fs::File> {
+    fn open_leaf(&self, hex: &str) -> io::Result<Arc<fs::File>> {
         let bytes = hex.as_bytes();
-        if bytes.len() < 3 || bytes[..3].iter().any(|byte| !byte.is_ascii_hexdigit()) {
+        let digits = hex
+            .get(..3)
+            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(at) = digits.and_then(|d| usize::from_str_radix(d, 16).ok()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid page-cache hash locator",
             ));
+        };
+        let slot = self.leaves.get(at);
+        if let Some(leaf) = slot.and_then(|slot| slot.read().clone()) {
+            return Ok(leaf);
         }
         let relative = [bytes[0], b'/', bytes[1], b'/', bytes[2]];
-        self.open_leaf_relative(Path::new(OsStr::from_bytes(&relative)))
+        let leaf = Arc::new(self.open_leaf_relative(Path::new(OsStr::from_bytes(&relative)))?);
+        if let Some(slot) = slot {
+            *slot.write() = Some(leaf.clone());
+        }
+        Ok(leaf)
+    }
+
+    /// Open the directory by its name again next time.
+    fn forget_leaf(&self, hex: &str) {
+        let at = hex.get(..3).and_then(|d| usize::from_str_radix(d, 16).ok());
+        if let Some(slot) = at.and_then(|at| self.leaves.get(at)) {
+            slot.write().take();
+        }
+    }
+
+    /// The first three hash digits of a validated locator.
+    fn leaf_digits(relative: &Path) -> String {
+        relative
+            .components()
+            .take(3)
+            .map(|digit| digit.as_os_str().to_string_lossy())
+            .collect()
+    }
+
+    /// Create a temporary file in `leaf`. A directory removed since it was opened refuses new
+    /// files: open its successor.
+    fn create_tmp(&self, hex: &str, leaf: &mut Arc<fs::File>, name: &str) -> io::Result<fs::File> {
+        match create_private_file_at(leaf, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.forget_leaf(hex);
+                *leaf = self.open_leaf_for_write(hex)?;
+                create_private_file_at(leaf, name)
+            }
+            result => result,
+        }
     }
 
     /// [`Self::open_leaf`] for a persist. The fanout is otherwise only built at
@@ -687,7 +744,7 @@ impl DiskStore {
     /// component from the pinned root with the same no-follow walk, owner check
     /// and private mode as [`prepare_fanout`]. A removed root stays fatal (the
     /// pinned descriptor is never re-resolved by name).
-    fn open_leaf_for_write(&self, hex: &str) -> io::Result<fs::File> {
+    fn open_leaf_for_write(&self, hex: &str) -> io::Result<Arc<fs::File>> {
         let error = match self.open_leaf(hex) {
             Ok(leaf) => return Ok(leaf),
             Err(error) if error.kind() == io::ErrorKind::NotFound => error,
@@ -706,7 +763,7 @@ impl DiskStore {
             tracing::warn!(dir = %self.display_dir(hex).display(),
                 "jetcache: fanout directory was removed externally — recreated");
         }
-        Ok(leaf)
+        Ok(Arc::new(leaf))
     }
 
     fn prepare_container(
@@ -716,13 +773,13 @@ impl DiskStore {
         logical_total: u64,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<PreparedEntry> {
-        let leaf = self.open_leaf_for_write(&hex)?;
+        let mut leaf = self.open_leaf_for_write(&hex)?;
         let dir = self.display_dir(&hex);
         let first_seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!("{hex}-{first_seq}{final_ext}.tmp");
         let (mut tmp_file, boot_registration) = if self.boot_scan_pending.load(Ordering::Acquire) {
             let mut live_tmp_files = self.live_tmp_files.lock();
-            let tmp_file = create_private_file_at(&leaf, &tmp_name)?;
+            let tmp_file = self.create_tmp(&hex, &mut leaf, &tmp_name)?;
             if self.boot_scan_pending.load(Ordering::Acquire) {
                 let path = dir.join(&tmp_name);
                 live_tmp_files.insert(path.clone());
@@ -737,7 +794,7 @@ impl DiskStore {
                 (tmp_file, None)
             }
         } else {
-            let tmp_file = create_private_file_at(&leaf, &tmp_name)?;
+            let tmp_file = self.create_tmp(&hex, &mut leaf, &tmp_name)?;
             (tmp_file, None)
         };
         let mut prepared = PreparedEntry {
@@ -804,6 +861,21 @@ impl DiskStore {
         harden: bool,
     ) -> io::Result<(fs::File, fs::Metadata)> {
         let relative = self.relative_locator(path)?;
+        let opened = self.open_locator(relative, path, harden);
+        if opened.is_err() {
+            // Entries go where readers look for them: the kept handle may be of a directory
+            // that has been moved away.
+            self.forget_leaf(&Self::leaf_digits(relative));
+        }
+        opened
+    }
+
+    fn open_locator(
+        &self,
+        relative: &Path,
+        path: &Path,
+        harden: bool,
+    ) -> io::Result<(fs::File, fs::Metadata)> {
         let flags =
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC;
         if let Some(file) = self.open_rooted_fast(relative, flags)? {
@@ -1474,11 +1546,15 @@ impl DiskStore {
         }
     }
 
-    fn write_root_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn write_root_atomic(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{name}.{seq}.tmp");
         let mut file = create_private_file_at(&self.root_fd, &tmp_name)?;
-        if let Err(error) = file.write_all(bytes) {
+        if let Err(error) = write(&mut file) {
             let _ = Self::unlink_at(&self.root_fd, OsStr::new(&tmp_name));
             return Err(error);
         }
@@ -1515,7 +1591,9 @@ impl DiskStore {
     /// Record a durable `purge_all` watermark: entries stored at-or-before this
     /// wall time must never be loaded by a later boot scan.
     pub fn write_purge_stamp(&self, wall_ms: u64) -> io::Result<()> {
-        self.write_root_atomic(STAMP_NAME, wall_ms.to_string().as_bytes())
+        self.write_root_atomic(STAMP_NAME, |file| {
+            file.write_all(wall_ms.to_string().as_bytes())
+        })
     }
 
     pub fn read_purge_stamp(&self) -> Option<u64> {
@@ -1537,16 +1615,20 @@ impl DiskStore {
 
     /// Atomically compact the tag-purge journal. `floor_ms` safely subsumes every removed
     /// exact tag stamp: entries at-or-before it are rejected regardless of tag.
-    pub fn write_tag_purge_state(&self, floor_ms: u64, stamps: &[(u64, u64)]) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(
-            TAG_PURGE_FLOOR_RECORD_BYTES as usize
-                + stamps.len() * TAG_PURGE_STAMP_RECORD_BYTES as usize,
-        );
-        writeln!(bytes, "F {floor_ms:016x}")?;
-        for &(tag_hash, wall_ms) in stamps {
-            writeln!(bytes, "T {tag_hash:016x} {wall_ms:016x}")?;
-        }
-        self.write_root_atomic(TAG_STAMP_NAME, &bytes)
+    pub fn write_tag_purge_state(
+        &self,
+        floor_ms: u64,
+        stamps: impl IntoIterator<Item = (u64, u64)>,
+    ) -> io::Result<()> {
+        // Up to 262,144 stamps: 9 MB, so they never exist as one buffer.
+        self.write_root_atomic(TAG_STAMP_NAME, |file| {
+            let mut out = io::BufWriter::with_capacity(32 * 1024, file);
+            writeln!(out, "F {floor_ms:016x}")?;
+            for (tag_hash, wall_ms) in stamps {
+                writeln!(out, "T {tag_hash:016x} {wall_ms:016x}")?;
+            }
+            out.flush()
+        })
     }
 
     /// Recover the compact floor and latest wall stamp for each stable tag hash. Hash
@@ -1626,11 +1708,10 @@ impl DiskStore {
     /// both reach the same file).
     pub fn remove(&self, path: &Path) {
         let result = self.relative_locator(path).and_then(|relative| {
-            let leaf_relative = relative.parent().expect("validated locator has a parent");
             let name = relative
                 .file_name()
                 .expect("validated locator has a file name");
-            let leaf = self.open_leaf_relative(leaf_relative)?;
+            let leaf = self.open_leaf(&Self::leaf_digits(relative))?;
             Self::unlink_at(&leaf, name)
         });
         if let Err(e) = result {
@@ -3028,18 +3109,45 @@ mod tests {
         OPEN_DIR_AT_CALLS.with(|calls| calls.set(0));
         OPEN_FILE_AT_CALLS.with(|calls| calls.set(0));
         OPENAT2_CALLS.with(|calls| calls.set(0));
+        let opens = || {
+            (
+                OPENAT2_CALLS.with(std::cell::Cell::get),
+                OPEN_DIR_AT_CALLS.with(std::cell::Cell::get),
+            )
+        };
         ds.remove(&path);
-        let directory_opens = OPEN_DIR_AT_CALLS.with(std::cell::Cell::get);
-        let file_opens = OPEN_FILE_AT_CALLS.with(std::cell::Cell::get);
-        let rooted_opens = OPENAT2_CALLS.with(std::cell::Cell::get);
-
         assert!(!path.exists());
-        assert_eq!(file_opens, 0, "unlink must not open the entry file");
+        assert_eq!(opens(), (0, 0), "the write kept its directory open");
+        ds.forget_leaf(&DiskStore::leaf_digits(
+            path.strip_prefix(ds.root()).unwrap(),
+        ));
+        ds.remove(&path);
         match ds.openat2_state.load(Ordering::Relaxed) {
-            OPENAT2_SUPPORTED => assert_eq!((rooted_opens, directory_opens), (1, 0)),
-            OPENAT2_UNSUPPORTED => assert_eq!((rooted_opens, directory_opens), (0, 3)),
+            OPENAT2_SUPPORTED => assert_eq!(opens(), (1, 0)),
+            OPENAT2_UNSUPPORTED => assert_eq!(opens(), (0, 3)),
             state => panic!("unexpected openat2 capability state {state}"),
         }
+        let file_opens = OPEN_FILE_AT_CALLS.with(std::cell::Cell::get);
+        assert_eq!(file_opens, 0, "unlink must not open the entry file");
+    }
+
+    /// A leaf that was moved away takes writes only until a read has missed it.
+    #[test]
+    fn a_failed_read_reopens_the_leaf_by_name() {
+        let (td, ds) = store();
+        let write = |body: &[u8]| {
+            let written = ds.write_entry(&key(), &entry(PageScope::Public), 0, body, 1);
+            written.unwrap().0
+        };
+        let first = write(b"first");
+        let leaf = first.parent().unwrap();
+        fs::rename(leaf, td.path().join("moved")).unwrap();
+        let lost = write(b"lost");
+        assert!(!lost.exists());
+        assert!(ds.read_body(&lost, 4).is_err());
+        let found = write(b"found");
+        assert_eq!(&ds.read_body(&found, 5).unwrap()[..], b"found");
+        assert_eq!(ds.fanout_recreations(), 1);
     }
 
     #[cfg(unix)]
@@ -3500,7 +3608,7 @@ mod tests {
         assert_eq!(state.byte_len, 3 * TAG_PURGE_STAMP_RECORD_BYTES);
         assert!(!state.canonical, "append-only state has no floor record");
 
-        ds.write_tag_purge_state(115, &[(0x11, 120)]).unwrap();
+        ds.write_tag_purge_state(115, [(0x11, 120)]).unwrap();
         let state = ds.read_tag_purge_state();
         assert_eq!(state.floor_ms, 115);
         assert_eq!(state.stamps, HashMap::from([(0x11, 120)]));
@@ -3617,7 +3725,7 @@ mod tests {
             written in journal_stamps(12),
             appended in journal_stamps(6),
         )| {
-            ds.write_tag_purge_state(floor, &written).unwrap();
+            ds.write_tag_purge_state(floor, written.iter().copied()).unwrap();
             for &(hash, wall) in &appended {
                 ds.append_tag_purge_stamp(hash, wall).unwrap();
             }
@@ -3650,7 +3758,7 @@ mod tests {
             stamps in journal_stamps(8),
             cut in any::<prop::sample::Index>(),
         )| {
-            ds.write_tag_purge_state(floor, &stamps).unwrap();
+            ds.write_tag_purge_state(floor, stamps.iter().copied()).unwrap();
             let whole = fs::read(&journal).unwrap();
             let cut = cut.index(whole.len());
             fs::write(&journal, &whole[..cut]).unwrap();

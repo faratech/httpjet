@@ -1280,12 +1280,18 @@ pub(crate) const RUNTIME_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// The runtime the request pipeline and its blocking work run on. Built before any serving
 /// thread is placed.
 pub(crate) fn pipeline_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
-    let defaults = uring::ThreadDefaults::of_this_thread();
+    let defaults = Arc::new(uring::ThreadDefaults::of_this_thread());
+    // Every lsphp is forked from the spawner thread, which a runtime worker starts.
+    let spawner = Arc::clone(&defaults);
+    hj_lsapi::supervisor::on_spawner_start(move || spawner.restore());
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
         .on_thread_start(move || defaults.restore())
-        .on_thread_park(memtrim::collect_if_requested_on_thread)
+        .on_thread_park(|| {
+            uring::place_pipeline_worker();
+            memtrim::collect_if_requested_on_thread();
+        })
         .on_thread_stop(memtrim::force_collect)
         .enable_all()
         .build()
@@ -1626,13 +1632,8 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         .iter()
         .filter(|target| target.identity.tls && server.quic_enable)
         .map(|target| {
-            Ok((
-                target.address.port(),
-                http::HeaderValue::from_str(&format!(
-                    "h3=\":{}\"; ma=86400",
-                    target.address.port()
-                ))?,
-            ))
+            let port = target.address.port();
+            Ok((port, alt_svc_value(port)?))
         })
         .collect::<anyhow::Result<_>>()?;
 
@@ -3293,10 +3294,7 @@ fn update_quic_advertisement(
         .filter(|target| target.identity.tls && state.server.quic_enable)
         .map(|target| {
             let port = target.address.port();
-            Ok((
-                port,
-                http::HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))?,
-            ))
+            Ok((port, alt_svc_value(port)?))
         })
         .collect::<anyhow::Result<std::collections::HashMap<_, _>>>()?;
     state.alt_svc = plan
@@ -3309,6 +3307,11 @@ fn update_quic_advertisement(
         Default::default()
     };
     Ok(())
+}
+
+fn alt_svc_value(port: u16) -> anyhow::Result<http::HeaderValue> {
+    hj_rewrite::constant_value(&format!("h3=\":{port}\"; ma=86400"))
+        .ok_or_else(|| anyhow::anyhow!("invalid Alt-Svc value for port {port}"))
 }
 
 fn hard_config_change(

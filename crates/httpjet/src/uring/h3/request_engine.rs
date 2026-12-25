@@ -20,6 +20,10 @@ pub(crate) enum H3EngineMode {
 }
 
 static ENGINE_MODE: AtomicU8 = AtomicU8::new(H3EngineMode::Auto as u8);
+/// `HJ_H3_ONCORE_PHP=0` sends every PHP request through the pipeline.
+static ONCORE_PHP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("HJ_H3_ONCORE_PHP").is_none_or(|v| v != "0"));
+
 #[repr(align(64))]
 struct PaddedCounter(AtomicU64);
 
@@ -109,6 +113,7 @@ impl H3RequestEngine {
             .as_ref()
             .and_then(|s| s.0.telemetry.start_path(hj_core::Proto::Http3));
         hj_core::timing::Trace::scope(trace.clone(), async move {
+            let mut _open = None;
             if self.mode != H3EngineMode::Legacy {
                 // The existing H3 bridge owns tracing roots. Preserve those roots
                 // until an on-core H3 tracing boundary is qualified independently.
@@ -119,11 +124,13 @@ impl H3RequestEngine {
                 if telemetry_active {
                     TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(snapshot) = context.request_generation.as_ref() {
-                    if !crate::pipeline::h3_should_early_bridge_script(
-                        &snapshot.0,
-                        &self.listener_name,
-                        &request,
-                    ) {
+                    if *ONCORE_PHP
+                        || !crate::pipeline::h3_should_early_bridge_script(
+                            &snapshot.0,
+                            &self.listener_name,
+                            &request,
+                        )
+                    {
                         let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
                             let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
                                 &snapshot.0,
@@ -158,19 +165,46 @@ impl H3RequestEngine {
                         } else {
                             false
                         };
-                        // Keep H3 on-core dispatch strictly synchronous (static files, page-cache,
-                        // and fast-memo hits). Running async `monoio_lsapi` on the single-threaded
-                        // QUIC UDP/AEAD/QPACK cores regressed high-concurrency H3 PHP by -37% on
-                        // c4-highmem-8; offloading scripts to the bridged Tokio LSAPI pool via
-                        // `--fast-early-bridge` + `defer_bridge_from_inline` keeps QUIC cores fast.
-                        if let Some(mut response) = super::super::CoreHandler::fast_for_listener(
-                            &self.listener_name,
-                            &snapshot.0,
-                            &context,
-                            &request,
-                            skip_memo_probe,
-                        )
-                        .await
+                        if *ONCORE_PHP {
+                            match super::super::CoreHandler::fast_local_for_listener(
+                                &self.listener_name,
+                                &snapshot.0,
+                                &context,
+                                &mut request,
+                                skip_memo_probe,
+                                hj_h2::server::StreamLoad::default(),
+                                &mut None,
+                            )
+                            .await
+                            {
+                                Some(super::super::FastLocal::Response(mut response)) => {
+                                    record_on_core_response();
+                                    if let Some(t) = &trace {
+                                        t.probed();
+                                        t.attach(&mut response);
+                                    }
+                                    return bridge
+                                        .forward_fast_response(response, context.response_budget)
+                                        .await;
+                                }
+                                Some(super::super::FastLocal::Executed(resume, open)) => {
+                                    _open = Some(open);
+                                    request.extensions_mut().insert(resume);
+                                }
+                                None => {}
+                            }
+                        } else
+                        // Only synchronous work runs here then: static files, page-cache and
+                        // fast-memo hits. Scripts go to the bridged Tokio pool.
+                        if let Some(mut response) =
+                            super::super::CoreHandler::fast_for_listener(
+                                &self.listener_name,
+                                &snapshot.0,
+                                &context,
+                                &request,
+                                skip_memo_probe,
+                            )
+                            .await
                         {
                             record_on_core_response();
                             if let Some(t) = &trace {

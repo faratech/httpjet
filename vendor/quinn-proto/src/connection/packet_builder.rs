@@ -24,7 +24,7 @@ pub(super) struct PacketBuilder {
     /// frames
     pub(super) max_size: usize,
     pub(super) tag_len: usize,
-    pub(super) _span: tracing::span::EnteredSpan,
+    pub(super) _span: Option<tracing::span::EnteredSpan>,
 }
 
 impl PacketBuilder {
@@ -84,7 +84,11 @@ impl PacketBuilder {
             _ => space.get_tx_number(),
         };
 
-        let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
+        // Built only for a subscriber that wants it: even a disabled span is constructed, moved
+        // and dropped, which shows at one per packet.
+        let span = (tracing::level_filters::LevelFilter::current()
+            >= tracing::level_filters::LevelFilter::TRACE)
+            .then(|| trace_span!("send", space = ?space_id, pn = exact_number).entered());
 
         let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
         let header = match space_id {
@@ -245,7 +249,7 @@ impl PacketBuilder {
                 }
                 conn.permit_idle_reset = false;
             }
-            conn.set_loss_detection_timer(now);
+            conn.loss_timer_stale = true;
             conn.path.pacing.on_transmit(size);
         }
     }
@@ -279,7 +283,7 @@ impl PacketBuilder {
             "Mismatching crypto tag len"
         );
 
-        buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
+        buffer.resize(buffer.len() + self.tag_len, 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
         self.partial_encode.finish(

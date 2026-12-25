@@ -1,5 +1,8 @@
 //! Bounded Apache header substitutions, compiled when an access file is loaded.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
+
 use fancy_regex::RegexBuilder;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use regex_automata::meta;
@@ -8,6 +11,53 @@ use crate::RewriteError;
 
 pub const HEADER_MUTATION_MAX_BYTES: usize = 64 * 1024;
 const MAX_REPLACEMENTS: usize = 1024;
+
+/// How much value text [`constant_value`] may keep for the life of the process.
+const CONSTANT_VALUES_MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct ConstantValues {
+    kept: HashSet<&'static str>,
+    bytes: usize,
+}
+
+impl ConstantValues {
+    fn get(&mut self, value: &str, max_bytes: usize) -> Option<&'static str> {
+        if let Some(kept) = self.kept.get(value) {
+            return Some(kept);
+        }
+        if self.bytes.saturating_add(value.len()) > max_bytes {
+            return None;
+        }
+        let kept: &'static str = Box::leak(Box::from(value));
+        self.bytes += value.len();
+        self.kept.insert(kept);
+        Some(kept)
+    }
+}
+
+/// A field value that comes from configuration and goes into many replies.
+///
+/// Copying an ordinary `HeaderValue` counts a reference, and all serving cores count on the
+/// same cache line. The text is therefore kept for good and copied without a count. A
+/// reloaded file finds its values again; past the limit, or with bytes outside visible
+/// ASCII, the value is an ordinary one.
+pub fn constant_value(value: &str) -> Option<HeaderValue> {
+    static VALUES: Mutex<Option<ConstantValues>> = Mutex::new(None);
+    let visible = |b: u8| (0x20..0x7f).contains(&b) || b == b'\t';
+    if value.bytes().all(visible) {
+        let mut values = VALUES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = values
+            .get_or_insert_default()
+            .get(value, CONSTANT_VALUES_MAX_BYTES);
+        if let Some(kept) = kept {
+            return Some(HeaderValue::from_static(kept));
+        }
+    }
+    HeaderValue::from_str(value).ok()
+}
 
 #[derive(Debug, Clone)]
 enum HeaderRegex {
@@ -335,6 +385,24 @@ mod tests {
         assert_eq!(values, ["a=1; invalid; insecure", "b=2; invalid"]);
         edit.apply(&mut headers, &name, "secure", true).unwrap();
         assert_eq!(headers[&name], "a=1; invalid; secure");
+    }
+
+    #[test]
+    fn constant_values_are_kept_once_and_within_a_limit() {
+        let mut values = ConstantValues::default();
+        let first = values.get("nosniff", 10).unwrap();
+        assert!(std::ptr::eq(first, values.get("nosniff", 10).unwrap()));
+        assert_eq!(values.bytes, 7);
+        assert!(values.get("SAMEORIGIN", 10).is_none());
+        assert_eq!((values.bytes, values.kept.len()), (7, 1));
+    }
+
+    #[test]
+    fn constant_values_equal_ordinary_ones() {
+        for value in ["", "a\tb", "max-age=600; x=\"y\"", "caf\u{e9}"] {
+            assert_eq!(constant_value(value), HeaderValue::from_str(value).ok());
+        }
+        assert_eq!(constant_value("a\r\nb"), None);
     }
 
     #[test]

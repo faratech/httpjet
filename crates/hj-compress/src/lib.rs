@@ -49,6 +49,7 @@
 //! [`ACCEPT_ENCODING_ENV`] (`"HTTP_ACCEPT_ENCODING"`, the CGI-style name). The
 //! transform reads it via [`ReqCtx::get_env`].
 
+mod brotli_tables;
 pub mod dict;
 mod encoding;
 pub mod expires;

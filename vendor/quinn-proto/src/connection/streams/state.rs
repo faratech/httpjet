@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
@@ -63,6 +64,45 @@ impl StreamRecv {
             }
         }
     }
+}
+
+/// Stream halves a connection keeps for its next streams.
+const FREE_HALVES: usize = 64;
+
+/// What a closed connection leaves for the next one on its thread. Every connection starts by
+/// entering each stream its peer may open: 256 of them are about 24 KiB of tables, written
+/// before the first request.
+#[derive(Default)]
+struct Spare {
+    send: FxHashMap<StreamId, Option<Box<Send>>>,
+    recv: FxHashMap<StreamId, Option<StreamRecv>>,
+    free_send: Vec<Box<Send>>,
+    free_recv: Vec<StreamRecv>,
+}
+
+impl Spare {
+    /// How many a thread keeps, and the largest table and the most halves in each.
+    const KEPT: usize = 16;
+    const ENTRIES: usize = 1024;
+    const HALVES: usize = 8;
+
+    fn take(entries: u64) -> Self {
+        SPARES
+            .try_with(|spares| spares.try_borrow_mut().ok()?.pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let mut new = Self::default();
+                let entries = entries.min(Self::ENTRIES as u64) as usize;
+                new.send.reserve(entries);
+                new.recv.reserve(entries);
+                new
+            })
+    }
+}
+
+std::thread_local! {
+    static SPARES: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
 }
 
 #[allow(unreachable_pub)] // fuzzing only
@@ -144,6 +184,44 @@ pub struct StreamsState {
     pub(super) data_blocked_limit: Option<u64>,
 }
 
+impl Drop for StreamsState {
+    fn drop(&mut self) {
+        if self.send.capacity().max(self.recv.capacity()) > 2 * Spare::ENTRIES {
+            return;
+        }
+        let _ = SPARES.try_with(|spares| {
+            let Ok(mut spares) = spares.try_borrow_mut() else {
+                return;
+            };
+            if spares.len() >= Spare::KEPT {
+                return;
+            }
+            let mut spare = Spare {
+                send: mem::take(&mut self.send),
+                recv: mem::take(&mut self.recv),
+                free_send: mem::take(&mut self.free_send),
+                free_recv: mem::take(&mut self.free_recv),
+            };
+            for mut send in spare.send.drain().filter_map(|(_, send)| send) {
+                if spare.free_send.len() < Spare::HALVES {
+                    send.reinit(VarInt::from_u32(0));
+                    spare.free_send.push(send);
+                }
+            }
+            for recv in spare.recv.drain().filter_map(|(_, recv)| recv) {
+                if spare.free_recv.len() < Spare::HALVES {
+                    let mut recv = recv.into_inner();
+                    recv.reinit(0);
+                    spare.free_recv.push(StreamRecv::Free(recv));
+                }
+            }
+            spare.free_send.truncate(Spare::HALVES);
+            spare.free_recv.truncate(Spare::HALVES);
+            spares.push(spare);
+        });
+    }
+}
+
 impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn new(
@@ -154,12 +232,13 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
+        let spare = Spare::take(max_remote_uni.into_inner() + max_remote_bi.into_inner());
         let mut this = Self {
             side,
-            send: FxHashMap::default(),
-            free_send: Vec::new(),
-            recv: FxHashMap::default(),
-            free_recv: Vec::new(),
+            send: spare.send,
+            free_send: spare.free_send,
+            recv: spare.recv,
+            free_recv: spare.free_recv,
             next: [0, 0],
             max: [0, 0],
             max_remote: [max_remote_bi.into(), max_remote_uni.into()],
@@ -272,7 +351,10 @@ impl StreamsState {
         let rs = match self
             .recv
             .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
+            .map(get_or_insert_recv(
+                &mut self.free_recv,
+                self.stream_receive_window,
+            ))
         {
             Some(rs) => rs,
             None => {
@@ -325,7 +407,10 @@ impl StreamsState {
         let rs = match self
             .recv
             .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
+            .map(get_or_insert_recv(
+                &mut self.free_recv,
+                self.stream_receive_window,
+            ))
         {
             Some(stream) => stream,
             None => {
@@ -408,6 +493,21 @@ impl StreamsState {
                 .get(&stream.id)
                 .and_then(|s| s.as_ref())
                 .is_some_and(|s| !s.is_reset())
+        })
+    }
+
+    /// Whether all queued stream data is new and at most `limit` bytes, counting `per_stream`
+    /// more for each stream
+    pub(crate) fn queued_at_most(&self, limit: u64, per_stream: u64) -> bool {
+        let mut left = limit;
+        self.pending.iter().all(|stream| {
+            let queued = match self.send.get(&stream.id).and_then(|s| s.as_ref()) {
+                Some(send) if !send.is_reset() => send.pending.never_sent(),
+                _ => Some(0),
+            };
+            let rest = queued.and_then(|bytes| left.checked_sub(bytes + per_stream));
+            left = rest.unwrap_or(0);
+            rest.is_some()
         })
     }
 
@@ -602,8 +702,8 @@ impl StreamsState {
         buf: &mut Vec<u8>,
         max_buf_size: usize,
         fair: bool,
-    ) -> StreamMetaVec {
-        let mut stream_frames = StreamMetaVec::new();
+        stream_frames: &mut StreamMetaVec,
+    ) {
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
             if max_buf_size
                 .checked_sub(buf.len() + frame::Stream::SIZE_BOUND)
@@ -670,8 +770,6 @@ impl StreamsState {
             }
             stream_frames.push(meta);
         }
-
-        stream_frames
     }
 
     /// Notify the application that new streams were opened or a stream became readable.
@@ -962,8 +1060,7 @@ impl StreamsState {
         }
         // bidirectional OR (unidirectional AND remote)
         if bi || remote {
-            let recv = self.free_recv.pop();
-            assert!(self.recv.insert(id, recv).is_none());
+            assert!(self.recv.insert(id, None).is_none());
         }
     }
 
@@ -1016,7 +1113,7 @@ impl StreamsState {
     }
 
     pub(super) fn stream_send_freed(&mut self, id: StreamId, send: Option<Box<Send>>) {
-        if self.free_send.len() < 64 {
+        if self.free_send.len() < FREE_HALVES {
             if let Some(mut send) = send {
                 send.reinit(VarInt::from_u32(0));
                 self.free_send.push(send);
@@ -1026,7 +1123,9 @@ impl StreamsState {
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
-        self.free_recv.push(recv.free(self.stream_receive_window));
+        if self.free_recv.len() < FREE_HALVES {
+            self.free_recv.push(recv.free(self.stream_receive_window));
+        }
         self.stream_freed(id, StreamHalf::Recv);
     }
 
@@ -1058,18 +1157,26 @@ pub(super) fn get_or_insert_send<'a>(
     }
 }
 
+/// The `Recv` of an entry, opened with the one freed last. Upstream hands a freed one to the
+/// stream the peer may open last, so that a connection goes through as many as it allows streams.
 #[inline]
-pub(super) fn get_or_insert_recv(
+pub(super) fn get_or_insert_recv<'a>(
+    free_recv: &'a mut Vec<StreamRecv>,
     initial_max_data: u64,
-) -> impl FnMut(&mut Option<StreamRecv>) -> &mut Recv {
+) -> impl FnOnce(&mut Option<StreamRecv>) -> &mut Recv + 'a {
     move |opt| {
-        *opt = opt.take().map(|s| match s {
-            StreamRecv::Free(recv) => StreamRecv::Open(recv),
-            s => s,
-        });
-        opt.get_or_insert_with(|| StreamRecv::Open(Recv::new(initial_max_data)))
-            .as_open_recv_mut()
-            .unwrap()
+        opt.get_or_insert_with(|| {
+            StreamRecv::Open(match free_recv.pop() {
+                Some(free) => {
+                    let mut recv = free.into_inner();
+                    recv.reinit(initial_max_data);
+                    recv
+                }
+                None => Recv::new(initial_max_data),
+            })
+        })
+        .as_open_recv_mut()
+        .unwrap()
     }
 }
 
@@ -1091,6 +1198,81 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    #[test]
+    fn a_closed_connection_leaves_its_tables_and_streams_empty_for_the_next() {
+        let frame = |id, data: &'static [u8]| frame::Stream {
+            id,
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(data),
+        };
+        let mut first = make(Side::Server);
+        let stray = StreamId::new(Side::Server, Dir::Bi, 7000);
+        first.insert(false, stray);
+        let request = StreamId::new(Side::Client, Dir::Bi, 0);
+        let _ = first.received(frame(request, b"left unread"), 11).unwrap();
+        let room = first.recv.capacity();
+        drop(first);
+        assert_eq!(SPARES.with_borrow(Vec::len), 1);
+
+        let mut second = make(Side::Server);
+        assert_eq!(SPARES.with_borrow(Vec::len), 0);
+        assert_eq!(second.recv.capacity(), room);
+        assert_eq!((second.send.len(), second.recv.len()), (128, 256));
+        assert!(!second.recv.contains_key(&stray));
+        assert_eq!((second.free_recv.len(), second.data_recvd), (1, 0));
+        let _ = second.received(frame(request, b"new"), 3).unwrap();
+        assert!(second.free_recv.is_empty());
+        let mut pending = Retransmits::default();
+        let mut stream = RecvStream {
+            id: request,
+            state: &mut second,
+            pending: &mut pending,
+        };
+        let mut chunks = stream.read(true).unwrap();
+        assert_eq!(&chunks.next(100).unwrap().unwrap().bytes[..], b"new");
+        let _ = chunks.finalize();
+        drop(second);
+
+        let many: Vec<_> = (0..Spare::KEPT + 3).map(|_| make(Side::Server)).collect();
+        drop(many);
+        assert_eq!(SPARES.with_borrow(Vec::len), Spare::KEPT);
+    }
+
+    #[test]
+    fn a_connection_reuses_the_recv_it_freed_last() {
+        let mut server = make(Side::Server);
+        let (mut pending, mut seen) = (Retransmits::default(), Vec::new());
+        for index in 0..200 {
+            let id = StreamId::new(Side::Client, Dir::Uni, index);
+            let _ = server
+                .received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: true,
+                        data: Bytes::from_static(b"request"),
+                    },
+                    7,
+                )
+                .unwrap();
+            seen.push(std::ptr::from_ref(
+                server.recv[&id].as_ref().unwrap().as_open_recv().unwrap(),
+            ));
+            let mut stream = RecvStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+            };
+            let mut chunks = stream.read(true).unwrap();
+            assert_eq!(&chunks.next(100).unwrap().unwrap().bytes[..], b"request");
+            assert!(chunks.next(100).unwrap().is_none());
+            let _ = chunks.finalize();
+        }
+        assert!(seen.iter().all(|&recv| recv == seen[0]));
+        assert_eq!(server.free_recv.len(), 1);
     }
 
     #[test]
@@ -1621,13 +1803,24 @@ mod tests {
         high.write(b"high").unwrap();
 
         let mut buf = Vec::with_capacity(40);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let meta = write_stream_frames(&mut server, &mut buf, 40, true);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
 
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    fn write_stream_frames(
+        server: &mut StreamsState,
+        buf: &mut Vec<u8>,
+        max_buf_size: usize,
+        fair: bool,
+    ) -> StreamMetaVec {
+        let mut frames = StreamMetaVec::new();
+        server.write_stream_frames(buf, max_buf_size, fair, &mut frames);
+        frames
     }
 
     #[test]
@@ -1680,7 +1873,7 @@ mod tests {
         high.set_priority(-1).unwrap();
 
         let mut buf = Vec::with_capacity(1000);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let meta = write_stream_frames(&mut server, &mut buf, 40, true);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -1688,7 +1881,7 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_stream_frames(&mut buf, 1000, true);
+        let meta = write_stream_frames(&mut server, &mut buf, 1000, true);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -1749,7 +1942,7 @@ mod tests {
             // loop until all the streams are written
             loop {
                 let buf_len = buf.len();
-                let meta = server.write_stream_frames(&mut buf, buf_len + 40, fair);
+                let meta = write_stream_frames(&mut server, &mut buf, buf_len + 40, fair);
                 if meta.is_empty() {
                     break;
                 }
@@ -1820,7 +2013,7 @@ mod tests {
 
         // Write the first chunk of stream_a
         let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+        let meta = write_stream_frames(&mut server, &mut buf, buf_len + 40, false);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -1837,7 +2030,7 @@ mod tests {
         // loop until all the streams are written
         loop {
             let buf_len = buf.len();
-            let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+            let meta = write_stream_frames(&mut server, &mut buf, buf_len + 40, false);
             if meta.is_empty() {
                 break;
             }

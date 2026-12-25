@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hj_compress::ExpiresHeaders;
-use hj_core::{Body, Handler, Proto, ReqCtx, Request, Response, ResponseTransform};
+use hj_core::{Body, Handler, Proto, Recycled, ReqCtx, Request, Response, ResponseTransform};
 use hj_fastcgi::FastCgiScript;
 use hj_lsapi::{JailConfig, LsapiScript, SpecialEnvType};
 use hj_proxy::{ProxyTarget, is_websocket_upgrade};
@@ -653,6 +653,8 @@ mod fast_serve;
 pub(crate) use fast_serve::fast_serve;
 pub(crate) use fast_serve::fast_serve_uring;
 use fast_serve::{early_cache_decline, fast_serve_inner};
+mod page_core;
+pub(crate) use page_core::OpenPhp;
 mod oncore_lsapi;
 use oncore_lsapi::*;
 pub(crate) use oncore_lsapi::{fast_serve_uring_local, render_handbacks};
@@ -991,7 +993,9 @@ fn fast_post_rewrite_bridges(
                 .as_deref()
                 .filter(|target| !state.acl.deny_dir_match(target))
                 .map(Cow::Borrowed),
-            None => allowed_script_target(&state.acl, &script_abs).map(Cow::Owned),
+            None => {
+                allowed_script_target(&state.stat_cache, &state.acl, &script_abs).map(Cow::Owned)
+            }
         };
         let Some(target) = target else {
             return true;
@@ -1945,7 +1949,7 @@ pub(crate) fn handle_with_prefix<'a>(
     proto: Proto,
     sni: Option<&'a str>,
     req: Request,
-    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> impl std::future::Future<Output = Response> + 'a {
     handle_inner(
         state,
@@ -2013,7 +2017,7 @@ pub(crate) async fn handle_with_prefix(
     proto: Proto,
     sni: Option<&str>,
     req: Request,
-    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> Response {
     if crate::otel::enabled() {
         let mut req = req;
@@ -2087,7 +2091,7 @@ fn esi_subrequest<'a>(
     sni: Option<&'a str>,
     req: Request,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
-    Box::pin(handle_inner(
+    Box::pin(lscache::after_reply::nested(handle_inner(
         state,
         listener,
         peer_ip,
@@ -2101,7 +2105,7 @@ fn esi_subrequest<'a>(
         sni,
         req,
         None,
-    ))
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2118,7 +2122,7 @@ async fn handle_inner(
     proto: Proto,
     sni: Option<&str>,
     mut req: Request,
-    prepared_prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> Response {
     let proto = effective_proto(proto, &req);
     // (OPS2) Count this request as in-flight for the duration of handle().
@@ -2220,7 +2224,7 @@ async fn handle_inner(
     }
 
     use crate::uring::bridge::PreparedPrefix;
-    let (checked, early_route) = match prepared_prefix.map(|prefix| *prefix) {
+    let (checked, early_route) = match prepared_prefix.map(Recycled::into_inner) {
         Some(PreparedPrefix::Checked(p)) if p.generation == state.generation => (Some(p), None),
         Some(PreparedPrefix::Route(r)) => (None, Some(r)),
         _ => (None, None),
@@ -2716,7 +2720,7 @@ async fn handle_inner(
                 Some((p, q)) => (p, Some(q)),
                 None => (log_uri.as_str(), None),
             };
-            let mut buf = Vec::with_capacity(256);
+            let mut buf = log.take_line_buf();
             hj_log::render_access_line_with_host_reqid_u64_into(
                 &mut buf,
                 log.format(),
@@ -4757,7 +4761,7 @@ async fn dispatch(
         .then(|| {
             original_script_split
                 .as_ref()
-                .and_then(|(path, _, _)| opened_target_path(path).ok())
+                .and_then(|(path, _, _)| opened_target(state, path).ok())
         })
         .flatten();
     if let Err(resp) = scoped_auth::enforce_mapped_resources(
@@ -5242,7 +5246,7 @@ async fn dispatch(
         // opened descriptor and retain that exact target as lsphp's SCRIPT_FILENAME. An
         // unrewritten request keeps the script the source checks opened and authorized.
         let target = if rewritten {
-            allowed_script_target(&state.acl, script_abs)
+            allowed_script_target(&state.stat_cache, &state.acl, script_abs)
         } else {
             original_target
                 .take()
@@ -6920,9 +6924,18 @@ fn script_through_withdrawn_symlink(
         && reached_through_symlink(ctx, script, target)
 }
 
-fn allowed_script_target(acl: &hj_acl::AccessControl, script: &Path) -> Option<PathBuf> {
-    let target = opened_target_path(script).ok()?;
+fn allowed_script_target(
+    stats: &crate::statcache::StatCache,
+    acl: &hj_acl::AccessControl,
+    script: &Path,
+) -> Option<PathBuf> {
+    let target = stats.opened(script, opened_target_path).ok()?;
     (!acl.deny_dir_match(&target)).then_some(target)
+}
+
+/// [`opened_target_path`], at most once per second for a file reached without a symlink.
+fn opened_target(state: &ServerState, path: &Path) -> std::io::Result<PathBuf> {
+    state.stat_cache.opened(path, opened_target_path)
 }
 
 fn opened_target_path(path: &Path) -> std::io::Result<PathBuf> {

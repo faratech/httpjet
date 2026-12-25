@@ -1584,6 +1584,57 @@ pub struct CacheFootprint {
     pub disk_read_errors: u64,
 }
 
+/// Who holds the page-commit gate exclusively. Every store waits for that long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveUse {
+    Purge,
+    Swap,
+    Upkeep,
+}
+
+impl ExclusiveUse {
+    pub const ALL: [Self; 3] = [Self::Purge, Self::Swap, Self::Upkeep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Purge => "purge",
+            Self::Swap => "swap",
+            Self::Upkeep => "upkeep",
+        }
+    }
+}
+
+/// Exclusive holds of the page-commit gate for one [`ExclusiveUse`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExclusiveHolds {
+    pub count: u64,
+    pub total_us: u64,
+    pub longest_us: u64,
+}
+
+#[derive(Default)]
+struct ExclusiveHoldCounters {
+    count: AtomicU64,
+    total_us: AtomicU64,
+    longest_us: AtomicU64,
+}
+
+/// The page-commit gate held exclusively; its drop records how long.
+struct ExclusiveCommit<'a> {
+    _guard: parking_lot::RwLockWriteGuard<'a, ()>,
+    counters: &'a ExclusiveHoldCounters,
+    since: Instant,
+}
+
+impl Drop for ExclusiveCommit<'_> {
+    fn drop(&mut self) {
+        let us = self.since.elapsed().as_micros() as u64;
+        self.counters.count.fetch_add(1, Ordering::Relaxed);
+        self.counters.total_us.fetch_add(us, Ordering::Relaxed);
+        self.counters.longest_us.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
 /// Snapshot of store counters (loopback-only `/_lscache/cache-stats`).
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
@@ -1595,6 +1646,8 @@ pub struct CacheStats {
     /// measure-first signal for narrowing the store-vs-purge critical section.
     pub store_commit_hold_us: u64,
     pub store_commit_calls: u64,
+    /// Exclusive holds of the page-commit gate, in the order of [`ExclusiveUse::ALL`].
+    pub exclusive_holds: [ExclusiveHolds; 3],
     /// Store attempts rejected because a relevant tag/global purge happened
     /// after the backend render began.
     pub store_purge_rejections: u64,
@@ -2217,6 +2270,7 @@ pub struct PageStore {
     /// critical section only if real hold times justify cutting into it.
     store_commit_hold_us: hj_cache::ShardedCounter,
     store_commit_calls: hj_cache::ShardedCounter,
+    exclusive_holds: [ExclusiveHoldCounters; 3],
     store_purge_rejections: AtomicU64,
     /// `Arc`-shared with [`StoreEvict`] (bumped on a disk-budget eviction).
     disk_evictions: Arc<AtomicU64>,
@@ -2370,7 +2424,7 @@ impl PageStore {
                     .map(|(&tag_hash, &wall_ms)| (tag_hash, wall_ms))
                     .collect();
                 stamps.sort_unstable();
-                if let Err(error) = disk.write_tag_purge_state(tag_purge_floor_ms, &stamps) {
+                if let Err(error) = disk.write_tag_purge_state(tag_purge_floor_ms, stamps) {
                     tracing::warn!(%error, "jetcache: tag-purge restart compaction failed");
                     initial_journal_appends =
                         initial_journal_appends.max(TAG_PURGE_JOURNAL_COMPACT_RECORDS);
@@ -2460,6 +2514,7 @@ impl PageStore {
             purges: hj_cache::ShardedCounter::new(0),
             store_commit_hold_us: hj_cache::ShardedCounter::new(0),
             store_commit_calls: hj_cache::ShardedCounter::new(0),
+            exclusive_holds: Default::default(),
             store_purge_rejections: AtomicU64::new(0),
             disk_evictions,
             evictions,
@@ -2530,7 +2585,7 @@ impl PageStore {
         p.ticks_since_rebuild.store(0, Ordering::Relaxed);
         p.rebuilt_at_removals.store(removals, Ordering::Relaxed);
         {
-            let _page_commit = self.page_commit.write();
+            let _page_commit = self.commit_exclusively(ExclusiveUse::Upkeep);
             let _gate = p.gate.write();
             *p.rebuild_log.lock() = Some(Vec::new());
         }
@@ -2547,7 +2602,7 @@ impl PageStore {
             }
         }
         let words = p.bits.words_for(hashes.into_iter());
-        let _page_commit = self.page_commit.write();
+        let _page_commit = self.commit_exclusively(ExclusiveUse::Upkeep);
         let _gate = p.gate.write();
         let marked = p.rebuild_log.lock().take().unwrap_or_default();
         p.bits.install(words, marked.into_iter());
@@ -4114,7 +4169,7 @@ impl PageStore {
         };
         let new_body_id = self.body_id_seq.fetch_add(1, Ordering::Relaxed);
         let new_len = compressed.len() as u32;
-        let _page_commit = self.page_commit.write();
+        let _page_commit = self.commit_exclusively(ExclusiveUse::Swap);
         let mut prepared = Some(prepared);
         let mut published_path = None;
 
@@ -4700,13 +4755,22 @@ impl PageStore {
         }
     }
 
+    fn commit_exclusively(&self, by: ExclusiveUse) -> ExclusiveCommit<'_> {
+        let guard = self.page_commit.write();
+        ExclusiveCommit {
+            _guard: guard,
+            counters: &self.exclusive_holds[by as usize],
+            since: Instant::now(),
+        }
+    }
+
     /// Purge every entry carrying any of the given tags.
     pub fn purge_tags(&self, tags: &[&str]) {
         // Hold `page_commit` across BOTH the teardown and the older-version
         // sweep (#592): a store publishes its body file under this lock, so
         // sweeping outside it let a just-published live file (prepared with a
         // lower version_seq, published in the gap) be unlinked by seq alone.
-        let _page_commit = self.page_commit.write();
+        let _page_commit = self.commit_exclusively(ExclusiveUse::Purge);
         let sweeps = self.purge_tags_locked(tags);
         if let Some(disk) = &self.disk {
             for (key, max_version_seq) in sweeps {
@@ -4812,7 +4876,7 @@ impl PageStore {
 
     /// Purge everything (handles `X-LiteSpeed-Purge: *`).
     pub fn purge_all(&self) {
-        let _page_commit = self.page_commit.write();
+        let _page_commit = self.commit_exclusively(ExclusiveUse::Purge);
         let stamp = wall_now_ms();
         self.purge_all_wall_ms.fetch_max(stamp, Ordering::AcqRel);
         let epoch = self.purge_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -4854,7 +4918,7 @@ impl PageStore {
             if let Err(e) = disk.write_purge_stamp(stamp) {
                 tracing::warn!(error = %e, "jetcache: purge-all stamp write failed");
             }
-            if let Err(e) = disk.write_tag_purge_state(tag_floor, &[]) {
+            if let Err(e) = disk.write_tag_purge_state(tag_floor, []) {
                 tracing::warn!(error = %e, "jetcache: tag-purge state write failed");
             } else {
                 self.tag_purge_journal_appends.store(0, Ordering::Relaxed);
@@ -4959,6 +5023,11 @@ impl PageStore {
             purges: self.purges.load(Ordering::Relaxed),
             store_commit_hold_us: self.store_commit_hold_us.load(Ordering::Relaxed),
             store_commit_calls: self.store_commit_calls.load(Ordering::Relaxed),
+            exclusive_holds: self.exclusive_holds.each_ref().map(|c| ExclusiveHolds {
+                count: c.count.load(Ordering::Relaxed),
+                total_us: c.total_us.load(Ordering::Relaxed),
+                longest_us: c.longest_us.load(Ordering::Relaxed),
+            }),
             store_purge_rejections: self.store_purge_rejections.load(Ordering::Relaxed),
             entries,
             memory_bytes,
@@ -5269,7 +5338,7 @@ impl PageStore {
     /// predates it; the generational floor bounds old tags while active render epochs prevent
     /// pruning a purge a slow in-flight store still needs to observe.
     fn prune_tag_purge_epoch(&self) {
-        let _page_commit = self.page_commit.write();
+        let _page_commit = self.commit_exclusively(ExclusiveUse::Upkeep);
         let floor = self.tag_epoch_prune_floor.load(Ordering::Acquire);
         if floor > 0 {
             let active_floor = self.active_render_epochs.lock().keys().next().copied();
@@ -5311,12 +5380,11 @@ impl PageStore {
             return;
         };
         let floor_ms = self.tag_purge_floor_ms.load(Ordering::Acquire);
-        let stamps: Vec<(u64, u64)> = self
+        let stamps = self
             .tag_purge_wall
             .iter()
-            .map(|entry| (*entry.key(), *entry.value()))
-            .collect();
-        if let Err(error) = disk.write_tag_purge_state(floor_ms, &stamps) {
+            .map(|entry| (*entry.key(), *entry.value()));
+        if let Err(error) = disk.write_tag_purge_state(floor_ms, stamps) {
             tracing::warn!(%error, "jetcache: tag-purge state compaction failed");
         } else {
             self.tag_purge_journal_appends.store(0, Ordering::Relaxed);
@@ -7418,6 +7486,9 @@ mod tests {
         }
         assert_eq!(b.tag_purge_floor_ms.load(Ordering::Acquire), 0);
         assert_eq!(b.tag_purge_wall.len(), 4);
+        let purges = b.stats().exclusive_holds[ExclusiveUse::Purge as usize];
+        assert_eq!(purges.count, 1);
+        assert!(purges.longest_us <= purges.total_us);
 
         b.purge_tags(&["T4"]);
         {
@@ -7560,7 +7631,8 @@ mod tests {
             .rev()
             .map(|tag_hash| (tag_hash, tag_hash + 1))
             .collect();
-        disk.write_tag_purge_state(0, &stamps).unwrap();
+        disk.write_tag_purge_state(0, stamps.iter().copied())
+            .unwrap();
         let journal = dir.path().join(".tag_purge_stamps");
         let before = std::fs::read(&journal).unwrap();
         drop(disk);

@@ -73,10 +73,28 @@ pub(crate) fn init_tcp_buf_ring() {
             tracing::debug!(error = %e, "uring tls: ProvidedBufRing unavailable; using single-shot TCP recv");
         }
     }
-    if tcp_fixed_fd_enabled() && register_fixed_files(TCP_FIXED_FILE_CAPACITY).is_ok() {
-        TCP_FIXED_SLOTS.with(|cell| {
-            *cell.borrow_mut() = (0..TCP_FIXED_FILE_CAPACITY).rev().collect();
-        });
+    let slots = fixed_file_capacity(open_file_limit());
+    if tcp_fixed_fd_enabled() && register_fixed_files(slots).is_ok() {
+        TCP_FIXED_SLOTS.with(|cell| *cell.borrow_mut() = (0..slots).rev().collect());
+    }
+}
+
+/// The kernel refuses a table with more slots than the process may open files.
+fn fixed_file_capacity(open_files: u64) -> u32 {
+    u32::try_from(open_files)
+        .unwrap_or(u32::MAX)
+        .min(TCP_FIXED_FILE_CAPACITY)
+}
+
+fn open_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only fills the structure it is given.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => u64::from(TCP_FIXED_FILE_CAPACITY),
     }
 }
 
@@ -112,13 +130,171 @@ fn current_tcp_buf_ring() -> Option<Rc<ProvidedBufRing>> {
     TCP_BUF_RING.with(|cell| cell.borrow().clone())
 }
 
-/// Zero-overhead direct-write TCP socket wrapper for H2-over-TLS.
+/// A multishot `IORING_OP_RECV` that stays armed between reads: a request then needs no
+/// submission of its own, which while a core polls would be a system call for each one.
+/// On a busy core a single receive finds all the requests that came in the meantime, where the
+/// standing one wakes the connection for each arrival: 4% of the throughput of ten H2 streams.
+/// So an H2 connection changes over as its core fills up. H1 has one request at a time and is
+/// up to 9% slower with single receives.
 ///
-/// Keeps `AsyncReadRent::read` as a pure passthrough to `monoio::net::TcpStream`
-/// (zero `async move` state machine bloat and zero extra branches on H2 reads)
-/// while sending ciphertext via direct nonblocking `write`/`sendmsg` with
-/// `EAGAIN` fallback to `io_uring`.
+/// Drop order is load-bearing: the owner MUST drop this before the socket closes the
+/// descriptor, so `MultiOp`'s `AsyncCancel` is queued while it is valid.
+struct StandingRecv {
+    /// The rest of a buffer longer than the last read asked for.
+    pending: Option<(BufRingLease, usize)>,
+    stream: Option<RecvMultiStream>,
+    follows_load: bool,
+    /// Cancelled, but not over before its last completion: until then it still delivers.
+    stopping: bool,
+    /// Reads in a row that spoke for the other way.
+    doubts: u8,
+    off: bool,
+}
+
+/// Tasks a core runs in one turn from which on it counts as busy.
+const BUSY_TURN: usize = 12;
+/// Reads in a row that change over.
+const CHANGE_OVER: u8 = 8;
+
+fn busy_turn() -> bool {
+    monoio::ready_batch_size() >= BUSY_TURN
+}
+
+impl StandingRecv {
+    fn new(follows_load: bool) -> Self {
+        Self {
+            pending: None,
+            stream: None,
+            follows_load,
+            stopping: false,
+            // The first quiet turn arms it.
+            doubts: CHANGE_OVER - 1,
+            off: false,
+        }
+    }
+
+    /// `Err` hands the buffer back: read the socket with a single receive this time.
+    async fn read<T: IoBufMut>(
+        &mut self,
+        fd: RawFd,
+        fixed: Option<&FixedFd>,
+        mut buf: T,
+    ) -> Result<BufResult<usize, T>, T> {
+        let capacity = buf.bytes_total();
+        if capacity == 0 {
+            return Ok((Ok(0), buf));
+        }
+        if let Some((lease, offset)) = self.pending.take() {
+            let n = self.hand_over(lease, offset, &mut buf);
+            return Ok((Ok(n), buf));
+        }
+        loop {
+            if self.stream.is_none() {
+                if self.off || (self.follows_load && !self.doubted(!busy_turn())) {
+                    return Err(buf);
+                }
+                let Some(ring) = current_tcp_buf_ring() else {
+                    return Err(buf);
+                };
+                let armed = match fixed {
+                    Some(ff) => RecvMultiStream::new_fixed(ff, ring),
+                    None => RecvMultiStream::new(fd, ring),
+                };
+                match armed {
+                    Ok(stream) => {
+                        self.stream = Some(stream);
+                        self.stopping = false;
+                    }
+                    Err(_) => {
+                        self.off = true;
+                        return Err(buf);
+                    }
+                }
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(buf);
+            };
+            match stream.next_event().await {
+                Ok(RecvMultiEvent::Data(lease)) => {
+                    if self.follows_load && !self.stopping && self.doubted(busy_turn()) {
+                        self.stopping = true;
+                        if let Some(stream) = self.stream.as_mut() {
+                            stream.stop();
+                        }
+                    }
+                    let n = self.hand_over(lease, 0, &mut buf);
+                    return Ok((Ok(n), buf));
+                }
+                Ok(RecvMultiEvent::Eof) => {
+                    self.stream = None;
+                    return Ok((Ok(0), buf));
+                }
+                Ok(RecvMultiEvent::Rearm) => self.stream = None,
+                Err(e) if self.stopping && e.raw_os_error() == Some(libc::ECANCELED) => {
+                    self.stream = None;
+                    return Err(buf);
+                }
+                // Ring momentarily exhausted under burst; the multishot has ended.
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    self.stream = None;
+                    return Err(buf);
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) =>
+                {
+                    self.stream = None;
+                    self.off = true;
+                    return Err(buf);
+                }
+                Err(e) => {
+                    self.stream = None;
+                    return Ok((Err(e), buf));
+                }
+            }
+        }
+    }
+
+    fn doubted(&mut self, doubt: bool) -> bool {
+        self.doubts = if doubt { self.doubts + 1 } else { 0 };
+        let change = self.doubts >= CHANGE_OVER;
+        if change {
+            self.doubts = 0;
+        }
+        change
+    }
+
+    /// Copies what fits and keeps the rest for the next read.
+    fn hand_over<T: IoBufMut>(&mut self, lease: BufRingLease, offset: usize, buf: &mut T) -> usize {
+        let slice = lease.get(offset..).unwrap_or_default();
+        let n = slice.len().min(buf.bytes_total());
+        // SAFETY: `buf.write_ptr()` has `bytes_total() >= n` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), buf.write_ptr(), n);
+            buf.set_init(n);
+        }
+        if n < slice.len() {
+            self.pending = Some((lease, offset + n));
+        }
+        n
+    }
+}
+
+/// On a busy core, writes up to this size go through the ring, one system call for all the
+/// connections of a turn. Worth it for one or two small replies a write: ten cost the same
+/// either way.
+const H2_RING_WRITE_MAX: usize = 4096;
+
+/// Direct-write TCP socket wrapper for H2-over-TLS.
+///
+/// Reads through a [`StandingRecv`] from the third read on, where that pays, and sends
+/// ciphertext via direct nonblocking `write`/`sendmsg` with `EAGAIN` fallback to `io_uring`.
 pub(crate) struct DirectWriteSocket {
+    // Dropped before `inner` closes `fd`: see [`StandingRecv`].
+    recv: StandingRecv,
+    reads: u8,
     inner: TcpStream,
     fd: RawFd,
     progress: hj_h2::server::WireProgress,
@@ -139,6 +315,8 @@ impl DirectWriteSocket {
             );
         }
         Self {
+            recv: StandingRecv::new(true),
+            reads: 0,
             inner,
             fd,
             progress,
@@ -146,9 +324,38 @@ impl DirectWriteSocket {
     }
 }
 
+impl DirectWriteSocket {
+    async fn queue_write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let (result, buf) = self.inner.write(buf).await;
+        if let Ok(written) = result {
+            self.progress.wrote(written);
+        }
+        (result, buf)
+    }
+
+    async fn queue_writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
+        let (result, buf_vec) = self.inner.writev(buf_vec).await;
+        if let Ok(written) = result {
+            self.progress.wrote(written);
+        }
+        (result, buf_vec)
+    }
+}
+
 impl AsyncReadRent for DirectWriteSocket {
-    fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        self.inner.read(buf)
+    fn read<T: IoBufMut>(&mut self, mut buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        async move {
+            // A connection that asks once is over before a standing receive pays.
+            if self.reads >= 2 {
+                match self.recv.read(self.fd, None, buf).await {
+                    Ok(done) => return done,
+                    Err(unread) => buf = unread,
+                }
+            } else {
+                self.reads += 1;
+            }
+            self.inner.read(buf).await
+        }
     }
     fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
         self.inner.readv(buf)
@@ -162,9 +369,12 @@ impl AsyncWriteRent for DirectWriteSocket {
             if len == 0 {
                 return (Ok(0), buf);
             }
+            if len <= H2_RING_WRITE_MAX && busy_turn() {
+                return self.queue_write(buf).await;
+            }
             loop {
                 // SAFETY: `buf` owns `len` initialized bytes at `read_ptr()` for this call.
-                let n = unsafe { libc::write(self.fd, buf.read_ptr() as *const libc::c_void, len) };
+                let n = unsafe { send_now(self.fd, buf.read_ptr(), len) };
                 if n >= 0 {
                     self.progress.wrote(n as usize);
                     return (Ok(n as usize), buf);
@@ -172,13 +382,7 @@ impl AsyncWriteRent for DirectWriteSocket {
                 let e = std::io::Error::last_os_error();
                 match e.kind() {
                     std::io::ErrorKind::Interrupted => continue,
-                    std::io::ErrorKind::WouldBlock => {
-                        let (result, buf) = self.inner.write(buf).await;
-                        if let Ok(written) = result {
-                            self.progress.wrote(written);
-                        }
-                        return (result, buf);
-                    }
+                    std::io::ErrorKind::WouldBlock => return self.queue_write(buf).await,
                     _ => return (Err(e), buf),
                 }
             }
@@ -189,6 +393,13 @@ impl AsyncWriteRent for DirectWriteSocket {
             let count = buf_vec.read_iovec_len().min(64);
             if count == 0 {
                 return (Ok(0), buf_vec);
+            }
+            if busy_turn() {
+                // SAFETY: `read_iovec_ptr()` yields `count` valid `libc::iovec` entries.
+                let iovecs = unsafe { std::slice::from_raw_parts(buf_vec.read_iovec_ptr(), count) };
+                if iovecs.iter().map(|iov| iov.iov_len).sum::<usize>() <= H2_RING_WRITE_MAX {
+                    return self.queue_writev(buf_vec).await;
+                }
             }
             // SAFETY: an all-zero msghdr is an empty C message header. Set
             // only the iovecs so both libc layouts retain zeroed padding.
@@ -208,13 +419,7 @@ impl AsyncWriteRent for DirectWriteSocket {
                 let error = std::io::Error::last_os_error();
                 match error.kind() {
                     std::io::ErrorKind::Interrupted => {}
-                    std::io::ErrorKind::WouldBlock => {
-                        let (result, buf) = self.inner.writev(buf_vec).await;
-                        if let Ok(written) = result {
-                            self.progress.wrote(written);
-                        }
-                        return (result, buf);
-                    }
+                    std::io::ErrorKind::WouldBlock => return self.queue_writev(buf_vec).await,
                     _ => return (Err(error), buf_vec),
                 }
             }
@@ -254,17 +459,13 @@ impl AsRawFd for DirectWriteSocket {
 /// H1-over-TLS socket wrapper with multishot `IORING_OP_RECV` + `ProvidedBufRing`,
 /// per-worker `FixedFd` pooling, and ring-batched small ciphertext writes (#335).
 pub(crate) struct H1DirectWriteSocket {
-    // Drop order is load-bearing: `pending_lease` and `recv_multi` MUST drop
-    // before `inner: TcpStream` closes `fd`, so `MultiOp`'s `AsyncCancel` is
-    // queued while the descriptor is valid. The fixed slot itself stays registered
-    // until the driver has seen every operation that names it complete.
-    pending_lease: Option<(BufRingLease, usize)>,
-    recv_multi: Option<RecvMultiStream>,
+    // Dropped before `inner` closes `fd`: see [`StandingRecv`]. The fixed slot itself
+    // stays registered until the driver has seen every operation that names it complete.
+    recv: StandingRecv,
     fixed_fd: Option<FixedFd>,
     fixed_fd_attempted: bool,
     reads_completed: u32,
     writes_completed: u32,
-    recv_multi_disabled: bool,
     direct_tasks: u8,
     inner: TcpStream,
     fd: RawFd,
@@ -284,13 +485,11 @@ impl H1DirectWriteSocket {
         // Defer io_uring fixed-fd registration until Request #2 keep-alive reuse so
         // 1-shot connections never pay `io_uring_register_files_update`.
         Self {
-            pending_lease: None,
-            recv_multi: None,
+            recv: StandingRecv::new(false),
             fixed_fd: None,
             fixed_fd_attempted: false,
             reads_completed: 0,
             writes_completed: 0,
-            recv_multi_disabled: false,
             direct_tasks: direct_task_threshold(),
             inner,
             fd,
@@ -304,97 +503,34 @@ impl H1DirectWriteSocket {
             self.fixed_fd = alloc_tcp_fixed_fd(self.fd);
         }
     }
+
+    async fn queue_write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let res = match self.fixed_fd {
+            Some(ref fixed) => monoio::buf_ring::write_fixed(fixed, buf).await,
+            None => self.inner.write(buf).await,
+        };
+        if res.0.is_ok() {
+            self.writes_completed = self.writes_completed.saturating_add(1);
+        }
+        res
+    }
 }
 
 impl AsyncReadRent for H1DirectWriteSocket {
     fn read<T: IoBufMut>(&mut self, mut buf: T) -> impl Future<Output = BufResult<usize, T>> {
         async move {
-            let dst_cap = buf.bytes_total();
-            if dst_cap == 0 {
-                return (Ok(0), buf);
-            }
-            if let Some((lease, offset)) = self.pending_lease.take() {
-                let slice = lease.get(offset..).unwrap_or_default();
-                let n = slice.len().min(dst_cap);
-                // SAFETY: `buf.write_ptr()` has `dst_cap >= n` writable bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(slice.as_ptr(), buf.write_ptr(), n);
-                    buf.set_init(n);
-                }
-                if n < slice.len() {
-                    self.pending_lease = Some((lease, offset + n));
-                }
-                return (Ok(n), buf);
-            }
-            // Defer RecvMultiStream arming until Request #2 / Read #2 (mirroring
-            // fixed_fd deferral) so 1-shot connections never pay an AsyncCancel SQE
-            // on drop.
-            if !self.recv_multi_disabled
-                && (self.writes_completed >= 1 || self.reads_completed >= 1)
-                && let Some(ring) = current_tcp_buf_ring()
-            {
+            // Defer arming until Request #2 / Read #2 (mirroring fixed_fd deferral) so
+            // 1-shot connections never pay an AsyncCancel SQE on drop.
+            if self.writes_completed >= 1 || self.reads_completed >= 1 {
                 self.maybe_register_fixed_fd();
-                loop {
-                    if self.recv_multi.is_none() {
-                        let armed = match self.fixed_fd.as_ref() {
-                            Some(ff) => RecvMultiStream::new_fixed(ff, Rc::clone(&ring)),
-                            None => RecvMultiStream::new(self.fd, Rc::clone(&ring)),
-                        };
-                        match armed {
-                            Ok(stream) => self.recv_multi = Some(stream),
-                            Err(_) => {
-                                self.recv_multi_disabled = true;
-                                break;
-                            }
-                        }
-                    }
-                    let Some(stream) = self.recv_multi.as_mut() else {
-                        break;
-                    };
-                    match stream.next_event().await {
-                        Ok(RecvMultiEvent::Data(lease)) => {
-                            let slice: &[u8] = &lease;
-                            let n = slice.len().min(dst_cap);
-                            // SAFETY: `buf.write_ptr()` has `dst_cap >= n` writable bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(slice.as_ptr(), buf.write_ptr(), n);
-                                buf.set_init(n);
-                            }
-                            if n < slice.len() {
-                                self.pending_lease = Some((lease, n));
-                            }
+                match self.recv.read(self.fd, self.fixed_fd.as_ref(), buf).await {
+                    Ok(done) => {
+                        if matches!(done.0, Ok(n) if n > 0) {
                             self.reads_completed = self.reads_completed.saturating_add(1);
-                            return (Ok(n), buf);
                         }
-                        Ok(RecvMultiEvent::Eof) => {
-                            self.recv_multi = None;
-                            return (Ok(0), buf);
-                        }
-                        Ok(RecvMultiEvent::Rearm) => {
-                            self.recv_multi = None;
-                            continue;
-                        }
-                        Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                            // Ring momentarily exhausted under burst; drop the
-                            // terminated multishot and serve this read single-shot.
-                            self.recv_multi = None;
-                            break;
-                        }
-                        Err(e)
-                            if matches!(
-                                e.raw_os_error(),
-                                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
-                            ) =>
-                        {
-                            self.recv_multi = None;
-                            self.recv_multi_disabled = true;
-                            break;
-                        }
-                        Err(e) => {
-                            self.recv_multi = None;
-                            return (Err(e), buf);
-                        }
+                        return done;
                     }
+                    Err(unread) => buf = unread,
                 }
             }
             let (res, buf) = self.inner.read(buf).await;
@@ -418,6 +554,16 @@ impl AsyncReadRent for H1DirectWriteSocket {
 /// never blocks).
 // +64 B covers a full 16,384 B TLS 1.3 record (+5 B header + 1 B type + 16 B GCM tag = 16,406 B).
 const RING_WRITE_MAX: usize = 16 * 1024 + 64;
+
+/// Sends what the socket takes without waiting. A `send` skips the file layer that a `write`
+/// goes through on its way to the socket.
+///
+/// # Safety
+/// `ptr` must be valid for reads of `len` bytes.
+unsafe fn send_now(fd: RawFd, ptr: *const u8, len: usize) -> isize {
+    // SAFETY: the caller's contract.
+    unsafe { libc::send(fd, ptr.cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
+}
 
 fn direct_task_threshold() -> u8 {
     static MAX: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -453,21 +599,15 @@ impl AsyncWriteRent for H1DirectWriteSocket {
             }
             if len <= RING_WRITE_MAX {
                 self.maybe_register_fixed_fd();
-                if let Some(ref ff) = self.fixed_fd
-                    && use_ring(self.direct_tasks)
-                {
-                    let res = monoio::buf_ring::write_fixed(ff, buf).await;
-                    if res.0.is_ok() {
-                        self.writes_completed = self.writes_completed.saturating_add(1);
-                    }
-                    return res;
+                if self.fixed_fd_attempted && use_ring(self.direct_tasks) {
+                    return self.queue_write(buf).await;
                 }
             }
             // A new connection, a light batch, or a bulk write can send
             // immediately. Keep the fixed registration for backpressure.
             loop {
                 // SAFETY: `buf` owns `len` initialized bytes at `read_ptr()` for this call.
-                let n = unsafe { libc::write(self.fd, buf.read_ptr() as *const libc::c_void, len) };
+                let n = unsafe { send_now(self.fd, buf.read_ptr(), len) };
                 if n >= 0 {
                     self.writes_completed = self.writes_completed.saturating_add(1);
                     return (Ok(n as usize), buf);
@@ -475,17 +615,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 let e = std::io::Error::last_os_error();
                 match e.kind() {
                     std::io::ErrorKind::Interrupted => continue,
-                    std::io::ErrorKind::WouldBlock => {
-                        let res = if let Some(ref ff) = self.fixed_fd {
-                            monoio::buf_ring::write_fixed(ff, buf).await
-                        } else {
-                            self.inner.write(buf).await
-                        };
-                        if res.0.is_ok() {
-                            self.writes_completed = self.writes_completed.saturating_add(1);
-                        }
-                        return res;
-                    }
+                    std::io::ErrorKind::WouldBlock => return self.queue_write(buf).await,
                     _ => return (Err(e), buf),
                 }
             }
@@ -507,7 +637,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 }
             }
             // Apply the same batch policy to a vectored TLS flush.
-            if total <= RING_WRITE_MAX && self.fixed_fd.is_some() && use_ring(self.direct_tasks) {
+            if total <= RING_WRITE_MAX && self.fixed_fd_attempted && use_ring(self.direct_tasks) {
                 let res = self.inner.writev(buf_vec).await;
                 if res.0.is_ok() {
                     self.writes_completed = self.writes_completed.saturating_add(1);
@@ -596,6 +726,52 @@ impl AsRawFd for H1DirectWriteSocket {
 
 #[cfg(test)]
 #[test]
+fn a_descriptor_table_fits_the_open_file_limit() {
+    assert_eq!(fixed_file_capacity(1024), 1024);
+    assert_eq!(fixed_file_capacity(65_536), TCP_FIXED_FILE_CAPACITY);
+    assert_eq!(
+        fixed_file_capacity(libc::RLIM_INFINITY),
+        TCP_FIXED_FILE_CAPACITY
+    );
+    assert!(open_file_limit() > 0);
+}
+
+#[cfg(test)]
+#[test]
+fn small_h1_replies_are_batched_without_a_registered_descriptor() {
+    use std::future::poll_fn;
+    use std::io::Read;
+
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut socket = H1DirectWriteSocket::new(TcpStream::from_std(server).unwrap());
+        socket.direct_tasks = 0;
+        for (reply, queued) in [("first", false), ("later", true), ("last.", true)] {
+            {
+                let mut write = std::pin::pin!(socket.write(reply.as_bytes()));
+                let mut pending = false;
+                let written = poll_fn(|cx| {
+                    let polled = write.as_mut().poll(cx);
+                    pending |= polled.is_pending();
+                    polled
+                })
+                .await;
+                assert_eq!((written.0.unwrap(), pending), (5, queued), "{reply}");
+            }
+            assert!(socket.fixed_fd.is_none());
+            let mut got = [0; 5];
+            client.read_exact(&mut got).unwrap();
+            assert_eq!(got, reply.as_bytes());
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn dispatch_hint_only_lives_inside_a_task_batch() {
     assert_eq!(monoio::ready_batch_size(), 0);
     let mut rt = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
@@ -659,5 +835,179 @@ fn tcp_ring_reuses_full_slots_across_the_prefault_boundary() {
                 offset = next;
             }
         }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_standing_receive_loses_nothing_when_its_ring_runs_out() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    const TOTAL: usize = 2 << 20;
+    let byte = |at: usize| (at % 251) as u8;
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        let ring =
+            ProvidedBufRing::register_prefault(4, TCP_BUF_RING_BUF_LEN, TCP_BUF_RING_BGID, 4096)
+                .unwrap();
+        TCP_BUF_RING.with(|cell| *cell.borrow_mut() = Some(ring));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (receiver, _) = listener.accept().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut socket = DirectWriteSocket::new(
+            TcpStream::from_std(receiver).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        let sending = std::thread::spawn(move || {
+            let body: Vec<u8> = (0..TOTAL).map(byte).collect();
+            for piece in body.chunks(30_011) {
+                sender.write_all(piece).unwrap();
+            }
+        });
+        let (mut at, mut reads) = (0, 0);
+        loop {
+            if reads % 16 == 5 {
+                // The kernel fills every buffer of the ring meanwhile.
+                monoio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let room = [100, 16_384, 1, 8192, 5000][reads % 5];
+            let read = socket.read(Vec::with_capacity(room));
+            let (n, buf) = monoio::time::timeout(Duration::from_secs(5), read)
+                .await
+                .unwrap();
+            let n = n.unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(n, buf.len());
+            for (i, got) in buf.iter().enumerate() {
+                assert_eq!(*got, byte(at + i), "byte {} of read {reads}", at + i);
+            }
+            (at, reads) = (at + n, reads + 1);
+        }
+        assert_eq!(at, TOTAL);
+        assert!(socket.recv.stream.is_none() && !socket.recv.off);
+        sending.join().unwrap();
+        clear_tcp_buf_ring();
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_connection_changes_over_with_the_load_of_its_core_and_loses_nothing() {
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::task::Poll;
+
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+
+    let byte = |at: usize| (at % 251) as u8;
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        init_tcp_buf_ring();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        sender.set_nodelay(true).unwrap();
+        let (receiver, _) = listener.accept().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut socket = DirectWriteSocket::new(
+            TcpStream::from_std(receiver).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        let (busy, over) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+        for _ in 0..BUSY_TURN {
+            let (busy, over) = (Rc::clone(&busy), Rc::clone(&over));
+            monoio::spawn(async move {
+                while !over.get() {
+                    if busy.get() {
+                        yield_once().await;
+                    } else {
+                        monoio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+            });
+        }
+        let (armed, ended) = monoio::spawn(async move {
+            let (mut sent, mut at, mut armed, mut ended) = (0, 0, 0, 0);
+            let mut was = false;
+            for turn in 0..4000 {
+                if turn % 200 == 0 {
+                    busy.set(!busy.get());
+                    monoio::time::sleep(std::time::Duration::from_millis(6)).await;
+                }
+                // One piece ahead of the reader: some arrive while a receive is cancelled.
+                while sent < at + 9000 {
+                    let piece: Vec<u8> = (sent..sent + 1 + turn * 37 % 9000).map(byte).collect();
+                    sender.write_all(&piece).unwrap();
+                    sent += piece.len();
+                }
+                yield_once().await;
+                let (n, buf) = socket.read(Vec::with_capacity(16_384)).await;
+                assert_eq!(n.unwrap(), buf.len());
+                assert!(!buf.is_empty());
+                for (i, got) in buf.iter().enumerate() {
+                    assert_eq!(*got, byte(at + i), "byte {} of read {turn}", at + i);
+                }
+                at += buf.len();
+                let is = socket.recv.stream.is_some();
+                armed += usize::from(is && !was);
+                ended += usize::from(was && !is);
+                was = is;
+            }
+            over.set(true);
+            (armed, ended)
+        })
+        .await;
+        assert!(armed > 4 && ended > 4, "armed {armed} times, ended {ended}");
+        clear_tcp_buf_ring();
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_read_that_is_given_up_keeps_what_arrives_for_the_next() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        init_tcp_buf_ring();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        sender.set_nodelay(true).unwrap();
+        let (receiver, _) = listener.accept().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut socket = DirectWriteSocket::new(
+            TcpStream::from_std(receiver).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        for word in [b"one", b"two", b"six"] {
+            sender.write_all(word).unwrap();
+            let (n, buf) = socket.read(Vec::with_capacity(64)).await;
+            assert_eq!((n.unwrap(), &buf[..]), (3, &word[..]));
+        }
+        assert!(socket.recv.stream.is_some());
+        let given_up = monoio::time::timeout(
+            Duration::from_millis(5),
+            socket.read(Vec::<u8>::with_capacity(64)),
+        );
+        assert!(given_up.await.is_err());
+        sender.write_all(b"late").unwrap();
+        let (n, buf) = socket.read(Vec::with_capacity(64)).await;
+        assert_eq!((n.unwrap(), &buf[..]), (4, &b"late"[..]));
+        drop(socket);
+        clear_tcp_buf_ring();
     });
 }

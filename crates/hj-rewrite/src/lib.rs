@@ -95,7 +95,7 @@ mod tests;
 
 pub mod header_edit;
 mod header_value;
-pub use header_edit::{HeaderEdit, HeaderMutationError};
+pub use header_edit::{HeaderEdit, HeaderMutationError, constant_value};
 pub use header_value::{HeaderValueContext, HeaderValueTemplate};
 
 pub use directives::{apply_request_headers, apply_request_headers_with_context};

@@ -423,6 +423,55 @@ fn finish_stream_simple() {
 }
 
 #[test]
+fn finishes_within_counts_what_is_unsent() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let short = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let long = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert!(pair.client_conn_mut(client_ch).finishes_within(1));
+
+    pair.client_send(client_ch, short).write(&[7; 100]).unwrap();
+    assert!(pair.client_conn_mut(client_ch).finishes_within(1));
+    assert!(!pair.client_conn_mut(client_ch).finishes_within(0));
+
+    pair.client_send(client_ch, long)
+        .write(&[7; 10_000])
+        .unwrap();
+    assert!(!pair.client_conn_mut(client_ch).finishes_within(3));
+    assert!(pair.client_conn_mut(client_ch).finishes_within(10));
+
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).finishes_within(0));
+}
+
+#[test]
+fn window_grows_ahead_of_regular_bursts() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(5);
+    let (client_ch, server_ch) = pair.connect();
+
+    const BURST: usize = 20_000;
+    let mut windows = Vec::new();
+    for _ in 0..12 {
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).write(&[7; BURST]).unwrap();
+        pair.client_send(client_ch, s).finish().unwrap();
+        pair.drive();
+        let mut recv = pair.server_recv(server_ch, s);
+        let mut chunks = recv.read(false).unwrap();
+        while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+        let _ = chunks.finalize();
+        windows.push(pair.client_conn_mut(client_ch).congestion_window());
+    }
+    let last = *windows.last().unwrap();
+    // Room for a burst twice as large. The last step adds at most one burst to that.
+    assert!(last >= 2 * BURST as u64, "{windows:?}");
+    assert!(last <= 3 * BURST as u64, "{windows:?}");
+}
+
+#[test]
 fn reset_stream() {
     let _guard = subscribe();
     let mut pair = Pair::default();

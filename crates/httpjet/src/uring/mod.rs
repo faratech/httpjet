@@ -19,6 +19,7 @@ mod h1_write_buffers;
 pub(crate) use h1_write_buffers::clear_pooled_response_buffers as clear_pooled_h1_response_buffers;
 pub(crate) mod h3;
 mod h3_wire;
+pub(crate) mod idle_poll;
 #[cfg(feature = "ktls")]
 pub(crate) mod ktls;
 pub(crate) mod ktls_policy;
@@ -27,6 +28,7 @@ pub(crate) mod proxy_protocol;
 mod proxy_protocol_wire;
 mod qpack;
 pub(crate) mod request_body;
+pub(crate) mod spread;
 pub(crate) mod tls_placement;
 #[cfg(test)]
 mod tls_write_test;
@@ -51,7 +53,7 @@ use codec::{
     chunked_accounted_bytes, classify_framing, head_has_bare_lf, request_head_progress,
     te_is_chunked,
 };
-use hj_core::Proto;
+use hj_core::{Proto, Recycled};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -147,6 +149,7 @@ impl CoreHandler {
         reusable_head: Option<&mut H1RequestHeadCache>,
     ) -> Option<bridge::BridgeResp> {
         let mut prepared_prefix = None;
+        let mut _open = None;
         if !upgrade {
             match self
                 .fast_local(
@@ -170,7 +173,8 @@ impl CoreHandler {
                     }
                     return Some(bridge::fast_response(response, ctx.direct_file_egress).await);
                 }
-                Some(FastLocal::Executed(resume)) => {
+                Some(FastLocal::Executed(resume, open)) => {
+                    _open = Some(open);
                     req.extensions_mut().insert(resume);
                 }
                 None => {}
@@ -205,6 +209,7 @@ impl CoreHandler {
         let trace = self.trace_request(&state, ctx, &mut req);
         let future = async {
             let mut prepared_prefix = None;
+            let mut _open = None;
             match self
                 .fast_local(
                     &state,
@@ -217,7 +222,8 @@ impl CoreHandler {
                 .await
             {
                 Some(FastLocal::Response(response)) => return response,
-                Some(FastLocal::Executed(resume)) => {
+                Some(FastLocal::Executed(resume, open)) => {
+                    _open = Some(open);
                     req.extensions_mut().insert(resume);
                 }
                 None => {}
@@ -248,42 +254,62 @@ impl CoreHandler {
         req: &mut hj_core::Request,
         skip_memo_probe: bool,
         load: hj_h2::server::StreamLoad,
-        prepared_prefix: &mut Option<Box<bridge::PreparedPrefix>>,
+        prepared_prefix: &mut Option<Recycled<bridge::PreparedPrefix>>,
     ) -> Option<FastLocal> {
-        let mut resume = None;
         let trace = st.telemetry.start_path(ctx.proto);
-        let mut response = hj_core::timing::Trace::scope(
+        let mut served = hj_core::timing::Trace::scope(
             trace.clone(),
-            crate::pipeline::fast_serve_uring_local(
-                st,
+            Self::fast_local_for_listener(
                 &self.listener_name,
+                st,
                 ctx,
                 req,
                 skip_memo_probe,
                 load,
-                &mut resume,
                 prepared_prefix,
             ),
         )
-        .await
-        .map(|response| {
-            #[cfg(feature = "otel")]
-            crate::otel::execution_path(true);
-            hj_core::stamp_date(response)
-        });
+        .await;
         if let Some(trace) = trace {
             trace.probed();
-            if let Some(response) = &mut response {
+            if let Some(FastLocal::Response(response)) = &mut served {
                 trace.attach(response);
             } else {
                 req.extensions_mut().insert(trace);
             }
         }
-        if response.is_some() {
-            return response.map(FastLocal::Response);
+        served
+    }
+
+    /// [`Self::fast_local`] without the trace, for a protocol engine that has its own.
+    pub(super) async fn fast_local_for_listener(
+        listener_name: &str,
+        st: &Arc<ServerState>,
+        ctx: &BridgeCtx,
+        req: &mut hj_core::Request,
+        skip_memo_probe: bool,
+        load: hj_h2::server::StreamLoad,
+        prepared_prefix: &mut Option<Recycled<bridge::PreparedPrefix>>,
+    ) -> Option<FastLocal> {
+        let mut resume = None;
+        let response = crate::pipeline::fast_serve_uring_local(
+            st,
+            listener_name,
+            ctx,
+            req,
+            skip_memo_probe,
+            load,
+            &mut resume,
+            prepared_prefix,
+        )
+        .await;
+        if let Some(response) = response {
+            #[cfg(feature = "otel")]
+            crate::otel::execution_path(true);
+            return Some(FastLocal::Response(hj_core::stamp_date(response)));
         }
         // A script request the on-core path already sent: the bridged dispatch finishes it.
-        resume.map(FastLocal::Executed)
+        resume.map(|resume| FastLocal::Executed(resume, crate::pipeline::OpenPhp::enter()))
     }
 
     /// Synchronous (zero-LSAPI-I/O) on-core fast path for HTTP/3 and other
@@ -320,10 +346,11 @@ const WORKER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 pub(super) type WorkerReadyTx = std::sync::mpsc::Sender<Result<(), String>>;
 
 /// What the on-core fast path produced: a finished response, or a script request it
-/// already sent, which the bridged dispatch finishes without sending it again.
+/// already sent, which the bridged dispatch finishes without sending it again. Its guard is
+/// held until that is done.
 pub(super) enum FastLocal {
     Response(hj_core::Response),
-    Executed(hj_lsapi::LsapiResume),
+    Executed(hj_lsapi::LsapiResume, crate::pipeline::OpenPhp),
 }
 
 fn wait_for_worker_readiness_with_timeout(
@@ -524,6 +551,7 @@ async fn accept_drain_loop<F, Fut>(
     core: CoreHandler,
     mut accept_stopped: worker_group::AcceptRetirement,
     raced: Option<flume::Receiver<std::net::TcpStream>>,
+    spread: Option<spread::Place>,
     mut on_accept: F,
 ) where
     F: FnMut(TcpStream, SocketAddr) -> Fut,
@@ -570,9 +598,62 @@ async fn accept_drain_loop<F, Fut>(
     } else {
         None
     };
+    let mut admit = |stream: TcpStream, peer: SocketAddr, held: Option<spread::Held>| {
+        let state = core.holder.load();
+        let cap = state.server.tuning.max_connections;
+        let active_conns = state.metrics.active_conns.clone();
+        let Some(permit) = ConnectionPermit::try_acquire(active_conns, cap) else {
+            tracing::debug!(
+                core = core_idx,
+                secure,
+                limit = cap,
+                "uring connection cap reached; rejecting"
+            );
+            return;
+        };
+        if !listener_opts_ok {
+            // Disable Nagle, mirroring the tokio accept path (server.rs). monoio
+            // leaves TCP_NODELAY OFF by default, which stalls h1 request/response on
+            // mid-size bodies behind the peer's ~40 ms delayed ACK. The option is
+            // TCP-level and persists across the kTLS TCP_ULP upgrade on this fd.
+            let _ = stream.set_nodelay(true);
+            // Keepalive persists across an h1->WebSocket upgrade (same fd), so a
+            // relay whose client peer silently vanishes is reaped instead of parking
+            // its read forever.
+            let _ = stream.set_tcp_keepalive(
+                Some(hj_proxy::PROXY_KEEPALIVE_IDLE),
+                Some(hj_proxy::PROXY_KEEPALIVE_INTERVAL),
+                None,
+            );
+            let _ = stream.set_tcp_user_timeout(Some(tcp_user_timeout(&state)));
+        } else {
+            let want_timeout = tcp_user_timeout(&state);
+            if want_timeout != initial_user_timeout {
+                let _ = stream.set_tcp_user_timeout(Some(want_timeout));
+            }
+        }
+        let fut = on_accept(stream, peer);
+        connection_task::spawn(connection_task::track(fut, &inflight, permit, held));
+    };
+    // Only with the multishot accept: receiving a passed-on socket ends the wait for an
+    // accept, and a single-shot accept that ends that way loses its connection.
+    if let Some(place) = &spread
+        && multi.is_some()
+    {
+        place.open();
+    }
     let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     loop {
         crate::memtrim::collect_if_requested_on_thread();
+        if multi.is_none()
+            && let Some(place) = &spread
+        {
+            for moved in place.close() {
+                if let Ok(stream) = TcpStream::from_std(moved.stream) {
+                    admit(stream, moved.peer, Some(moved.held));
+                }
+            }
+        }
         // The default multishot path does not allocate a cancellation handle
         // per accepted connection; only the single-shot fallback needs one.
         let single_canceller = std::cell::RefCell::new(None);
@@ -603,6 +684,7 @@ async fn accept_drain_loop<F, Fut>(
                                     secure,
                                     "uring multishot accept: re-arm failed; falling back to single-shot"
                                 );
+                                return Err(io::ErrorKind::Interrupted.into());
                             }
                             continue;
                         }
@@ -631,39 +713,32 @@ async fn accept_drain_loop<F, Fut>(
                 }
                 break;
             },
+            moved = async {
+                match &spread {
+                    Some(place) => place.next().await,
+                    None => std::future::pending().await,
+                }
+            } => match TcpStream::from_std(moved.stream) {
+                Ok(stream) => admit(stream, moved.peer, Some(moved.held)),
+                Err(error) => {
+                    tracing::debug!(core = core_idx, secure, %error, "uring accept: cannot adopt a passed-on socket");
+                }
+            },
             accepted = &mut next => {
                 match accepted {
                     Ok((stream, peer)) => {
-                        let state = core.holder.load();
-                        let cap = state.server.tuning.max_connections;
-                        let active_conns = state.metrics.active_conns.clone();
-                        let Some(permit) = ConnectionPermit::try_acquire(active_conns, cap) else {
-                            tracing::debug!(core = core_idx, secure, limit = cap, "uring connection cap reached; rejecting");
-                            continue;
+                        let (stream, held) = match &spread {
+                            Some(place) => match place.keep_or_move(stream, peer) {
+                                Ok(Some((stream, held))) => (stream, Some(held)),
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    tracing::debug!(core = core_idx, secure, %error, "uring accept: socket lost on its way to another worker");
+                                    continue;
+                                }
+                            },
+                            None => (stream, None),
                         };
-                        if !listener_opts_ok {
-                            // Disable Nagle, mirroring the tokio accept path (server.rs). monoio
-                            // leaves TCP_NODELAY OFF by default, which stalls h1 request/response on
-                            // mid-size bodies behind the peer's ~40 ms delayed ACK. The option is
-                            // TCP-level and persists across the kTLS TCP_ULP upgrade on this fd.
-                            let _ = stream.set_nodelay(true);
-                            // Keepalive persists across an h1->WebSocket upgrade (same fd), so a
-                            // relay whose client peer silently vanishes is reaped instead of parking
-                            // its read forever.
-                            let _ = stream.set_tcp_keepalive(
-                                Some(hj_proxy::PROXY_KEEPALIVE_IDLE),
-                                Some(hj_proxy::PROXY_KEEPALIVE_INTERVAL),
-                                None,
-                            );
-                            let _ = stream.set_tcp_user_timeout(Some(tcp_user_timeout(&state)));
-                        } else {
-                            let want_timeout = tcp_user_timeout(&state);
-                            if want_timeout != initial_user_timeout {
-                                let _ = stream.set_tcp_user_timeout(Some(want_timeout));
-                            }
-                        }
-                        let fut = on_accept(stream, peer);
-                        connection_task::spawn(connection_task::track(fut, &inflight, permit));
+                        admit(stream, peer, held);
                     }
                     Err(e) => {
                         tracing::debug!(core = core_idx, secure, error = %e, "uring accept failed");
@@ -686,6 +761,11 @@ async fn accept_drain_loop<F, Fut>(
     }
     drop(multi);
     drop(listener);
+    if let Some(place) = &spread {
+        for moved in place.close() {
+            accept_stopped.transfer(moved.stream);
+        }
+    }
     if let Some(queued) = raced {
         for stream in queued.try_iter() {
             accept_stopped.transfer(stream);
@@ -789,7 +869,8 @@ pub(crate) fn spawn_uring_http(
             tls: false,
         },
     );
-    for (core_i, std_listener) in listeners.into_iter().enumerate() {
+    let places = spread::places(worker_count, listeners_steered(http_addr, worker_count));
+    for (core_i, (std_listener, spread)) in listeners.into_iter().zip(places).enumerate() {
         let core = core.clone();
         let active_conns = active_conns.clone();
         let ready = ready_tx.clone();
@@ -814,6 +895,7 @@ pub(crate) fn spawn_uring_http(
                     activation,
                     binding,
                     accept_stopped,
+                    spread,
                 )
             },
         )?;
@@ -873,13 +955,8 @@ pub(crate) static RING_MODE: std::sync::atomic::AtomicU8 =
 pub(crate) fn build_h3_core_runtime()
 -> std::io::Result<monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>> {
     if std::env::var("HJ_H3_RING").is_ok_and(|v| v.eq_ignore_ascii_case("defer")) {
-        let mut urb = io_uring::IoUring::builder();
-        urb.setup_single_issuer()
-            .setup_coop_taskrun()
-            .setup_submit_all()
-            .setup_defer_taskrun();
         if let Ok(rt) = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(urb)
+            .uring_builder(flagged_ring(true))
             .enable_timer()
             .build()
         {
@@ -889,17 +966,26 @@ pub(crate) fn build_h3_core_runtime()
     build_core_runtime()
 }
 
+/// The setup of a serving ring. Without TASKRUN_FLAG the kernel does not say that completions wait
+/// for the next `io_uring_enter`, and `monoio::buf_ring::reap_completions` never fetches them.
+fn flagged_ring(defer: bool) -> io_uring::Builder {
+    let mut urb = io_uring::IoUring::builder();
+    urb.setup_single_issuer()
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .setup_submit_all();
+    if defer {
+        urb.setup_defer_taskrun();
+    }
+    urb
+}
+
 pub(crate) fn build_core_runtime()
 -> std::io::Result<monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>> {
     let mode = RING_MODE.load(std::sync::atomic::Ordering::Relaxed);
     if mode == RING_DEFER {
-        let mut urb = io_uring::IoUring::builder();
-        urb.setup_single_issuer()
-            .setup_coop_taskrun()
-            .setup_submit_all()
-            .setup_defer_taskrun();
         if let Ok(rt) = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(urb)
+            .uring_builder(flagged_ring(true))
             .enable_timer()
             .build()
         {
@@ -907,12 +993,8 @@ pub(crate) fn build_core_runtime()
         }
     }
     if mode != RING_LEGACY {
-        let mut urb = io_uring::IoUring::builder();
-        urb.setup_single_issuer()
-            .setup_coop_taskrun()
-            .setup_submit_all();
         match monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(urb)
+            .uring_builder(flagged_ring(false))
             .enable_timer()
             .build()
         {
@@ -1017,6 +1099,46 @@ fn set_thread_slice(slice: ServingSlice) -> std::io::Result<Option<std::time::Du
     }
     write_thread_slice(attr, nanos)?;
     Ok(Some(std::time::Duration::from_nanos(nanos)))
+}
+
+/// `HJ_PIPELINE_SLICE_US`: the slice of the pipeline runtime's workers in microseconds, 0 for the
+/// kernel's own. Unset, 15/16 of the kernel's: short enough to preempt a PHP worker, long enough
+/// for a serving thread (7/8) to preempt them.
+fn pipeline_slice(value: Option<&str>, kernel: u64) -> u64 {
+    let value = value.unwrap_or_default().trim();
+    match value.parse::<u32>() {
+        Ok(us) => u64::from(us) * 1000,
+        Err(_) => {
+            if !value.is_empty() {
+                tracing::warn!(value, "HJ_PIPELINE_SLICE_US is not a number; ignored");
+            }
+            kernel / 16 * 15
+        }
+    }
+}
+
+/// Give a worker of the pipeline runtime its slice, once per thread. For the runtime's park hook:
+/// only workers park, while blocking threads run the start hook too, and `block_in_place` can
+/// make any thread a worker later on.
+pub(crate) fn place_pipeline_worker() {
+    thread_local! {
+        static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if PLACED.replace(true) {
+        return;
+    }
+    let value = VALUE.get_or_init(|| std::env::var("HJ_PIPELINE_SLICE_US").ok());
+    let placed = thread_slice_attr().and_then(|attr| {
+        let Some(attr) = attr else { return Ok(()) };
+        match pipeline_slice(value.as_deref(), attr.sched_runtime) {
+            0 => Ok(()),
+            nanos => write_thread_slice(attr, nanos),
+        }
+    });
+    if let Err(error) = placed {
+        tracing::debug!(%error, "pipeline worker keeps the kernel's scheduler slice");
+    }
 }
 
 /// The calling thread's scheduling attributes, if its policy has a slice (in
@@ -1267,6 +1389,17 @@ fn steering_keeps_spread(workers: usize) -> bool {
 #[inline]
 pub(crate) fn should_skip_steering_for_addr(addr: SocketAddr) -> bool {
     addr.ip().is_loopback()
+}
+
+/// Whether [`steer_listener`] places the connections of this group's listeners: only a
+/// worker with a CPU of its own is steered to (see [`maybe_pin_core_thread`]).
+fn listeners_steered(addr: SocketAddr, workers: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    CORE_PINNING.load(Relaxed)
+        && workers == allowed_cpus().len()
+        && !should_skip_steering_for_addr(addr)
+        && CPU_STEERING.load(Relaxed)
+        && steering_keeps_spread(workers)
 }
 
 pub(crate) fn steer_listener(
@@ -1563,7 +1696,8 @@ pub(crate) fn spawn_uring_https(
             tls: true,
         },
     );
-    for (core_i, std_listener) in listeners.into_iter().enumerate() {
+    let places = spread::places(worker_count, listeners_steered(https_addr, worker_count));
+    for (core_i, (std_listener, spread)) in listeners.into_iter().zip(places).enumerate() {
         let core = core.clone();
         let active_conns = active_conns.clone();
         let acceptor: monoio_rustls::TlsAcceptor = tls_config.clone().into();
@@ -1593,6 +1727,7 @@ pub(crate) fn spawn_uring_https(
                     activation,
                     binding,
                     accept_stopped,
+                    spread,
                 )
             },
         )?;
@@ -1623,6 +1758,7 @@ fn per_core_https(
     activation: worker_group::ActivationGate,
     binding: ListenerBinding,
     accept_stopped: worker_group::AcceptRetirement,
+    spread: Option<spread::Place>,
 ) {
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
@@ -1652,7 +1788,7 @@ fn per_core_https(
             return;
         }
         tracing::info!(core = core_idx, "uring tls: per-core runtime serving (H1/H2 over TLS → real pipeline)");
-        accept_drain_loop(core_idx, listener, shutdown.clone(), true, core.clone(), accept_stopped, activation.raced_connections(), move |stream, peer| {
+        accept_drain_loop(core_idx, listener, shutdown.clone(), true, core.clone(), accept_stopped, activation.raced_connections(), spread, move |stream, peer| {
             let local = connection_local_addr(&stream, local);
             handle_tls_bridged(stream, peer, local, core.pin_connection(), acceptor.clone(), client_auth, ktls_template.clone(), shutdown.clone(), binding)
         })
@@ -1950,9 +2086,9 @@ async fn handle_tls_bridged(
     // Use direct socket writes for bulk ciphertext. Rustls still encodes and
     // encrypts every record. Mapping the I/O in place preserves ciphertext
     // that the adapter may have read beyond the final handshake record.
-    // H2 uses the zero-overhead `DirectWriteSocket` (pure passthrough read,
-    // 256 KiB TLS buffer limit); H1 uses `H1DirectWriteSocket` (multishot
-    // `IORING_OP_RECV` + `ProvidedBufRing` + `FixedFd` + 68 KiB limit).
+    // Both read through a multishot `IORING_OP_RECV` and `ProvidedBufRing`, H2 while its core
+    // is not busy. H2 uses `DirectWriteSocket` (256 KiB TLS buffer limit); H1 uses
+    // `H1DirectWriteSocket` (`FixedFd`, small writes batched on the ring, 68 KiB limit).
     match proto {
         Proto::Http2 => {
             let progress = hj_h2::server::WireProgress::default();
@@ -1982,6 +2118,7 @@ fn per_core_bridged(
     activation: worker_group::ActivationGate,
     binding: ListenerBinding,
     accept_stopped: worker_group::AcceptRetirement,
+    spread: Option<spread::Place>,
 ) {
     let _pinned_classes =
         crate::memtrim::pin_size_classes(WORKER_PIN_MIN_CLASS, WORKER_PIN_MAX_CLASS);
@@ -2010,7 +2147,7 @@ fn per_core_bridged(
         tracing::info!(core = core_idx, "uring serve: per-core runtime serving (H1/h2c → real pipeline)");
         // Plain connections read from TcpStream directly. Only the TLS
         // worker creates H1DirectWriteSocket and uses its multishot ring.
-        accept_drain_loop(core_idx, listener, shutdown.clone(), false, core.clone(), accept_stopped, activation.raced_connections(), move |stream, peer| {
+        accept_drain_loop(core_idx, listener, shutdown.clone(), false, core.clone(), accept_stopped, activation.raced_connections(), spread, move |stream, peer| {
             let local = connection_local_addr(&stream, local);
             handle_conn_bridged(
                 stream,
@@ -2412,6 +2549,7 @@ async fn serve_h2_bridged<S>(
                 let (core, ctx) = dispatch.as_ref();
                 let state = Arc::clone(state_cache.borrow_mut().get(&core.holder));
                 let mut prepared_prefix = None;
+                let mut _open = None;
                 match core
                     .fast_local(
                         &state,
@@ -2424,7 +2562,8 @@ async fn serve_h2_bridged<S>(
                     .await
                 {
                     Some(FastLocal::Response(response)) => return response,
-                    Some(FastLocal::Executed(resume)) => {
+                    Some(FastLocal::Executed(resume, open)) => {
+                        _open = Some(open);
                         req.extensions_mut().insert(resume);
                     }
                     None => {}
@@ -7755,7 +7894,7 @@ async fn accept_drain_loop_unix(
             ListenerBinding::default(),
             true,
         );
-        connection_task::spawn(connection_task::track(fut, &inflight, permit));
+        connection_task::spawn(connection_task::track(fut, &inflight, permit, None));
     };
     let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     loop {

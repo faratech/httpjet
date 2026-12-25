@@ -262,7 +262,7 @@ async fn render_path_error_document(
         if fastcgi_handler.is_none() && php_backend_failed {
             return None;
         }
-        let target = super::allowed_script_target(&state.acl, &script_abs)?;
+        let target = super::allowed_script_target(&state.stat_cache, &state.acl, &script_abs)?;
         if super::symlinks_withdrawn(target_chain())
             && super::reached_through_symlink(ctx, &script_abs, &target)
         {

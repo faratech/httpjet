@@ -2420,7 +2420,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
     let static_value = match action {
         HeaderAction::Unset | HeaderAction::Echo | HeaderAction::Note => None,
         _ if interpolated || template.is_some() => None,
-        _ => http::HeaderValue::from_str(&value).ok(),
+        _ => crate::constant_value(&value),
     };
     Ok(Some(HeaderDirective {
         action,

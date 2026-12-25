@@ -1,3 +1,135 @@
+httpjet (0.3.8-1) stable; urgency=medium
+
+  * Collect the latency work of 0.3.7-6 to 0.3.7-11, listed below, in one
+    version.
+  * HTTP/3, large files: a connection that is alone on its core sends two
+    full messages with one system call, where it took two. While other
+    connections have work it keeps the shorter turn, so that small files
+    beside a large download don't wait longer. The file reader is woken
+    once for each two pieces. Against 0.3.7-11 a 20 MB file takes 23% and
+    a 64 KB file 13% fewer system calls, and both take fewer than in
+    0.3.7-5. Speed is the same as in 0.3.7-11.
+  * HTTP/3, visitors with some distance: a young connection's window keeps
+    growing while a reply leaves in one burst. Since 0.3.7-6 it stopped at
+    the size of that burst, and several files at once waited for it. 64 KB
+    files at 10 ms round trip: 19% more throughput than 0.3.7-11 and 9%
+    more than 0.3.7-5, p99 20.2 to 15.2 ms.
+  * PHP pages for a few connections: a core that answers nothing but pages
+    compresses them itself, where it handed them over as soon as it had two
+    PHP requests open. With 8 connections over HTTP/1.1 and HTTP/2 that is
+    18 to 22% more pages per second at half the p99. HJ_KEEP_PAGES=0 turns
+    it off. Pages over HTTP/3 with 8 to 16 connections still have a longer
+    p99 than in 0.3.7-5.
+
+ -- httpjet <mjfara@gmail.com>  Fri, 25 Dec 2026 10:14:12 +0000
+
+httpjet (0.3.7-11) stable; urgency=medium
+
+  * Reuse more memory when compressing pages of different sizes:
+    - PHP pages compressed while PHP still sends them: zstd writes into the
+      buffer that goes out, and the last block no longer drops one. On a mix
+      of 15 KB to 1 MB pages the page faults fell from 89 to 3 in 1,200
+      pages. The bytes sent are the same.
+    - Brotli: a small page no longer drops the tables that a larger one
+      left. On the same mix the page faults fell from 45 to less than one
+      per page.
+    - checking the compressed copy of a cached page: without a file store,
+      the check unpacks it into a buffer that is used again.
+
+ -- httpjet <mjfara@gmail.com>  Fri, 25 Dec 2026 05:18:59 +0000
+
+httpjet (0.3.7-10) stable; urgency=medium
+
+  * Take less new memory from the kernel for the same work. Where the
+    allocator returns freed memory at once, as the packaged settings do,
+    each of these cost page faults over and over:
+    - compressing pages for the page cache: the working memory of a thread
+      that has ended goes to the next one.
+    - decompressing a cached page for one response: the buffer is reused. A
+      page that is asked for again soon is kept decompressed as before.
+    - connections: the memory of a closed one goes to a new one, and so do
+      its header tables, which also grow into each other. Over HTTP/3 its
+      stream tables go along. A new connection over TCP caused 0.8 page
+      faults, now 0.02; over HTTP/3 it caused 0.6, now 0.14.
+    - HTTP/3 requests: a stream takes the memory of the one that ended last.
+      Each used to get new memory until its connection had had 256.
+    - PHP pages: what a request takes from a serving core to the pipeline
+      and back lies in memory that is used again.
+    - the page cache's record of purged tags is written out in pieces.
+    - the access log: the buffer of a line is used again. The writer freed a
+      quarter second of lines in one go.
+    - Brotli: the tables of an encoder go to the next one. A 75 KB PHP page
+      for a client that takes Brotli but not zstd caused about 750 page
+      faults, now none, and costs 40% less CPU. The bytes sent are the same.
+    - files that are not kept in memory (20 MB, say): they are read straight
+      into buffers that are used again, not into the runtime's own buffer
+      first. A 20 MB download caused about 5,400 page faults, now less than
+      one, and costs half the CPU. One that stalls holds 1.5 MB, not 3 MB.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 24 Dec 2026 23:15:00 +0000
+
+httpjet (0.3.7-9) stable; urgency=medium
+
+  * Send small replies with a socket send instead of a write, which goes
+    through the kernel's file layer first. A core working at full load
+    answers about 2% more small requests over HTTP/1.1 and HTTP/2.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 24 Dec 2026 21:10:00 +0000
+
+httpjet (0.3.7-8) stable; urgency=medium
+
+  * Keep one receive armed for each HTTP/1.1 connection on a busy core too, as
+    0.3.7-6 did. Asking for one request at a time, new in 0.3.7-7, only helps
+    HTTP/2 there and cost HTTP/1.1 up to 8% of its throughput at full load.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 24 Dec 2026 18:15:00 +0000
+
+httpjet (0.3.7-7) stable; urgency=medium
+
+  * Let receives follow the load. A busy core asks for one request at a time,
+    which costs the kernel less there, and sends small HTTP/2 replies in
+    batches as it already did for HTTP/1.1. A quiet core keeps one receive
+    armed for each connection, now for HTTP/2 as well, and saves a system
+    call for each request. HJ_TCP_RECV_MULTI=0 turns the armed receive off.
+  * Batch small HTTP/1.1 replies under any limit of open files. With fewer
+    than 4096, as in a shell, every reply took a system call of its own. The
+    packaged service sets a higher limit and wasn't affected.
+  * HTTP/3: a connection that closes no longer makes the packets of the
+    others go out early. New connections take fewer system calls.
+  * Build all of zstd's page compression with clang on arm64 where clang is
+    installed. Pages compress faster and the compressed bytes are the same.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 24 Dec 2026 16:35:00 +0000
+
+httpjet (0.3.7-6) stable; urgency=medium
+
+  * Deliver PHP and FastCGI pages whole. A page of unknown length could lose
+    its last part, be answered as complete and be kept in the page cache.
+  * Answer every request in turn when all pipeline workers are busy. Some
+    waited for up to 2 seconds while newer ones were served.
+  * Never open more PHP connections than there are PHP workers; the extra one
+    waited up to 30 seconds. Look at a busy script again with one request,
+    not with all of them at once every 30 seconds. PHP processes no longer
+    inherit the CPU and time slice of a serving thread.
+  * Run PHP over HTTP/3 on the serving cores, as HTTP/1.1 and HTTP/2 already
+    do, finish rendered pages in the order PHP returned them, and pass a free
+    PHP worker straight to the next request of the same core.
+  * Send a page before it is written to the page cache, and open script files
+    and cache directories less often. The access log writer sleeps between
+    its batches.
+  * Give new connections to the least busy core where the kernel does not
+    place them (HJ_ACCEPT_SPREAD=0 turns this off).
+  * Wait up to 15 microseconds for the next request before sleeping when a
+    core serves one or two connections. This lowers response times of a few
+    direct clients and uses more CPU for them. HJ_PARK_SPIN_US=0 turns it
+    off.
+  * HTTP/3: larger bursts on fast paths, whole packet batches, and cheaper
+    handshakes.
+  * Train the zstd compressor on real pages in x86-64 release builds made
+    with clang. The compressed bytes are the same.
+
+ -- httpjet <mjfara@gmail.com>  Thu, 24 Dec 2026 11:55:00 +0000
+
 httpjet (0.3.7-5) stable; urgency=medium
 
   * Apply the logins, token checks, external checks and rate limits of

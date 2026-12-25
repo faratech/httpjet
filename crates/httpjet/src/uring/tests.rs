@@ -3636,6 +3636,7 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
                         activation,
                         ListenerBinding::default(),
                         accept_stopped,
+                        None,
                     )
                 },
             )
@@ -3686,6 +3687,7 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
                         activation,
                         ListenerBinding::default(),
                         accept_stopped,
+                        None,
                     )
                 },
             )
@@ -5004,6 +5006,33 @@ fn the_default_slice_is_just_below_the_kernels() {
     })
     .join()
     .unwrap();
+}
+
+/// A pipeline worker waits out no PHP worker's slice, yields to a serving thread, and does not
+/// pass its slice on to a blocking thread.
+#[test]
+fn a_pipeline_workers_slice_is_between_the_serving_threads_and_phps() {
+    assert_eq!(pipeline_slice(None, 2_800_000), 2_625_000);
+    assert_eq!(pipeline_slice(Some("nonsense"), 2_800_000), 2_625_000);
+    assert_eq!(pipeline_slice(Some("0"), 2_800_000), 0);
+    assert_eq!(pipeline_slice(Some(" 1968 "), 2_100_000), 1_968_000);
+
+    let slice = || thread_slice_attr().unwrap().unwrap().sched_runtime;
+    let kernel = slice();
+    let runtime = crate::pipeline_runtime(1).unwrap();
+    let (worker, blocking) = runtime.block_on(async {
+        // The first task can run before the worker has parked.
+        tokio::spawn(async {}).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::spawn(async move {
+            let worker = slice();
+            (worker, tokio::task::spawn_blocking(slice).await.unwrap())
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(worker, kernel / 16 * 15);
+    assert_eq!(blocking, kernel);
 }
 
 /// #1486: a blocking thread started from a pinned serving thread stayed on that thread's

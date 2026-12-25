@@ -73,6 +73,7 @@ pub(crate) struct Publisher {
     stored: AtomicU64,
     refused: AtomicU64,
     fallback: AtomicU64,
+    after_reply: AtomicU64,
     drained: tokio::sync::Notify,
     times: [AtomicHistogram; PHASES.len()],
 }
@@ -144,6 +145,7 @@ impl Publisher {
             stored: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             fallback: AtomicU64::new(0),
+            after_reply: AtomicU64::new(0),
             drained: tokio::sync::Notify::new(),
             times: Default::default(),
         }
@@ -237,6 +239,21 @@ impl Publisher {
         Some(charge)
     }
 
+    /// Count a store that outlives its reply, so a shutdown waits for it. `None` once closed.
+    pub(super) fn hold(self: &Arc<Self>) -> Option<Hold> {
+        self.active
+            .try_update(AcqRel, Acquire, |n| (n < CLOSED).then_some(n + 1))
+            .ok()?;
+        self.after_reply.fetch_add(1, Relaxed);
+        Some(Hold(self.clone()))
+    }
+
+    fn release(&self) {
+        if self.active.fetch_sub(1, AcqRel) == CLOSED + 1 {
+            self.drained.notify_waiters();
+        }
+    }
+
     pub(crate) async fn close_and_drain(&self, timeout: Duration) -> bool {
         self.active.fetch_or(CLOSED, AcqRel);
         tokio::time::timeout(timeout, async {
@@ -295,6 +312,11 @@ impl Publisher {
             ("stored_total", "counter", self.stored.load(Relaxed)),
             ("refused_total", "counter", self.refused.load(Relaxed)),
             ("fallback_total", "counter", self.fallback.load(Relaxed)),
+            (
+                "after_reply_total",
+                "counter",
+                self.after_reply.load(Relaxed),
+            ),
         ] {
             let _ = writeln!(
                 out,
@@ -308,6 +330,13 @@ impl Publisher {
                 out,
             );
         }
+    }
+}
+
+pub(super) struct Hold(Arc<Publisher>);
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -327,9 +356,7 @@ impl Drop for Charge {
         if self.slot {
             self.owner.lane(self.lane).active.fetch_sub(1, Release);
         }
-        if self.owner.active.fetch_sub(1, AcqRel) == CLOSED + 1 {
-            self.owner.drained.notify_waiters();
-        }
+        self.owner.release();
     }
 }
 

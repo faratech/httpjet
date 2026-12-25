@@ -17,7 +17,7 @@ rustix = { workspace = true, features = ["fs", "net", "process", "stdio", "threa
 # libc: async-signal-safe `_exit` in the lsphp supervisor's post-fork pre_exec closure.
 libc = { version = "0.2" }
 http = { workspace = true }
-http-body-util = { workspace = true, features = ["channel"] }
+http-body-util = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }

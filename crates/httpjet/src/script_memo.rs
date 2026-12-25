@@ -33,10 +33,17 @@ const PATH_SIGHTING_SLOTS: usize = 4096;
 const PATH_PROMOTE_THRESHOLD: u8 = 4;
 /// How long a learned path stays on the serving core before dispatch looks at it again.
 const TTL_SECS: u32 = 30;
+/// How long the entry still stands after that for everyone but the one request that lets dispatch
+/// look. Without it a busy path sent every request in flight through the pipeline at the same
+/// moment, once every [`TTL_SECS`].
+const LOOK_SECS: u32 = 10;
+/// Set in a slot's expiry once that request is on its way.
+const LOOKING: u32 = 1 << 31;
 /// How long a path that flipped after being learned is kept off.
 const PIN_SECS: u32 = 300;
 
-/// Slot layout: high 32 bits the key hash, low 32 bits the expiry in seconds since start.
+/// Slot layout: high 32 bits the key hash, low 32 bits the expiry in seconds since start, with
+/// [`LOOKING`] in `MEMO` only.
 static MEMO: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 static PIN: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Per-path distinct-query sighting counter:
@@ -156,6 +163,37 @@ fn live(slot: &AtomicU64, k: u32, t: u32) -> bool {
     (v >> 32) as u32 == k && (v as u32) > t
 }
 
+enum Entry {
+    Off,
+    On,
+    /// Expired, and this caller is the one that goes to dispatch.
+    Look,
+}
+
+/// A memo slot's state for one request; `Look` is returned once per expiry.
+fn entry(slot: &AtomicU64, k: u32, t: u32) -> Entry {
+    let v = slot.load(Relaxed);
+    let until = v as u32 & !LOOKING;
+    if (v >> 32) as u32 != k || until + LOOK_SECS <= t {
+        Entry::Off
+    } else if until > t || v as u32 & LOOKING != 0 {
+        Entry::On
+    } else if slot
+        .compare_exchange(v, v | u64::from(LOOKING), Relaxed, Relaxed)
+        .is_ok()
+    {
+        Entry::Look
+    } else {
+        Entry::On
+    }
+}
+
+/// Whether a memo slot still stands for `k`, looked at or not.
+fn stands(slot: &AtomicU64, k: u32, t: u32) -> bool {
+    let v = slot.load(Relaxed);
+    (v >> 32) as u32 == k && (v as u32 & !LOOKING) + LOOK_SECS > t
+}
+
 /// True when `(path, query, member)` was learned as never opting in (exact or
 /// promoted path-wildcard tier), is not pinned off, and the feature is on.
 pub(crate) fn allows_for(
@@ -173,12 +211,14 @@ pub(crate) fn allows_for(
     if live(&PIN[i], k, t) {
         return false;
     }
-    if live(&MEMO[i], k, t) {
-        return true;
+    match entry(&MEMO[i], k, t) {
+        Entry::On => return true,
+        Entry::Look => return false,
+        Entry::Off => {}
     }
     if !query.is_empty() && path_wildcard_eligible(path) {
         let (wi, wk) = wildcard_key(generation, vhost, path, member);
-        return live(&MEMO[wi], wk, t) && !live(&PIN[wi], wk, t);
+        return !live(&PIN[wi], wk, t) && matches!(entry(&MEMO[wi], wk, t), Entry::On);
     }
     false
 }
@@ -201,7 +241,7 @@ pub(crate) fn learn_for(generation: u64, vhost: &str, path: &str, query: &str, m
     if live(&PIN[i], k, t) {
         return;
     }
-    let was = live(&MEMO[i], k, t);
+    let was = stands(&MEMO[i], k, t);
     MEMO[i].store((u64::from(k) << 32) | u64::from(t + TTL_SECS), Relaxed);
     if !was {
         LEARNED.fetch_add(1, Relaxed);
@@ -211,7 +251,7 @@ pub(crate) fn learn_for(generation: u64, vhost: &str, path: &str, query: &str, m
         if live(&PIN[wi], wk, t) {
             return;
         }
-        if live(&MEMO[wi], wk, t) {
+        if stands(&MEMO[wi], wk, t) {
             MEMO[wi].store((u64::from(wk) << 32) | u64::from(t + TTL_SECS), Relaxed);
             return;
         }
@@ -258,10 +298,10 @@ pub(crate) fn flip_for(
 ) {
     let t = now();
     let (i, k) = key(generation, vhost, path, query, member);
-    let exact_live = live(&MEMO[i], k, t);
+    let exact_live = stands(&MEMO[i], k, t);
     let wildcard = (!query.is_empty() && path_wildcard_eligible(path))
         .then(|| wildcard_key(generation, vhost, path, member));
-    let wildcard_live = wildcard.is_some_and(|(wi, wk)| live(&MEMO[wi], wk, t));
+    let wildcard_live = wildcard.is_some_and(|(wi, wk)| stands(&MEMO[wi], wk, t));
     if !exact_live && !wildcard_live {
         return;
     }
@@ -357,6 +397,58 @@ mod tests {
         assert!(!allows(g, v, p, ""));
         learn(g, v, p, "");
         assert!(!allows(g, v, p, ""), "a pinned path is not learned again");
+    }
+
+    fn expire((i, k): (usize, u32)) {
+        MEMO[i].store((u64::from(k) << 32) | u64::from(now()), Relaxed);
+    }
+
+    #[test]
+    fn one_request_looks_again_when_an_entry_expires() {
+        let (g, v, p) = (7_000_020, "memo-test.example", "/busy.php");
+        learn(g, v, p, "a=1");
+        let slot = key(g, v, p, "a=1", false);
+        expire(slot);
+        assert!(!allows(g, v, p, "a=1"), "one request goes to dispatch");
+        for _ in 0..3 {
+            assert!(allows(g, v, p, "a=1"), "the others stay on their core");
+        }
+        learn(g, v, p, "a=1");
+        assert!(allows(g, v, p, "a=1"));
+        assert_eq!(MEMO[slot.0].load(Relaxed) as u32 & LOOKING, 0);
+
+        expire(slot);
+        assert!(!allows(g, v, p, "a=1"));
+        flip(g, v, p, "a=1", Flip::Control);
+        assert!(!allows(g, v, p, "a=1"), "a flip ends the entry at once");
+        learn(g, v, p, "a=1");
+        assert!(!allows(g, v, p, "a=1"), "and it stays pinned off");
+    }
+
+    #[test]
+    fn an_entry_nobody_confirms_ends() {
+        let slot = AtomicU64::new((7 << 32) | 100);
+        assert!(matches!(entry(&slot, 7, 99), Entry::On));
+        assert!(matches!(entry(&slot, 8, 99), Entry::Off));
+        assert!(matches!(entry(&slot, 7, 100), Entry::Look));
+        assert!(matches!(entry(&slot, 7, 109), Entry::On));
+        assert!(matches!(entry(&slot, 7, 110), Entry::Off));
+        assert!(!stands(&slot, 7, 110));
+        let idle = AtomicU64::new((7 << 32) | 100);
+        assert!(matches!(entry(&idle, 7, 110), Entry::Off));
+    }
+
+    #[test]
+    fn one_request_looks_again_when_a_promoted_path_expires() {
+        let (g, v, p) = (7_000_021, "memo-test.example", "/busy-queries.php");
+        for q in ["n=1", "n=2", "n=3", "n=4"] {
+            learn(g, v, p, q);
+        }
+        expire(wildcard_key(g, v, p, false));
+        assert!(!allows(g, v, p, "n=5"));
+        assert!(allows(g, v, p, "n=6"));
+        learn(g, v, p, "n=5");
+        assert!(allows(g, v, p, "n=7"));
     }
 
     #[test]

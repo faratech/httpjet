@@ -65,6 +65,11 @@ pub trait Controller: Send + Sync {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
+    /// Whether the window is still far below the slow start threshold: at most half of it
+    fn in_early_slow_start(&self) -> bool {
+        false
+    }
+
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {

@@ -933,7 +933,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hj-acl"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "globset",
  "hj-core",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "hj-acme"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "hj-cache"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "hj-config",
  "parking_lot",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "hj-compress"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "brotli",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "hj-config"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "ipnet",
  "quick-xml",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "hj-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "hj-extension"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "hj-core",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "hj-fastcgi"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "hj-gcm"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1059,14 +1059,14 @@ dependencies = [
 
 [[package]]
 name = "hj-geo"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "ipnet",
 ]
 
 [[package]]
 name = "hj-h2"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1085,14 +1085,14 @@ dependencies = [
 
 [[package]]
 name = "hj-http"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "hj-core",
 ]
 
 [[package]]
 name = "hj-log"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "flate2",
  "flume",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "hj-lsapi"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "hj-ocsp"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.23.1",
  "foreign-types",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "hj-pagecache"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "hj-proxy"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "hj-rewrite"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "hj-static"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "hj-tls"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1281,7 +1281,6 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tokio",
 ]
 
 [[package]]
@@ -1298,7 +1297,7 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "httpjet"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "arc-swap",

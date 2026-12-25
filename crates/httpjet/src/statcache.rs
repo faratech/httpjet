@@ -13,7 +13,7 @@
 //! the last redundant per-request `statx` on the rewrite hot path.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,12 +33,15 @@ const DEFAULT_CAP: usize = 32_768;
 /// attacker-chosen 8 KiB key would otherwise pin its bytes for the process life.
 const MAX_KEY_BYTES: usize = 1024;
 
-/// TTL-coalesced cache of `-f`/`-d`/`-l`/`-s` file tests, keyed by absolute path.
-pub struct StatCache {
+/// How far above a missing path to look for the missing directory.
+const MAX_ABSENT_LEVELS: usize = 4;
+
+/// Values by path that count as fresh for one TTL.
+struct TtlMap<V> {
     /// Keyed by the raw path bytes: `PathBuf` equality ignores a trailing `/`, but
     /// `file/` fails with ENOTDIR where `file` exists, so they must not share an
     /// entry (#899).
-    map: DashMap<OsString, (Instant, Option<FileTests>), rustc_hash::FxBuildHasher>,
+    map: DashMap<OsString, (Instant, V), rustc_hash::FxBuildHasher>,
     ttl: Duration,
     cap: usize,
     /// Approximate entry count for the cap gate: `DashMap::len()` sweeps (and
@@ -51,10 +54,8 @@ pub struct StatCache {
     last_sweep_ms: AtomicU64,
 }
 
-impl StatCache {
-    /// Create a cache that revalidates each path at most once per `ttl`.
-    /// `ttl == 0` disables caching (every call `statx`es) — useful in tests.
-    pub fn new(ttl: Duration) -> Self {
+impl<V: Copy> TtlMap<V> {
+    fn new(ttl: Duration) -> Self {
         Self {
             map: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             ttl,
@@ -65,33 +66,25 @@ impl StatCache {
         }
     }
 
-    /// File tests for `path`, re-`statx`-ing at most once per TTL.
-    /// `None` means the path does not exist (cached as such within the window).
-    pub fn tests(&self, path: &Path) -> Option<FileTests> {
-        if self.ttl.is_zero() {
-            return Self::stat(path);
+    /// The fresh value for `path`, or whether an expired one is there.
+    fn get(&self, path: &Path) -> Result<V, bool> {
+        match self.map.get(path.as_os_str()) {
+            Some(e) if e.0.elapsed() < self.ttl => Ok(e.1),
+            e => Err(e.is_some()),
         }
-        let mut present = false;
-        if let Some(e) = self.map.get(path.as_os_str()) {
-            if e.0.elapsed() < self.ttl {
-                return e.1; // FileTests is Copy
-            }
-            present = true;
-        } // read guard dropped here before we take the write lock below
-        let tests = Self::stat(path);
-        if present
+    }
+
+    fn insert(&self, path: &Path, value: V, present: bool) {
+        if (present
             || (path.as_os_str().len() <= MAX_KEY_BYTES
-                && (self.count.load(Ordering::Relaxed) < self.cap || self.sweep_expired()))
-        {
-            if self
+                && (self.count.load(Ordering::Relaxed) < self.cap || self.sweep_expired())))
+            && self
                 .map
-                .insert(path.as_os_str().to_owned(), (Instant::now(), tests))
+                .insert(path.as_os_str().to_owned(), (Instant::now(), value))
                 .is_none()
-            {
-                self.count.fetch_add(1, Ordering::Relaxed);
-            }
+        {
+            self.count.fetch_add(1, Ordering::Relaxed);
         }
-        tests
     }
 
     /// Once the map is full, drop entries past their TTL (they would be re-stat'd
@@ -121,6 +114,96 @@ impl StatCache {
                 Some(c.saturating_sub(removed))
             });
         self.count.load(Ordering::Relaxed) < self.cap
+    }
+}
+
+/// TTL-coalesced cache of `-f`/`-d`/`-l`/`-s` file tests, keyed by absolute path.
+pub struct StatCache {
+    tests: TtlMap<Option<FileTests>>,
+    /// Regular files last opened without crossing a symlink.
+    plain: TtlMap<()>,
+}
+
+impl StatCache {
+    /// Create a cache that revalidates each path at most once per `ttl`.
+    /// `ttl == 0` disables caching (every call `statx`es) — useful in tests.
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            tests: TtlMap::new(ttl),
+            plain: TtlMap::new(ttl),
+        }
+    }
+
+    /// File tests for `path`, re-`statx`-ing at most once per TTL.
+    /// `None` means the path does not exist (cached as such within the window).
+    pub fn tests(&self, path: &Path) -> Option<FileTests> {
+        if self.tests.ttl.is_zero() {
+            return Self::stat(path);
+        }
+        match self.tests.get(path) {
+            Ok(tests) => tests,
+            Err(_) if self.below_absent(path) => None,
+            Err(present) => {
+                let tests = Self::stat(path);
+                self.tests.insert(path, tests, present);
+                if tests.is_none() {
+                    self.note_absent_directory(path);
+                }
+                tests
+            }
+        }
+    }
+
+    /// Whether a directory above `path` was missing within the TTL. An application's routes
+    /// (`/threads/a-title.1/`) name directories that do not exist: one look at `/threads`
+    /// answers for every one of them.
+    fn below_absent(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .take(MAX_ABSENT_LEVELS)
+            .any(|above| matches!(self.tests.get(above), Ok(None)))
+    }
+
+    /// Remember the topmost missing directory above `path`, which is missing itself.
+    fn note_absent_directory(&self, path: &Path) {
+        let mut topmost = None;
+        for above in path.ancestors().skip(1).take(MAX_ABSENT_LEVELS) {
+            let known = self.tests.get(above);
+            let found = match known {
+                Ok(tests) => tests,
+                Err(_) => Self::stat(above),
+            };
+            if found.is_some() {
+                if let Err(present) = known {
+                    self.tests.insert(above, found, present);
+                }
+                break;
+            }
+            topmost = Some((above, known.err().unwrap_or(true)));
+        }
+        if let Some((above, present)) = topmost {
+            self.tests.insert(above, None, present);
+        }
+    }
+
+    /// The path that `open` finds behind `path`. A regular file reached without a symlink is
+    /// its own answer, kept for one TTL; every other path is opened each time.
+    pub fn opened(
+        &self,
+        path: &Path,
+        open: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    ) -> std::io::Result<PathBuf> {
+        let Some(lexical) = hj_static::symlink_free_candidate(path) else {
+            return open(path);
+        };
+        let Err(present) = self.plain.get(path) else {
+            return Ok(lexical);
+        };
+        let target = open(path)?;
+        if target == lexical && !self.plain.ttl.is_zero() {
+            self.plain.insert(path, (), present);
+        }
+        Ok(target)
     }
 
     /// `-f`/`-d`/`-s` follow a symlink; `-l` must see the link itself (lstat), or it
@@ -186,21 +269,83 @@ mod tests {
     #[test]
     fn full_map_reclaims_expired_entries_and_skips_long_keys() {
         let mut c = StatCache::new(Duration::from_millis(20));
-        c.cap = 2;
+        c.tests.cap = 3;
         c.tests(Path::new("/nonexistent-statcache-a"));
         c.tests(Path::new("/nonexistent-statcache-b"));
-        assert_eq!(c.map.len(), 2);
+        // The two paths and the directory above them.
+        assert_eq!(c.tests.map.len(), 3);
         std::thread::sleep(Duration::from_millis(40));
         c.tests(Path::new("/nonexistent-statcache-c"));
         assert!(
-            c.map
+            c.tests
+                .map
                 .contains_key(Path::new("/nonexistent-statcache-c").as_os_str())
         );
-        assert_eq!(c.map.len(), 1);
+        assert_eq!(c.tests.map.len(), 2);
 
         let long = std::path::PathBuf::from(format!("/{}", "x".repeat(2048)));
         assert!(c.tests(&long).is_none());
-        assert!(!c.map.contains_key(long.as_os_str()));
+        assert!(!c.tests.map.contains_key(long.as_os_str()));
+    }
+
+    #[test]
+    fn a_missing_directory_answers_for_everything_below_it() {
+        let dir =
+            std::env::temp_dir().join(format!("httpjet_statcache_absent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = StatCache::new(Duration::from_millis(400));
+        assert!(c.tests(&dir.join("threads/a.1/page-2")).is_none());
+        assert!(matches!(c.tests.get(&dir.join("threads")), Ok(None)));
+        assert!(c.tests.get(&dir.join("threads/a.1")).is_err());
+        assert!(c.tests(&dir).unwrap().is_dir);
+
+        std::fs::create_dir_all(dir.join("threads")).unwrap();
+        std::fs::write(dir.join("threads/b.2"), b"x").unwrap();
+        std::fs::write(dir.join("beside"), b"x").unwrap();
+        assert!(c.tests(&dir.join("beside")).unwrap().is_file);
+        assert!(
+            c.tests(&dir.join("threads/b.2")).is_none(),
+            "within the TTL"
+        );
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(c.tests(&dir.join("threads/b.2")).unwrap().is_file);
+        assert!(c.tests(&dir.join("threads/c.3")).is_none());
+        assert!(c.tests(&dir.join("threads")).unwrap().is_dir);
+
+        // A long path of missing directories costs a few looks, not one per level.
+        assert!(c.tests(&dir.join("x/".repeat(50))).is_none());
+        assert!(c.tests.map.len() < 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_path_without_symlinks_is_remembered_as_opened() {
+        let dir =
+            std::env::temp_dir().join(format!("httpjet_statcache_opened_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (file, link) = (dir.join("a.php"), dir.join("link.php"));
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let opens = std::cell::Cell::new(0);
+        let c = StatCache::new(Duration::from_secs(60));
+        let open = |path: &Path| {
+            let target = c.opened(path, |p| {
+                opens.set(opens.get() + 1);
+                p.canonicalize()
+            });
+            (target.ok(), opens.replace(0))
+        };
+        assert_eq!(open(&file), (Some(file.clone()), 1));
+        assert_eq!(open(&file), (Some(file.clone()), 0));
+        for _ in 0..2 {
+            assert_eq!(open(&link), (Some(file.clone()), 1));
+            assert_eq!(open(&dir.join("gone.php")), (None, 1));
+            assert_eq!(open(&dir.join("x/../a.php")).1, 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression (#899): `file/` (ENOTDIR) must not poison the entry for `file`.

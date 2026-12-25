@@ -233,6 +233,13 @@ impl SendBuffer {
         self.unsent != self.offset || !self.retransmits.is_empty()
     }
 
+    /// Bytes written but never sent, or `None` if sent data waits for retransmission
+    pub(super) fn never_sent(&self) -> Option<u64> {
+        self.retransmits
+            .is_empty()
+            .then_some(self.offset - self.unsent)
+    }
+
     /// Bytes still retained from application writes, including acknowledged data
     pub(super) fn buffered(&self) -> u64 {
         (self.unacked_len + self.front_trimmed) as u64

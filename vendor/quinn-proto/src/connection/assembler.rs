@@ -8,6 +8,9 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::range_set::RangeSet;
 
+/// The largest list of buffers a stream keeps for its next use.
+const REUSABLE_BUFFERS: usize = 32;
+
 /// Helper to assemble unordered stream frames into an ordered stream
 #[derive(Debug, Default)]
 pub(super) struct Assembler {
@@ -31,10 +34,12 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
+        let mut old_data = mem::take(&mut self.data);
         *self = Self::default();
-        self.data = old_data;
-        self.data.clear();
+        if old_data.capacity() <= REUSABLE_BUFFERS {
+            old_data.clear();
+            self.data = old_data;
+        }
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {

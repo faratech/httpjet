@@ -161,8 +161,8 @@ pub(super) async fn fast_serve_inner(
     req: &Request,
     use_shared_headers: bool,
     skip_memo_probe: bool,
-    mut lsapi_out: Option<&mut Option<Box<PreparedFastLsapi>>>,
-    mut prefix_out: Option<&mut Option<Box<crate::uring::bridge::PreparedPrefix>>>,
+    mut lsapi_out: Option<&mut Option<Recycled<PreparedFastLsapi>>>,
+    mut prefix_out: Option<&mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>>,
     file_io: PageFiles<'_>,
 ) -> Option<Response> {
     let proto = effective_proto(proto, req);
@@ -710,7 +710,7 @@ pub(super) async fn fast_serve_inner(
         enum ScriptRouteProbe {
             Miss,
             AclBridge,
-            Hit(Box<PreparedFastLsapi>),
+            Hit(Recycled<PreparedFastLsapi>),
         }
         let probe_for_query = |probe_query: &str, require_agnostic: bool| -> ScriptRouteProbe {
             let key_hash = fast_script_route_hash(
@@ -830,7 +830,7 @@ pub(super) async fn fast_serve_inner(
                 let orig_path_override = (entry.has_orig_path_override
                     || entry.orig_path.as_ref() != raw_path)
                     .then(|| entry.orig_path.to_string());
-                ScriptRouteProbe::Hit(Box::new(PreparedFastLsapi {
+                ScriptRouteProbe::Hit(Recycled::new(PreparedFastLsapi {
                     target: Arc::clone(&entry.target),
                     ctx,
                     proto,
@@ -853,20 +853,22 @@ pub(super) async fn fast_serve_inner(
                     let req_host = lscache::request_host(req, &prep.ctx);
                     let host_foreign =
                         !route_exact && !req_host.eq_ignore_ascii_case(&prep.ctx.vhost_name);
-                    *p_slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Checked(
-                        crate::uring::bridge::CheckedPrefix {
-                            generation: state.generation,
-                            vhost_name: prep.ctx.vhost_name.clone(),
-                            vhost: Arc::clone(&prep.ctx.vhost),
-                            route_kind,
-                            trusted_proxy: prep.ctx.trusted_proxy,
-                            effective_https: prep.ctx.is_tls,
-                            forwarding_trusted: prep.ctx.forwarding_trusted,
-                            client_ip: prep.ctx.client_ip,
-                            req_host,
-                            host_foreign,
-                        },
-                    )));
+                    *p_slot = Some(Recycled::new(
+                        crate::uring::bridge::PreparedPrefix::Checked(
+                            crate::uring::bridge::CheckedPrefix {
+                                generation: state.generation,
+                                vhost_name: prep.ctx.vhost_name.clone(),
+                                vhost: Arc::clone(&prep.ctx.vhost),
+                                route_kind,
+                                trusted_proxy: prep.ctx.trusted_proxy,
+                                effective_https: prep.ctx.is_tls,
+                                forwarding_trusted: prep.ctx.forwarding_trusted,
+                                client_ip: prep.ctx.client_ip,
+                                req_host,
+                                host_foreign,
+                            },
+                        ),
+                    ));
                 }
                 if let Some(slot) = lsapi_out {
                     *slot = Some(prep);
@@ -941,11 +943,13 @@ pub(super) async fn fast_serve_inner(
     } else {
         None
     };
-    let route_hint = |slot: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>, why| {
+    let route_hint = |slot: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>, why| {
         if let Some(route) = super::early_route::EarlyRoute::capture(
             state, listener, proto, is_tls, req, why, route_key, vhost_name, vhost_cfg, route_kind,
         ) {
-            *slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Route(route)));
+            *slot = Some(Recycled::new(crate::uring::bridge::PreparedPrefix::Route(
+                route,
+            )));
         }
     };
     if mode == early_bridge::Mode::Scripts
@@ -1520,7 +1524,7 @@ pub(super) async fn fast_serve_inner(
                         &prep,
                     );
                 }
-                *slot = Some(Box::new(prep));
+                *slot = Some(Recycled::new(prep));
                 return None;
             }
             return bridge(state, FastBridge::Script);
@@ -1582,7 +1586,7 @@ pub(super) async fn fast_serve_inner(
                         &prep,
                     );
                 }
-                *slot = Some(Box::new(prep));
+                *slot = Some(Recycled::new(prep));
                 return None;
             }
             return bridge(state, why);
@@ -1677,7 +1681,7 @@ pub(super) async fn fast_serve_inner(
                         // A context with its own root maps the route elsewhere: the
                         // docroot path says nothing about the file served.
                         let unaliased = static_location_override(&ctx, &route_path).is_none()
-                            && opened_target_path(&lexical)
+                            && opened_target(state, &lexical)
                                 .ok()
                                 .is_some_and(|opened| opened == lexical);
                         rewritten_target_plain |= unaliased;
@@ -2098,7 +2102,7 @@ pub(super) async fn fast_serve_inner(
                         &prep,
                     );
                 }
-                *slot = Some(Box::new(prep));
+                *slot = Some(Recycled::new(prep));
                 return None;
             }
             return bridge(state, FastBridge::Script);
@@ -2160,7 +2164,7 @@ pub(super) async fn fast_serve_inner(
                         &prep,
                     );
                 }
-                *slot = Some(Box::new(prep));
+                *slot = Some(Recycled::new(prep));
                 return None;
             }
             return bridge(state, why);
@@ -2533,8 +2537,8 @@ pub(super) async fn fast_serve_inner(
     if res.is_none()
         && let Some(slot) = prefix_out
     {
-        *slot = Some(Box::new(crate::uring::bridge::PreparedPrefix::Checked(
-            crate::uring::bridge::CheckedPrefix {
+        *slot = Some(Recycled::new(
+            crate::uring::bridge::PreparedPrefix::Checked(crate::uring::bridge::CheckedPrefix {
                 generation: state.generation,
                 vhost_name: ctx.vhost_name,
                 vhost: ctx.vhost,
@@ -2545,8 +2549,8 @@ pub(super) async fn fast_serve_inner(
                 client_ip: ctx.client_ip,
                 req_host,
                 host_foreign,
-            },
-        )));
+            }),
+        ));
     }
     res
 }

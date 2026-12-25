@@ -567,7 +567,6 @@ httpjet_basic_auth_total{{result=\"deny\"}} {}\n",
     state.telemetry.render_into(&mut body);
     state.publications.render(&mut body);
     crate::pipeline::early_route::render(&mut body);
-    #[cfg(target_arch = "aarch64")]
     crate::uring::bridge::turns::render(&mut body);
     if let Some(shadow) = state.page_cache.as_ref().and_then(|store| store.shadow()) {
         shadow.render(&mut body);
@@ -914,6 +913,21 @@ fn append_connection_metrics(out: &mut String, metrics: &crate::state::Metrics) 
     out.push_str(&format!(
         "# HELP httpjet_h3_mixed_yields_total QUIC turns reaching the competing-work datagram budget.\n# TYPE httpjet_h3_mixed_yields_total counter\nhttpjet_h3_mixed_yields_total {}\n",
         crate::uring::h3::MIXED_YIELDS.load(Ordering::Relaxed),
+    ));
+    let waits = &*crate::uring::h3::SEND_WAITS;
+    out.push_str(&format!(
+        "# HELP httpjet_h3_send_waits_total HTTP/3 flushes that ended with data left to send, by what they waited for.\n\
+         # TYPE httpjet_h3_send_waits_total counter\n\
+         httpjet_h3_send_waits_total{{reason=\"congestion\"}} {}\n\
+         httpjet_h3_send_waits_total{{reason=\"pacing\"}} {}\n\
+         httpjet_h3_send_waits_total{{reason=\"turn\"}} {}\n\
+         # HELP httpjet_h3_pacing_wait_seconds_total Time QUIC pacing asked those flushes to wait.\n\
+         # TYPE httpjet_h3_pacing_wait_seconds_total counter\n\
+         httpjet_h3_pacing_wait_seconds_total {}\n",
+        waits.congestion.load(Ordering::Relaxed),
+        waits.pacing.load(Ordering::Relaxed),
+        waits.turn.load(Ordering::Relaxed),
+        waits.pacing_micros.load(Ordering::Relaxed) as f64 / 1e6,
     ));
     let h3 = crate::uring::h3::admission_counts();
     out.push_str(&format!(
@@ -1795,6 +1809,14 @@ fn render_metrics(
         monoio::dropped_multishot_accepts().to_string(),
     );
     metric(
+        "httpjet_accept_moved_total",
+        "counter",
+        "Accepted connections passed on to a less busy worker before their first read.",
+        crate::uring::spread::MOVED
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+    );
+    metric(
         "httpjet_fast_memo_hits_total",
         "counter",
         "Finished-response memo hits served on the on-core fast path (#349).",
@@ -2138,8 +2160,40 @@ fn render_metrics(
             "Writer/scan locks force-recovered from a poison (panic mid-mutation); nonzero means page-cache indexes may be inconsistent.",
             s.poisoned_locks.to_string(),
         );
+        append_exclusive_hold_metrics(&mut out, &s.exclusive_holds);
     }
     out
+}
+
+fn append_exclusive_hold_metrics(out: &mut String, holds: &[hj_pagecache::ExclusiveHolds; 3]) {
+    type Value = fn(&hj_pagecache::ExclusiveHolds) -> f64;
+    let families: [(&str, &str, &str, Value); 3] = [
+        (
+            "httpjet_pagecache_exclusive_holds_total",
+            "counter",
+            "Exclusive holds of the page-commit gate; every store waits meanwhile.",
+            |h| h.count as f64,
+        ),
+        (
+            "httpjet_pagecache_exclusive_hold_seconds_total",
+            "counter",
+            "Time the page-commit gate was held exclusively.",
+            |h| h.total_us as f64 / 1e6,
+        ),
+        (
+            "httpjet_pagecache_exclusive_hold_longest_seconds",
+            "gauge",
+            "Longest exclusive hold of the page-commit gate since the start.",
+            |h| h.longest_us as f64 / 1e6,
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        for (by, holds) in hj_pagecache::ExclusiveUse::ALL.iter().zip(holds) {
+            let by = by.label();
+            out.push_str(&format!("{name}{{by=\"{by}\"}} {}\n", value(holds)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2289,6 +2343,15 @@ mod tests {
             stores: 5,
             store_commit_calls: 6,
             store_commit_hold_us: 192,
+            exclusive_holds: [
+                hj_pagecache::ExclusiveHolds {
+                    count: 2,
+                    total_us: 1_500_000,
+                    longest_us: 1_350_000,
+                },
+                Default::default(),
+                Default::default(),
+            ],
             purges: 1,
             store_purge_rejections: 3,
             entries: 12,
@@ -2318,6 +2381,10 @@ mod tests {
         assert!(body.contains("httpjet_pagecache_misses_total 10\n"));
         assert!(body.contains("httpjet_pagecache_commit_calls_total 6\n"));
         assert!(body.contains("httpjet_pagecache_commit_microseconds_total 192\n"));
+        assert!(body.contains("httpjet_pagecache_exclusive_holds_total{by=\"purge\"} 2\n"));
+        assert!(
+            body.contains("httpjet_pagecache_exclusive_hold_longest_seconds{by=\"purge\"} 1.35\n")
+        );
         // 30 / (30+10) = 0.75.
         assert!(
             body.contains("httpjet_pagecache_hit_ratio 0.7500\n"),

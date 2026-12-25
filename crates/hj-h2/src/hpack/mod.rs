@@ -1018,7 +1018,7 @@ const DYN_TABLE_FIRST: usize = 32;
 /// The largest table a closed connection leaves for the next one (~96 KiB: a full 64 KiB
 /// table of typical request headers), and how many a thread keeps.
 const DYN_TABLE_KEEP_ENTRIES: usize = 1024;
-const DYN_TABLES_KEPT: usize = 4;
+const DYN_TABLES_KEPT: usize = 16;
 
 std::thread_local! {
     /// Empty table storage of closed connections. A table that grows by doubling faults in
@@ -1027,12 +1027,46 @@ std::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn take_dyn_table() -> DynTable {
+/// The smallest kept table with room for more than `entries`.
+fn take_dyn_table(entries: usize) -> Option<DynTable> {
     DYN_TABLES
-        .try_with(|tables| tables.try_borrow_mut().ok()?.pop())
+        .try_with(|tables| {
+            let mut tables = tables.try_borrow_mut().ok()?;
+            let (at, _) = tables
+                .iter()
+                .enumerate()
+                .filter(|(_, table)| table.capacity() > entries)
+                .min_by_key(|(_, table)| table.capacity())?;
+            Some(tables.swap_remove(at))
+        })
         .ok()
         .flatten()
-        .unwrap_or_else(|| VecDeque::with_capacity(DYN_TABLE_FIRST))
+}
+
+fn keep_dyn_table(mut table: DynTable) {
+    if table.capacity() == 0 || table.capacity() > DYN_TABLE_KEEP_ENTRIES {
+        return;
+    }
+    table.clear();
+    let _ = DYN_TABLES.try_with(|tables| {
+        if let Ok(mut tables) = tables.try_borrow_mut()
+            && tables.len() < DYN_TABLES_KEPT
+        {
+            tables.push(table);
+        }
+    });
+}
+
+/// Makes room for one more entry, in a kept table where there is one.
+#[cold]
+fn grow_dyn_table(table: &mut DynTable) {
+    match take_dyn_table(table.len()) {
+        Some(mut larger) => {
+            larger.append(table);
+            keep_dyn_table(std::mem::replace(table, larger));
+        }
+        None => table.reserve(DYN_TABLE_FIRST.max(table.len())),
+    }
 }
 
 /// HPACK decoder maintaining the dynamic table per RFC 7541 §2.3.2 / §4.
@@ -1055,18 +1089,7 @@ pub struct Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let mut table = std::mem::take(&mut self.dynamic);
-        if table.capacity() == 0 || table.capacity() > DYN_TABLE_KEEP_ENTRIES {
-            return;
-        }
-        table.clear();
-        let _ = DYN_TABLES.try_with(|tables| {
-            if let Ok(mut tables) = tables.try_borrow_mut()
-                && tables.len() < DYN_TABLES_KEPT
-            {
-                tables.push(table);
-            }
-        });
+        keep_dyn_table(std::mem::take(&mut self.dynamic));
     }
 }
 
@@ -1152,8 +1175,8 @@ impl Decoder {
         self.evict_to(self.max_size.saturating_sub(entry_size));
         if entry_size <= self.max_size {
             self.size += entry_size;
-            if self.dynamic.capacity() == 0 {
-                self.dynamic = take_dyn_table();
+            if self.dynamic.len() == self.dynamic.capacity() {
+                grow_dyn_table(&mut self.dynamic);
             }
             self.dynamic.push_front((name, dyn_val, hdr_name));
         }
@@ -1359,6 +1382,28 @@ mod tests {
             );
             assert!(next.entry_ref(static_table::TABLE.len() + 2).is_none());
             drop(next);
+            let grown = fill(DYN_TABLE_FIRST);
+            assert_eq!(kept(), 0, "the kept table was large enough");
+            let mut small = fill(DYN_TABLE_FIRST);
+            assert_eq!(small.dynamic.capacity(), DYN_TABLE_FIRST);
+            drop(grown);
+            small.insert_dyn(b"x-last"[..].into(), DynValue::from_slice(b"v"), None);
+            assert_eq!(
+                small.dynamic.capacity(),
+                room,
+                "it grew into the kept table"
+            );
+            assert_eq!(kept(), 1, "and left its own");
+            let names: Vec<_> = small.dynamic.iter().map(|(n, ..)| n.to_vec()).collect();
+            let expect: Vec<_> = std::iter::once(b"x-last".to_vec())
+                .chain(
+                    (0..DYN_TABLE_FIRST)
+                        .rev()
+                        .map(|i| format!("x-{i}").into_bytes()),
+                )
+                .collect();
+            assert_eq!(names, expect);
+            drop(small);
             let many: Vec<_> = (0..DYN_TABLES_KEPT + 3).map(|_| fill(1)).collect();
             drop(many);
             assert_eq!(kept(), DYN_TABLES_KEPT);

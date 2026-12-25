@@ -95,6 +95,18 @@ async fn static_head_allocation_probe() {
 /// delete this suite's leftovers older than an hour: any concurrent run's are newer.
 pub(super) fn sweep_stale_test_dirs() {
     static SWEEP: std::sync::Once = std::sync::Once::new();
+    const LEFT_BEHIND: [&str; 10] = [
+        "hj-e2e-",
+        "hj-rwdiff-",
+        "hj-chunk-",
+        "hj-lsapi-",
+        "hj-static-test-",
+        "hj-tls-",
+        "httpjet-state-",
+        "httpjet-uring-ws-test-",
+        "httpjet_lscache_test_",
+        "httpjet_sharedpaths_test_",
+    ];
     SWEEP.call_once(|| {
         let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
             return;
@@ -103,7 +115,7 @@ pub(super) fn sweep_stale_test_dirs() {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(name.starts_with("hj-e2e-") || name.starts_with("hj-rwdiff-")) {
+            if !LEFT_BEHIND.iter().any(|prefix| name.starts_with(prefix)) {
                 continue;
             }
             let stale = entry
@@ -113,7 +125,8 @@ pub(super) fn sweep_stale_test_dirs() {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age > cutoff);
             if stale {
-                let _ = std::fs::remove_dir_all(entry.path());
+                let path = entry.path();
+                let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
             }
         }
     });
@@ -6739,11 +6752,19 @@ async fn a_request_charged_on_core_is_not_charged_again_by_the_pipeline() {
         http::StatusCode::OK,
         "the on-core charge is this request's only one"
     );
-    let next = get(CANON_HOST, "/page.html", None);
+    let mut next = get(CANON_HOST, "/page.html", None);
+    assert!(!super::oncore_lsapi::admit_to_php(&state, &mut next, peer));
     assert_eq!(
         run_tls(&state, next).await.status(),
         http::StatusCode::TOO_MANY_REQUESTS
     );
+
+    let other: IpAddr = "192.0.2.7".parse().unwrap();
+    let mut twice = get(CANON_HOST, "/page.html", None);
+    for attempt in ["on the core", "again from the pipeline"] {
+        let admitted = super::oncore_lsapi::admit_to_php(&state, &mut twice, other);
+        assert!(admitted, "{attempt}");
+    }
 }
 
 pub(crate) fn forwarded_deny_state(tag: &str) -> (PathBuf, Arc<ServerState>) {
@@ -7748,7 +7769,7 @@ async fn resident_range_rechecks_each_request_and_keeps_both_body_leases() {
     assert_eq!(first.status(), 206);
     let etag = first.headers()[header::ETAG].clone();
     assert!(serve(&range).await.is_none(), "no successful read yet");
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = crate::uring::bridge::reply_channel();
     forward_response(first, tx, false).await;
     let first = rx.await.unwrap();
     if !matches!(first.body, BridgeBody::Full(_)) {
@@ -10182,6 +10203,82 @@ fn page_cache_proxy_state(
         },
     );
     (state, root)
+}
+
+/// A fragment stored for a page that is still being assembled must not wait for that page's
+/// reply: the page may include it again, and would wait for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_may_include_the_same_stored_fragment_twice() {
+    use crate::lscache::after_reply;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rendered = Arc::new(AtomicUsize::new(0));
+    let upstream = tokio::spawn({
+        let rendered = rendered.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0_u8; 4096];
+                let read = stream.read(&mut head).await.unwrap();
+                let body = if head[..read].starts_with(b"GET /fragment ") {
+                    rendered.fetch_add(1, Ordering::Relaxed);
+                    "[fragment]".to_owned()
+                } else {
+                    let include = r#"<esi:include src="/fragment" cache-control="public"/>"#;
+                    format!("{include}-{include}")
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let root = temp_root("esi-same-fragment-twice");
+    std::fs::write(
+        root.join(".htaccess"),
+        "CacheLookup public on\n\
+         SetEnvIf Request_URI ^/fragment$ FRAGMENT=1\n\
+         Header set X-LiteSpeed-Cache-Control no-cache,esi=on env=!FRAGMENT\n\
+         Header set X-LiteSpeed-Cache-Control public,max-age=60 env=FRAGMENT\n",
+    )
+    .unwrap();
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        store_path: Some(root.join("disk")),
+        ..Default::default()
+    }));
+    store.load_from_disk(|_| {});
+    let mut context = plain_context(ContextKind::Proxy, "/");
+    context.handler = Some("test-upstream".into());
+    let mut state = build_state_inner(
+        root.clone(),
+        vec![context],
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |server| register_upstream(server, address),
+    );
+    Arc::get_mut(&mut state).unwrap().esi_vhosts = Arc::new([VHOST.to_owned()].into());
+
+    let page = {
+        let mut request = std::pin::pin!(after_reply::scope(run(
+            &state,
+            get(CANON_HOST, "/page", None)
+        )));
+        let page = request.as_mut().await;
+        after_reply::take(request).run();
+        page
+    };
+    assert_eq!(page.status(), http::StatusCode::OK);
+    assert_eq!(response_text(page).await, "[fragment]-[fragment]");
+    assert_eq!(rendered.load(Ordering::Relaxed), 1);
+    assert_eq!(store.entry_count(), 1);
+    upstream.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn variant_serves(state: &ServerState) -> u64 {
@@ -13090,14 +13187,14 @@ async fn concurrent_fast_serve_declines_do_not_cross_contaminate_prefix_out() {
     assert!(res_a.is_none());
     assert!(res_b.is_none());
     if let Some(pa) = prefix_a {
-        let crate::uring::bridge::PreparedPrefix::Checked(pa) = *pa else {
+        let crate::uring::bridge::PreparedPrefix::Checked(pa) = pa.into_inner() else {
             panic!("a POST must not use the GET route hint")
         };
         assert_eq!(pa.client_ip, ip_a);
         assert!(!pa.effective_https);
     }
     if let Some(pb) = prefix_b {
-        let crate::uring::bridge::PreparedPrefix::Checked(pb) = *pb else {
+        let crate::uring::bridge::PreparedPrefix::Checked(pb) = pb.into_inner() else {
             panic!("a POST must not use the GET route hint")
         };
         assert_eq!(pb.client_ip, ip_b);

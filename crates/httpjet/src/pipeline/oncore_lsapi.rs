@@ -66,6 +66,7 @@ impl OncorePhpInflightGuard {
     #[inline]
     fn enter() -> Self {
         ONCORE_PHP_INFLIGHT.with(|c| c.set(c.get().saturating_add(1)));
+        crate::uring::idle_poll::php_runs(true);
         Self
     }
 }
@@ -73,7 +74,13 @@ impl OncorePhpInflightGuard {
 impl Drop for OncorePhpInflightGuard {
     #[inline]
     fn drop(&mut self) {
-        ONCORE_PHP_INFLIGHT.with(|c| c.set(c.get().saturating_sub(1)));
+        let left = ONCORE_PHP_INFLIGHT.with(|c| {
+            c.set(c.get().saturating_sub(1));
+            c.get()
+        });
+        if left == 0 {
+            crate::uring::idle_poll::php_runs(false);
+        }
     }
 }
 
@@ -138,10 +145,11 @@ pub(crate) async fn fast_serve_uring_local(
     skip_memo_probe: bool,
     load: hj_h2::server::StreamLoad,
     resume: &mut Option<hj_lsapi::LsapiResume>,
-    prepared_prefix: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> Option<Response> {
-    let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
-    let mut prefix: Option<Box<crate::uring::bridge::PreparedPrefix>> = None;
+    page_core::note_requests(1);
+    let mut lsapi_prep: Option<Recycled<PreparedFastLsapi>> = None;
+    let mut prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>> = None;
     if let Some(resp) = fast_serve_inner(
         state,
         listener,
@@ -170,7 +178,7 @@ pub(crate) async fn fast_serve_uring_local(
     };
     let is_ack_first = req.method() == http::Method::POST
         && ack_first::listed(req.uri().path(), req.uri().query().unwrap_or(""));
-    if !admit_to_php(state, req, &prep) {
+    if !admit_to_php(state, req, prep.ctx.client_ip) {
         if is_ack_first {
             ack_first::COUNTERS
                 .throttled
@@ -180,6 +188,7 @@ pub(crate) async fn fast_serve_uring_local(
         return bridge(state, FastBridge::Throttle);
     }
     let _inflight_guard = OncorePhpInflightGuard::enter();
+    let _open = OpenPhp::enter();
     hj_core::timing::Trace::with_current(hj_core::timing::Trace::probed);
     let dispatched = if req.method() == http::Method::POST {
         // The transport buffered the body; it is taken out to be sent and put back,
@@ -294,7 +303,7 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
     if !oncore_lsapi_enabled() {
         return None;
     }
-    let mut lsapi_prep: Option<Box<PreparedFastLsapi>> = None;
+    let mut lsapi_prep: Option<Recycled<PreparedFastLsapi>> = None;
     if let Some(resp) = fast_serve_inner(
         state,
         listener,
@@ -318,7 +327,7 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
         return Some(resp);
     }
     let mut prep = lsapi_prep?;
-    if !admit_to_php(state, req, &prep) {
+    if !admit_to_php(state, req, prep.ctx.client_ip) {
         return bridge(state, FastBridge::Throttle);
     }
     let sent_at = std::time::Instant::now();
@@ -326,18 +335,18 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
     // reconstruct `req` from the retained `Parts` if we hand back to dispatch.
     let mut moved = std::mem::replace(req, Request::new(hj_core::body::empty_incoming()));
     moved.extensions_mut().insert((*prep.script).clone());
-    let (res, mut parts) = prep
-        .target
-        .handler
-        .handle_retaining_head(&mut prep.ctx, moved)
-        .await;
+    let (res, mut parts) = {
+        let prep = &mut *prep;
+        let handler = &prep.target.handler;
+        handler.handle_retaining_head(&mut prep.ctx, moved).await
+    };
     let elapsed = sent_at.elapsed();
     parts.extensions.remove::<LsapiScript>();
     *req = Request::from_parts(parts, hj_core::body::empty_incoming());
     match res {
         Ok(resp) => match finish_fast_lsapi(
             state,
-            *prep,
+            prep.into_inner(),
             req,
             resp,
             sent_at,
@@ -381,14 +390,16 @@ pub(super) struct ThrottleCharged;
 /// Charge the per-client throttle before the script runs, not after: every request
 /// a client has in flight passes the uncounted precheck at once, and a charge taken
 /// when the response is back would let all of them run before any is refused.
-fn admit_to_php(state: &ServerState, req: &mut Request, prep: &PreparedFastLsapi) -> bool {
-    if state.client_throttle.is_disabled() {
+/// A request that found no PHP worker there may come here again from the pipeline.
+pub(super) fn admit_to_php(
+    state: &ServerState,
+    req: &mut Request,
+    client: std::net::IpAddr,
+) -> bool {
+    if state.client_throttle.is_disabled() || req.extensions().get::<ThrottleCharged>().is_some() {
         return true;
     }
-    if !state
-        .client_throttle
-        .allow_deferring_rejection(prep.ctx.client_ip)
-    {
+    if !state.client_throttle.allow_deferring_rejection(client) {
         return false;
     }
     req.extensions_mut().insert(ThrottleCharged);
@@ -400,20 +411,20 @@ fn admit_to_php(state: &ServerState, req: &mut Request, prep: &PreparedFastLsapi
 #[allow(clippy::too_many_arguments)]
 fn settle_inline_dispatch(
     state: &Arc<ServerState>,
-    prep: Box<PreparedFastLsapi>,
+    prep: Recycled<PreparedFastLsapi>,
     req: &Request,
     dispatched: crate::uring::monoio_lsapi::InlineDispatch,
     live_streams: usize,
     resume: &mut Option<hj_lsapi::LsapiResume>,
-    prefix: Option<Box<crate::uring::bridge::PreparedPrefix>>,
-    prepared_prefix: &mut Option<Box<crate::uring::bridge::PreparedPrefix>>,
+    prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
+    prepared_prefix: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> Option<Response> {
     use crate::uring::monoio_lsapi::InlineDispatch;
     match dispatched {
         InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
             match finish_fast_lsapi_inner(
                 state,
-                *prep,
+                prep.into_inner(),
                 req,
                 resp,
                 sent_at,
@@ -544,7 +555,7 @@ const ACK_FIRST_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_s
 /// it would without the feature: the client gets PHP's own response.
 async fn ack_first_dispatch(
     state: &Arc<ServerState>,
-    prep: Box<PreparedFastLsapi>,
+    prep: Recycled<PreparedFastLsapi>,
     req: &Request,
     body: bytes::Bytes,
     slot: ack_first::Slot,
@@ -553,7 +564,7 @@ async fn ack_first_dispatch(
     use std::sync::atomic::Ordering::Relaxed;
     type Done = (
         crate::uring::monoio_lsapi::InlineDispatch,
-        Box<PreparedFastLsapi>,
+        Recycled<PreparedFastLsapi>,
     );
     let Ok(mut head) = http::Request::builder()
         .method(req.method().clone())
@@ -1084,7 +1095,7 @@ pub(super) fn prepare_fast_lsapi(
     {
         target.clone()
     } else {
-        allowed_script_target(&state.acl, &script_abs)?
+        allowed_script_target(&state.stat_cache, &state.acl, &script_abs)?
     };
     if script_through_withdrawn_symlink(&ctx, route_chain, &script_abs, &pinned) {
         return None;
@@ -1514,13 +1525,14 @@ pub(super) fn finish_fast_lsapi_inner(
         forget_script_memo(state, &prep, req, &resp);
         return Err(resp);
     }
-    // While the core has other PHP or this connection other streams, hand large compressible
-    // bodies back via `LsapiResume` so Tokio offloads compression off the core.
-    if (oncore_php_inflight() > 1 || live_streams > 1)
-        && (state.server.tuning.enable_dyn_gzip || state.server.tuning.enable_dyn_brotli)
+    // A large compressible body that would hold up this connection's other streams or the
+    // core's other requests goes back via `LsapiResume`, so that Tokio compresses it off the
+    // core, in the order the pages were rendered.
+    if (state.server.tuning.enable_dyn_gzip || state.server.tuning.enable_dyn_brotli)
         && matches!(resp.body(), hj_core::Body::Full(b) if b.len() > 48 * 1024)
         && !resp.headers().contains_key(http::header::CONTENT_ENCODING)
         && req.headers().contains_key(http::header::ACCEPT_ENCODING)
+        && (!page_core::keeps_page(oncore_php_inflight()) || live_streams > 1)
     {
         note_handback(req.method(), HANDBACK_LARGE_BODY);
         return Err(resp);
@@ -1616,7 +1628,9 @@ pub(super) fn finish_fast_lsapi_inner(
     // an extra `SystemTime::now()` vDSO call on every PHP response.
     resp = hj_core::stamp_date_at(resp, prep.ctx.request_time);
     apply_request_id_header(state, &prep.ctx, &mut resp);
-    if !state.request_id_header {
+    // H1 has no encoded block to replay: sharing would only make its writer keep a copy of
+    // every reply.
+    if !state.request_id_header && matches!(prep.proto, Proto::Http2 | Proto::Http3) {
         maybe_attach_lsapi_shared_headers(state.generation, &prep.script, &mut resp);
     }
     if let Some(t0) = finalize_sample {

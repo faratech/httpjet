@@ -2,7 +2,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use http_body_util::{BodyExt, channel::Channel, combinators::BoxBody};
+use hj_core::channel::{Channel, Sender};
+use http_body_util::{BodyExt, combinators::BoxBody};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     sync::oneshot,
@@ -10,7 +11,7 @@ use tokio::{
 };
 
 use hj_core::{
-    Body, BoxError, Handler, HandlerError, ReqCtx, Request, Response,
+    Body, Handler, HandlerError, ReqCtx, Request, Response,
     budget::{BodyBufferBudget, BodyBufferLease, DEFAULT_BODY_BUFFER_MEM},
 };
 use hj_lsapi::CgiEnvBuilder;
@@ -296,7 +297,7 @@ impl Handler for FastCgi {
             ));
             Body::Empty
         } else {
-            let (tx, channel) = Channel::<Bytes, BoxError>::new(8);
+            let (tx, channel) = Channel::new(8);
             tokio::spawn(pump_response(
                 conn,
                 wire,
@@ -616,7 +617,7 @@ async fn pump_response(
     mut conn: Conn,
     mut wire: BytesMut,
     prefix: Bytes,
-    mut tx: Option<http_body_util::channel::Sender<Bytes, BoxError>>,
+    mut tx: Option<Sender>,
     expected: Option<u64>,
     timeout: Duration,
     mut stderr_seen: usize,
@@ -691,7 +692,7 @@ async fn pump_response(
 }
 
 async fn feed(
-    tx: &mut Option<http_body_util::channel::Sender<Bytes, BoxError>>,
+    tx: &mut Option<Sender>,
     chunk: Bytes,
     sent: &mut u64,
     expected: Option<u64>,
@@ -1164,7 +1165,7 @@ mod tests {
         request
     }
 
-    async fn streamed_body(response: Response) -> Result<Bytes, BoxError> {
+    async fn streamed_body(response: Response) -> Result<Bytes, hj_core::BoxError> {
         match response.into_body() {
             Body::Stream(body) => body.collect().await.map(|body| body.to_bytes()),
             _ => panic!("expected streamed FastCGI body"),

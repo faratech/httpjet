@@ -14,7 +14,7 @@ hj-core = { workspace = true }
 hj-lsapi = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
-http-body-util = { workspace = true, features = ["channel"] }
+http-body-util = { workspace = true }
 async-trait = { workspace = true }
 libc = { version = "0.2" }
 thiserror = { workspace = true }

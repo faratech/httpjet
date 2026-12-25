@@ -1,17 +1,19 @@
-//! Work-conserving turns for multi-threaded ARM bridges. A turn never
-//! holds a request or a permit across a voluntary yield.
+//! How long a persistent pipeline worker goes on taking requests before it lets Tokio run
+//! something else. A turn never holds a request or a permit across a voluntary yield.
 use super::WorkerShard;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
+use tokio::runtime::RuntimeMetrics;
 
 pub(super) const BRIDGE_TURN: u8 = 4;
 const MAX_JOBS: u8 = 8;
 const BYTES: u64 = 64 * 1024;
 const TIME: Duration = Duration::from_micros(250);
 const WAIT: Duration = Duration::from_micros(128);
+const TURN: Duration = Duration::from_millis(1);
 
 const COUNT: usize = 64;
 pub(super) const NO_SLOT: u8 = u8::MAX;
@@ -84,10 +86,12 @@ enum Rule {
     None,
     Fixed(u8),
     Bounded,
+    /// Yield when Tokio's shared queue holds a task, or after [`TURN`]. While the workers'
+    /// queues never run dry, a request that became a task of its own runs only if they yield.
+    Waiting,
 }
 #[derive(Clone, Copy)]
 pub(super) struct BridgeTurn {
-    pub(super) parallel: bool,
     pub(super) taken: u8,
     rule: Rule,
     start: Option<Instant>,
@@ -104,7 +108,6 @@ enum End {
 }
 static BOUNDARIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-#[cfg(target_arch = "aarch64")]
 pub(crate) fn render(out: &mut String) {
     use std::fmt::Write as _;
     out.push_str("# TYPE httpjet_bridge_turns_total counter\n");
@@ -124,9 +127,9 @@ impl BridgeTurn {
     pub(super) fn new(rt: &tokio::runtime::Handle) -> Self {
         let count = rt.metrics().num_workers();
         let default = if cfg!(target_arch = "aarch64") {
-            ""
+            "4"
         } else {
-            "0"
+            "waiting"
         };
         Self::configured(
             count,
@@ -136,18 +139,15 @@ impl BridgeTurn {
         )
     }
     pub(super) fn configured(count: usize, setting: &str) -> Self {
-        let rule = if count < 2 {
-            Rule::None
-        } else {
-            match setting {
-                "0" => Rule::None,
-                "8" => Rule::Fixed(8),
-                "bounded" => Rule::Bounded,
-                _ => Rule::Fixed(BRIDGE_TURN),
-            }
+        let rule = match setting {
+            "0" => Rule::None,
+            "waiting" => Rule::Waiting,
+            _ if count < 2 => Rule::Waiting,
+            "8" => Rule::Fixed(8),
+            "bounded" => Rule::Bounded,
+            _ => Rule::Fixed(BRIDGE_TURN),
         };
         Self {
-            parallel: count > 1,
             taken: 0,
             rule,
             start: None,
@@ -159,18 +159,28 @@ impl BridgeTurn {
         self.rule == Rule::Bounded
     }
     #[inline]
-    pub(super) async fn begin_bridge_job(&mut self) {
-        let Rule::Fixed(interval) = self.rule else {
-            return;
-        };
-        if self.taken == interval {
-            self.taken = 0;
-            tokio::task::yield_now().await;
+    pub(super) async fn begin_bridge_job(&mut self, runtime: &RuntimeMetrics) {
+        match self.rule {
+            Rule::Fixed(interval) => {
+                if self.taken == interval {
+                    self.taken = 0;
+                    tokio::task::yield_now().await;
+                }
+                self.taken += 1;
+            }
+            Rule::Waiting => {
+                let now = Instant::now();
+                let start = *self.start.get_or_insert(now);
+                if runtime.global_queue_depth() != 0 || now - start >= TURN {
+                    self.start = None;
+                    tokio::task::yield_now().await;
+                }
+            }
+            Rule::None | Rule::Bounded => {}
         }
-        self.taken += 1;
     }
     pub(super) fn idle(&mut self) {
-        if self.bounded() {
+        if matches!(self.rule, Rule::Bounded | Rule::Waiting) {
             self.taken = 0;
             self.start = None;
             self.bytes = 0;
@@ -208,12 +218,14 @@ impl BridgeTurn {
             None
         }
     }
-    pub(super) async fn advance(&mut self, shards: &[WorkerShard], next: &mut usize) {
-        if !self.parallel || self.rule == Rule::None {
-            return;
-        }
+    pub(super) async fn advance(
+        &mut self,
+        shards: &[WorkerShard],
+        next: &mut usize,
+        runtime: &RuntimeMetrics,
+    ) {
         if !self.bounded() {
-            self.begin_bridge_job().await;
+            self.begin_bridge_job(runtime).await;
             return;
         }
         if self.taken == 0 {
@@ -319,21 +331,22 @@ mod tests {
             ages.offer(ages.epoch);
         }
         let mut turn = BridgeTurn::configured(2, "bounded");
+        let runtime = tokio::runtime::Handle::current().metrics();
         let mut cursor = 0;
         turn.claimed();
         // Keep the real-time cutoff out of this age-only test even on a
         // descheduled test worker. The simultaneous time boundary is tested
         // separately with explicit instants.
         turn.start = Some(Instant::now() + Duration::from_secs(60));
-        turn.advance(&shards, &mut cursor).await;
+        turn.advance(&shards, &mut cursor, &runtime).await;
         assert_eq!(cursor, 1);
         assert_eq!(turn.taken, 1, "urgency must not reset the fairness budget");
         cursor = 0;
         turn.claimed();
-        turn.advance(&shards, &mut cursor).await;
+        turn.advance(&shards, &mut cursor, &runtime).await;
         assert_eq!(cursor, 0);
         turn.claimed();
-        turn.advance(&shards, &mut cursor).await;
+        turn.advance(&shards, &mut cursor, &runtime).await;
         assert_eq!(cursor, 1);
     }
 
@@ -342,8 +355,9 @@ mod tests {
         let mut turn = BridgeTurn::configured(2, "bounded");
         turn.claimed();
         turn.bytes = BYTES;
+        let runtime = tokio::runtime::Handle::current().metrics();
         let mut cursor = 0;
-        turn.advance(&[], &mut cursor).await;
+        turn.advance(&[], &mut cursor, &runtime).await;
         assert_eq!(turn.taken, 0);
         assert!(turn.start.is_none());
     }

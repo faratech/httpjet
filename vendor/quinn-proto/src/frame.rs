@@ -576,7 +576,12 @@ impl Iter {
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
         Ok(match ty {
-            FrameType::PADDING => Frame::Padding,
+            FrameType::PADDING => {
+                // A frame is one zero byte, and a padded packet has about a thousand.
+                let run = leading_zeros(&self.bytes);
+                self.bytes.advance(run);
+                Frame::Padding
+            }
             FrameType::RESET_STREAM => Frame::ResetStream(ResetStream {
                 id: self.bytes.get()?,
                 error_code: self.bytes.get()?,
@@ -745,6 +750,16 @@ impl Iterator for Iter {
             }
         }
     }
+}
+
+fn leading_zeros(buf: &[u8]) -> usize {
+    let (words, _) = buf.as_chunks::<16>();
+    let words = words
+        .iter()
+        .take_while(|&&word| u128::from_ne_bytes(word) == 0)
+        .count();
+    let rest = &buf[words * 16..];
+    words * 16 + rest.iter().take_while(|&&byte| byte == 0).count()
 }
 
 #[derive(Debug)]
@@ -950,6 +965,21 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn a_run_of_padding_is_one_frame() {
+        for run in [1, 2, 15, 16, 17, 33, 1200] {
+            let mut buf = vec![0; run];
+            buf.push(FrameType::PING.0 as u8);
+            buf.extend(vec![0; run]);
+            let frames = frames(buf);
+            assert_matches!(
+                frames[..],
+                [Frame::Padding, Frame::Ping, Frame::Padding],
+                "{run}"
+            );
+        }
     }
 
     #[test]

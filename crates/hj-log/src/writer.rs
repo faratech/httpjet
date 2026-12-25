@@ -456,6 +456,29 @@ fn prune_old(cfg: &RollConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Sleep until `deadline` without waiting on the channel, then take the first message queued
+/// meanwhile. A receiver blocked on `rx` costs every sender a futex wake, on the request path, and
+/// this thread a wake-up per line. [`crate::LoggerStateInner::wake_writer`] ends the nap early for
+/// a message that cannot wait.
+fn nap(rx: &flume::Receiver<Msg>, deadline: Instant) -> Option<Msg> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            std::thread::park_timeout(left);
+        }
+        match rx.try_recv() {
+            Ok(next) => return Some(next),
+            Err(flume::TryRecvError::Empty) if !left.is_zero() => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// `HJ_LOG_NAP=0` waits on the channel inside the coalescing window instead.
+fn naps() -> bool {
+    std::env::var_os("HJ_LOG_NAP").is_none_or(|v| v != "0")
+}
+
 /// Drain `rx` until all senders drop or a [`Msg::Shutdown`] arrives.
 ///
 /// If the file cannot be opened initially we still consume the channel (logging
@@ -501,6 +524,10 @@ fn run_with_archiver(
     // still reach stdout via the fmt layer, which would flood. Cap to 1 per 5 s.
     let mut last_write_err: Option<Instant> = None;
     let mut rendered = Vec::new();
+    let mut spent: Vec<Vec<u8>> = Vec::with_capacity(crate::LINE_BUF_BATCH);
+    let _ = state.writer.set(std::thread::current());
+    // A syslog sink gets each line as it arrives, not a batch at the end of the window.
+    let naps = coalesce_access && syslog.is_none() && naps();
 
     while let Ok(first) = rx.recv() {
         // Drain queued records as one burst. Access logging can keep a partial
@@ -573,6 +600,7 @@ fn run_with_archiver(
                 }
                 Some(Msg::Shutdown(ack)) => {
                     state.close();
+                    state.give_line_bufs(&mut spent);
                     if let Some(w) = writer.as_mut() {
                         let _ = w.flush();
                         w.finish_archive_jobs();
@@ -636,6 +664,12 @@ fn run_with_archiver(
                 {
                     bytes.clear();
                     let _ = state.chunk_tx.try_send(bytes);
+                } else if crate::LoggerStateInner::is_line_buf(&bytes) {
+                    bytes.clear();
+                    spent.push(bytes);
+                    if spent.len() == crate::LINE_BUF_BATCH {
+                        state.give_line_bufs(&mut spent);
+                    }
                 }
             }
             if let Some(line) = to_write
@@ -698,9 +732,14 @@ fn run_with_archiver(
                 {
                     // Reopen and shutdown are still consumed in FIFO order,
                     // with their existing flush before changing the file.
-                    match rx.recv_deadline(deadline) {
-                        Ok(next) => msg = Some(next),
-                        Err(_) => break,
+                    let next = if naps {
+                        nap(&rx, deadline)
+                    } else {
+                        rx.recv_deadline(deadline).ok()
+                    };
+                    match next {
+                        Some(next) => msg = Some(next),
+                        None => break,
                     }
                 }
                 Err(_) => break,
@@ -709,6 +748,7 @@ fn run_with_archiver(
         if wrote_line && let Some(w) = writer.as_mut() {
             let _ = w.flush();
         }
+        state.give_line_bufs(&mut spent);
         if let Some(w) = writer.as_mut() {
             w.reap_archive_jobs();
         }

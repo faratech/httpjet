@@ -622,6 +622,44 @@ struct ZstdContext {
     search_log: u32,
 }
 
+/// Contexts of ended threads. The blocking pool ends its threads after ten idle seconds, and
+/// at the levels of a stored variant each new one then built up to 5 MB of tables again.
+static SPARE_ZSTD: std::sync::Mutex<Vec<ZstdContext>> = std::sync::Mutex::new(Vec::new());
+const SPARE_ZSTD_KEPT: usize = 4;
+
+/// The calling thread's context, passed on when the thread ends.
+#[derive(Default)]
+struct ThreadZstd(Option<ZstdContext>);
+
+impl ThreadZstd {
+    fn get(&mut self, level: i32) -> Option<&mut ZstdContext> {
+        if self.0.is_none() {
+            let spare = SPARE_ZSTD.lock().ok().and_then(|mut spare| spare.pop());
+            self.0 = match spare {
+                Some(ctx) => Some(ctx),
+                None => Some(ZstdContext {
+                    compressor: zstd::bulk::Compressor::new(level).ok()?,
+                    level,
+                    capped: false,
+                    search_log: 0,
+                }),
+            };
+        }
+        self.0.as_mut()
+    }
+}
+
+impl Drop for ThreadZstd {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take()
+            && let Ok(mut spare) = SPARE_ZSTD.lock()
+            && spare.len() < SPARE_ZSTD_KEPT
+        {
+            spare.push(ctx);
+        }
+    }
+}
+
 thread_local! {
     /// Per-thread reused zstd compression context. zstd's `bulk::Compressor`
     /// "re-uses the zstd context between jobs to avoid re-allocations", so the
@@ -635,8 +673,8 @@ thread_local! {
     /// because the pooled context outlives any single `Levels`; so is the window
     /// cap (the `bool`: whether [`zstd_window_log`] is applied), which a level
     /// change does not clear.
-    static ZSTD_CCTX: std::cell::RefCell<Option<ZstdContext>> =
-        std::cell::RefCell::new(None);
+    static ZSTD_CCTX: std::cell::RefCell<ThreadZstd> =
+        const { std::cell::RefCell::new(ThreadZstd(None)) };
 }
 
 /// RFC 9659 §3: HTTP `zstd` decoders need not support a window above 8 MiB,
@@ -679,15 +717,7 @@ fn zstd_into_with_search(
     use zstd::zstd_safe::CParameter;
     ZSTD_CCTX.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(ZstdContext {
-                compressor: zstd::bulk::Compressor::new(level).ok()?,
-                level,
-                capped: false,
-                search_log: 0,
-            });
-        }
-        let ctx = slot.as_mut()?;
+        let ctx = slot.get(level)?;
         if ctx.level != level {
             ctx.compressor.set_compression_level(level).ok()?;
             ctx.level = level;
@@ -711,7 +741,7 @@ fn zstd_into_with_search(
 }
 
 /// Compress a buffer with brotli at the given quality (0-11) and window log.
-/// `CompressorWriter::into_inner` performs the brotli FINISH operation, so the
+/// `BrotliWriter::into_inner` performs the brotli FINISH operation, so the
 /// returned buffer is a complete, self-contained brotli stream.
 pub(crate) fn brotli_bytes(input: &[u8], quality: u32, lgwin: u32) -> Vec<u8> {
     brotli_into(
@@ -723,10 +753,9 @@ pub(crate) fn brotli_bytes(input: &[u8], quality: u32, lgwin: u32) -> Vec<u8> {
 }
 
 fn brotli_into(input: &[u8], quality: u32, lgwin: u32, out: Vec<u8>) -> Vec<u8> {
-    use brotli::CompressorWriter;
     use std::io::Write;
 
-    let mut w = CompressorWriter::new(out, 4096, quality, lgwin);
+    let mut w = crate::brotli_tables::brotli_writer(out, quality, lgwin);
     // Writing to a Vec sink is infallible.
     let _ = w.write_all(input);
     w.into_inner()
@@ -836,6 +865,26 @@ mod tests {
         let g = gzip_bytes_level(&input, 6);
         assert_eq!(g.capacity(), g.len());
         assert_eq!(decode_bytes(Encoding::Gzip, &g).unwrap(), input);
+    }
+
+    #[test]
+    fn a_context_of_an_ended_thread_encodes_like_a_new_one() {
+        let input = b"<li>a page encoded on several threads</li>".repeat(2000);
+        let expect = |level| zstd::bulk::compress(&input, level).unwrap();
+        for level in [15, 3, 9, 1] {
+            let encoded = std::thread::scope(|scope| {
+                let encode = || zstd_bytes_level(&input, level);
+                scope.spawn(encode).join().unwrap()
+            });
+            assert_eq!(encoded.unwrap(), expect(level), "level {level}");
+        }
+        let short = std::thread::scope(|scope| {
+            let encode = || encode_compact_zstd_short_search(&input);
+            scope.spawn(encode).join().unwrap()
+        });
+        assert_eq!(unzstd(&short.unwrap()), input);
+        assert_eq!(zstd_bytes_level(&input, 15).unwrap(), expect(15));
+        assert!(SPARE_ZSTD.lock().unwrap().len() <= SPARE_ZSTD_KEPT);
     }
 
     #[test]

@@ -72,8 +72,9 @@ pub(crate) fn spawn(work: impl Future<Output = ()> + 'static) {
     let id = tasks.next_id.get();
     tasks.next_id.set(id + 1);
     tasks.wakers.borrow_mut().insert(id, None);
+    // Closed connections leave their memory to new ones.
     monoio::spawn(CoreTask {
-        work: Some(work),
+        work: Some(hj_core::Recycled::new(work)),
         polled: false,
         registration: Registration { id, tasks },
     });
@@ -101,6 +102,8 @@ pub(super) async fn abandon_tasks() {
 struct Slot {
     count: Rc<Cell<usize>>,
     _permit: ConnectionPermit,
+    _held: Option<super::spread::Held>,
+    _served: super::idle_poll::Served,
 }
 
 impl Drop for Slot {
@@ -123,6 +126,7 @@ pub(super) fn track<F: Future<Output = ()>>(
     work: F,
     count: &Rc<Cell<usize>>,
     permit: ConnectionPermit,
+    held: Option<super::spread::Held>,
 ) -> impl Future<Output = ()> + use<F> {
     count.set(count.get() + 1);
     Tracked {
@@ -130,6 +134,8 @@ pub(super) fn track<F: Future<Output = ()>>(
         slot: Some(Slot {
             count: count.clone(),
             _permit: permit,
+            _held: held,
+            _served: super::idle_poll::Served::here(),
         }),
     }
 }
@@ -201,7 +207,7 @@ mod tests {
                 _space: [0; 4096],
             };
             let permit = ConnectionPermit::try_acquire(global.clone(), 1).unwrap();
-            let tracked = track(handler, &count, permit);
+            let tracked = track(handler, &count, permit, None);
             assert!(std::mem::size_of_val(&tracked) < std::mem::size_of::<Handler>() + 256);
             let mut task = Box::pin(tracked);
             assert_eq!(count.get(), 1);

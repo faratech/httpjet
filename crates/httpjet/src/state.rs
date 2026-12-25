@@ -1413,7 +1413,7 @@ impl ServerState {
         }
 
         // Parse Alt-Svc once (unparseable degrades to none) and build the transform pipeline.
-        let alt_svc = alt_svc.and_then(|s| http::HeaderValue::from_str(&s).ok());
+        let alt_svc = alt_svc.and_then(|s| hj_rewrite::constant_value(&s));
         let (vhost_expires, vhost_expires_enabled) = build_vhost_expires(&server);
         let expires_transform = build_expires_transform(
             &cd.expires,

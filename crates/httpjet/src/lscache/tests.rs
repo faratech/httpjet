@@ -2640,6 +2640,162 @@ fn public_publication_returns_before_install_and_holds_the_leader_until_settled(
     });
 }
 
+/// A bridged miss answers first and commits second. Until then the page is not served, its
+/// flight stays closed to followers, and a purge or a logout still wins over it.
+#[tokio::test]
+async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_meanwhile() {
+    for meanwhile in ["nothing", "tag purge", "purge all", "logout", "cancel"] {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("hj-after-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (state, mut ctx, store) =
+            cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+                cfg.store_path = Some(root.clone());
+                cfg.max_mem_bytes = 8 << 20;
+                cfg.max_disk_bytes = 8 << 20;
+                cfg.private_enabled = true;
+            });
+        store.load_from_disk(|_| {});
+        ctx.vhost = Arc::new(hj_core::config::VHostConfig {
+            cache_policy: Some(hj_core::config::VhostCachePolicy {
+                enable_cache: true,
+                enable_public: true,
+                enable_private: true,
+            }),
+            ..Default::default()
+        });
+        let private = meanwhile == "logout";
+        let get = Method::GET;
+        let cc = CacheCtx {
+            cookie: private.then_some("xf_user=1; xf_session=after-reply"),
+            ..page_cc(
+                &get,
+                "/later",
+                "https\nforum.example\n/later",
+                store.purge_epoch(),
+            )
+        };
+        let CacheOutcome::Miss(hash) = cache_lookup(&state, &ctx, &cc, None, false, None) else {
+            panic!("expected miss");
+        };
+        let Enter::Leader(guard) = state.page_cache_inflight.enter(hash, 0) else {
+            panic!("expected leader");
+        };
+        let Enter::Follower(waiter) = state.page_cache_inflight.enter(hash, 0) else {
+            panic!("expected follower");
+        };
+        let mut leader = Some(guard);
+        let page = http::Response::builder()
+            .status(200)
+            .header(CONTENT_TYPE, "text/html")
+            .header(
+                HDR_CACHE_CONTROL,
+                if private {
+                    "private,max-age=60"
+                } else {
+                    "public,max-age=60"
+                },
+            )
+            .header(HDR_TAG, "later")
+            .body(Body::Full(Bytes::from_static(b"<p>page</p>")))
+            .unwrap();
+        let (reply, mut after) = {
+            let mut request = std::pin::pin!(after_reply::scope(cache_store_leading(
+                &state,
+                &ctx,
+                &cc,
+                page,
+                &mut leader
+            )));
+            let reply = request.as_mut().await;
+            (reply, after_reply::take(request))
+        };
+        assert!(reply.headers().contains_key(ETAG));
+        assert!(!reply.headers().contains_key(HDR_TAG));
+        assert!(leader.is_none(), "the flight moves to the commit");
+        assert!(!waiter.is_completed());
+        assert_eq!(store.entry_count(), 0);
+        match meanwhile {
+            "tag purge" => {
+                store.purge_tags(&["later"]);
+            }
+            "purge all" => {
+                store.purge_all();
+            }
+            "logout" => {
+                let post = Method::POST;
+                let logout = CacheCtx {
+                    method: &post,
+                    ..cc
+                };
+                let gone = http::Response::builder()
+                    .status(303)
+                    .header(SET_COOKIE, "xf_user=deleted; Max-Age=0; Path=/")
+                    .body(Body::Empty)
+                    .unwrap();
+                let _ = cache_store(&state, &ctx, &logout, gone).await;
+            }
+            "cancel" => after = Default::default(),
+            _ => {}
+        }
+        after.run();
+        assert!(waiter.is_completed(), "{meanwhile}");
+        assert_eq!(
+            store.entry_count(),
+            u64::from(meanwhile == "nothing"),
+            "{meanwhile}"
+        );
+        assert_eq!(
+            matches!(
+                cache_lookup(&state, &ctx, &cc, None, false, None),
+                CacheOutcome::Hit(_)
+            ),
+            meanwhile == "nothing",
+            "{meanwhile}"
+        );
+        let idle = Duration::from_secs(1);
+        assert!(state.publications.close_and_drain(idle).await);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A caller that keeps its flight to itself ends it on return, so its page is stored by then.
+#[tokio::test]
+async fn a_store_whose_flight_stays_with_the_caller_is_not_deferred() {
+    let root = std::env::temp_dir().join(format!("hj-inplace-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (state, ctx, store) =
+        cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
+            cfg.store_path = Some(root.clone());
+            cfg.max_mem_bytes = 8 << 20;
+            cfg.max_disk_bytes = 8 << 20;
+        });
+    store.load_from_disk(|_| {});
+    let get = Method::GET;
+    let cc = page_cc(
+        &get,
+        "/now",
+        "https\nforum.example\n/now",
+        store.purge_epoch(),
+    );
+    assert!(matches!(
+        cache_lookup(&state, &ctx, &cc, None, false, None),
+        CacheOutcome::Miss(_)
+    ));
+    let page = http::Response::builder()
+        .status(200)
+        .header(CONTENT_TYPE, "text/html")
+        .header(HDR_CACHE_CONTROL, "public,max-age=60")
+        .body(Body::Full(Bytes::from_static(b"<p>page</p>")))
+        .unwrap();
+    let _ = after_reply::scope(cache_store(&state, &ctx, &cc, page)).await;
+    assert_eq!(store.entry_count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn publication_rejects_cookies_conditions_and_personalized_variants() {
     let m = Method::GET;

@@ -28,6 +28,16 @@ upgrade each pair together so the deduplicated graph cannot silently split again
 
 In `quinn-proto`, a send acknowledgement that starts at the outstanding prefix can release it directly when the deferred range set is empty. Gaps and pending acknowledgements still use the ordered merge. Recycled send streams keep space for at most four empty segment descriptors each, with up to 64 streams per connection. Reset drops any payload and clears the ranges. When rebasing, run the send-buffer tests against the bytewise reference, including partially overlapping acknowledgements and out-of-order delivery.
 
+`quinn-proto` also builds packets with less per-packet work. `poll_transmit` sets the loss detection timer once per transmit instead of after every packet (`settle_loss_timer`, before `total_sent` grows). `populate_packet` and `write_stream_frames` fill the caller's `SentFrames` instead of returning it: the returned copy was read back in wider loads than it had been written with, which waits until the packet's payload copy has left the store buffer. The per-packet `send` span is built only when trace logging is on.
+
+`quinn-proto`'s pacer lets a connection with nothing in flight send a burst to a near peer: 64 KiB, halved for every 16 ms of round trip (`HJ_QUIC_BURST_RTT_LOG`, default 14; 0 keeps upstream's bursts), within the congestion window. It paces at two windows per round trip instead of 1.25 while the window is below half the slow start threshold (`Controller::in_early_slow_start`, cubic and new_reno). `Connection::send_wait` says what unsent data waits for, and `Connection::finishes_within` whether it fits into a number of datagrams.
+
+In early slow start the window also grows while the application has nothing more to send, as long as it is less than twice what is in flight (`Connection::window_in_use`, as `tcp_is_cwnd_limited` does for TCP). Upstream stops its growth as soon as one transmit finds nothing to send. With the bursts above that held the window at the size of one burst, and several files at once then waited for it: 8.5% less throughput on 64 KiB files at 10 ms round trip than without the bursts, and 9% more with this rule.
+
+`quinn-proto` opens a stream with the `Recv` that was freed last (`get_or_insert_recv`), up to 64 per connection. Upstream gives a freed one to the stream its peer may open last, so a connection allocates one for each of the streams it allows and then goes round all of them. A closed connection leaves its two stream tables, already sized, and up to eight stream halves of each kind to the next one on its thread (`Spare` in `streams/state.rs`, 16 per thread); everything in them is reset. A `Recv` keeps its buffer list only up to 32 entries.
+
+`quinn-proto` reads a run of PADDING as one frame (`Iter::try_next` in `frame.rs`). Upstream goes through the frame loop once per byte, about a thousand times for each padded packet of a new connection.
+
 ## Current upstream bases
 
 Use the crate's package directory within the upstream tree. The versions in
@@ -130,6 +140,18 @@ which entered the kernel with an empty submission queue before the task could ru
 task-run invariant is unchanged). Kill switch: env `HJ_MONOIO_WAKE_DRAIN=0`. Carry this hunk
 through every monoio refresh.
 
+## monoio (uring driver): poll for a moment before sleeping
+
+`vendor/monoio/src/driver/uring/mod.rs` `park_spin`, `poll_before_sleep` and their two calls in
+`inner_park`, with `monoio::hold_park_spin` exported from `lib.rs`. Before a blocking wait the
+thread submits what is queued and watches the completion queue for up to `HJ_PARK_SPIN_US`
+microseconds (default 15, 0 turns it off, 100 is the most). `Luck` stops a thread whose polls find
+nothing (then one poll in up to 1,024 waits) and one that other programs keep taking off its CPU
+(`ru_nivcsw`, looked at every 256 polls: at 4 or more it sleeps at once for 8,192 waits). httpjet
+holds it while the core serves more than two connections or waits for PHP
+(`crates/httpjet/src/uring/idle_poll.rs`). The unit tests (`park_spin_tests`) don't run with the
+workspace: compile the two modules alone with `rustc --test`.
+
 ### monoio: a timer takes the waker of its latest poll (2026-12-22, #1474)
 
 `time/driver/entry.rs` `StateCell::poll`: upstream keeps the waker of the first poll and ignores
@@ -197,6 +219,19 @@ simultaneously hold 128–384 16 KiB TLS record buffers per worker; capping the 
 `clear_highpages` page-zeroing faults (~12.7% CPU on 40 KiB H2 page-cache bursts). Raising the
 bounded thread-local pool caps eliminates those faults while staying bounded per worker. Carry
 these constants through refreshes.
+
+### monoio: `RecvMultiStream::stop` (2026-12-24)
+
+`monoio/src/driver/uring/buf_ring.rs`: cancels a multishot receive without dropping its stream, so
+the owner still gets what arrived before the cancel took effect; the stream then ends with
+`ECANCELED` or `Rearm`. `StandingRecv` (httpjet `uring/directio.rs`) changes a connection over to
+single receives with it. Carry this hunk through refreshes.
+
+### monoio: `write_fixed` sends (2026-12-24)
+
+`WriteFixed` is a `IORING_OP_SEND` with `MSG_NOSIGNAL` instead of a `IORING_OP_WRITE`: the same
+bytes and the same partial results, without the file layer in between (1-2% more small H1 replies on a
+full core). It therefore takes sockets only.
 
 ### monoio: `write_fixed` (`IOSQE_FIXED_FILE`) for registered socket descriptors (2026-12-08)
 

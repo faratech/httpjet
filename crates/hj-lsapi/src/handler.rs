@@ -71,12 +71,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http_body_util::channel::{Channel, Sender};
+use hj_core::channel::{Channel, Sender};
 use http_body_util::combinators::BoxBody;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use hj_core::{Body, BoxError, Handler, HandlerError, ReqCtx, Request, Response};
+use hj_core::{Body, BoxError, Handler, HandlerError, Recycled, ReqCtx, Request, Response};
 
 use crate::body_writer::{BodyWriteError, ScannedBodyWriter};
 use crate::cgi::CgiEnvBuilder;
@@ -513,15 +513,23 @@ pub enum LsapiOutcome {
 /// socket or a response, so it cannot be cloned; the first [`Self::take`] gets it and
 /// later callers find nothing.
 #[derive(Clone)]
-pub struct LsapiResume(Arc<parking_lot::Mutex<Option<LsapiOutcome>>>);
+pub struct LsapiResume(Arc<parking_lot::Mutex<Option<Recycled<LsapiOutcome>>>>);
 
 impl LsapiResume {
     pub fn new(outcome: LsapiOutcome) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(Some(outcome))))
+        Self(Arc::new(parking_lot::Mutex::new(Some(Recycled::new(
+            outcome,
+        )))))
     }
 
     pub fn take(&self) -> Option<LsapiOutcome> {
-        self.0.lock().take()
+        let outcome = self.0.lock().take()?;
+        Some(outcome.into_inner())
+    }
+
+    /// Whether the script is done and its whole response is here.
+    pub fn is_whole(&self) -> bool {
+        matches!(self.0.lock().as_deref(), Some(LsapiOutcome::Done { .. }))
     }
 }
 
@@ -2457,7 +2465,7 @@ impl Lsapi {
         guard.deposit_write(write_half);
         let guard = Arc::new(guard);
         let cancel = Arc::new(tokio::sync::Notify::new());
-        let (tx, body) = Channel::<Bytes, BoxError>::new(8);
+        let (tx, body) = Channel::new(8);
         if let Some(slabs) = slabs {
             response
                 .extensions_mut()
@@ -2891,7 +2899,7 @@ impl Lsapi {
         // jobs/session/stats — ~100ms on real pages) before RESP_END, and without the
         // declared length every store/collect/egress path waits that out on the
         // client's clock.
-        let (tx, channel) = Channel::<Bytes, BoxError>::new(8);
+        let (tx, channel) = Channel::new(8);
         if let Some(slabs) = slabs {
             response
                 .extensions_mut()
@@ -3190,7 +3198,7 @@ async fn drain_unsplit_tail(
 /// carries bytes the inline drain already saw past the declared length.
 async fn pump_body(
     tail: ResponseTail,
-    tx: Option<Sender<Bytes, BoxError>>,
+    tx: Option<Sender>,
     prelude: Vec<Bytes>,
     mut sent: u64,
     mut over_delivered: bool,
@@ -3349,7 +3357,7 @@ enum FeedOutcome {
 /// Forward one RESP_STREAM chunk to the consumer, ending the consumer's body
 /// (dropping the sender) the moment the declared Content-Length is reached.
 async fn feed_chunk(
-    tx: &mut Option<Sender<Bytes, BoxError>>,
+    tx: &mut Option<Sender>,
     sent: &mut u64,
     declared_len: Option<u64>,
     over_delivered: &mut bool,

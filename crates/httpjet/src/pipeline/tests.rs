@@ -632,12 +632,13 @@ fn script_target_is_resolved_once_denied_and_pinned_for_lsapi() {
     let mut security = hj_core::config::Security::default();
     security.access_deny_dir = vec![format!("{}/*", denied.display())];
     let acl = hj_acl::AccessControl::from_security(&security).unwrap();
-    assert!(allowed_script_target(&acl, &script).is_none());
+    let stats = crate::statcache::StatCache::new(std::time::Duration::from_secs(60));
+    assert!(allowed_script_target(&stats, &acl, &script).is_none());
 
     let allowed = public.join("allowed.php");
     std::fs::write(&allowed, b"<?php echo 2;").unwrap();
     assert_eq!(
-        allowed_script_target(&acl, &allowed).unwrap(),
+        allowed_script_target(&stats, &acl, &allowed).unwrap(),
         std::fs::canonicalize(&allowed).unwrap()
     );
 
@@ -647,12 +648,12 @@ fn script_target_is_resolved_once_denied_and_pinned_for_lsapi() {
     std::fs::write(&first, b"first-script").unwrap();
     std::fs::write(&second, b"second-script").unwrap();
     symlink(&first, &switch).unwrap();
-    let pinned = allowed_script_target(&acl, &switch).unwrap();
+    let pinned = allowed_script_target(&stats, &acl, &switch).unwrap();
     std::fs::remove_file(&switch).unwrap();
     symlink(&second, &switch).unwrap();
     assert_eq!(std::fs::read(&pinned).unwrap(), b"first-script");
     assert_eq!(
-        allowed_script_target(&acl, &switch).unwrap(),
+        allowed_script_target(&stats, &acl, &switch).unwrap(),
         std::fs::canonicalize(&second).unwrap()
     );
     std::fs::remove_dir_all(root).ok();

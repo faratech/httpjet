@@ -223,6 +223,10 @@ impl Controller for Cubic {
         self.window
     }
 
+    fn in_early_slow_start(&self) -> bool {
+        self.window < self.ssthresh / 2
+    }
+
     fn metrics(&self) -> super::ControllerMetrics {
         super::ControllerMetrics {
             congestion_window: self.window(),

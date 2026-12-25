@@ -45,6 +45,8 @@ pub use driver::IoUringDriver;
 pub use driver::uring::buf_ring;
 #[cfg(all(target_os = "linux", feature = "iouring"))]
 pub use driver::uring::dropped_multishot_accepts;
+#[cfg(all(target_os = "linux", feature = "iouring"))]
+pub use driver::uring::hold_park_spin;
 #[cfg(feature = "legacy")]
 pub use driver::LegacyDriver;
 #[cfg(all(target_os = "linux", feature = "iouring"))]

@@ -30,7 +30,7 @@ use http_body_util::BodyExt;
 use std::borrow::Cow;
 
 use hj_compress::{
-    ACCEPT_ENCODING_ENV, AcceptEncoding, Encoding, decode_bytes_bounded, decode_bytes_sized,
+    ACCEPT_ENCODING_ENV, AcceptEncoding, Encoding, decode_bytes_bounded, decode_bytes_transient,
 };
 use hj_core::budget::{BodyBufferBudget, BodyBufferLease};
 use hj_core::{Body, FileBody, ReqCtx, Request, Response};
@@ -43,6 +43,7 @@ use hj_rewrite::{CacheKeyModifier, Htaccess, chain_cacheable_for_default};
 
 use crate::state::{DictSkip, ServerState, XfCapsuleSafeGetMode};
 
+pub(crate) mod after_reply;
 mod fill_chunks;
 mod hit;
 pub(crate) mod publication;
@@ -422,7 +423,8 @@ fn is_control_header(name: &HeaderName) -> bool {
 
 /// Whether `headers` carries any internal control header (see [`is_control_header`]).
 pub(crate) fn has_control_header(headers: &HeaderMap) -> bool {
-    CONTROL_HEADER_NAMES.iter().any(|h| headers.contains_key(h))
+    // One look at each of a reply's few names costs less than a hash lookup per control header.
+    headers.keys().any(is_control_header)
 }
 
 /// Joins a tag to the vhost it is scoped to. A control byte, so no header value (and
@@ -1929,9 +1931,8 @@ fn spawn_variant_fill(
                     stored
                 } else {
                     let max = usize::try_from(store.config().max_obj_bytes).unwrap_or(usize::MAX);
-                    let decoded = matching_dict(&state, entry.dict_gen)
-                        .and_then(|d| d.decode(stored.as_ref(), max))?;
-                    Bytes::from(decoded)
+                    matching_dict(&state, entry.dict_gen)
+                        .and_then(|d| d.decode_transient(stored.as_ref(), max))?
                 };
                 let variants = hit::precompress_variants(
                     &state,
@@ -1950,7 +1951,7 @@ fn spawn_variant_fill(
                             .iter()
                             .find_map(|(tok, b)| {
                                 Encoding::from_token(tok).and_then(|e| {
-                                    decode_bytes_sized(
+                                    decode_bytes_transient(
                                         e,
                                         b,
                                         store.config().max_obj_bytes,
@@ -1958,7 +1959,7 @@ fn spawn_variant_fill(
                                     )
                                 })
                             })
-                            .filter(|id| id.as_slice() == body.as_ref())
+                            .filter(|id| id.as_ref() == body.as_ref())
                             .and(u32::try_from(body.len()).ok())
                     })
                     .flatten();
@@ -4468,18 +4469,32 @@ pub async fn cache_store(
     cc: &CacheCtx<'_>,
     resp: Response,
 ) -> Response {
-    cache_store_leading(state, ctx, cc, resp, &mut None).await
+    // The caller may hold a flight it does not pass on, which ends when it returns: the
+    // entry has to exist by then.
+    store_reply(state, ctx, cc, resp, &mut None, false).await
 }
 
-/// [`cache_store`] for the single-flight leader of this key. A miss stored while it streams
-/// (`--page-cache-stream-fill-vhosts`) takes `leader` along, so followers wake only once the
-/// entry exists; otherwise `leader` is left for the caller to drop.
+/// [`cache_store`] for the single-flight leader of this key, or a request that leads none. A
+/// store that finishes after this returns (while the miss streams, or once its reply is
+/// sent) takes `leader` along, so followers wake only once the entry exists; otherwise
+/// `leader` is left for the caller to drop.
 pub async fn cache_store_leading(
+    state: &Arc<ServerState>,
+    ctx: &ReqCtx,
+    cc: &CacheCtx<'_>,
+    resp: Response,
+    leader: &mut Option<InflightLeader>,
+) -> Response {
+    store_reply(state, ctx, cc, resp, leader, true).await
+}
+
+async fn store_reply(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     cc: &CacheCtx<'_>,
     mut resp: Response,
     leader: &mut Option<InflightLeader>,
+    may_defer: bool,
 ) -> Response {
     #[cfg(feature = "otel")]
     let _trace_stage = crate::otel::stage(crate::otel::StageKind::CacheStore);
@@ -5398,8 +5413,7 @@ pub async fn cache_store_leading(
                         state.page_cache_admission.record(entry.key_hash);
                     }
                 }
-                let offer = ((state.publications.supports(bytes.len())
-                    || store.shadow().is_some())
+                let queue = (state.publications.supports(bytes.len()) || store.shadow().is_some())
                     && leader.is_some()
                     && !esi_template
                     && capsule_control.is_none()
@@ -5408,14 +5422,36 @@ pub async fn cache_store_leading(
                         .extensions
                         .get::<hj_core::trailers::ForwardTrailers>()
                         .is_none()
-                    && publication::anonymous(cc, &parts.headers))
-                .then_some(publication::Offer {
-                    leader,
-                    submitted: &mut submitted,
-                    vhost: &ctx.vhost_name,
-                    content_type: &content_type,
-                    exact_body,
-                });
+                    && publication::anonymous(cc, &parts.headers);
+                // Nothing later in the request may look for the entry or wait on its flight:
+                // no template assembly, extension or second entry of the same render.
+                let after_reply = may_defer
+                    && !queue
+                    && status == 200
+                    && store.has_disk()
+                    && !esi_template
+                    && !(capsule_control.is_some() && state.xf_capsule.dedicated_store)
+                    && state.extensions.is_empty()
+                    && leader.as_ref().is_none_or(|l| !l.buffered_only())
+                    && after_reply::available();
+                let handoff = if queue {
+                    Handoff::Queue(publication::Offer {
+                        leader,
+                        submitted: &mut submitted,
+                        vhost: &ctx.vhost_name,
+                        content_type: &content_type,
+                        exact_body,
+                    })
+                } else if after_reply {
+                    Handoff::AfterReply {
+                        leader,
+                        submitted: &mut submitted,
+                        vhost: &ctx.vhost_name,
+                        content_type: &content_type,
+                    }
+                } else {
+                    Handoff::Now
+                };
                 finalize_targets.extend(store_admitted(
                     state,
                     store,
@@ -5424,7 +5460,7 @@ pub async fn cache_store_leading(
                     build_headers,
                     inline_at_rest.map_or(AtRest::Background, AtRest::Inline),
                     &mut pre_encoded,
-                    offer,
+                    handoff,
                 ));
             }
         }
@@ -5562,7 +5598,7 @@ impl InspectedCacheFill {
             || fill.headers,
             AtRest::Background,
             &mut None,
-            None,
+            Handoff::Now,
         );
         if !fill.esi_template
             && let Some(target) = stored
@@ -5589,6 +5625,21 @@ enum AtRest<'a> {
     Streamed(Bytes),
 }
 
+/// Who commits an admitted entry, and when.
+enum Handoff<'a> {
+    /// The caller, before it returns.
+    Now,
+    /// The bounded background writers, as far as they accept it.
+    Queue(publication::Offer<'a>),
+    /// The same thread, once the reply has been handed to the transport.
+    AfterReply {
+        leader: &'a mut Option<InflightLeader>,
+        submitted: &'a mut bool,
+        vhost: &'a str,
+        content_type: &'a str,
+    },
+}
+
 /// Read only around synchronous encoding on the same thread.
 fn thread_ns() -> u64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
@@ -5598,7 +5649,7 @@ fn thread_ns() -> u64 {
 }
 
 /// Admit and store `entry` with `bytes` as its body. Only build headers after
-/// admission. A queued fill takes responsibility for its own finalization.
+/// admission. A fill handed off takes responsibility for its own finalization.
 #[allow(clippy::too_many_arguments)]
 fn store_admitted(
     state: &Arc<ServerState>,
@@ -5608,7 +5659,7 @@ fn store_admitted(
     headers: impl FnOnce() -> Vec<(HeaderName, HeaderValue)>,
     at_rest: AtRest<'_>,
     pre_encoded: &mut Option<Bytes>,
-    offer: Option<publication::Offer<'_>>,
+    handoff: Handoff<'_>,
 ) -> Option<FinalizeTarget> {
     use publication::Phase;
     let recorder = &state.publications;
@@ -5636,10 +5687,9 @@ fn store_admitted(
                 >= admission_threshold(entry.admit_base, bytes.len() as u64)
         }
     };
-    let mut decision = if admitted {
-        offer.as_ref().and_then(|o| o.demand(state, &entry))
-    } else {
-        None
+    let mut decision = match &handoff {
+        Handoff::Queue(offer) if admitted => offer.demand(state, &entry),
+        _ => None,
     };
     let admitted = admitted && !decision.is_some_and(|d| d.refuse);
     state.telemetry.record_cache_admission(admitted);
@@ -5697,11 +5747,6 @@ fn store_admitted(
     // is spent only on entries proven hot by being SERVED. Dictionary compression is NOT
     // deferred that way: it shrinks the entry's footprint in the capacity-bound file tier,
     // which it occupies whether or not it is ever served (see `spawn_store_finalize`).
-    let private_owner = match entry.scope {
-        PageScope::Private { owner_hash } => Some(owner_hash),
-        PageScope::Public => None,
-    };
-    let stored_at = Instant::now();
     let response = CachedResponse {
         status: entry.status,
         identity: entry.identity.clone(),
@@ -5717,19 +5762,77 @@ fn store_admitted(
         vary_cookie_name: String::new(),
         vary_value: String::new(),
         scope: entry.scope,
-        stored_at,
+        stored_at: Instant::now(),
         ttl: entry.ttl,
         swr: entry.swr,
         sie: entry.sie,
     };
-    let offer = offer.filter(|o| {
-        recorder.supports(response.body.len()) && store.has_disk() && o.eligible(&entry)
-    });
-    let fallback_generation = offer.as_ref().map(|_| state.generation);
-    let response = if let Some(offer) = offer {
-        offer.submit(state, &entry, response, !inline, sampled, decision)?
-    } else {
-        response
+    let (response, fallback_generation) = match handoff {
+        Handoff::Queue(offer)
+            if recorder.supports(response.body.len())
+                && store.has_disk()
+                && offer.eligible(&entry) =>
+        {
+            let response = offer.submit(state, &entry, response, !inline, sampled, decision)?;
+            (response, Some(state.generation))
+        }
+        Handoff::AfterReply {
+            leader,
+            submitted,
+            vhost,
+            content_type,
+        } => {
+            let Some(hold) = recorder.hold() else {
+                return commit_entry(state, store, entry, response, None, sampled, decision);
+            };
+            let render = store.begin_render(entry.render_epoch);
+            let leader = leader.take();
+            let finalize =
+                (!inline).then(|| (vhost.to_owned(), content_type.to_owned(), bytes.clone()));
+            let state = state.clone();
+            *submitted = true;
+            after_reply::defer(move || {
+                if let Some(store) = state.page_cache.as_ref()
+                    && let Some(target) =
+                        commit_entry(&state, store, entry, response, None, sampled, decision)
+                    && let Some((vhost, content_type, body)) = finalize
+                {
+                    spawn_store_finalize(&state, &vhost, vec![target], &body, &content_type);
+                }
+                drop((leader, render, hold));
+            });
+            return None;
+        }
+        Handoff::Queue(_) | Handoff::Now => (response, None),
+    };
+    commit_entry(
+        state,
+        store,
+        entry,
+        response,
+        fallback_generation,
+        sampled,
+        decision,
+    )
+}
+
+/// Write and publish an admitted entry, then withdraw it if its session ended or its vary
+/// decision was superseded meanwhile.
+fn commit_entry(
+    state: &ServerState,
+    store: &hj_pagecache::PageStore,
+    entry: PendingEntry,
+    response: CachedResponse,
+    fallback_generation: Option<u64>,
+    sampled: Option<Instant>,
+    decision: Option<hj_pagecache::shadow::Decision>,
+) -> Option<FinalizeTarget> {
+    use publication::Phase;
+    let recorder = &state.publications;
+    let stored_at = response.stored_at;
+    let private_owner = match entry.scope {
+        PageScope::Private { owner_hash } => Some(owner_hash),
+        PageScope::Public => None,
     };
     let mut timing = sampled.map(|_| hj_pagecache::store::StoreTiming::default());
     let stored = store.store_with_options(
@@ -5852,7 +5955,7 @@ impl FillCommit {
                     },
                     encoded.map_or(AtRest::Background, AtRest::Streamed),
                     &mut None,
-                    None,
+                    Handoff::Now,
                 );
                 if let Some(target) = stored {
                     fill_chunks::STORED

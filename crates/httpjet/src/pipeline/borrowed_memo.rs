@@ -267,6 +267,7 @@ pub(crate) fn probe_borrowed_h2_memo(
                     throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some());
                 let batch_seeded = visit(&hint.headers, &body, batch_eligible);
                 if !(batch_eligible && batch_seeded) {
+                    page_core::note_requests(1);
                     state
                         .metrics
                         .fast_memo_hits
@@ -368,6 +369,7 @@ pub(crate) fn commit_borrowed_h2_memo_batch(
         if hint.template_id != template_id {
             return;
         }
+        page_core::note_requests(u32::try_from(count).unwrap_or(u32::MAX));
         state
             .metrics
             .fast_memo_hits
@@ -608,6 +610,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     }
                 }
             }
+            page_core::note_requests(1);
             visit(&hint.headers, &body, hint.date_override.as_ref());
             return BorrowedMemoOutcome::Hit;
         }
@@ -817,6 +820,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         if !visit(&hint.headers, &body) {
             return false;
         }
+        page_core::note_requests(1);
         if throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
             hint.batch
                 .get_or_insert_with(|| {
@@ -1104,6 +1108,7 @@ fn probe_borrowed_memo_inner(
         return None;
     };
     let (hit, client_ip, page, date_sec) = probed.ok()?;
+    page_core::note_requests(1);
     // Keep context-paced responses on their existing path in this first
     // prototype; H2's connection-wide pacer remains the only egress limiter.
     if hit.status != StatusCode::OK

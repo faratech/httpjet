@@ -338,6 +338,12 @@ impl RecvMultiStream {
         Ok(Self { op, ring })
     }
 
+    /// Ask the kernel to end the operation. Whatever it received before still comes from
+    /// `next_event`, then `ECANCELED` or `Rearm`: only that says that it is over.
+    pub fn stop(&mut self) {
+        self.op.cancel();
+    }
+
     /// Await the next multishot receive event, distinguishing real EOF from
     /// multishot termination requiring a re-arm.
     pub async fn next_event(&mut self) -> io::Result<RecvMultiEvent> {
@@ -707,12 +713,13 @@ struct WriteFixed<T> {
 
 impl<T: crate::buf::IoBuf> OpAble for WriteFixed<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        opcode::Write::new(
+        // A send skips the file layer that a write goes through on its way to the socket.
+        opcode::Send::new(
             types::Fixed(self.fixed.slot()),
             self.buf.read_ptr(),
             self.buf.bytes_init() as _,
         )
-        .offset(-1i64 as _)
+        .flags(libc::MSG_NOSIGNAL)
         .build()
     }
 

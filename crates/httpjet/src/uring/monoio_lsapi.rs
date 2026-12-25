@@ -13,14 +13,17 @@
 //! itself (a non-200, a purge header, an unbuffered or oversized body, a failure)
 //! is handed to the pipeline as an already-executed result instead.
 
-use std::cell::RefCell;
-use std::future::Future;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::os::unix::io::{FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::pin;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::Ordering;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -29,7 +32,7 @@ use hj_lsapi::handler::{MONOIO_INLINE_BODY_CAP, log_lsapi_stderr, parse_inline_r
 use hj_lsapi::proto::HOST_LSAPI_ENDIAN;
 use hj_lsapi::{
     LsapiPool, LsapiScript, MonoioPermit, MonoioPoolTarget, MonoioRelease, MonoioWorker,
-    PACKET_HEADER_LEN, PacketType, PoolPermit,
+    PACKET_HEADER_LEN, PacketType,
 };
 use monoio::buf::IoBufMut;
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
@@ -463,6 +466,175 @@ async fn connect_with_eagain_retry(path: &std::path::Path) -> std::io::Result<Un
     }
 }
 
+/// `HJ_LSAPI_LOCAL_HANDOFF=0` sends every slot through the pool-wide queue.
+static LOCAL_HANDOFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("HJ_LSAPI_LOCAL_HANDOFF").is_none_or(|v| v != "0")
+});
+
+/// What one serving core holds of a pool's slots, and its requests that wait for one.
+///
+/// A slot released to the pool-wide queue usually wakes a request on another core: once every
+/// slot is taken, that is a thread wake per request. A core therefore passes a slot straight to
+/// its own next request, but only within its share of the pool; the slots above the shares, and
+/// one share more for the Tokio pipeline, stay in the pool-wide queue, where the longest
+/// waiting request of any core gets them.
+struct CoreShare {
+    pool: Arc<LsapiPool>,
+    held: Cell<usize>,
+    waiters: RefCell<VecDeque<Rc<Waiter>>>,
+}
+
+struct Waiter {
+    granted: Cell<Option<LeasedPermit<'static>>>,
+    waker: RefCell<Waker>,
+}
+
+thread_local! {
+    static SHARES: RefCell<Vec<Rc<CoreShare>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl CoreShare {
+    fn of(pool: &Arc<LsapiPool>) -> Rc<Self> {
+        SHARES.with_borrow_mut(|shares| {
+            if let Some(share) = shares.iter().find(|s| Arc::ptr_eq(&s.pool, pool)) {
+                return Rc::clone(share);
+            }
+            // A pool replaced by a configuration reload is let go once its requests are done.
+            shares.retain(|s| Rc::strong_count(s) > 1);
+            let share = Rc::new(Self {
+                pool: Arc::clone(pool),
+                held: Cell::new(0),
+                waiters: RefCell::default(),
+            });
+            shares.push(Rc::clone(&share));
+            share
+        })
+    }
+
+    fn enqueue(&self, waiter: Rc<Waiter>) {
+        let mut waiters = self.waiters.borrow_mut();
+        if waiters.is_empty() {
+            self.pool.waiting_cores().fetch_add(1, Ordering::Relaxed);
+        }
+        waiters.push_back(waiter);
+    }
+
+    fn remove(
+        &self,
+        at: impl FnOnce(&VecDeque<Rc<Waiter>>) -> Option<usize>,
+    ) -> Option<Rc<Waiter>> {
+        let mut waiters = self.waiters.borrow_mut();
+        let at = at(&waiters)?;
+        let removed = waiters.remove(at);
+        if waiters.is_empty() {
+            self.pool.waiting_cores().fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Whether this core keeps a slot it gives up. The count includes that slot.
+    fn within_share(&self) -> bool {
+        let cores = self.pool.waiting_cores().load(Ordering::Relaxed);
+        self.held.get() <= self.pool.max_conns() / (cores + 1)
+    }
+}
+
+/// A slot counted in its core's share until it is given up or leaves the core.
+struct LeasedPermit<'a> {
+    permit: MonoioPermit<'a>,
+    share: HeldSlot,
+}
+
+struct HeldSlot(Rc<CoreShare>);
+
+impl HeldSlot {
+    fn new(share: Rc<CoreShare>) -> Self {
+        share.held.set(share.held.get() + 1);
+        Self(share)
+    }
+}
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.0.held.set(self.0.held.get() - 1);
+    }
+}
+
+impl LeasedPermit<'_> {
+    fn into_owned(self) -> LeasedPermit<'static> {
+        let Self { permit, share } = self;
+        let permit = MonoioPermit::Owned(permit.into_owned(&share.0.pool));
+        LeasedPermit { permit, share }
+    }
+
+    /// Park the socket first, so the request that gets the slot finds it.
+    fn park_and_release(self, conn: MonoioRelease) {
+        let Self { permit, share } = self;
+        let pool = Arc::clone(&share.0.pool);
+        if let Some(permit) = pool.park_monoio(conn, permit) {
+            LeasedPermit { permit, share }.release();
+        }
+    }
+
+    /// Give up a slot whose socket, if any, is already parked.
+    fn release(self) {
+        let share = Rc::clone(&self.share.0);
+        if share.within_share()
+            && let Some(next) = share.remove(|waiters| (!waiters.is_empty()).then_some(0))
+        {
+            next.granted.set(Some(self.into_owned()));
+            next.waker.borrow().wake_by_ref();
+        }
+    }
+}
+
+/// Leaves the queue on drop; a slot granted but never taken goes back to the pool with it.
+struct Queued<'a> {
+    share: &'a CoreShare,
+    waiter: Rc<Waiter>,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.share
+            .remove(|waiters| waiters.iter().position(|w| Rc::ptr_eq(w, &self.waiter)));
+    }
+}
+
+/// Wait in the pool-wide queue and, at the same time, for a slot this core gives up.
+async fn queue_for_permit<'a>(
+    pool: &'a LsapiPool,
+    share: &Rc<CoreShare>,
+) -> Result<LeasedPermit<'a>, hj_lsapi::PoolError> {
+    let mut global = pin!(pool.acquire_monoio_permit());
+    let mut queued: Option<Queued> = None;
+    poll_fn(|cx| {
+        if let Some(leased) = queued.as_ref().and_then(|q| q.waiter.granted.take()) {
+            return Poll::Ready(Ok(leased));
+        }
+        if let Poll::Ready(permit) = global.as_mut().poll(cx) {
+            return Poll::Ready(permit.map(|permit| LeasedPermit {
+                permit: MonoioPermit::Borrowed(permit),
+                share: HeldSlot::new(Rc::clone(share)),
+            }));
+        }
+        match &queued {
+            Some(queued) => queued.waiter.waker.borrow_mut().clone_from(cx.waker()),
+            None if !*LOCAL_HANDOFF => {}
+            None => {
+                let waiter = Rc::new(Waiter {
+                    granted: Cell::new(None),
+                    waker: RefCell::new(cx.waker().clone()),
+                });
+                share.enqueue(Rc::clone(&waiter));
+                queued = Some(Queued { share, waiter });
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 async fn dispatch_inline(
     target: &MonoioPoolTarget,
     req: &Request,
@@ -501,15 +673,22 @@ async fn dispatch_inline(
     // Acquire a global `max_conns` permit shared with the Tokio pool so total
     // concurrent + idle sockets never exceed `--php-children` (#896).
     let mut pooled_slot = PooledSlot::new();
-    let (_permit, now, acquire) = match target.pool.try_acquire_monoio_permit() {
-        Some(p) => (p, Instant::now(), Duration::ZERO),
+    let share = CoreShare::of(&target.pool);
+    let (permit, now, acquire) = match target.pool.try_acquire_monoio_permit() {
+        Some(p) => {
+            let permit = LeasedPermit {
+                permit: MonoioPermit::Borrowed(p),
+                share: HeldSlot::new(share),
+            };
+            (permit, Instant::now(), Duration::ZERO)
+        }
         None => {
             let acq_start = Instant::now();
             let permit_window = read_timeout.min(Duration::from_secs(5));
             let p = match with_slot(
                 pooled_slot.as_mut(),
                 super::write_watch::coarse_now() + permit_window,
-                target.pool.acquire_monoio_permit(),
+                queue_for_permit(&target.pool, &share),
             )
             .await
             {
@@ -577,18 +756,16 @@ async fn dispatch_inline(
                     carried_body,
                 };
                 match after {
-                    After::Close => {}
-                    After::Release(stream) => target.pool.release_monoio(
-                        release(into_std_stream(stream)),
-                        MonoioPermit::Borrowed(_permit),
-                    ),
+                    After::Close => permit.release(),
+                    After::Release(stream) => {
+                        permit.park_and_release(release(into_std_stream(stream)));
+                    }
                     After::Drain(stream, tail) => {
                         target.pool.note_monoio_tail();
                         super::connection_task::spawn(drain_tail(
                             stream,
                             tail,
-                            Arc::clone(&target.pool),
-                            target.pool.keep_monoio_permit(_permit),
+                            permit.into_owned(),
                             release,
                         ));
                     }
@@ -602,7 +779,7 @@ async fn dispatch_inline(
             }
             AttemptResult::Executed(executed) => {
                 return_begin_buf(begin);
-                let outcome = finish_executed(executed, target, _permit);
+                let outcome = finish_executed(executed, target, permit);
                 return InlineDispatch::Executed(hj_lsapi::LsapiResume::new(outcome));
             }
         }
@@ -617,11 +794,11 @@ async fn dispatch_inline(
 fn finish_executed(
     executed: Executed,
     target: &MonoioPoolTarget,
-    borrowed: tokio::sync::SemaphorePermit<'_>,
+    permit: LeasedPermit<'_>,
 ) -> hj_lsapi::LsapiOutcome {
     match executed {
         Executed::Failed { err, elapsed } => hj_lsapi::LsapiOutcome::Failed { err, elapsed },
-        Executed::Live(live) => live.into_outcome(target.pool.keep_monoio_permit(borrowed)),
+        Executed::Live(live) => live.into_outcome(permit.permit.into_owned(&target.pool)),
     }
 }
 
@@ -666,8 +843,7 @@ fn recv_now(stream: &UnixStream, buf: &mut Vec<u8>) -> Option<io::Result<usize>>
 async fn drain_tail(
     mut stream: UnixStream,
     tail: Tail,
-    pool: Arc<LsapiPool>,
-    permit: PoolPermit,
+    permit: LeasedPermit<'static>,
     release: impl FnOnce(StdUnixStream) -> MonoioRelease,
 ) {
     let Tail {
@@ -708,10 +884,7 @@ async fn drain_tail(
         }
     }
     if !over_delivered && pos == buf.len() {
-        pool.release_monoio(
-            release(into_std_stream(stream)),
-            MonoioPermit::Owned(permit),
-        );
+        permit.park_and_release(release(into_std_stream(stream)));
     }
 }
 
@@ -1374,6 +1547,78 @@ mod tests {
         buf.truncate(4);
         buf.extend_from_slice(&(hj_lsapi::proto::MAX_PACKET_LEN as u32).to_ne_bytes());
         assert!(matches!(try_parse_packet(&buf, 0), Ok(None)));
+    }
+
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn slot<'a>(pool: &'a LsapiPool, share: &Rc<CoreShare>) -> LeasedPermit<'a> {
+        LeasedPermit {
+            permit: MonoioPermit::Borrowed(pool.try_acquire_monoio_permit().expect("a free slot")),
+            share: HeldSlot::new(Rc::clone(share)),
+        }
+    }
+
+    #[test]
+    fn a_core_passes_on_slots_only_within_its_share() {
+        let pool = Arc::new(LsapiPool::new("/nonexistent", 2, Duration::from_secs(1)));
+        let share = CoreShare::of(&pool);
+        let (first, second) = (slot(&pool, &share), slot(&pool, &share));
+        let mut elsewhere = std::task::Context::from_waker(Waker::noop());
+        let mut longest = pin!(pool.acquire_monoio_permit());
+        let mut later = pin!(pool.acquire_monoio_permit());
+        assert!(longest.as_mut().poll(&mut elsewhere).is_pending());
+        assert!(later.as_mut().poll(&mut elsewhere).is_pending());
+
+        let woken = Arc::new(Woken(Default::default()));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut own = pin!(queue_for_permit(&pool, &share));
+        assert!(own.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 1);
+
+        // Two of two slots are more than this core's half.
+        first.release();
+        assert!(own.as_mut().poll(&mut cx).is_pending());
+        let taken = longest.as_mut().poll(&mut elsewhere);
+        assert!(taken.is_ready());
+
+        second.release();
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(later.as_mut().poll(&mut elsewhere).is_pending());
+        assert!(own.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_slot_passed_to_a_request_that_gave_up_returns_to_the_pool() {
+        let pool = Arc::new(LsapiPool::new("/nonexistent", 2, Duration::from_secs(1)));
+        let share = CoreShare::of(&pool);
+        let elsewhere = pool.try_acquire_monoio_permit().expect("a free slot");
+        let held = slot(&pool, &share);
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        {
+            let mut waiting = pin!(queue_for_permit(&pool, &share));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(share.waiters.borrow().is_empty(), "it left the queue");
+        assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 0);
+        {
+            let mut waiting = pin!(queue_for_permit(&pool, &share));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            held.release();
+            assert_eq!(share.held.get(), 1, "the slot is the waiting request's");
+            assert!(pool.try_acquire_monoio_permit().is_none());
+        }
+        assert_eq!(share.held.get(), 0);
+        assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 0);
+        assert!(pool.try_acquire_monoio_permit().is_some());
+        drop(elsewhere);
     }
 
     fn resp_header_body(status: i32, headers: &[(&str, &str)]) -> Vec<u8> {

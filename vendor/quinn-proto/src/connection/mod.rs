@@ -91,6 +91,15 @@ mod timer;
 use crate::congestion::Controller;
 use timer::{Timer, TimerTable};
 
+/// Why a connection with data to send may not send it yet
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendWait {
+    /// The congestion window is full
+    Congestion,
+    /// Pacing allows the next packet at this time
+    Pacing(Instant),
+}
+
 /// Protocol state and logic for a single QUIC connection
 ///
 /// Objects of this type receive [`ConnectionEvent`]s and emit [`EndpointEvent`]s and application
@@ -188,6 +197,8 @@ pub struct Connection {
     accepted_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
+    /// A packet was tracked since the loss detection timer was last set
+    loss_timer_stale: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
     /// The time we send next bundled ACK
@@ -233,6 +244,10 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    /// Whether the acknowledgement being handled finds more than half of a young window in use.
+    window_in_use: bool,
+    /// What the last `poll_transmit` call waited for, if data was left unsent.
+    send_wait: Option<SendWait>,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -320,6 +335,7 @@ impl Connection {
             next_crypto: None,
             accepted_0rtt: false,
             permit_idle_reset: true,
+            loss_timer_stale: false,
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
@@ -346,6 +362,8 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            window_in_use: false,
+            send_wait: None,
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -463,7 +481,27 @@ impl Connection {
         max_datagrams: usize,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
+        let transmit = self.build_transmit(now, max_datagrams, buf);
+        self.settle_loss_timer(now);
+        transmit
+    }
+
+    /// Set the loss detection timer once for all packets a transmit was made of. They share
+    /// `now`, so only the last one's setting ever counted.
+    fn settle_loss_timer(&mut self, now: Instant) {
+        if mem::take(&mut self.loss_timer_stale) {
+            self.set_loss_detection_timer(now);
+        }
+    }
+
+    fn build_transmit(
+        &mut self,
+        now: Instant,
+        max_datagrams: usize,
+        buf: &mut Vec<u8>,
+    ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        self.send_wait = None;
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -616,6 +654,7 @@ impl Connection {
                     if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
                         space_idx += 1;
                         congestion_blocked = true;
+                        self.send_wait = Some(SendWait::Congestion);
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
                         trace!("blocked by congestion control");
@@ -629,10 +668,13 @@ impl Connection {
                         bytes_to_send,
                         self.path.current_mtu(),
                         self.path.congestion.window(),
+                        self.path.in_flight.bytes == 0,
+                        self.path.congestion.in_early_slow_start(),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
+                        self.send_wait = Some(SendWait::Pacing(delay));
                         // Loss probes should be subject to pacing, even though
                         // they are not congestion controlled.
                         trace!("blocked by pacing");
@@ -883,8 +925,18 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            // Filled in place and kept until the packet gets finalized. Returning it by value made
+            // the caller load the frame just stored in different widths, which waits for every
+            // earlier store of the packet to reach the cache.
+            let sent = sent_frames.insert(SentFrames::default());
+            self.populate_packet(
+                now,
+                space_id,
+                buf,
+                builder.max_size,
+                builder.exact_number,
+                sent,
+            );
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -907,9 +959,6 @@ impl Connection {
                 self.timers.stop(Timer::MaxAckDelay);
                 self.next_bundled_ack_time = Some(now + self.next_bundled_ack_delay());
             }
-
-            // Keep information about the packet around until it gets finalized
-            sent_frames = Some(sent);
 
             // Don't increment space_idx.
             // We stay in the current space and check if there is more data to send.
@@ -996,6 +1045,9 @@ impl Connection {
         }
 
         trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
+        // Before `total_sent` grows: the timer depends on the anti-amplification limit, which
+        // this transmit must not be counted against yet.
+        self.settle_loss_timer(now);
         self.path.total_sent = self.path.total_sent.saturating_add(buf.len() as u64);
 
         self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
@@ -1414,6 +1466,23 @@ impl Connection {
         self.path.congestion.as_ref()
     }
 
+    /// Whether everything the streams have queued fits into `datagrams` more datagrams
+    pub fn finishes_within(&self, datagrams: usize) -> bool {
+        // A stream frame's type, id, offset and length
+        const FRAME_OVERHEAD: u64 = 1 + 8 + 8 + 4;
+        let overhead = self.predict_1rtt_overhead(None) as u64 + FRAME_OVERHEAD;
+        let room = u64::from(self.path.current_mtu()).saturating_sub(overhead);
+        self.streams
+            .queued_at_most(room * datagrams as u64, FRAME_OVERHEAD)
+    }
+
+    /// What the last `poll_transmit` call that returned nothing waited for: `None` if there was
+    /// nothing left to send.
+    #[inline]
+    pub fn send_wait(&self) -> Option<SendWait> {
+        self.send_wait
+    }
+
     /// Resets path-specific settings.
     ///
     /// This will force-reset several subsystems related to a specific network path.
@@ -1500,6 +1569,12 @@ impl Connection {
             return Ok(());
         }
 
+        // Early in a connection the window also grows while the application has nothing more to
+        // send, as long as it is less than twice what is in flight; Linux does the same for TCP
+        // (`tcp_is_cwnd_limited`). A burst that leaves without waiting for the pacer would
+        // otherwise count as limited by the application and keep the window at its own size.
+        self.window_in_use = self.path.congestion.in_early_slow_start()
+            && self.path.congestion.window() < 2 * self.path.in_flight.bytes;
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
@@ -1527,6 +1602,7 @@ impl Connection {
                 self.on_packet_acked(now, info);
             }
         }
+        self.window_in_use = false;
 
         self.path.congestion.on_end_acks(
             now,
@@ -1619,7 +1695,7 @@ impl Connection {
                 now,
                 info.time_sent,
                 info.size.into(),
-                self.app_limited,
+                self.app_limited && !self.window_in_use,
                 &self.path.rtt,
             );
         }
@@ -3156,8 +3232,8 @@ impl Connection {
         buf: &mut Vec<u8>,
         max_size: usize,
         pn: u64,
-    ) -> SentFrames {
-        let mut sent = SentFrames::default();
+        sent: &mut SentFrames,
+    ) {
         let space = &mut self.spaces[space_id];
         let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
         space.pending_acks.maybe_ack_non_eliciting();
@@ -3194,7 +3270,7 @@ impl Connection {
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
-                &mut sent,
+                sent,
                 space,
                 buf,
                 &mut self.stats,
@@ -3404,9 +3480,12 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+            self.streams.write_stream_frames(
+                buf,
+                max_size,
+                self.config.send_fairness,
+                &mut sent.stream_frames,
+            );
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 
@@ -3423,7 +3502,7 @@ impl Connection {
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
-                &mut sent,
+                sent,
                 space,
                 buf,
                 &mut self.stats,
@@ -3431,7 +3510,6 @@ impl Connection {
             );
         }
 
-        sent
     }
 
     /// Tries to write pending ACKs into a buffer if there is enough space.

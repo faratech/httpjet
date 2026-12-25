@@ -63,13 +63,15 @@ fn pick_variant<'e>(
 
 enum HitBody {
     Bytes(Bytes),
+    /// Decoded for this response alone.
+    Fresh(Bytes),
     File(FileBody),
 }
 
 impl HitBody {
     fn len(&self) -> usize {
         match self {
-            HitBody::Bytes(b) => b.len(),
+            HitBody::Bytes(b) | HitBody::Fresh(b) => b.len(),
             HitBody::File(f) => usize::try_from(file_body_len(f)).unwrap_or(usize::MAX),
         }
     }
@@ -80,7 +82,7 @@ impl HitBody {
 
     fn into_body(self) -> Body {
         match self {
-            HitBody::Bytes(b) => Body::Full(b),
+            HitBody::Bytes(b) | HitBody::Fresh(b) => Body::Full(b),
             HitBody::File(f) => Body::File(f),
         }
     }
@@ -171,12 +173,19 @@ pub(super) fn build_hit_response(
         Ok(s) => s,
         Err(_) => return None,
     };
+    let fresh = match &body {
+        HitBody::Fresh(b) if !is_head => Some(hj_core::FreshBody::of(b)),
+        _ => None,
+    };
     let out_body = if is_head {
         Body::Empty
     } else {
         body.into_body()
     };
     let mut resp = Response::new(out_body);
+    if let Some(fresh) = fresh {
+        resp.extensions_mut().insert(fresh);
+    }
     *resp.status_mut() = status;
     if is_head && encoding.is_none() {
         // The GET's identity body is encoded by the compress transform; this marker
@@ -299,7 +308,7 @@ fn resolve_identity(
                 Encoding::from_token(tok)
                     .and_then(|e| decode_bytes_transient(e, b, decode_limit, entry.body.len()))
             })
-            .map(HitBody::Bytes);
+            .map(HitBody::Fresh);
     }
     if entry.dict_gen == 0
         && prefer_file
@@ -307,7 +316,18 @@ fn resolve_identity(
     {
         return Some(HitBody::File(file));
     }
-    identity_body(entry, stored, dict, store).map(HitBody::Bytes)
+    identity_body(entry, stored, dict, store)
+}
+
+/// Whether this body was decoded before, as far as the last 1,024 decodes tell. Most are
+/// decoded once, for a client that takes no encoding: their identity goes into a pooled
+/// buffer, and only one that is asked for again earns a place in the hot tier.
+fn decoded_before(body_id: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+    let slot = body_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54;
+    LAST.get(slot as usize)
+        .is_some_and(|last| last.swap(body_id, Ordering::Relaxed) == body_id)
 }
 
 fn identity_body(
@@ -315,11 +335,11 @@ fn identity_body(
     stored: impl FnOnce() -> Option<Bytes>,
     dict: Option<&PageDict>,
     store: Option<&hj_pagecache::PageStore>,
-) -> Option<Bytes> {
+) -> Option<HitBody> {
     if entry.dict_gen == 0 {
-        return stored();
+        return stored().map(HitBody::Bytes);
     }
-    // (#311) Decode ONCE per body generation into the tagged hot tier: without this,
+    // (#311) Decode a body that is asked for again into the tagged hot tier: without this,
     // every AE-mismatch identity serve ran a full-page zstd-dict decode (~50-150us
     // for a large page) on the serving thread.
     let body_id = match &entry.body {
@@ -328,7 +348,7 @@ fn identity_body(
     };
     if let (Some(id), Some(store)) = (body_id, store) {
         if let Some(warm) = store.hot_identity_get(id) {
-            return Some(warm);
+            return Some(HitBody::Bytes(warm));
         }
     }
     // Fetched only now: a warm decoded identity above needs no compressed bytes at all.
@@ -337,20 +357,21 @@ fn identity_body(
         .map(|store| store.config().max_obj_bytes)
         .unwrap_or(MAX_DECODE);
     let decode_limit = usize::try_from(decode_limit).unwrap_or(usize::MAX);
-    let cache_hot = body_id.is_some() && store.is_some();
-    let decoded = if cache_hot {
-        dict.and_then(|d| d.decode(stored.as_ref(), decode_limit))
-            .map(Bytes::from)
-    } else {
-        dict.and_then(|d| d.decode_transient(stored.as_ref(), decode_limit))
-    };
-    match decoded {
-        Some(identity) => {
-            if let (Some(id), Some(store)) = (body_id, store) {
-                store.hot_identity_put(id, identity.clone());
-            }
-            Some(identity)
+    let keep = body_id
+        .zip(store)
+        .filter(|(body_id, _)| decoded_before(*body_id));
+    let decoded = dict.and_then(|d| match keep {
+        Some((id, store)) => {
+            let identity = Bytes::from(d.decode(stored.as_ref(), decode_limit)?);
+            store.hot_identity_put(id, identity.clone());
+            Some(HitBody::Bytes(identity))
         }
+        None => d
+            .decode_transient(stored.as_ref(), decode_limit)
+            .map(HitBody::Fresh),
+    });
+    match decoded {
+        Some(identity) => Some(identity),
         None => {
             tracing::error!(
                 dict_gen = entry.dict_gen,
@@ -1672,7 +1693,68 @@ mod tests {
             None,
             Some(&store),
         );
-        assert_eq!(identity.as_deref(), Some(&b"identity"[..]));
+        assert!(matches!(identity, Some(HitBody::Bytes(b)) if b == "identity"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_decoded_identity_is_kept_only_when_it_is_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("hj-identity-twice-{}", std::process::id()));
+        let mut cfg = hj_pagecache::StoreConfig::default();
+        cfg.store_path = Some(dir.clone());
+        cfg.hot_mem_bytes = 1 << 20;
+        let store = hj_pagecache::PageStore::new(cfg);
+        let identity = b"<p>decoded for one client</p>".repeat(200);
+        let dict = PageDict::new(b"<p>decoded for ".repeat(32), 1).unwrap();
+        let stored = Bytes::from(dict.encode(&identity).unwrap());
+        // No other test decodes this body id.
+        let body_id = 0x5EED_0001;
+        let mut e = entry_with_variants(b"unused", &[]);
+        e.dict_gen = dict.generation();
+        e.body = PageBody::File {
+            path: std::sync::Arc::from(dir.join("unused").as_path()),
+            len: stored.len() as u32,
+            disk_total: stored.len() as u32,
+            body_id,
+        };
+        let decode = || identity_body(&e, || Some(stored.clone()), Some(&dict), Some(&store));
+
+        assert!(matches!(decode(), Some(HitBody::Fresh(b)) if b == identity));
+        assert!(store.hot_identity_get(body_id).is_none());
+        assert!(matches!(decode(), Some(HitBody::Bytes(b)) if b == identity));
+        assert!(
+            store
+                .hot_identity_get(body_id)
+                .is_some_and(|b| b == identity)
+        );
+
+        // The response budget has to be charged for a body made for one response.
+        let respond = |is_head| {
+            build_hit_response(
+                &e,
+                Instant::now(),
+                AcceptEncoding::parse(""),
+                &Compress::default(),
+                is_head,
+                Some(&dict),
+                None,
+                || Some(stored.clone()),
+                || None,
+            )
+            .unwrap()
+        };
+        let get = respond(false);
+        let mark = get.extensions().get::<hj_core::FreshBody>().copied();
+        let Body::Full(body) = get.into_body() else {
+            panic!("an identity body is sent whole");
+        };
+        assert!(mark.is_some_and(|mark| mark.names(&body)));
+        assert!(
+            respond(true)
+                .extensions()
+                .get::<hj_core::FreshBody>()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

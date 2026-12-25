@@ -4405,6 +4405,22 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_turn_leaves_a_short_last_message_to_the_next_one() {
+        // 1,452-byte MTU: 45 to a message, so 48 would be 45 + 3.
+        assert_eq!(whole_messages(48, 45), 45);
+        assert_eq!(whole_messages(48, 48), 48);
+        assert_eq!(whole_messages(MAX_TX_DATAGRAMS, 45), 90);
+        assert_eq!(whole_messages(MAX_TX_DATAGRAMS, 32), 96);
+        assert_eq!(whole_messages(48, 20), 40);
+        // Half a message is worth sending (aarch64 takes 32 segments), and so is all of a turn
+        // that fits in one.
+        assert_eq!(whole_messages(48, 32), 48);
+        assert_eq!(whole_messages(16, 45), 16);
+        assert_eq!(whole_messages(48, 1), 48);
+        assert_eq!(whole_messages(48, 0), 48);
+    }
+
+    #[test]
     fn first_response_keeps_the_unsent_batch_on_backpressure() {
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4415,7 +4431,7 @@ mod admission_tests {
         let mut e = h.establish(sink.local_addr().unwrap(), now);
         let conn = e.conns.get_mut(&e.hd).unwrap();
         let id = conn.streams().open(Dir::Uni).unwrap();
-        let body = vec![0x5a; 96 * 1024];
+        let body = vec![0x5a; 256 * 1024];
         assert_eq!(conn.send_stream(id).write(&body).unwrap(), body.len());
         let before = conn.stats().udp_tx.datagrams;
         let mut rt = crate::uring::build_core_runtime().unwrap();
@@ -4428,12 +4444,12 @@ mod admission_tests {
             );
             assert_eq!(FlushMode::Coalesce.first_batch(&udp), MAX_TX_DATAGRAMS);
             assert_eq!(FlushMode::Standalone.first_batch(&udp), MAX_TX_DATAGRAMS);
-            if udp.transmit_segment_cap(MAX_TX_DATAGRAMS) <= MAX_TX_DATAGRAMS / 2 {
+            if udp.transmit_segment_cap(MAX_TX_DATAGRAMS) <= FIRST_RESPONSE_DATAGRAMS {
                 assert_eq!(FlushMode::FirstResponse.first_batch(&udp), MAX_TX_DATAGRAMS);
                 return;
             }
             let limit = FlushMode::FirstResponse.first_batch(&udp);
-            assert_eq!(limit, MAX_TX_DATAGRAMS / 2);
+            assert_eq!(limit, FIRST_RESPONSE_DATAGRAMS);
             udp.defer_next_batch_for_test();
             let mut scratch = Vec::with_capacity(MAX_DATAGRAM);
             assert!(flush_conn_batched(
@@ -4462,16 +4478,19 @@ mod admission_tests {
             let id = conn.streams().open(Dir::Uni).unwrap();
             assert_eq!(conn.send_stream(id).write(&body).unwrap(), body.len());
             let before = e.conns[&e.hd].stats().udp_tx.datagrams;
-            assert!(flush_conn_batched(
+            let more = flush_conn_batched(
                 &udp,
                 &mut e.conns,
                 e.hd,
                 now,
                 &mut scratch,
                 FlushMode::FirstResponse,
-            ));
+            );
+            // A new connection's congestion window can end before the turn does.
             let produced = e.conns[&e.hd].stats().udp_tx.datagrams - before;
-            assert_eq!(produced, MAX_TX_DATAGRAMS as u64);
+            assert!(produced > FIRST_RESPONSE_DATAGRAMS as u64);
+            assert!(produced <= MAX_TX_DATAGRAMS as u64);
+            assert_eq!(more, produced == MAX_TX_DATAGRAMS as u64);
             assert!(udp.has_pending_sends());
             assert!(udp.flush_pending());
         });

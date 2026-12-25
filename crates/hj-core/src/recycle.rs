@@ -27,14 +27,21 @@ use std::task::{Context, Poll};
 use std::thread::LocalKey;
 
 /// Distinct layouts pooled; further layouts fall through to the allocator.
-const MAX_LAYOUTS: usize = 8;
+const MAX_LAYOUTS: usize = 16;
 /// Bytes of free slots one thread keeps per layout (at least one slot).
 pub const LOCAL_POOL_BYTES: usize = 512 * 1024;
+/// Free slots one thread keeps per layout, however small. A value that is made on one
+/// thread and dropped on another only comes back once the second thread's list is full.
+const LOCAL_POOL_SLOTS: usize = 256;
 /// Bytes of free slots the shared overflow keeps per layout (at least one slot).
 pub const SHARED_POOL_BYTES: usize = 1024 * 1024;
 
 fn slots(bytes: usize, layout: Layout) -> usize {
     (bytes / layout.size()).max(1)
+}
+
+fn local_slots(layout: Layout) -> usize {
+    slots(LOCAL_POOL_BYTES, layout).min(LOCAL_POOL_SLOTS)
 }
 
 /// A free slot: plain memory of its bucket's layout.
@@ -103,9 +110,7 @@ fn take_slot(layout: Layout) -> Option<Slot> {
             }
             let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
             let from = shared.bucket(layout)?;
-            let n = (slots(LOCAL_POOL_BYTES, layout) / 2)
-                .max(1)
-                .min(from.free.len());
+            let n = (local_slots(layout) / 2).max(1).min(from.free.len());
             let at = from.free.len() - n;
             bucket.free.extend(from.free.drain(at..));
             bucket.free.pop()
@@ -116,7 +121,7 @@ fn take_slot(layout: Layout) -> Option<Slot> {
 
 /// Pool `slot`; hands it back when every tier is full.
 fn give_slot(slot: Slot, layout: Layout) -> Option<Slot> {
-    let local_cap = slots(LOCAL_POOL_BYTES, layout);
+    let local_cap = local_slots(layout);
     let fallback = Slot(slot.0);
     LOCAL
         .try_with(|local| {
@@ -365,6 +370,28 @@ impl<T> Recycled<T> {
     }
 }
 
+impl<T: Unpin> Recycled<T> {
+    /// Move the value out; its memory goes back to the pool.
+    pub fn into_inner(self) -> T {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `ptr` holds an initialized `T`. `this` never runs its destructor, so
+        // the value is moved out exactly once and the slot is released exactly once.
+        // `T: Unpin` keeps a future that was polled in place from being moved.
+        let value = unsafe { this.ptr.as_ptr().read() };
+        let layout = Layout::new::<T>();
+        if layout.size() != 0 {
+            release_slot(this.ptr.cast(), layout);
+        }
+        value
+    }
+}
+
+impl<T: Clone> Clone for Recycled<T> {
+    fn clone(&self) -> Self {
+        Self::new((**self).clone())
+    }
+}
+
 impl<T> std::ops::Deref for Recycled<T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -417,6 +444,23 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Recycled<T> {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn a_value_moved_out_is_dropped_once_and_leaves_its_slot() {
+        let marker = Rc::new(());
+        let held = Recycled::new((Rc::clone(&marker), [3u8; 2222]));
+        let addr = std::ptr::from_ref(&*held);
+        let (inner, bytes) = held.into_inner();
+        assert_eq!(Rc::strong_count(&marker), 2);
+        assert!(bytes.iter().all(|&b| b == 3));
+        drop(inner);
+        assert_eq!(Rc::strong_count(&marker), 1);
+        let next = Recycled::new((Rc::clone(&marker), [4u8; 2222]));
+        assert_eq!(std::ptr::from_ref(&*next), addr);
+        let copy = next.clone();
+        assert_ne!(std::ptr::from_ref(&*copy), addr);
+        assert_eq!(Rc::strong_count(&marker), 3);
+    }
 
     #[test]
     fn a_dropped_slot_is_reused_by_the_next_value_of_its_layout() {
