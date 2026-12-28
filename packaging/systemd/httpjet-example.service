@@ -12,6 +12,9 @@ WorkingDirectory=/var/lib/httpjet
 ExecStartPre=/usr/bin/httpjet --root /etc/httpjet/litespeed check --strict --listener-mode legacy
 ExecStart=/usr/bin/httpjet --root /etc/httpjet/litespeed serve --listener-mode legacy --http-addr 127.0.0.1:8080 --https-addr= --workers 1 --no-php
 Environment=RUST_LOG=httpjet=info
+# Return freed memory as soon as earlier mimalloc releases did.
+Environment=MIMALLOC_ALLOW_THP=1
+Environment=MIMALLOC_ARENA_PURGE_MULT=1
 Restart=on-failure
 RestartSec=2
 StandardOutput=journal

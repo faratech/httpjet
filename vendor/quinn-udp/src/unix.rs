@@ -68,6 +68,10 @@ impl UdpSocketState {
             cmsg_platform_space +=
                 unsafe { libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _) as usize };
         }
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            // Account for the `UDP_GRO` segment size (SO_TIMESTAMPNS is disabled: unused).
+            cmsg_platform_space += unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as _) } as usize;
+        }
 
         assert!(
             cmsg::LEN
@@ -139,12 +143,6 @@ impl UdpSocketState {
                 // list the kernel might potentially produce. See
                 // https://github.com/quinn-rs/quinn/pull/1354.
                 gro_segments = 64
-            }
-
-            if let Err(_err) =
-                set_socket_option(&*io, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, OPTION_ON)
-            {
-                crate::log::debug!("Ignoring error setting SO_TIMESTAMPNS on socket: {_err:?}");
             }
         }
         #[cfg(any(target_os = "freebsd", apple))]
@@ -720,7 +718,9 @@ fn recv_via_recvmmsg(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
 ) -> io::Result<usize> {
-    let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
+    // address's own length, so the storage must be initialized up front.
+    let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
     let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
     let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
     let max_msg_count = bufs.len().min(BATCH_SIZE);
@@ -764,7 +764,9 @@ pub(crate) fn recv_single(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
 ) -> io::Result<usize> {
-    let mut name = MaybeUninit::<libc::sockaddr_storage>::uninit();
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
+    // address's own length, so the storage must be initialized up front.
+    let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
     let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
     let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
     let n = loop {
@@ -878,11 +880,11 @@ fn prepare_msg(
 #[cfg_attr(apple_fast, allow(dead_code))] // Unused when apple_fast is enabled
 fn prepare_recv(
     buf: &mut IoSliceMut<'_>,
-    name: &mut MaybeUninit<libc::sockaddr_storage>,
+    name: &mut libc::sockaddr_storage,
     ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::LEN]>>,
     hdr: &mut libc::msghdr,
 ) {
-    hdr.msg_name = name.as_mut_ptr() as _;
+    hdr.msg_name = name as *mut _ as _;
     hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
     hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
     hdr.msg_iovlen = 1;
@@ -892,11 +894,10 @@ fn prepare_recv(
 }
 
 pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
-    name: &MaybeUninit<libc::sockaddr_storage>,
+    name: &libc::sockaddr_storage,
     hdr: &M,
     len: usize,
 ) -> io::Result<RecvMeta> {
-    let name = unsafe { name.assume_init() };
     let mut ctrl = ControlMetadata {
         ecn_bits: 0,
         dst_ip: None,
@@ -907,13 +908,13 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 
     let cmsg_iter = unsafe { cmsg::Iter::new(hdr) };
     for cmsg in cmsg_iter {
-        ctrl.decode(cmsg);
+        let _ = ctrl.decode(cmsg);
     }
 
     Ok(RecvMeta {
         len,
         stride: ctrl.stride,
-        addr: decode_socket_addr(&name)?,
+        addr: decode_socket_addr(name)?,
         ecn: EcnCodepoint::from_bits(ctrl.ecn_bits),
         dst_ip: ctrl.dst_ip,
         interface_index: ctrl.interface_index,
@@ -932,10 +933,12 @@ struct ControlMetadata {
 
 impl ControlMetadata {
     /// Decodes a control message and updates the metadata state
-    fn decode(&mut self, cmsg: cmsg::CMsg<'_, libc::cmsghdr>) {
+    ///
+    /// Returns `None` without updating the state if the control message was truncated.
+    fn decode(&mut self, cmsg: cmsg::CMsg<'_, libc::cmsghdr>) -> Option<()> {
         match (cmsg.cmsg_level, cmsg.cmsg_type) {
             (libc::IPPROTO_IP, libc::IP_TOS) => unsafe {
-                self.ecn_bits = cmsg.decode::<u8>();
+                self.ecn_bits = cmsg.decode::<u8>()?;
             },
             // FreeBSD uses IP_RECVTOS here, and we can be liberal because cmsgs are opt-in.
             #[cfg(not(any(
@@ -946,7 +949,7 @@ impl ControlMetadata {
                 solarish
             )))]
             (libc::IPPROTO_IP, libc::IP_RECVTOS) => unsafe {
-                self.ecn_bits = cmsg.decode::<u8>();
+                self.ecn_bits = cmsg.decode::<u8>()?;
             },
             #[cfg(not(target_os = "redox",))]
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => unsafe {
@@ -956,14 +959,14 @@ impl ControlMetadata {
                 if cfg!(apple)
                     && cmsg.cmsg_len as usize == libc::CMSG_LEN(size_of::<u8>() as _) as usize
                 {
-                    self.ecn_bits = cmsg.decode::<u8>();
+                    self.ecn_bits = cmsg.decode::<u8>()?;
                 } else {
-                    self.ecn_bits = cmsg.decode::<libc::c_int>() as u8;
+                    self.ecn_bits = cmsg.decode::<libc::c_int>()? as u8;
                 }
             },
             #[cfg(any(target_os = "linux", target_os = "android"))]
             (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
-                let pktinfo = unsafe { cmsg.decode::<libc::in_pktinfo>() };
+                let pktinfo = unsafe { cmsg.decode::<libc::in_pktinfo>() }?;
                 self.dst_ip = Some(IpAddr::V4(Ipv4Addr::from(
                     pktinfo.ipi_addr.s_addr.to_ne_bytes(),
                 )));
@@ -971,12 +974,12 @@ impl ControlMetadata {
             }
             #[cfg(any(bsd, apple))]
             (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) => {
-                let in_addr = unsafe { cmsg.decode::<libc::in_addr>() };
+                let in_addr = unsafe { cmsg.decode::<libc::in_addr>() }?;
                 self.dst_ip = Some(IpAddr::V4(Ipv4Addr::from(in_addr.s_addr.to_ne_bytes())));
             }
             #[cfg(not(any(target_os = "redox", target_os = "hurd")))]
             (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                let pktinfo = unsafe { cmsg.decode::<libc::in6_pktinfo>() };
+                let pktinfo = unsafe { cmsg.decode::<libc::in6_pktinfo>() }?;
                 self.dst_ip = Some(IpAddr::V6(Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)));
                 #[cfg_attr(not(target_os = "android"), expect(clippy::unnecessary_cast))]
                 {
@@ -985,17 +988,11 @@ impl ControlMetadata {
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             (libc::SOL_UDP, libc::UDP_GRO) => unsafe {
-                self.stride = cmsg.decode::<libc::c_int>() as usize;
+                self.stride = cmsg.decode::<libc::c_int>()? as usize;
             },
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            (libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS) => {
-                let ts = unsafe { cmsg.decode::<libc::timespec>() };
-                let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
-                let nsecs = u32::try_from(ts.tv_nsec).unwrap_or(0);
-                self.timestamp = Some(Duration::new(secs, nsecs));
-            }
             _ => {}
         }
+        Some(())
     }
 }
 

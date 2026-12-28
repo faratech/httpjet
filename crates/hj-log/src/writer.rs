@@ -108,13 +108,57 @@ pub struct RollConfig {
     pub compress_archive: bool,
 }
 
+struct ArchiveTask {
+    _permit: ArchivePermit,
+    archiver: Archiver,
+    rolled: PathBuf,
+    done: Arc<AtomicBool>,
+    tx: flume::Sender<std::thread::Result<ArchiveOutcome>>,
+}
+
+const ARCHIVE_POOL_THREADS: usize = 2;
+
+static ARCHIVE_POOL: LazyLock<flume::Sender<ArchiveTask>> = LazyLock::new(|| {
+    let (tx, rx) = flume::unbounded::<ArchiveTask>();
+    for idx in 0..ARCHIVE_POOL_THREADS {
+        let rx = rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("hj-log-gzip-{idx}"))
+            .spawn(move || {
+                lower_archive_thread_priority();
+                while let Ok(task) = rx.recv() {
+                    let ArchiveTask {
+                        _permit,
+                        archiver,
+                        rolled,
+                        done,
+                        tx,
+                    } = task;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let result = archiver(&rolled);
+                        ArchiveOutcome {
+                            path: rolled,
+                            result,
+                        }
+                    }));
+                    done.store(true, Ordering::Release);
+                    let _ = tx.send(outcome);
+                }
+            });
+    }
+    tx
+});
+
 struct Writer {
     cfg: RollConfig,
     file: BufWriter<File>,
     /// Bytes written to the current file (tracked to avoid stat per line).
     size: u64,
     archiver: Archiver,
-    archive_jobs: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<ArchiveOutcome>)>,
+    archive_jobs: Vec<(
+        Arc<AtomicBool>,
+        flume::Receiver<std::thread::Result<ArchiveOutcome>>,
+    )>,
 }
 
 enum WriteError {
@@ -242,27 +286,20 @@ impl Writer {
         };
         let archiver = self.archiver.clone();
         let done = Arc::new(AtomicBool::new(false));
-        let done_flag = Arc::clone(&done);
-        match std::thread::Builder::new()
-            .name("hj-log-gzip".into())
-            .spawn(move || {
-                let _permit = permit;
-                lower_archive_thread_priority();
-                let result = archiver(&rolled);
-                done_flag.store(true, Ordering::Release);
-                ArchiveOutcome {
-                    path: rolled,
-                    result,
-                }
-            }) {
-            Ok(handle) => {
-                self.archive_jobs.push((done, handle));
-                true
-            }
-            Err(error) => {
-                tracing::warn!(target: "hj_log", %error, "failed to spawn log archive thread");
-                false
-            }
+        let (tx, rx) = flume::bounded(1);
+        let task = ArchiveTask {
+            _permit: permit,
+            archiver,
+            rolled,
+            done: Arc::clone(&done),
+            tx,
+        };
+        if ARCHIVE_POOL.send(task).is_ok() {
+            self.archive_jobs.push((done, rx));
+            true
+        } else {
+            tracing::warn!(target: "hj_log", "log archive pool disconnected");
+            false
         }
     }
 
@@ -301,8 +338,10 @@ impl Writer {
                 .get(idx)
                 .is_some_and(|(done, _)| done.load(Ordering::Acquire));
             if finished {
-                let (_, handle) = self.archive_jobs.swap_remove(idx);
-                Self::report_archive(handle.join());
+                let (_, rx) = self.archive_jobs.swap_remove(idx);
+                if let Ok(outcome) = rx.recv() {
+                    Self::report_archive(outcome);
+                }
             } else {
                 idx += 1;
             }
@@ -310,8 +349,10 @@ impl Writer {
     }
 
     fn finish_archive_jobs(&mut self) {
-        for (_, handle) in self.archive_jobs.drain(..) {
-            Self::report_archive(handle.join());
+        for (_, rx) in self.archive_jobs.drain(..) {
+            if let Ok(outcome) = rx.recv() {
+                Self::report_archive(outcome);
+            }
         }
     }
 }
@@ -378,26 +419,22 @@ fn gzip_file(src: &Path) -> io::Result<()> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(src)?;
-    let out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
-    let mut writer = BufWriter::with_capacity(GZIP_READ_BUF_CAPACITY, out);
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
     // On an interrupted roll discard the partial encoder state. Return it
     // to the next job only after finishing and flushing the entire member.
+    // `Scratch.output` already buffers 128 KiB compressed blocks, so write
+    // directly to `out` without allocating a redundant 128 KiB `BufWriter`.
     let mut scratch = guard.take().unwrap_or_default();
-    scratch.archive(&mut input, &mut writer)?;
-    writer.flush()?;
+    scratch.archive(&mut input, &mut out)?;
+    out.flush()?;
     *guard = Some(scratch);
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: `writer.get_ref()` owns the open archive fd; advising DONTNEED
-        // keeps bursty rolled log archives from evicting hot static/tmpfs pages.
+        // SAFETY: `out` owns the open archive fd; advising DONTNEED keeps
+        // bursty rolled log archives from evicting hot static/tmpfs pages.
         unsafe {
-            let _ = libc::posix_fadvise(
-                writer.get_ref().as_raw_fd(),
-                0,
-                0,
-                libc::POSIX_FADV_DONTNEED,
-            );
+            let _ = libc::posix_fadvise(out.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
         }
     }
     std::fs::remove_file(src)?;
@@ -547,7 +584,7 @@ fn run_with_archiver(
                 let lines = match queued {
                     Msg::Chunk(_, n) => u64::from(*n),
                     Msg::Line(_) | Msg::Record(..) => 1,
-                    Msg::Reopen | Msg::Shutdown(_) => 0,
+                    Msg::Reopen | Msg::Shutdown => 0,
                 };
                 if lines != 0 {
                     state.release(lines, queued.queued_bytes());
@@ -598,14 +635,13 @@ fn run_with_archiver(
                     }
                     None
                 }
-                Some(Msg::Shutdown(ack)) => {
+                Some(Msg::Shutdown) => {
                     state.close();
                     state.give_line_bufs(&mut spent);
                     if let Some(w) = writer.as_mut() {
                         let _ = w.flush();
                         w.finish_archive_jobs();
                     }
-                    let _ = ack.send(());
                     return;
                 }
                 None => None,
@@ -820,12 +856,6 @@ mod tests {
         Arc::new(crate::LoggerStateInner::new())
     }
 
-    async fn shutdown(tx: &flume::Sender<Msg>) {
-        let (a, b) = oneshot::channel();
-        tx.send(Msg::Shutdown(a)).unwrap();
-        b.await.unwrap();
-    }
-
     fn spawn_run(
         cfg: RollConfig,
         rx: flume::Receiver<Msg>,
@@ -850,7 +880,7 @@ mod tests {
 
         send_line(&tx, "line one").await;
         send_line(&tx, "line two").await;
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         let body = std::fs::read_to_string(&path).unwrap();
@@ -892,7 +922,7 @@ mod tests {
         // The line is rendered by the writer task from the structured record.
         tx.send(Msg::Record(Box::new(record), LogFormat::Combined, None))
             .unwrap();
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         let body = std::fs::read_to_string(&path).unwrap();
@@ -920,7 +950,7 @@ mod tests {
         for i in 0..10 {
             send_line(&tx, &format!("event number {:04}", i)).await;
         }
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         // A rolled .gz archive must exist alongside the live file.
@@ -986,10 +1016,12 @@ mod tests {
                 gzip_file(src)
             }
         });
-        let state = logger_state();
+        let (state, lifetime) = crate::LoggerStateInner::with_writer();
+        let state = Arc::new(state);
         let (tx, rx) = flume::unbounded();
         let state_run = state.clone();
         let h = tokio::task::spawn_blocking(move || {
+            let _lifetime = lifetime;
             run_with_archiver(cfg, rx, state_run, None, archiver, false)
         });
 
@@ -1019,19 +1051,20 @@ mod tests {
         .expect("writer stays responsive while archive compression is delayed");
         assert_eq!(state.dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
 
-        let (ack_tx, mut ack_rx) = oneshot::channel();
-        tx.send(Msg::Shutdown(ack_tx)).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), &mut ack_rx)
-                .await
-                .is_err(),
-            "orderly shutdown must wait for an admitted archive job"
-        );
+        // The first waiter can be cancelled while the writer waits for
+        // compression. A second handle must still wait for that same archive.
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), state.shutdown(&tx))
+                    .await
+                    .is_err(),
+                "each waiter must wait for the admitted archive job"
+            );
+        }
         release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), &mut ack_rx)
+        tokio::time::timeout(Duration::from_secs(1), state.shutdown(&tx))
             .await
-            .expect("shutdown completes after archive job")
-            .unwrap();
+            .expect("shutdown completes after archive job");
         h.await.unwrap();
 
         assert!(
@@ -1128,7 +1161,7 @@ mod tests {
         // next line proves the same writer task remains alive afterward.
         send_line(&tx, "trigger").await;
         send_line(&tx, "after").await;
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         assert!(
@@ -1177,7 +1210,7 @@ mod tests {
 
         tx.send(Msg::Reopen).unwrap();
         send_line(&tx, "after").await;
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         let live = std::fs::read_to_string(&path).unwrap();
@@ -1221,7 +1254,7 @@ mod tests {
         send_line(&tx, "attacker-influenced line").await;
         tx.send(Msg::Reopen).unwrap();
         send_line(&tx, "second line").await;
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"victim\n");
@@ -1257,7 +1290,7 @@ mod tests {
 
         tx.send(Msg::Reopen).unwrap();
         send_line(&tx, "after").await;
-        shutdown(&tx).await;
+        tx.send(Msg::Shutdown).unwrap();
         h.await.unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"victim\n");

@@ -298,20 +298,31 @@ pub fn encode_bytes_transient(enc: Encoding, input: &[u8], levels: &Levels) -> O
         }
         Encoding::Zstd => {
             let bound = zstd::zstd_safe::compress_bound(input.len());
-            let mut out = pool.take_buf(bound, hj_core::BODY_BUF_CAP);
+            let mut out = hj_core::recycle::take_sized_body(bound);
             if zstd_into(input, levels.zstd, &mut out).is_none() {
                 pool.give_buf(out, hj_core::BODY_BUF_CAP);
                 return None;
             }
             out
         }
-        Encoding::Brotli => brotli_into(
-            input,
-            levels.brotli_q,
-            levels.brotli_lgwin,
-            pool.take_buf(input.len() / 2 + 64, hj_core::BODY_BUF_CAP),
-        ),
+        Encoding::Brotli => {
+            let mut out = pool.take_buf(input.len() / 2 + 64, hj_core::BODY_BUF_CAP);
+            brotli_into(input, levels.brotli_q, levels.brotli_lgwin, &mut out);
+            out
+        }
     };
+    Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
+}
+
+/// Reuse the worker's zstd workspace. A burst on an otherwise quiet
+/// worker must not fault in another complete set of tables.
+pub(super) fn encode_fast_html(input: &[u8]) -> Option<Bytes> {
+    let pool = &hj_core::BODY_BUFS;
+    let mut out = hj_core::recycle::take_sized_body(zstd::zstd_safe::compress_bound(input.len()));
+    if zstd_configured(input, 1, 0, true, &mut out).is_none() {
+        pool.give_buf(out, hj_core::BODY_BUF_CAP);
+        return None;
+    }
     Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
 }
 
@@ -340,6 +351,51 @@ pub fn decode_bytes_bounded(enc: Encoding, input: &[u8], max: u64) -> Option<Vec
     decode_bytes_sized(enc, input, max, input.len().saturating_mul(3).max(64))
 }
 
+/// Process-wide pool of plain `ZSTD_DCtx` instances for streaming zstd decodes
+/// (frames without `Frame_Content_Size`, such as stream-filled page-cache entries).
+/// Using `zstd::stream::read::Decoder::with_context(input, &mut dctx)` eliminates
+/// both the ~160 KiB `DCtx` allocation and the 128 KiB `BufReader` allocation on
+/// every background variant decode across tokio's blocking thread pool.
+const ZSTD_STREAM_DECODE_POOL_CAP: usize = 32;
+static ZSTD_STREAM_DECODE_POOL: std::sync::Mutex<Vec<zstd::zstd_safe::DCtx<'static>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Decode a zstd slice into `out` using a pooled `DCtx<'static>` without wrapping
+/// `&[u8]` in an extra 128 KiB `BufReader`. Enforces `window_log_max(24)` and
+/// `out.len() <= cap`, and returns the `DCtx` to the pool on every exit path
+/// (`Decoder::with_context` resets `SessionOnly` on the next checkout).
+fn zstd_stream_decode_into(input: &[u8], cap: usize, out: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    let mut dctx = {
+        let mut pool = ZSTD_STREAM_DECODE_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.pop()
+    }
+    .or_else(zstd::zstd_safe::DCtx::try_create);
+    let Some(mut dctx) = dctx.take() else {
+        return false;
+    };
+    let read_cap = cap.saturating_add(1);
+    let ok = {
+        let mut reader = zstd::stream::read::Decoder::with_context(input, &mut dctx);
+        // (L5) Cap the back-reference window the decoder will pre-allocate at 16 MiB
+        // (2^24). Every caller feeds httpjet's OWN encoder output (trusted) and zstd's
+        // default cap (2^27 = 128 MiB) already bounds it, so this is defense-in-depth
+        // against a malformed frame declaring an outsized window.
+        reader.window_log_max(24).is_ok()
+            && reader.take(read_cap as u64).read_to_end(out).is_ok()
+            && out.len() <= cap
+    };
+    let mut pool = ZSTD_STREAM_DECODE_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pool.len() < ZSTD_STREAM_DECODE_POOL_CAP {
+        pool.push(dctx);
+    }
+    ok
+}
+
 /// [`decode_bytes_sized`] for a transient egress or re-encode buffer: decodes into a
 /// pre-faulted [`hj_core::BODY_BUFS`] buffer that returns to the thread-local pool when
 /// the returned [`Bytes`] drops, eliminating minor page faults under `MIMALLOC_PURGE_DELAY=0`.
@@ -362,17 +418,7 @@ pub fn decode_bytes_transient(
                 Ok(None) => {}
             }
             let mut out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
-            let mut reader = match zstd::stream::read::Decoder::new(input) {
-                Ok(r) => r,
-                Err(_) => {
-                    pool.give_buf(out, hj_core::BODY_BUF_CAP);
-                    return None;
-                }
-            };
-            if reader.window_log_max(24).is_err()
-                || reader.take(read_cap as u64).read_to_end(&mut out).is_err()
-                || out.len() > cap
-            {
+            if !zstd_stream_decode_into(input, cap, &mut out) {
                 pool.give_buf(out, hj_core::BODY_BUF_CAP);
                 return None;
             }
@@ -388,9 +434,12 @@ pub fn decode_bytes_transient(
             Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
         }
         Encoding::Brotli => {
-            let out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
-            let decoded = brotli_decode_exact(input, cap, out)?;
-            Some(pool.freeze(decoded, hj_core::BODY_BUF_CAP))
+            let mut out = pool.take_buf(expected.min(cap), hj_core::BODY_BUF_CAP);
+            if !brotli_decode_exact(input, cap, &mut out) {
+                pool.give_buf(out, hj_core::BODY_BUF_CAP);
+                return None;
+            }
+            Some(pool.freeze(out, hj_core::BODY_BUF_CAP))
         }
     }
 }
@@ -422,7 +471,12 @@ pub fn decode_bytes_sized(
             }
             Some(out)
         }
-        Encoding::Brotli => brotli_decode_exact(input, cap, out),
+        Encoding::Brotli => {
+            if !brotli_decode_exact(input, cap, &mut out) {
+                return None;
+            }
+            Some(out)
+        }
         Encoding::Zstd => {
             // Fast path: framed zstd with a known content size <= cap reuses the
             // thread-local DCtx (avoiding a ~100 KiB context alloc + page-fault per call).
@@ -432,15 +486,7 @@ pub fn decode_bytes_sized(
                 Ok(None) => {}
             }
             // Streaming fallback for frames without a declared size (or > cap).
-            let mut reader = zstd::stream::read::Decoder::new(input).ok()?;
-            // (L5) Cap the back-reference window the decoder will pre-allocate at 16 MiB
-            // (2^24). Every caller feeds httpjet's OWN encoder output (trusted) and zstd's
-            // default cap (2^27 = 128 MiB) already bounds it, so this is defense-in-depth
-            // against a malformed frame declaring an outsized window.
-            reader.window_log_max(24).ok()?;
-            let mut decoder = reader.take(read_cap as u64);
-            decoder.read_to_end(&mut out).ok()?;
-            if out.len() > cap {
+            if !zstd_stream_decode_into(input, cap, &mut out) {
                 return None;
             }
             Some(out)
@@ -449,10 +495,13 @@ pub fn decode_bytes_sized(
 }
 
 /// Decode exactly one complete brotli stream into `out` (empty, pre-sized by the
-/// caller). `None` for a malformed or truncated stream, for more than `cap` output
-/// bytes, and for input left over after the stream's end: the `Read` adapter stops at
-/// the end of the stream and cannot report unread input.
-fn brotli_decode_exact(input: &[u8], cap: usize, mut out: Vec<u8>) -> Option<Vec<u8>> {
+/// caller). Returns `false` for a malformed or truncated stream, for more than `cap`
+/// output bytes, and for input left over after the stream's end: the `Read` adapter
+/// stops at the end of the stream and cannot report unread input. Borrows `&mut Vec<u8>`
+/// so pooled callers can return `out` on error instead of leaking it, and grows the
+/// zero-initialized window in bounded `4..64 KiB` chunks rather than faulting a full
+/// 512 KiB pooled buffer upfront.
+fn brotli_decode_exact(input: &[u8], cap: usize, out: &mut Vec<u8>) -> bool {
     use brotli::enc::StandardAlloc;
     use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
 
@@ -462,7 +511,9 @@ fn brotli_decode_exact(input: &[u8], cap: usize, mut out: Vec<u8>) -> Option<Vec
         StandardAlloc::default(),
         StandardAlloc::default(),
     );
-    out.resize(out.capacity().max(4096).min(limit), 0);
+    let initial = input.len().saturating_mul(2).clamp(4096, 65_536).min(limit);
+    out.clear();
+    out.resize(initial, 0);
     let (mut available_in, mut input_offset) = (input.len(), 0);
     let (mut filled, mut total_out) = (0, 0);
     loop {
@@ -473,25 +524,26 @@ fn brotli_decode_exact(input: &[u8], cap: usize, mut out: Vec<u8>) -> Option<Vec
             input,
             &mut available_out,
             &mut filled,
-            &mut out,
+            out,
             &mut total_out,
             &mut state,
         ) {
             BrotliResult::ResultSuccess => {
                 if filled > cap || available_in != 0 {
-                    return None;
+                    return false;
                 }
                 out.truncate(filled);
-                return Some(out);
+                return true;
             }
             BrotliResult::NeedsMoreOutput => {
                 if out.len() >= limit {
-                    return None;
+                    return false;
                 }
-                let grown = out.len().saturating_mul(2).min(limit);
+                let step = out.len().clamp(4096, 65_536);
+                let grown = out.len().saturating_add(step).min(limit);
                 out.resize(grown, 0);
             }
-            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => return None,
+            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => return false,
         }
     }
 }
@@ -620,6 +672,35 @@ struct ZstdContext {
     level: i32,
     capped: bool,
     search_log: u32,
+    fast_html: bool,
+}
+
+impl ZstdContext {
+    fn switch_profile(&mut self, fast_html: bool, level: i32) -> Option<()> {
+        use zstd::zstd_safe::{CParameter, ResetDirective, Strategy};
+        // A level change alone retains explicit hash, search and match
+        // parameters. Reset those on both transitions, including after a
+        // context has moved between threads through the spare pool.
+        self.compressor
+            .context_mut()
+            .reset(ResetDirective::SessionAndParameters)
+            .ok()?;
+        self.compressor.set_compression_level(level).ok()?;
+        if fast_html {
+            for parameter in [
+                CParameter::Strategy(Strategy::ZSTD_fast),
+                CParameter::HashLog(14),
+                CParameter::MinMatch(7),
+            ] {
+                self.compressor.set_parameter(parameter).ok()?;
+            }
+        }
+        self.fast_html = fast_html;
+        self.level = level;
+        self.capped = false;
+        self.search_log = 0;
+        Some(())
+    }
 }
 
 /// Contexts of ended threads. The blocking pool ends its threads after ten idle seconds, and
@@ -642,6 +723,7 @@ impl ThreadZstd {
                     level,
                     capped: false,
                     search_log: 0,
+                    fast_html: false,
                 }),
             };
         }
@@ -698,26 +780,32 @@ pub(crate) fn zstd_bytes_level(input: &[u8], level: i32) -> Option<Vec<u8>> {
 /// match search. Keeping the search override scoped preserves ordinary frames.
 pub fn encode_compact_zstd_short_search(input: &[u8]) -> Option<Vec<u8>> {
     exact_output(zstd::zstd_safe::compress_bound(input.len()), |out| {
-        zstd_into_with_search(input, 15, 2, out)
+        zstd_configured(input, 15, 2, false, out)
     })
 }
 
 /// Append the zstd frame of `input` to `out`, which must have room for
 /// `compress_bound(input.len())` more bytes.
 fn zstd_into(input: &[u8], level: i32, out: &mut Vec<u8>) -> Option<()> {
-    zstd_into_with_search(input, level, 0, out)
+    zstd_configured(input, level, 0, false, out)
 }
 
-fn zstd_into_with_search(
+fn zstd_configured(
     input: &[u8],
     level: i32,
     search_log: u32,
+    fast_html: bool,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     use zstd::zstd_safe::CParameter;
     ZSTD_CCTX.with(|cell| {
         let mut slot = cell.borrow_mut();
         let ctx = slot.get(level)?;
+        if ctx.fast_html != fast_html && ctx.switch_profile(fast_html, level).is_none() {
+            // Never lend a partially configured context to another response.
+            slot.0 = None;
+            return None;
+        }
         if ctx.level != level {
             ctx.compressor.set_compression_level(level).ok()?;
             ctx.level = level;
@@ -741,24 +829,24 @@ fn zstd_into_with_search(
 }
 
 /// Compress a buffer with brotli at the given quality (0-11) and window log.
-/// `BrotliWriter::into_inner` performs the brotli FINISH operation, so the
-/// returned buffer is a complete, self-contained brotli stream.
+/// Routes writes through the thread-local `OUT_SCRATCH` via `exact_output` so
+/// the returned `Vec<u8>` is sized exactly to the compressed stream with zero
+/// oversized heap allocation or `shrink_to_fit` copy.
 pub(crate) fn brotli_bytes(input: &[u8], quality: u32, lgwin: u32) -> Vec<u8> {
-    brotli_into(
-        input,
-        quality,
-        lgwin,
-        Vec::with_capacity(input.len() / 2 + 64),
-    )
+    let bound = input.len() / 2 + 64;
+    exact_output(bound, |out| {
+        brotli_into(input, quality, lgwin, out);
+        Some(())
+    })
+    .unwrap_or_default()
 }
 
-fn brotli_into(input: &[u8], quality: u32, lgwin: u32, out: Vec<u8>) -> Vec<u8> {
+fn brotli_into(input: &[u8], quality: u32, lgwin: u32, out: &mut Vec<u8>) {
     use std::io::Write;
-
     let mut w = crate::brotli_tables::brotli_writer(out, quality, lgwin);
     // Writing to a Vec sink is infallible.
     let _ = w.write_all(input);
-    w.into_inner()
+    let _ = w.into_inner();
 }
 
 #[cfg(test)]
@@ -865,6 +953,35 @@ mod tests {
         let g = gzip_bytes_level(&input, 6);
         assert_eq!(g.capacity(), g.len());
         assert_eq!(decode_bytes(Encoding::Gzip, &g).unwrap(), input);
+    }
+
+    #[test]
+    fn switching_html_preset_preserves_the_ordinary_and_compact_frames() {
+        use zstd::zstd_safe::{CParameter, Strategy};
+        let input: Vec<u8> = (0..3000)
+            .flat_map(|n| format!("<article id=\"{n}\">entry {}</article>\n", n % 29).into_bytes())
+            .collect();
+        let mut fresh = zstd::bulk::Compressor::new(1).unwrap();
+        fresh
+            .set_parameter(CParameter::Strategy(Strategy::ZSTD_fast))
+            .unwrap();
+        fresh.set_parameter(CParameter::HashLog(14)).unwrap();
+        fresh.set_parameter(CParameter::MinMatch(7)).unwrap();
+        let fast = fresh.compress(&input).unwrap();
+        let compact = encode_compact_zstd_short_search(&input).unwrap();
+        for level in [1, 3, 2, 15, 20, 3, 1] {
+            let mut reference = zstd::bulk::Compressor::new(level).unwrap();
+            if let Some(window) = zstd_window_log(level) {
+                reference
+                    .set_parameter(CParameter::WindowLog(window))
+                    .unwrap();
+            }
+            let ordinary = reference.compress(&input).unwrap();
+            assert_eq!(encode_fast_html(&input).unwrap().as_ref(), fast);
+            assert_eq!(zstd_bytes_level(&input, level).unwrap(), ordinary);
+            assert_eq!(encode_fast_html(&input).unwrap().as_ref(), fast);
+            assert_eq!(encode_compact_zstd_short_search(&input).unwrap(), compact);
+        }
     }
 
     #[test]
@@ -1294,5 +1411,68 @@ mod tests {
             negotiate_with("gzip;q=-inf", DEFAULT_PRIORITY),
             Some(Encoding::Gzip)
         );
+    }
+
+    #[test]
+    fn pooled_zstd_stream_decode_handles_frameless_concat_corrupt_and_cap() {
+        use std::io::Write as _;
+        let make_streamed = |payload: &[u8]| -> Vec<u8> {
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            let mid = payload.len() / 2;
+            enc.write_all(&payload[..mid]).unwrap();
+            enc.flush().unwrap();
+            enc.write_all(&payload[mid..]).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let a = b"streamed-without-content-size-header ".repeat(512);
+        let b = b"second-concatenated-frame-payload ".repeat(256);
+        let fa = make_streamed(&a);
+        let fb = make_streamed(&b);
+        assert!(
+            crate::dict::decompress_plain_tls_pooled(&fa, MAX_DECODE as usize, a.len())
+                .unwrap()
+                .is_none(),
+            "streaming frame must fall back to pooled zstd_stream_decode_into"
+        );
+
+        // Single streamed frame across both transient and owned APIs.
+        let dec_t = decode_bytes_transient(Encoding::Zstd, &fa, MAX_DECODE, a.len()).unwrap();
+        assert_eq!(&dec_t[..], &a[..]);
+        let dec_s = decode_bytes_sized(Encoding::Zstd, &fa, MAX_DECODE, a.len()).unwrap();
+        assert_eq!(dec_s, a);
+
+        // Concatenated frames decode end-to-end.
+        let mut concat = fa.clone();
+        concat.extend_from_slice(&fb);
+        let mut expected_concat = a.clone();
+        expected_concat.extend_from_slice(&b);
+        let dec_c =
+            decode_bytes_transient(Encoding::Zstd, &concat, MAX_DECODE, expected_concat.len())
+                .unwrap();
+        assert_eq!(&dec_c[..], &expected_concat[..]);
+
+        // Corrupt and truncated inputs return None and leave the pooled DCtx reusable.
+        assert!(
+            decode_bytes_transient(Encoding::Zstd, b"not zstd at all", MAX_DECODE, 64).is_none()
+        );
+        assert!(
+            decode_bytes_transient(Encoding::Zstd, &fa[..fa.len() / 2], MAX_DECODE, a.len())
+                .is_none()
+        );
+        assert!(
+            decode_bytes_sized(Encoding::Zstd, &fa[..fa.len() / 2], MAX_DECODE, a.len()).is_none()
+        );
+
+        // Max cap enforcement: exact cap succeeds, cap - 1 fails cleanly.
+        assert!(decode_bytes_transient(Encoding::Zstd, &fa, a.len() as u64, a.len()).is_some());
+        assert!(
+            decode_bytes_transient(Encoding::Zstd, &fa, (a.len() - 1) as u64, a.len()).is_none()
+        );
+        assert!(decode_bytes_sized(Encoding::Zstd, &fa, (a.len() - 1) as u64, a.len()).is_none());
+
+        // Valid decode immediately after error/cap-reject still succeeds via pooled DCtx.
+        let after = decode_bytes_transient(Encoding::Zstd, &fb, MAX_DECODE, b.len()).unwrap();
+        assert_eq!(&after[..], &b[..]);
     }
 }

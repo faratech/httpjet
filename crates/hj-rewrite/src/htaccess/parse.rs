@@ -2,11 +2,10 @@
 //! classification, section (`<Files*>`/`<Directory*>`/`<If>`) tracking, the
 //! per-directive parsers, and the small line/tokenize helpers.
 
-use fancy_regex::Regex;
 use std::path::PathBuf;
 
 use crate::error::RewriteError;
-use crate::rules::{CacheKeyVar, RuleSet};
+use crate::rules::{CacheKeyVar, CompiledRegex, RuleSet};
 
 use super::auth_scope::{AuthGroup, AuthRequirement};
 use super::cache::{cache_scope_path, parse_cache_key_modify};
@@ -880,7 +879,16 @@ impl Htaccess {
             && h.headers
                 .iter()
                 .any(|d| !d.scopes.is_empty() || !d.expr.is_empty());
-        h.header_memo_by_url = h.headers.iter().any(|d| !d.expr.is_empty());
+        h.expr_header_indices = if h.headers.len() <= usize::from(u16::MAX) {
+            h.headers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| (!d.expr.is_empty()).then_some(i as u16))
+                .collect()
+        } else {
+            Box::new([])
+        };
+        h.header_memo_by_url = !h.expr_header_indices.is_empty();
         finish_set_env_if(&mut h);
 
         h.rules = if defer_prefilter {
@@ -889,6 +897,7 @@ impl Htaccess {
             RuleSet::parse(&rewrite_stream)?
         };
         classify_rules_for_memo(&mut h.memo, &h.rules);
+        h.header_vary = build_precomputed_header_vary(&h.memo, &h.rules);
         h.sets_per_request_env = h.rules.sets_per_request_env
             || h.set_env
                 .iter()
@@ -918,6 +927,44 @@ impl Htaccess {
             self.access_decision(request_path, "GET"),
             crate::directives::AccessDecision::Denied
         )
+    }
+}
+
+fn build_precomputed_header_vary(memo: &MemoClass, rules: &RuleSet) -> PrecomputedHeaderVary {
+    use std::collections::BTreeSet;
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut setenv_reads_user_agent = false;
+    let mut rewrite_reads_cookie = false;
+    for name in &memo.vary_headers {
+        if name == "user-agent" {
+            setenv_reads_user_agent = true;
+        } else {
+            names.insert(name.as_str());
+        }
+    }
+    for name in &rules.header_reads {
+        if name != "user-agent" {
+            names.insert(name.as_str());
+        }
+        rewrite_reads_cookie |= name == "cookie";
+    }
+    for v in &rules.cache_key_vars {
+        match v {
+            CacheKeyVar::Origin => {
+                names.insert("origin");
+            }
+            CacheKeyVar::Accept => {
+                names.insert("accept");
+            }
+            CacheKeyVar::UserAgent => {}
+        }
+    }
+    let has_cookie = names.contains("cookie");
+    PrecomputedHeaderVary {
+        names: names.into_iter().map(Box::<str>::from).collect(),
+        setenv_reads_user_agent,
+        rewrite_reads_cookie,
+        has_cookie,
     }
 }
 
@@ -1158,10 +1205,13 @@ fn record_legacy_access(
             i
         }
     };
-    let ha = h.access_rules[idx]
-        .host_access
-        .as_mut()
-        .expect("legacy slot always points at a host_access rule");
+    let Some(ha) = h
+        .access_rules
+        .get_mut(idx)
+        .and_then(|rule| rule.host_access.as_mut())
+    else {
+        return Ok(());
+    };
     let entries = match dlow {
         "allow" | "deny" => {
             let entries = match parse_host_entries(rest) {
@@ -1282,7 +1332,8 @@ fn record_alias_deny(
         None if !is_match && !stack.is_empty() => String::new(),
         _ => return Err(malformed("Redirect with an error status needs a URL-path")),
     };
-    let regex = Regex::new(&pattern).map_err(|_| malformed("uncompilable RedirectMatch"))?;
+    let regex = CompiledRegex::compile_prepared(&pattern)
+        .map_err(|_| malformed("uncompilable RedirectMatch"))?;
     let mut matchers =
         access_matchers(stack, true).ok_or_else(|| malformed("Redirect in an unusable section"))?;
     matchers.push(AccessMatcher::IfUri {
@@ -1350,7 +1401,8 @@ fn record_alias_redirect(
         alias: true,
     };
     let (prefix, regex) = if is_match {
-        let Ok(regex) = Regex::new(&crate::rules::pcre_literal_escapes(from)) else {
+        let Ok(regex) = CompiledRegex::compile_prepared(&crate::rules::pcre_literal_escapes(from))
+        else {
             return;
         };
         (None, Some(regex))
@@ -1469,7 +1521,7 @@ fn record_expires(h: &mut Htaccess, stack: &[PendingSection], directive: &str, r
 struct PendingSection {
     kind: Option<SectionKind>,
     kind_name: String,
-    regex: Option<Regex>,
+    regex: Option<CompiledRegex>,
     auth_matcher: Option<AccessMatcher>,
     /// Source line of the opening tag — the identity of this scope for the
     /// per-scope legacy `Order`/`Allow`/`Deny` accumulation.
@@ -1479,7 +1531,7 @@ struct PendingSection {
     scope: Option<Scope>,
     /// A LocationMatch matcher used only by Expires directives. Other
     /// directives retain their existing treatment of LocationMatch.
-    expires_location: Option<Option<Regex>>,
+    expires_location: Option<Option<CompiledRegex>>,
     /// `<Limit>`/`<LimitExcept>`: the method matcher ANDed into enclosed access rules.
     method: Option<AccessMatcher>,
     /// `<RequireAll>`/`<RequireAny>`/`<RequireNone>`: enclosed `Require` verdicts
@@ -1568,7 +1620,10 @@ impl PendingSection {
         let expires_location = (tag_low == "locationmatch").then(|| {
             let pattern = unquote(args.trim());
             (!pattern.is_empty())
-                .then(|| Regex::new(&crate::rules::pcre_literal_escapes(&pattern)).ok())
+                .then(|| {
+                    CompiledRegex::compile_prepared(&crate::rules::pcre_literal_escapes(&pattern))
+                        .ok()
+                })
                 .flatten()
         });
         let kind = match tag_low.as_str() {
@@ -1597,9 +1652,12 @@ impl PendingSection {
                 // an anchored regex so the uniform regex-matching path handles it.
                 // fnmatch never rejects a pattern, so a glob whose translation does
                 // not compile (e.g. a reversed range) matches its text literally.
-                Some(SectionKind::Files) if !is_regex_marker => Regex::new(&fnmatch_to_regex(&pat))
-                    .or_else(|_| Regex::new(&format!("^{}$", fancy_regex::escape(&pat)))),
-                _ => Regex::new(&crate::rules::pcre_literal_escapes(&pat)),
+                Some(SectionKind::Files) if !is_regex_marker => {
+                    CompiledRegex::compile_prepared(&fnmatch_to_regex(&pat)).or_else(|_| {
+                        CompiledRegex::compile_prepared(&format!("^{}$", fancy_regex::escape(&pat)))
+                    })
+                }
+                _ => CompiledRegex::compile_prepared(&crate::rules::pcre_literal_escapes(&pat)),
             }
             .map_err(|e| RewriteError::BadRegex {
                 line: lineno,
@@ -1725,18 +1783,20 @@ fn auth_section_matcher(kind: Option<SectionKind>, tag: &str, args: &str) -> Opt
     };
     match kind {
         Some(SectionKind::Files) if !regex_marker => Some(AccessMatcher::Basename(
-            Regex::new(&fnmatch_to_regex(pattern)).ok()?,
+            CompiledRegex::compile_prepared(&fnmatch_to_regex(pattern)).ok()?,
         )),
         Some(SectionKind::Files | SectionKind::FilesMatch) => Some(AccessMatcher::Basename(
-            Regex::new(&crate::rules::pcre_literal_escapes(pattern)).ok()?,
+            CompiledRegex::compile_prepared(&crate::rules::pcre_literal_escapes(pattern)).ok()?,
         )),
         Some(SectionKind::Directory) if !regex_marker => {
             let glob = fnmatch_to_regex(pattern.trim_end_matches('/'));
-            let regex = Regex::new(&format!("{}(?:/|$)", glob.trim_end_matches('$'))).ok()?;
+            let regex =
+                CompiledRegex::compile_prepared(&format!("{}(?:/|$)", glob.trim_end_matches('$')))
+                    .ok()?;
             Some(AccessMatcher::Path(regex))
         }
         Some(SectionKind::Directory | SectionKind::DirectoryMatch) => Some(AccessMatcher::Path(
-            Regex::new(&crate::rules::pcre_literal_escapes(pattern)).ok()?,
+            CompiledRegex::compile_prepared(&crate::rules::pcre_literal_escapes(pattern)).ok()?,
         )),
         None if tag == "if" => parse_if_scope(pattern)?
             .uri_expr
@@ -2070,7 +2130,7 @@ fn parse_if_uri_cond(expr: &str) -> Option<UriCond> {
     } else {
         pattern
     };
-    let regex = Regex::new(&pattern).ok()?;
+    let regex = CompiledRegex::compile_prepared(&pattern).ok()?;
     Some(UriCond {
         regex: Some(regex),
         negate,
@@ -2305,7 +2365,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
             };
             env = Some(EnvGuard { var, negate });
             i += 1;
-        } else if tok.starts_with("expr=") {
+        } else if let Some(expr_rest) = tok.strip_prefix("expr=") {
             if !has_value
                 && !matches!(
                     action,
@@ -2324,7 +2384,7 @@ fn parse_header(rest: &str, line: usize) -> Result<Option<HeaderDirective>, Rewr
                 });
             }
             has_expr = true;
-            let mut raw = tok.strip_prefix("expr=").unwrap().to_string();
+            let mut raw = expr_rest.to_string();
             i += 1;
             while i < toks.len() && !toks[i].starts_with("env=") {
                 if !raw.is_empty() {

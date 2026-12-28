@@ -5311,6 +5311,7 @@ async fn resume(
                 from_head: prefetched,
                 consumed_body: Bytes::from_static(consumed),
                 carried_body: false,
+                worker: hj_lsapi::MonoioWorker::default(),
             },
         )));
     let mut context = ctx("/web/test");

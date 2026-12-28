@@ -26,6 +26,8 @@ const FEW: usize = 2;
 const INBOX: usize = 256;
 
 pub(crate) static MOVED: AtomicU64 = AtomicU64::new(0);
+/// Sockets taken back from a worker that closed while this worker's own inbox was full.
+pub(crate) static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `HJ_ACCEPT_SPREAD=0` leaves every connection on the worker that accepted it.
 fn enabled() -> bool {
@@ -34,18 +36,28 @@ fn enabled() -> bool {
     *ON
 }
 
+#[derive(Clone)]
 struct Seat {
+    load: Arc<Load>,
+    sender: flume::Sender<Moved>,
+    inbox: flume::Receiver<Moved>,
+}
+
+// A connection holds just its own worker's accounting. Workers no
+// longer update one shared reference count on every accept and close.
+// A queued socket also cannot keep its own inbox alive.
+#[derive(Default)]
+#[repr(align(64))]
+struct Load {
     live: AtomicUsize,
     /// The worker takes sockets from its inbox. Written and read with `SeqCst`, see [`Place::keep_or_move`].
     open: AtomicBool,
-    sender: flume::Sender<Moved>,
-    inbox: flume::Receiver<Moved>,
     /// Brief connections that ended here in a row, and when the last one did.
     brief: AtomicUsize,
     brief_at: AtomicU64,
 }
 
-impl Seat {
+impl Load {
     fn ended(&self, since: Instant) {
         self.live.fetch_sub(1, Ordering::Relaxed);
         if since.elapsed() < BRIEF {
@@ -54,7 +66,7 @@ impl Seat {
             } else {
                 0
             };
-            self.brief.store(row + 1, Ordering::Relaxed);
+            self.brief.store(row.saturating_add(1), Ordering::Relaxed);
             self.brief_at.store(micros(), Ordering::Relaxed);
         }
     }
@@ -72,19 +84,18 @@ fn micros() -> u64 {
 /// One worker's place among the workers of a listener.
 pub(super) struct Place {
     seats: Arc<[Seat]>,
-    me: usize,
+    here: Seat,
 }
 
 /// Counts a connection for the worker that serves it until dropped.
 pub(super) struct Held {
-    seats: Arc<[Seat]>,
-    seat: usize,
+    load: Arc<Load>,
     since: Instant,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.seats[self.seat].ended(self.since);
+        self.load.ended(self.since);
     }
 }
 
@@ -103,57 +114,55 @@ pub(super) fn places(workers: usize, steered: bool) -> Vec<Option<Place>> {
         .map(|_| {
             let (sender, inbox) = flume::bounded(INBOX);
             Seat {
-                live: AtomicUsize::new(0),
-                open: AtomicBool::new(false),
+                load: Arc::default(),
                 sender,
                 inbox,
-                brief: AtomicUsize::new(0),
-                brief_at: AtomicU64::new(0),
             }
         })
         .collect();
-    (0..workers)
-        .map(|me| {
+    seats
+        .iter()
+        .map(|here| {
             Some(Place {
                 seats: seats.clone(),
-                me,
+                here: here.clone(),
             })
         })
         .collect()
 }
 
+impl Seat {
+    fn hold(&self) -> Held {
+        self.load.live.fetch_add(1, Ordering::Relaxed);
+        Held {
+            load: self.load.clone(),
+            since: Instant::now(),
+        }
+    }
+}
+
 impl Place {
     /// This worker now receives. Until then, and after [`Place::close`], nobody sends to it.
     pub(super) fn open(&self) {
-        self.seats[self.me].open.store(true, Ordering::SeqCst);
+        self.here.load.open.store(true, Ordering::SeqCst);
     }
 
     /// Stop receiving. Returns what had already been sent here.
     pub(super) fn close(&self) -> impl Iterator<Item = Moved> + '_ {
-        let seat = &self.seats[self.me];
-        seat.open.store(false, Ordering::SeqCst);
-        seat.inbox.try_iter()
+        self.here.load.open.store(false, Ordering::SeqCst);
+        self.here.inbox.try_iter()
     }
 
     pub(super) async fn next(&self) -> Moved {
-        match self.seats[self.me].inbox.recv_async().await {
+        match self.here.inbox.recv_async().await {
             Ok(moved) => moved,
             Err(_) => std::future::pending().await,
         }
     }
 
-    fn hold(&self, seat: usize) -> Held {
-        self.seats[seat].live.fetch_add(1, Ordering::Relaxed);
-        Held {
-            seats: self.seats.clone(),
-            seat,
-            since: Instant::now(),
-        }
-    }
-
     /// The open seat with the fewest connections, if this worker has clearly more.
-    fn better(&self) -> Option<usize> {
-        let here = &self.seats[self.me];
+    fn better(&self) -> Option<&Seat> {
+        let here = &self.here.load;
         let mine = here.live.load(Ordering::Relaxed);
         if mine < FEW {
             return None;
@@ -161,12 +170,11 @@ impl Place {
         let brief = here.brief.load(Ordering::Relaxed) >= BRIEF_ROW && here.turns_over();
         self.seats
             .iter()
-            .enumerate()
-            .filter(|(_, seat)| seat.open.load(Ordering::Relaxed))
-            .map(|(at, seat)| (seat.live.load(Ordering::Relaxed), at))
-            .min()
+            .filter(|seat| seat.load.open.load(Ordering::Relaxed))
+            .map(|seat| (seat.load.live.load(Ordering::Relaxed), seat))
+            .min_by_key(|&(n, _)| n)
             .filter(|(least, _)| mine > least + if brief { least + 4 } else { least / 8 })
-            .map(|(_, at)| at)
+            .map(|(_, seat)| seat)
     }
 
     /// Hand a socket nothing has been read from to a less busy worker, or give it back.
@@ -176,8 +184,8 @@ impl Place {
         peer: SocketAddr,
     ) -> std::io::Result<Option<(monoio::net::TcpStream, Held)>> {
         use std::os::fd::{FromRawFd, IntoRawFd};
-        let Some(to) = self.better() else {
-            return Ok(Some((stream, self.hold(self.me))));
+        let Some(seat) = self.better() else {
+            return Ok(Some((stream, self.here.hold())));
         };
         // SAFETY: no operation has been issued on this just-accepted socket, and taking its
         // descriptor ends this runtime's ownership of it.
@@ -185,18 +193,21 @@ impl Place {
         let moved = Moved {
             stream,
             peer,
-            held: self.hold(to),
+            held: seat.hold(),
         };
-        let seat = &self.seats[to];
         match seat.sender.try_send(moved) {
             Ok(()) => {
                 MOVED.fetch_add(1, Ordering::Relaxed);
                 // A worker that closes first stores `open` and then empties its inbox. Reading
                 // `open` after the send means one of the two always sees this socket.
-                if !seat.open.load(Ordering::SeqCst) {
+                if !seat.load.open.load(Ordering::SeqCst) {
                     for mut left in seat.inbox.try_iter() {
-                        left.held = self.hold(self.me);
-                        let _ = self.seats[self.me].sender.try_send(left);
+                        left.held = self.here.hold();
+                        let peer = left.peer;
+                        if self.here.sender.try_send(left).is_err() {
+                            DROPPED.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(%peer, "closed a connection taken back from a stopping worker: accept inbox full");
+                        }
                     }
                 }
                 Ok(None)
@@ -204,7 +215,7 @@ impl Place {
             Err(refused) => {
                 let moved = refused.into_inner();
                 let stream = monoio::net::TcpStream::from_std(moved.stream)?;
-                Ok(Some((stream, self.hold(self.me))))
+                Ok(Some((stream, self.here.hold())))
             }
         }
     }
@@ -230,7 +241,7 @@ mod tests {
     }
 
     fn live(place: &Place) -> Vec<usize> {
-        let count = |seat: &Seat| seat.live.load(Ordering::Relaxed);
+        let count = |seat: &Seat| seat.load.live.load(Ordering::Relaxed);
         place.seats.iter().map(count).collect()
     }
 
@@ -264,30 +275,47 @@ mod tests {
     fn brief_connections_stay_unless_a_worker_has_far_more() {
         let places: Vec<Place> = places(2, false).into_iter().flatten().collect();
         places.iter().for_each(Place::open);
+        let here = &places[0].here;
+        let to_second = || {
+            places[0]
+                .better()
+                .is_some_and(|seat| Arc::ptr_eq(&seat.load, &places[1].here.load))
+        };
         for _ in 0..BRIEF_ROW {
-            drop(places[0].hold(0));
-            places[0].seats[0]
-                .brief_at
-                .store(u64::MAX, Ordering::Relaxed);
+            drop(here.hold());
+            here.load.brief_at.store(u64::MAX, Ordering::Relaxed);
         }
-        let mut held: Vec<Held> = (0..4).map(|_| places[0].hold(0)).collect();
-        assert_eq!(places[0].better(), None);
-        held.push(places[0].hold(0));
-        assert_eq!(places[0].better(), Some(1));
+        let mut held: Vec<Held> = (0..4).map(|_| here.hold()).collect();
+        assert!(places[0].better().is_none());
+        held.push(here.hold());
+        assert!(to_second());
         held.truncate(2);
-        places[0].seats[0]
-            .brief_at
-            .store(u64::MAX, Ordering::Relaxed);
-        assert_eq!(places[0].better(), None);
-        places[0].seats[0].brief_at.store(0, Ordering::Relaxed);
-        assert_eq!(places[0].better(), Some(1));
+        here.load.brief_at.store(u64::MAX, Ordering::Relaxed);
+        assert!(places[0].better().is_none());
+        here.load.brief_at.store(0, Ordering::Relaxed);
+        assert!(to_second());
+    }
+
+    #[test]
+    fn a_queued_socket_cannot_keep_its_own_inbox_alive() {
+        let workers: Vec<Place> = places(2, false).into_iter().flatten().collect();
+        workers.iter().for_each(Place::open);
+        let second = Arc::downgrade(&workers[1].here.load);
+        runtime().block_on(async {
+            let _busy = [workers[0].here.hold(), workers[0].here.hold()];
+            let (stream, peer, _client) = accepted().await;
+            assert!(workers[0].keep_or_move(stream, peer).unwrap().is_none());
+            assert_eq!(workers[1].here.inbox.len(), 1);
+            drop(workers);
+            assert!(second.upgrade().is_none());
+        });
     }
 
     #[test]
     fn a_closing_worker_gives_back_what_was_sent_to_it() {
         let places: Vec<Place> = places(2, false).into_iter().flatten().collect();
         places.iter().for_each(Place::open);
-        let _earlier = places[0].hold(0);
+        let _earlier = places[0].here.hold();
         runtime().block_on(async {
             let (stream, peer, _first) = accepted().await;
             let held = places[0].keep_or_move(stream, peer).unwrap();

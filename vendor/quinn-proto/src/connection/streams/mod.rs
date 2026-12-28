@@ -134,6 +134,7 @@ impl RecvStream<'_> {
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further
     /// attempts to operate on a stream will yield `ClosedStream` errors.
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.state.ensure_remote_materialized(self.id);
         let mut entry = match self.state.recv.entry(self.id) {
             hash_map::Entry::Occupied(s) => s,
             hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
@@ -171,6 +172,7 @@ impl RecvStream<'_> {
     /// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
     /// return `Err(ClosedStream)`.
     pub fn received_reset(&mut self) -> Result<Option<VarInt>, ClosedStream> {
+        self.state.ensure_remote_materialized(self.id);
         let hash_map::Entry::Occupied(entry) = self.state.recv.entry(self.id) else {
             return Err(ClosedStream { _private: () });
         };
@@ -192,6 +194,35 @@ impl RecvStream<'_> {
         self.state.queue_max_stream_id(self.pending);
 
         Ok(Some(code))
+    }
+
+    /// Override [`TransportConfig::stream_receive_window()`] for this stream
+    ///
+    /// Useful when streams on the same connection have different flow control needs, such as
+    /// raising the window on a large transfer for higher throughput without letting other streams
+    /// buffer as much, or lowering it (down to `0`) to throttle or pause a stream that the
+    /// application is not ready to read from yet.
+    ///
+    /// Lowering the window does not retract credit already advertised to the peer, so data up to
+    /// that limit may still arrive, and no new credit is issued until reads consume the excess.
+    ///
+    /// [`TransportConfig::stream_receive_window()`]: crate::TransportConfig::stream_receive_window
+    pub fn set_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        self.state.ensure_remote_materialized(self.id);
+        let hash_map::Entry::Occupied(mut entry) = self.state.recv.entry(self.id) else {
+            return Err(ClosedStream { _private: () });
+        };
+        let stream = get_or_insert_recv(
+            &mut self.state.free_recv,
+            self.state.stream_receive_window,
+        )(entry.get_mut());
+        if stream.stopped {
+            return Err(ClosedStream { _private: () });
+        }
+        if stream.set_window(window.into()).should_transmit() {
+            self.pending.max_stream_data.insert(self.id);
+        }
+        Ok(())
     }
 }
 
@@ -245,6 +276,7 @@ impl<'a> SendStream<'a> {
 
         let limit = self.state.write_limit();
 
+        self.state.ensure_remote_materialized(self.id);
         let max_send_data = self.state.max_send_data(self.id);
 
         let stream = self
@@ -299,6 +331,11 @@ impl<'a> SendStream<'a> {
         match self.state.send.get(&self.id).as_ref() {
             Some(Some(s)) => Ok(s.stop_reason),
             Some(None) => Ok(None),
+            None if self.id.dir() == Dir::Bi
+                && self.state.is_unmaterialized_openable_remote(self.id) =>
+            {
+                Ok(None)
+            }
             None => Err(ClosedStream { _private: () }),
         }
     }
@@ -309,6 +346,11 @@ impl<'a> SendStream<'a> {
         match self.state.send.get(&self.id) {
             Some(Some(s)) if !s.is_reset() => Ok(s.pending.acknowledged_offset()),
             Some(None) => Ok(0),
+            None if self.id.dir() == Dir::Bi
+                && self.state.is_unmaterialized_openable_remote(self.id) =>
+            {
+                Ok(0)
+            }
             _ => Err(ClosedStream { _private: () }),
         }
     }
@@ -319,6 +361,7 @@ impl<'a> SendStream<'a> {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
+        self.state.ensure_remote_materialized(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -341,6 +384,7 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.state.ensure_remote_materialized(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -370,6 +414,7 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
+        self.state.ensure_remote_materialized(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -387,11 +432,15 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
-        let stream = self
-            .state
-            .send
-            .get(&self.id)
-            .ok_or(ClosedStream { _private: () })?;
+        let stream = match self.state.send.get(&self.id) {
+            Some(s) => s,
+            None if self.id.dir() == Dir::Bi
+                && self.state.is_unmaterialized_openable_remote(self.id) =>
+            {
+                return Ok(0);
+            }
+            None => return Err(ClosedStream { _private: () }),
+        };
 
         Ok(stream.as_ref().map(|s| s.priority).unwrap_or_default())
     }

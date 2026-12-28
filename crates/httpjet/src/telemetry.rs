@@ -158,15 +158,20 @@ impl HistogramSnapshot {
     fn render_into(&self, name: &str, help: &str, out: &mut String) {
         use std::fmt::Write as _;
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        self.render_values(name, "", "", out);
+    }
+
+    fn render_values(&self, name: &str, labels: &str, bucket_prefix: &str, out: &mut String) {
+        use std::fmt::Write as _;
         let mut cum = 0u64;
-        for i in 0..NB {
-            cum += self.buckets[i];
-            let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {cum}", LE_STR[i]);
+        for (bound, n) in LE_STR.iter().zip(self.buckets) {
+            cum += n;
+            let _ = writeln!(out, "{name}_bucket{{{bucket_prefix}le=\"{bound}\"}} {cum}");
         }
         cum += self.inf;
         let _ = writeln!(
             out,
-            "{name}_bucket{{le=\"+Inf\"}} {cum}\n{name}_sum {:.6}\n{name}_count {}",
+            "{name}_bucket{{{bucket_prefix}le=\"+Inf\"}} {cum}\n{name}_sum{labels} {:.6}\n{name}_count{labels} {}",
             self.sum_us as f64 / 1_000_000.0,
             self.count
         );
@@ -252,9 +257,9 @@ pub struct TelemetryShard {
     pub lsapi_dispatch: AtomicHistogram,
     /// LSAPI pool/connection acquire time (httpjet connection-pool contention).
     pub lsapi_acquire: AtomicHistogram,
-    /// Request-committed → first response byte (lsphp worker pickup + render start);
-    /// a fat tail here with a small `lsapi_acquire` = lsphp workers are saturated.
-    pub lsapi_ttfb: AtomicHistogram,
+    /// Each measured PHP request updates one protocol. The all-protocol
+    /// distribution is computed on scrape or disk flush, never on dispatch.
+    lsapi_ttfb: [AtomicHistogram; 3],
     // --- per-phase code-area breakdown (SAMPLED 1/N to bound clock-read cost) ---
     /// `.htaccess` / rewrite-engine evaluation (the named front-controller cost).
     pub phase_rewrite: AtomicHistogram,
@@ -404,27 +409,49 @@ impl TelemetryShard {
         .fetch_add(1, Relaxed);
     }
 
-    /// All histograms in stable order: `(prom_name, help, tsv_prefix, &hist)`.
+    /// Resolve the serving thread's shard after any await. Each request
+    /// still records a single dispatch and at most one acquire and TTFB.
+    #[inline]
+    pub(super) fn record_lsapi(
+        &self,
+        proto: hj_core::Proto,
+        elapsed: Duration,
+        timing: Option<(Duration, Duration)>,
+    ) {
+        self.lsapi_dispatch.record(elapsed);
+        if let Some((acquire, ttfb)) = timing {
+            self.lsapi_acquire.record(acquire);
+            let [h1, h2, h3] = &self.lsapi_ttfb;
+            match proto {
+                hj_core::Proto::Http1 | hj_core::Proto::Http10 => h1,
+                hj_core::Proto::Http2 => h2,
+                hj_core::Proto::Http3 => h3,
+            }
+            .record(ttfb);
+        }
+    }
+
+    /// All histograms in stable order: `(prom_name, help, tsv_prefix, &[hist])`.
     /// Single source of truth for render / snapshot / header so they can't drift.
-    fn histograms(&self) -> [(&'static str, &'static str, &'static str, &AtomicHistogram); 14] {
+    fn histograms(&self) -> [(&'static str, &'static str, &'static str, &[AtomicHistogram]); 14] {
         [
             (
                 "httpjet_request_duration_seconds",
                 "Total handle() wall time per request. A request answered from the per-worker response memo is not timed: it is counted in the lowest bucket and adds nothing to the sum.",
                 "request_duration",
-                &self.request_duration,
+                std::slice::from_ref(&self.request_duration),
             ),
             (
                 "httpjet_lsapi_dispatch_seconds",
                 "LSAPI/PHP backend call time (cache-miss path).",
                 "lsapi_dispatch",
-                &self.lsapi_dispatch,
+                std::slice::from_ref(&self.lsapi_dispatch),
             ),
             (
                 "httpjet_lsapi_acquire_seconds",
                 "LSAPI pool/connection acquire time (pool contention).",
                 "lsapi_acquire",
-                &self.lsapi_acquire,
+                std::slice::from_ref(&self.lsapi_acquire),
             ),
             (
                 "httpjet_lsapi_ttfb_seconds",
@@ -436,61 +463,61 @@ impl TelemetryShard {
                 "httpjet_phase_rewrite_seconds",
                 "Rewrite/.htaccess evaluation (sampled).",
                 "phase_rewrite",
-                &self.phase_rewrite,
+                std::slice::from_ref(&self.phase_rewrite),
             ),
             (
                 "httpjet_phase_cache_lookup_seconds",
                 "Page-cache lookup (sampled).",
                 "phase_cache_lookup",
-                &self.phase_cache_lookup,
+                std::slice::from_ref(&self.phase_cache_lookup),
             ),
             (
                 "httpjet_phase_compress_seconds",
                 "Response transforms / compression (sampled).",
                 "phase_compress",
-                &self.phase_compress,
+                std::slice::from_ref(&self.phase_compress),
             ),
             (
                 "httpjet_phase_upstream_seconds",
                 "Reverse-proxy checkout through response head (successful forwards).",
                 "phase_upstream",
-                &self.phase_upstream,
+                std::slice::from_ref(&self.phase_upstream),
             ),
             (
                 "httpjet_phase_store_seconds",
                 "Page-cache store before the miss response is built (sampled).",
                 "phase_store",
-                &self.phase_store,
+                std::slice::from_ref(&self.phase_store),
             ),
             (
                 "httpjet_phase_collect_nocl_seconds",
                 "Collecting a cacheable body with no Content-Length before serving it (sampled).",
                 "phase_collect_nocl",
-                &self.phase_collect_nocl,
+                std::slice::from_ref(&self.phase_collect_nocl),
             ),
             (
                 "httpjet_phase_collect_cl_seconds",
                 "Collecting a cacheable body with a declared Content-Length before serving it (sampled).",
                 "phase_collect_cl",
-                &self.phase_collect_cl,
+                std::slice::from_ref(&self.phase_collect_cl),
             ),
             (
                 "httpjet_phase_oncore_pre_dispatch_seconds",
                 "On-core PHP pre-dispatch work before LSAPI pool acquisition (sampled).",
                 "phase_oncore_pre_dispatch",
-                &self.phase_oncore_pre_dispatch,
+                std::slice::from_ref(&self.phase_oncore_pre_dispatch),
             ),
             (
                 "httpjet_phase_oncore_finalize_seconds",
                 "On-core PHP response finalization: headers, policy, expires, compression (sampled).",
                 "phase_oncore_finalize",
-                &self.phase_oncore_finalize,
+                std::slice::from_ref(&self.phase_oncore_finalize),
             ),
             (
                 "httpjet_phase_h1_write_seconds",
                 "HTTP/1.1 response write and flush completion (sampled).",
                 "phase_h1_write",
-                &self.phase_h1_write,
+                std::slice::from_ref(&self.phase_h1_write),
             ),
         ]
     }
@@ -561,7 +588,8 @@ impl TelemetryShard {
 /// cheap mask. Sized to cover the worker pool + tokio blocking threads with
 /// headroom (prod runs `--workers 8`); past this, threads share shards (still
 /// correct, just re-introduces a little contention for thread #SHARDS and beyond).
-pub(crate) const SHARDS: usize = 64;
+pub(crate) const SHARDS: usize = 256;
+const SHARD_WORDS: usize = SHARDS / 64;
 
 /// One [`TelemetryShard`] padded to its own cache line(s) so two shards never
 /// share a line (which would defeat the point). 128 bytes also dodges the x86
@@ -571,31 +599,41 @@ pub(crate) const SHARDS: usize = 64;
 struct PaddedShard(TelemetryShard);
 
 /// Bitmap-recycled per-thread shard slots (`0..SHARDS-1`) with a shared overflow
-/// slot (`SHARDS - 1 = 63`): short-lived `spawn_blocking` threads release their
+/// slot (`SHARDS - 1 = 255`): short-lived `spawn_blocking` threads release their
 /// slot on exit and never collide with long-lived pinned `hj-uring-*` cores.
-static SHARD_BITMAP: AtomicU64 = AtomicU64::new(0);
+static SHARD_BITMAP: [AtomicU64; SHARD_WORDS] = [const { AtomicU64::new(0) }; SHARD_WORDS];
 
 fn claim_shard_slot() -> usize {
-    let mut cur = SHARD_BITMAP.load(Relaxed);
-    loop {
-        let free = (!cur) & ((1u64 << (SHARDS - 1)) - 1);
-        if free == 0 {
-            return SHARDS - 1;
-        }
-        let bit = free.trailing_zeros() as usize;
-        match SHARD_BITMAP.compare_exchange_weak(cur, cur | (1u64 << bit), AcqRel, Relaxed) {
-            Ok(_) => return bit,
-            Err(next) => cur = next,
+    for (word_idx, word) in SHARD_BITMAP.iter().enumerate() {
+        let valid_mask = if word_idx + 1 == SHARD_WORDS {
+            (1u64 << 63) - 1
+        } else {
+            u64::MAX
+        };
+        let mut cur = word.load(Relaxed);
+        loop {
+            let free = (!cur) & valid_mask;
+            if free == 0 {
+                break;
+            }
+            let bit = free.trailing_zeros() as usize;
+            match word.compare_exchange_weak(cur, cur | (1u64 << bit), AcqRel, Relaxed) {
+                Ok(_) => return word_idx * 64 + bit,
+                Err(next) => cur = next,
+            }
         }
     }
+    SHARDS - 1
 }
 
 struct ShardSlotGuard(usize);
 
 impl Drop for ShardSlotGuard {
     fn drop(&mut self) {
-        if self.0 < SHARDS - 1 {
-            SHARD_BITMAP.fetch_and(!(1u64 << self.0), Release);
+        if self.0 < SHARDS - 1
+            && let Some(word) = SHARD_BITMAP.get(self.0 / 64)
+        {
+            word.fetch_and(!(1u64 << (self.0 % 64)), Release);
         }
     }
 }
@@ -631,7 +669,7 @@ pub(crate) fn shard_index() -> usize {
 /// from the request path, rendered for `:9090`, and snapshotted to disk.
 pub struct Telemetry {
     delivery: delivery::Delivery,
-    shards: [PaddedShard; SHARDS],
+    shards: Box<[PaddedShard]>,
     /// Dense vhost name → bucket index. Built once at boot and carried across a
     /// SIGHUP reload via the shared `Arc` (so counters stay monotonic); a vhost
     /// added at reload routes to the overflow bucket until a full restart.
@@ -668,7 +706,10 @@ impl Telemetry {
         // `[T; N]: Default` only covers N ≤ 32, so build the shard array explicitly.
         Telemetry {
             delivery: delivery::Delivery::default(),
-            shards: std::array::from_fn(|_| PaddedShard::default()),
+            shards: (0..SHARDS)
+                .map(|_| PaddedShard::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             vhost_index,
             vhost_names,
         }
@@ -843,7 +884,9 @@ impl Telemetry {
     fn aggregate_histogram(&self, idx: usize) -> HistogramSnapshot {
         let mut agg = HistogramSnapshot::default();
         for s in &self.shards {
-            agg.merge(&s.0.histograms()[idx].3.snapshot());
+            for hist in s.0.histograms()[idx].3 {
+                agg.merge(&hist.snapshot());
+            }
             if idx == 0 {
                 // Global `request_duration` is derived by summing `per_vhost` durations.
                 for vh in &s.0.per_vhost {
@@ -1027,8 +1070,34 @@ impl Telemetry {
         );
         out.push_str(&format!("httpjet_cache_admit_ratio {admit_ratio:.4}\n"));
         // Histogram name/help/order is identical for every shard — read it off shard 0.
-        for (idx, (name, help, _, _)) in self.shards[0].0.histograms().iter().enumerate() {
-            self.aggregate_histogram(idx).render_into(name, help, out);
+        for (idx, (name, help, prefix, _)) in self.shards[0].0.histograms().iter().enumerate() {
+            if *prefix != "lsapi_ttfb" {
+                self.aggregate_histogram(idx).render_into(name, help, out);
+                continue;
+            }
+            // Derive the legacy series from these exact samples so a concurrent
+            // request cannot appear only on one side of the breakdown.
+            let mut protocols: [HistogramSnapshot; 3] = Default::default();
+            for shard in &self.shards {
+                for (total, hist) in protocols.iter_mut().zip(&shard.0.lsapi_ttfb) {
+                    total.merge(&hist.snapshot());
+                }
+            }
+            let mut combined = HistogramSnapshot::default();
+            for hist in &protocols {
+                combined.merge(hist);
+            }
+            combined.render_into(name, help, out);
+            let split = "httpjet_lsapi_ttfb_by_protocol_seconds";
+            let _ = writeln!(out, "# HELP {split} {help}\n# TYPE {split} histogram");
+            for (proto, hist) in ["h1", "h2", "h3"].into_iter().zip(protocols) {
+                hist.render_values(
+                    split,
+                    &format!("{{proto=\"{proto}\"}}"),
+                    &format!("proto=\"{proto}\","),
+                    out,
+                );
+            }
         }
         let mut measured = HistogramSnapshot::default();
         let mut untimed = 0;
@@ -1063,7 +1132,7 @@ impl Telemetry {
                     .filter_map(|s| {
                         s.0.histograms()
                             .get(idx)
-                            .map(|h| h.3.eligible.load(Relaxed))
+                            .and_then(|h| h.3.first().map(|hist| hist.eligible.load(Relaxed)))
                     })
                     .sum();
                 let _ = writeln!(
@@ -1081,23 +1150,33 @@ impl Telemetry {
     /// across shards, then the trailing [`EXTRA_NAMES`] section. A reader diffs two
     /// rows to get any window. Pairs with [`Self::tsv_header`].
     pub fn snapshot_row(&self, extra: &ExtraSample) -> String {
-        let mut cells: Vec<String> = self
-            .counter_values()
-            .iter()
-            .map(|v| v.to_string())
-            .collect();
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(4096);
+        let mut first = true;
+        let mut push_u64 = |v: u64| {
+            if !first {
+                out.push('\t');
+            }
+            first = false;
+            let _ = write!(out, "{v}");
+        };
+        for v in self.counter_values() {
+            push_u64(v);
+        }
         let nhist = self.shards[0].0.histograms().len();
         for idx in 0..nhist {
             let s = self.aggregate_histogram(idx);
             for b in s.buckets {
-                cells.push(b.to_string());
+                push_u64(b);
             }
-            cells.push(s.inf.to_string());
-            cells.push(s.sum_us.to_string());
-            cells.push(s.count.to_string());
+            push_u64(s.inf);
+            push_u64(s.sum_us);
+            push_u64(s.count);
         }
-        cells.extend(extra.values().iter().map(|v| v.to_string()));
-        cells.join("\t")
+        for v in extra.values() {
+            push_u64(v);
+        }
+        out
     }
 
     /// Tab-separated header matching [`Self::snapshot_row`] (sans the leading
@@ -1396,22 +1475,31 @@ impl CpuSampler {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ProcStat {
-    minflt: u64,
+pub(crate) struct ProcStat {
+    pub(crate) minflt: u64,
+    pub(crate) majflt: u64,
+    pub(crate) start_ticks: u64,
     /// utime + stime.
-    ticks: u64,
+    pub(crate) ticks: u64,
 }
 
-/// `minflt` (field 10) and `utime`+`stime` (fields 14, 15) of a `/proc/*/stat` line. The
+/// Page faults, CPU and start time in a `/proc/*/stat` line. The
 /// `comm` field may contain spaces or parentheses, so fields are counted from the LAST `)`.
-fn parse_proc_stat(line: &str) -> Option<ProcStat> {
+pub(crate) fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     let (_, rest) = line.rsplit_once(')')?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // `rest` starts at field 3 (state).
-    let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+    // The sampler reads one per thread. Stop at starttime without
+    // allocating a vector or splitting the unused rest of each line.
+    let mut fields = rest.split_ascii_whitespace();
+    let mut next = |skip| fields.nth(skip)?.parse::<u64>().ok();
+    let minflt = next(7)?; // field 10, starting at field 3 (state)
+    let majflt = next(1)?; // field 12
+    let ticks = next(1)?.saturating_add(next(0)?); // fields 14 and 15
+    let start_ticks = next(6)?; // field 22
     Some(ProcStat {
-        minflt: field(10)?,
-        ticks: field(14)?.saturating_add(field(15)?),
+        minflt,
+        majflt,
+        start_ticks,
+        ticks,
     })
 }
 
@@ -1858,6 +1946,8 @@ mod tests {
             parse_proc_stat(line),
             Some(ProcStat {
                 minflt: 3162,
+                majflt: 7,
+                start_ticks: 17281586,
                 ticks: 45
             })
         );

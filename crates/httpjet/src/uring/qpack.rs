@@ -289,6 +289,7 @@ pub(crate) fn qpack_decode(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     qpack_decode_limited(buf, usize::MAX).map(|(headers, _)| headers)
 }
 
+#[cfg(test)]
 pub(crate) fn qpack_decode_limited(
     buf: &[u8],
     max_field_section_size: usize,

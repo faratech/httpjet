@@ -214,6 +214,14 @@ impl PageDict {
     /// `MIMALLOC_PURGE_DELAY=0`. Never store the returned `Bytes` in long-lived caches.
     pub fn decode_transient(&self, input: &[u8], max: usize) -> Option<bytes::Bytes> {
         let Some(bound) = zstd::bulk::Decompressor::upper_bound(input) else {
+            if self.dec.is_none() {
+                return crate::encoding::decode_bytes_transient(
+                    crate::Encoding::Zstd,
+                    input,
+                    max as u64,
+                    0,
+                );
+            }
             return self.decode(input, max).map(bytes::Bytes::from);
         };
         let capacity = bound.min(max);

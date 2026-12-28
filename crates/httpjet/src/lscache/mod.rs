@@ -602,6 +602,7 @@ pub(crate) fn defer_purges_for(
     });
 }
 
+#[cfg(test)]
 pub(crate) fn settle_control_headers(
     state: &ServerState,
     vhost_name: &str,
@@ -610,7 +611,7 @@ pub(crate) fn settle_control_headers(
     settle_control_headers_for(state, vhost_name, headers, None);
 }
 
-/// [`settle_control_headers`] for a response to the session `session_owner`.
+/// Execute cache purges and remove internal controls for this session.
 pub(crate) fn settle_control_headers_for(
     state: &ServerState,
     vhost_name: &str,
@@ -1030,16 +1031,95 @@ pub(crate) fn record_response_memo_counters(
     }
 }
 
+/// Consolidated response extension for page-cache hits. Combines the
+/// shared-header key, public-scope marker, and finalized-response memo
+/// metadata into a single `Response::extensions_mut()` slot so on-core
+/// page-cache hits pay at most one `Box<dyn Any>` insertion instead of three.
+#[derive(Clone)]
+pub(crate) struct PageHitMeta {
+    pub shared_key: Option<PageHitSharedKey>,
+    pub is_public_hit: bool,
+    pub public_memo: Option<PublicResponseMemo>,
+}
+
+impl PageHitMeta {
+    pub(crate) fn from_shared_key(key: PageHitSharedKey) -> Self {
+        Self {
+            shared_key: Some(key),
+            is_public_hit: false,
+            public_memo: None,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn is_public_page_hit(resp: &Response) -> bool {
+    resp.extensions()
+        .get::<PageHitMeta>()
+        .is_some_and(|meta| meta.is_public_hit)
+}
+
+#[inline]
+pub(crate) fn public_response_memo(resp: &Response) -> Option<&PublicResponseMemo> {
+    if let Some(memo) = resp
+        .extensions()
+        .get::<PageHitMeta>()
+        .and_then(|meta| meta.public_memo.as_ref())
+    {
+        return Some(memo);
+    }
+    #[cfg(test)]
+    {
+        resp.extensions().get::<PublicResponseMemo>()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn page_hit_shared_key(resp: &Response) -> Option<&PageHitSharedKey> {
+    if let Some(key) = resp
+        .extensions()
+        .get::<PageHitMeta>()
+        .and_then(|meta| meta.shared_key.as_ref())
+    {
+        return Some(key);
+    }
+    #[cfg(test)]
+    {
+        resp.extensions().get::<PageHitSharedKey>()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn take_page_hit_shared_key(resp: &mut Response) -> Option<PageHitSharedKey> {
+    if let Some(key) = resp
+        .extensions_mut()
+        .get_mut::<PageHitMeta>()
+        .and_then(|meta| meta.shared_key.take())
+    {
+        return Some(key);
+    }
+    #[cfg(test)]
+    {
+        resp.extensions_mut().remove::<PageHitSharedKey>()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 /// Fresh public selection that may be retained by the finalized-response memo.
 /// `deadline` caps expiry at the next Age tick when header transforms override `Age`;
 /// when `Age` is untouched, `fast_memo` refreshes `Age` in place up to `fresh_until`
 /// while `lease.is_current()` and `purge_epoch` hold.
-/// Zero-sized response extension marking a hit served from a `PageScope::Public`
-/// entry so downstream H2 `SharedHeaders` promotion can reuse HPACK blocks for
-/// public-scope cookied hits while keeping private-tier hits strictly excluded.
-#[derive(Clone, Copy)]
-pub(crate) struct PublicPageHit;
-
 #[derive(Clone)]
 pub(crate) struct PublicResponseMemo {
     pub key_hash: u64,
@@ -1590,37 +1670,52 @@ fn lookup(
             maybe_spawn_finalize(state, ctx, &key_ref, key_hash, &entry);
             record_fast_path_hit(state, store, mode, key_hash);
             if matches!(entry.scope, hj_pagecache::PageScope::Public) {
-                resp.extensions_mut().insert(PublicPageHit);
-            }
-            let private_tier_active = store.config().private_enabled || state.xf_capsule.enabled;
-            if let Some((purge_epoch, file_limit)) = memo
-                && method == Method::GET
-                && varied_base.is_none()
-                && cc.cookie.is_none_or(|raw| {
-                    raw.len() <= 1024
-                        && !has_disqualifying_memo_cookie(raw, store.config(), private_tier_active)
-                })
-                && matches!(route, PrivateRoute::Public)
-                && matches!(entry.scope, hj_pagecache::PageScope::Public)
-                && resp.status() == StatusCode::OK
-                && crate::pipeline::fast_memo::page_body_eligible(
-                    &entry,
-                    &resp,
-                    store.config().hot_mem_bytes.min(file_limit),
-                )
-                && let Some((fresh_until, deadline, initial_age_secs)) =
-                    response_memo_deadlines(entry.stored_at, entry.ttl, now)
-                && let Some(lease) = store.lease_snapshot_hashed(key_hash, &entry)
-            {
-                resp.extensions_mut().insert(PublicResponseMemo {
-                    key_hash,
-                    purge_epoch,
-                    stored_at: entry.stored_at,
-                    fresh_until,
-                    initial_age_secs,
-                    deadline,
-                    lease,
-                });
+                let private_tier_active =
+                    store.config().private_enabled || state.xf_capsule.enabled;
+                let public_memo = if let Some((purge_epoch, file_limit)) = memo
+                    && method == Method::GET
+                    && varied_base.is_none()
+                    && cc.cookie.is_none_or(|raw| {
+                        raw.len() <= 1024
+                            && !has_disqualifying_memo_cookie(
+                                raw,
+                                store.config(),
+                                private_tier_active,
+                            )
+                    })
+                    && matches!(route, PrivateRoute::Public)
+                    && resp.status() == StatusCode::OK
+                    && crate::pipeline::fast_memo::page_body_eligible(
+                        &entry,
+                        &resp,
+                        store.config().hot_mem_bytes.min(file_limit),
+                    )
+                    && let Some((fresh_until, deadline, initial_age_secs)) =
+                        response_memo_deadlines(entry.stored_at, entry.ttl, now)
+                    && let Some(lease) = store.lease_snapshot_hashed(key_hash, &entry)
+                {
+                    Some(PublicResponseMemo {
+                        key_hash,
+                        purge_epoch,
+                        stored_at: entry.stored_at,
+                        fresh_until,
+                        initial_age_secs,
+                        deadline,
+                        lease,
+                    })
+                } else {
+                    None
+                };
+                if let Some(meta) = resp.extensions_mut().get_mut::<PageHitMeta>() {
+                    meta.is_public_hit = true;
+                    meta.public_memo = public_memo;
+                } else {
+                    resp.extensions_mut().insert(PageHitMeta {
+                        shared_key: None,
+                        is_public_hit: true,
+                        public_memo,
+                    });
+                }
             }
             CacheOutcome::Hit(resp)
         }
@@ -1821,7 +1916,11 @@ fn build_hit_response_with_successor_retry(
 }
 
 fn pin_shared_key(mut response: Response, entry: &Arc<CachedResponse>) -> Response {
-    if let Some(key) = response.extensions_mut().get_mut::<PageHitSharedKey>() {
+    if let Some(key) = response
+        .extensions_mut()
+        .get_mut::<PageHitMeta>()
+        .and_then(|meta| meta.shared_key.as_mut())
+    {
         key.entry = Some(Arc::downgrade(entry));
     }
     response
@@ -1876,6 +1975,7 @@ pub(crate) fn pipeline_handle() -> Option<tokio::runtime::Handle> {
         .or_else(|| PIPELINE_RT.get().cloned())
 }
 
+#[cfg(test)]
 fn spawn_guarded(
     registry: &Arc<RefreshRegistry>,
     key_hash: u64,
@@ -1901,38 +2001,65 @@ fn spawn_guarded(
     RefreshStart::Started
 }
 
-static ORDINARY_VARIANT_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Unboxed value job sent across `CacheCodecPool` channels so background
+/// variant/dict jobs incur zero cross-thread `Box<dyn FnOnce()>` allocations.
+enum CodecJob {
+    VariantFill {
+        _guard: singleflight::RefreshGuard,
+        state: Arc<ServerState>,
+        key: hj_pagecache::PageCacheKey,
+        entry: Arc<CachedResponse>,
+        accept_encoding: AcceptEncoding,
+        capsule_shell: bool,
+        at_rest_zstd: bool,
+    },
+    CompactZstd {
+        _guard: singleflight::RefreshGuard,
+        _permit: tokio::sync::SemaphorePermit<'static>,
+        state: Arc<ServerState>,
+        store: Arc<hj_pagecache::PageStore>,
+        key: hj_pagecache::PageCacheKey,
+        entry: Arc<CachedResponse>,
+        frame: Bytes,
+    },
+    Finalize {
+        _guard: singleflight::RefreshGuard,
+        store: Arc<hj_pagecache::PageStore>,
+        targets: Vec<FinalizeTarget>,
+        body: FinalizeBody,
+        dict: Arc<hj_compress::PageDict>,
+        task_metrics: Arc<crate::state::DictRecompressMetrics>,
+    },
+}
 
-fn spawn_variant_fill(
-    state: &Arc<ServerState>,
-    key: hj_pagecache::PageCacheKey,
-    key_hash: u64,
-    entry: Arc<CachedResponse>,
-    accept_encoding: AcceptEncoding,
-    capsule_shell: bool,
-) {
-    let at_rest_zstd = plain_skips_zstd_fill(state, key_hash, &entry);
-    let registry = state.page_cache_variant_fill.clone();
-    let state = state.clone();
-    let admitted = spawn_guarded(&registry, key_hash, async move {
-        let Some(store) = state.page_cache.clone() else {
-            return;
-        };
-        // Run blocking tmpfs reads (`body_bytes_cold`), full-page zstd dict decode,
-        // variant precompression, and `InMem` round-trip verification together on
-        // the blocking pool so async tokio worker threads never stall on disk/CPU.
-        let (variants, derive_len) = {
-            let (state, store, entry) = (state.clone(), store.clone(), entry.clone());
-            match tokio::task::spawn_blocking(move || {
+impl CodecJob {
+    fn run(self) {
+        match self {
+            CodecJob::VariantFill {
+                _guard,
+                state,
+                key,
+                entry,
+                accept_encoding,
+                capsule_shell,
+                at_rest_zstd,
+            } => {
+                let Some(store) = state.page_cache.clone() else {
+                    return;
+                };
                 // (dedup) Recover the IDENTITY to compress the variant from: resolve the
                 // stored-form body without promoting it into the hot heap tier.
-                let stored = store.body_bytes_cold(&entry)?;
-                let body = if entry.dict_gen == 0 {
-                    stored
+                let Some(stored) = store.body_bytes_cold(&entry) else {
+                    return;
+                };
+                let Some(body) = (if entry.dict_gen == 0 {
+                    Some(stored)
                 } else {
                     let max = usize::try_from(store.config().max_obj_bytes).unwrap_or(usize::MAX);
                     matching_dict(&state, entry.dict_gen)
-                        .and_then(|d| d.decode_transient(stored.as_ref(), max))?
+                        .and_then(|d| d.decode_transient(stored.as_ref(), max))
+                }) else {
+                    return;
                 };
                 let variants = hit::precompress_variants(
                     &state,
@@ -1963,22 +2090,229 @@ fn spawn_variant_fill(
                             .and(u32::try_from(body.len()).ok())
                     })
                     .flatten();
-                Some((variants, derive_len))
-            })
-            .await
-            {
-                Ok(Some(pair)) => pair,
-                _ => return,
+                for (token, _) in &variants {
+                    if let Some(index) = variant_codec_index(token) {
+                        state.metrics.pagecache_variant_fills[index]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                store.fill_variants(&key, &entry.identity, entry.stored_at, variants, derive_len);
             }
-        };
-        for (token, _) in &variants {
-            if let Some(index) = variant_codec_index(token) {
-                state.metrics.pagecache_variant_fills[index]
+            CodecJob::CompactZstd {
+                _guard,
+                _permit,
+                state,
+                store,
+                key,
+                entry,
+                frame,
+            } => {
+                // Upgrades still share the total four-slot fill budget. One upgrade
+                // leaves the remaining permits available to ordinary fills.
+                if !store.mark_compact_zstd_attempt(&key, &entry.identity, entry.stored_at) {
+                    return;
+                }
+                let (identity, stored_at) = (entry.identity.clone(), entry.stored_at);
+                if let Some(encoded) = hit::compact_stored_zstd(&entry.headers, &frame)
+                    && store.install_compact_zstd(&key, &identity, stored_at, encoded)
+                    && let Some(index) = variant_codec_index("zstd")
+                    && let Some(fills) = state.metrics.pagecache_variant_fills.get(index)
+                {
+                    fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            CodecJob::Finalize {
+                _guard,
+                store,
+                targets,
+                body,
+                dict,
+                task_metrics,
+            } => {
+                let claimed = targets.len();
+                let targets: Vec<FinalizeTarget> = targets
+                    .into_iter()
+                    .filter(|t| {
+                        store.mark_dict_compression_attempted(&t.key, &t.identity, t.stored_at)
+                    })
+                    .collect();
+                task_metrics.skip(DictSkip::Claimed, (claimed - targets.len()) as u64);
+                if targets.is_empty() {
+                    return;
+                }
+                task_metrics
+                    .attempts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Savings gate: a dict-stored body costs a decode on every AE-mismatch hit and on
+                // every variant fill, so the swap must buy real RAM. An incompressible body (already-
+                // minified JSON blobs, binary-ish payloads) that shrinks <12.5% stays the identity file.
+                let Some(bytes) = (match body {
+                    FinalizeBody::Ready(bytes) => Some(bytes),
+                    FinalizeBody::Resident(entry) => store.body_bytes_cold(&entry),
+                }) else {
+                    task_metrics.skip(DictSkip::BodyMissing, targets.len() as u64);
+                    return;
+                };
+                let input_len = bytes.len();
+                let cpu = store.shadow().map(|_| thread_ns());
+                let encoded = dict.encode(&bytes);
+                let encoding_ns = cpu.map(|n| thread_ns().saturating_sub(n));
+                if let Some(ns) = encoding_ns {
+                    // A single encode can cover multiple destinations. Count its CPU once.
+                    if let [target] = targets.as_slice() {
+                        store.shadow_encoding(target.key_hash, target.stored_at, ns);
+                    }
+                }
+                task_metrics
+                    .input_bytes
+                    .fetch_add(input_len as u64, std::sync::atomic::Ordering::Relaxed);
+                let compressed = match encoded {
+                    Some(c) if c.len() <= input_len.saturating_sub(input_len / 8) => Bytes::from(c),
+                    _ => {
+                        task_metrics.skip(DictSkip::Savings, targets.len() as u64);
+                        return;
+                    }
+                };
+                let compressed_len = compressed.len() as u64;
+                for target in targets {
+                    if store.fill_recompress_disk(
+                        &target.key,
+                        &target.identity,
+                        target.stored_at,
+                        compressed.clone(),
+                        dict.generation(),
+                    ) {
+                        task_metrics
+                            .completed
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        task_metrics
+                            .output_bytes
+                            .fetch_add(compressed_len, std::sync::atomic::Ordering::Relaxed);
+                        task_metrics.saved_bytes.fetch_add(
+                            (input_len as u64).saturating_sub(compressed_len),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    } else {
+                        task_metrics.skip(DictSkip::LostRace, 1);
+                    }
+                }
             }
         }
-        store.fill_variants(&key, &entry.identity, entry.stored_at, variants, derive_len);
-    });
+    }
+}
+
+const CODEC_QUEUE_CAP: usize = 64;
+
+/// Persistent bounded OS worker pools for background page-cache codec & tmpfs
+/// maintenance (`dict_fill` and `variant_fill`/`compact_zstd`). Keeping these
+/// threads alive avoids Tokio's 10-second `spawn_blocking` thread reaper tearing
+/// down and re-faulting ~2 MiB/thread of thread-local zstd/brotli/gzip/scratch
+/// pools under `MIMALLOC_PURGE_DELAY=0`, and keeps synchronous tmpfs syscalls
+/// completely off Tokio's async reactor workers.
+struct CacheCodecPool {
+    dict_tx: flume::Sender<CodecJob>,
+    variant_tx: flume::Sender<CodecJob>,
+}
+
+static CACHE_CODEC_POOL: OnceLock<CacheCodecPool> = OnceLock::new();
+
+fn build_cache_codec_pool(dict_threads: usize, variant_threads: usize) -> CacheCodecPool {
+    let (dict_tx, dict_rx) = flume::bounded::<CodecJob>(CODEC_QUEUE_CAP);
+    for idx in 0..dict_threads.max(1) {
+        let rx = dict_rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("hj-cache-dict-{idx}"))
+            .spawn(move || {
+                // Keep this fixed codec thread's mimalloc pages resident across
+                // idle gaps under `MIMALLOC_PURGE_DELAY=0`.
+                let _pins = crate::memtrim::pin_size_classes(8, 64 * 1024);
+                while let Ok(job) = rx.recv() {
+                    job.run();
+                }
+            });
+    }
+    let (variant_tx, variant_rx) = flume::bounded::<CodecJob>(CODEC_QUEUE_CAP);
+    for idx in 0..variant_threads.max(1) {
+        let rx = variant_rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("hj-cache-var-{idx}"))
+            .spawn(move || {
+                let _pins = crate::memtrim::pin_size_classes(8, 64 * 1024);
+                while let Ok(job) = rx.recv() {
+                    job.run();
+                }
+            });
+    }
+    CacheCodecPool {
+        dict_tx,
+        variant_tx,
+    }
+}
+
+/// Initialize the persistent cache-codec worker pools at startup.
+/// Spawns `0` threads when `--page-cache` is disabled; `1 + 1` when
+/// `workers <= 2`; `2 + 2` otherwise.
+pub(crate) fn init_cache_codec_workers(workers: usize, page_cache_enabled: bool) {
+    if !page_cache_enabled {
+        return;
+    }
+    let (dict_n, var_n) = if workers <= 2 { (1, 1) } else { (2, 2) };
+    let _ = CACHE_CODEC_POOL.get_or_init(|| build_cache_codec_pool(dict_n, var_n));
+}
+
+#[inline]
+fn cache_codec_pool() -> &'static CacheCodecPool {
+    // Lazy `1 + 1` fallback when invoked in unit tests that bypass `main`.
+    CACHE_CODEC_POOL.get_or_init(|| build_cache_codec_pool(1, 1))
+}
+
+fn submit_codec_job(
+    registry: &Arc<RefreshRegistry>,
+    key_hash: u64,
+    tx: &flume::Sender<CodecJob>,
+    build: impl FnOnce(singleflight::RefreshGuard) -> CodecJob,
+) -> RefreshStart {
+    let (guard, result) = registry.try_begin_detailed(key_hash);
+    let Some(guard) = guard else {
+        return result;
+    };
+    let job = build(guard);
+    match tx.try_send(job) {
+        Ok(()) => RefreshStart::Started,
+        Err(flume::TrySendError::Full(job) | flume::TrySendError::Disconnected(job)) => {
+            drop(job);
+            RefreshStart::Saturated
+        }
+    }
+}
+
+static ORDINARY_VARIANT_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spawn_variant_fill(
+    state: &Arc<ServerState>,
+    key: hj_pagecache::PageCacheKey,
+    key_hash: u64,
+    entry: Arc<CachedResponse>,
+    accept_encoding: AcceptEncoding,
+    capsule_shell: bool,
+) {
+    let at_rest_zstd = plain_skips_zstd_fill(state, key_hash, &entry);
+    let registry = state.page_cache_variant_fill.clone();
+    let state = state.clone();
+    let admitted = submit_codec_job(
+        &registry,
+        key_hash,
+        &cache_codec_pool().variant_tx,
+        move |_guard| CodecJob::VariantFill {
+            _guard,
+            state,
+            key,
+            entry,
+            accept_encoding,
+            capsule_shell,
+            at_rest_zstd,
+        },
+    );
     if admitted == RefreshStart::Started && hit::compact_zstd_enabled() {
         ORDINARY_VARIANT_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2016,26 +2350,20 @@ fn spawn_compact_zstd(
         {
             return;
         }
-        spawn_guarded(&registry, key_hash, async move {
-            // Upgrades still share the total four-slot fill budget. One upgrade
-            // leaves the remaining permits available to ordinary fills.
-            let _permit = permit;
-            if !store.mark_compact_zstd_attempt(&key, &entry.identity, entry.stored_at) {
-                return;
-            }
-            let (identity, stored_at) = (entry.identity.clone(), entry.stored_at);
-            let result = tokio::task::spawn_blocking(move || {
-                hit::compact_stored_zstd(&entry.headers, &frame)
-            })
-            .await;
-            if let Ok(Some(encoded)) = result
-                && store.install_compact_zstd(&key, &identity, stored_at, encoded)
-                && let Some(index) = variant_codec_index("zstd")
-                && let Some(fills) = state.metrics.pagecache_variant_fills.get(index)
-            {
-                fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
+        let _ = submit_codec_job(
+            &registry,
+            key_hash,
+            &cache_codec_pool().variant_tx,
+            move |_guard| CodecJob::CompactZstd {
+                _guard,
+                _permit: permit,
+                state,
+                store,
+                key,
+                entry,
+                frame,
+            },
+        );
     });
 }
 
@@ -2130,84 +2458,19 @@ fn spawn_finalize(
     let registry = state.page_cache_dict_fill.clone();
     let warn_vhost = vhost;
     let task_metrics = metrics.clone();
-    let start = spawn_guarded(&registry, guard_id, async move {
-        let claimed = targets.len();
-        let targets: Vec<FinalizeTarget> = targets
-            .into_iter()
-            .filter(|t| store.mark_dict_compression_attempted(&t.key, &t.identity, t.stored_at))
-            .collect();
-        task_metrics.skip(DictSkip::Claimed, (claimed - targets.len()) as u64);
-        if targets.is_empty() {
-            return;
-        }
-        task_metrics
-            .attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // On the blocking pool (including any cold tmpfs read), like the variant fill.
-        // Savings gate: a dict-stored body costs a decode on every AE-mismatch hit and on
-        // every variant fill, so the swap must buy real RAM. An incompressible body (already-
-        // minified JSON blobs, binary-ish payloads) that shrinks <12.5% stays the identity file.
-        let (input_len, encoded, encoding_ns) = {
-            let (store_bg, dict_bg) = (store.clone(), dict.clone());
-            match tokio::task::spawn_blocking(move || {
-                let bytes = match body {
-                    FinalizeBody::Ready(bytes) => Some(bytes),
-                    FinalizeBody::Resident(entry) => store_bg.body_bytes_cold(&entry),
-                }?;
-                let len = bytes.len();
-                let cpu = store_bg.shadow().map(|_| thread_ns());
-                let enc = dict_bg.encode(&bytes);
-                Some((len, enc, cpu.map(|n| thread_ns().saturating_sub(n))))
-            })
-            .await
-            {
-                Ok(Some(pair)) => pair,
-                _ => {
-                    task_metrics.skip(DictSkip::BodyMissing, targets.len() as u64);
-                    return;
-                }
-            }
-        };
-        if let Some(ns) = encoding_ns {
-            // A single encode can cover multiple destinations. Count its CPU once.
-            if let [target] = targets.as_slice() {
-                store.shadow_encoding(target.key_hash, target.stored_at, ns);
-            }
-        }
-        task_metrics
-            .input_bytes
-            .fetch_add(input_len as u64, std::sync::atomic::Ordering::Relaxed);
-        let compressed = match encoded {
-            Some(c) if c.len() <= input_len.saturating_sub(input_len / 8) => Bytes::from(c),
-            _ => {
-                task_metrics.skip(DictSkip::Savings, targets.len() as u64);
-                return;
-            }
-        };
-        let compressed_len = compressed.len() as u64;
-        for target in targets {
-            if store.fill_recompress_disk(
-                &target.key,
-                &target.identity,
-                target.stored_at,
-                compressed.clone(),
-                dict.generation(),
-            ) {
-                task_metrics
-                    .completed
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                task_metrics
-                    .output_bytes
-                    .fetch_add(compressed_len, std::sync::atomic::Ordering::Relaxed);
-                task_metrics.saved_bytes.fetch_add(
-                    (input_len as u64).saturating_sub(compressed_len),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            } else {
-                task_metrics.skip(DictSkip::LostRace, 1);
-            }
-        }
-    });
+    let start = submit_codec_job(
+        &registry,
+        guard_id,
+        &cache_codec_pool().dict_tx,
+        move |_guard| CodecJob::Finalize {
+            _guard,
+            store,
+            targets,
+            body,
+            dict,
+            task_metrics,
+        },
+    );
     match start {
         RefreshStart::Started => {
             metrics
@@ -3346,20 +3609,19 @@ fn stored_headers_from(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
 
 #[cfg(test)]
 thread_local! {
-    /// Body hashes `ensure_stored_etag` computed on this thread.
+    /// Body hashes `synthesized_etag` computed on this thread.
     static STORED_ETAG_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Only a 2xx gets a synthesized validator: a body hash says nothing about a redirect's
 /// Location, so every empty-body 301 would share one ETag (#658).
-fn ensure_stored_etag(status: u16, headers: &mut Vec<(HeaderName, HeaderValue)>, bytes: &Bytes) {
-    if (200..300).contains(&status) && !headers.iter().any(|(k, _)| k == ETAG) {
-        #[cfg(test)]
-        STORED_ETAG_HASHES.with(|n| n.set(n.get() + 1));
-        if let Ok(v) = HeaderValue::from_str(&hit::weak_etag(bytes)) {
-            headers.push((ETAG, v));
-        }
+fn synthesized_etag(status: u16, bytes: &Bytes) -> Option<HeaderValue> {
+    if !(200..300).contains(&status) {
+        return None;
     }
+    #[cfg(test)]
+    STORED_ETAG_HASHES.with(|n| n.set(n.get() + 1));
+    HeaderValue::from_maybe_shared(Bytes::from(hit::weak_etag(bytes))).ok()
 }
 
 /// The stored copy of a buffered miss's headers with its validator, and that validator.
@@ -3369,11 +3631,13 @@ fn stored_headers_with_etag(
     bytes: &Bytes,
 ) -> (Vec<(HeaderName, HeaderValue)>, Option<HeaderValue>) {
     let mut stored = stored_headers_from(headers);
-    ensure_stored_etag(status, &mut stored, bytes);
-    let etag = stored
-        .iter()
-        .find(|(name, _)| name == ETAG)
-        .map(|(_, value)| value.clone());
+    // ETag is always retained by stored_headers_from. Read the first value
+    // from the original map instead of scanning the copied fields twice.
+    let etag = headers.get(ETAG).cloned().or_else(|| {
+        let value = synthesized_etag(status, bytes)?;
+        stored.push((ETAG, value.clone()));
+        Some(value)
+    });
     (stored, etag)
 }
 
@@ -5254,30 +5518,29 @@ async fn store_reply(
         // dedicated capsule entry, else once the public entry passes admission (#985).
         let mut stored_etag: Option<HeaderValue> = None;
         let mut eager_headers: Option<Vec<(HeaderName, HeaderValue)>> = None;
-        let mut finalize_targets = Vec::with_capacity(2);
         let mut submitted = false;
         let content_type = parts
             .headers
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
+            .unwrap_or("");
         // A capsule render with a dedicated entry shares one dictionary re-encode with its
         // public mirror, so it keeps that path; without one, the mirror is an ordinary store.
-        let egress_at_rest = (response_limits.is_none()
+        let egress_at_rest = response_limits.is_none()
             && !esi_template
             && !(capsule_control.is_some() && state.xf_capsule.dedicated_store)
             && cfg.stores_egress_at_rest(&ctx.vhost_name)
             && bytes.len() as u64 >= hj_compress::DEFAULT_MIN_SIZE
-            && state.compress.is_compressible_type(&content_type))
-        .then_some(&*state.compress);
+            && state.compress.is_compressible_type(content_type);
         // Inline only when this response goes out as zstd, where the store's encode replaces the
         // egress one. Any other client would wait on an encode it does not use, so its entry is
         // stored as identity and given the plain form by the background pool.
-        let inline_at_rest = egress_at_rest.filter(|_| {
-            AcceptEncoding::parse(egress_ae(state, ctx)).negotiate(state.compress.priority())
-                == Some(Encoding::Zstd)
-        });
+        let inline_at_rest = egress_at_rest
+            && AcceptEncoding::parse(egress_ae(state, ctx)).negotiate(state.compress.priority())
+                == Some(Encoding::Zstd);
+        // The shared egress frame needs no background finalizer. Retain
+        // capacity for the two-target capsule case only on the other path.
+        let mut finalize_targets = Vec::with_capacity(if inline_at_rest { 0 } else { 2 });
         let mut pre_encoded: Option<Bytes> = None;
         if let (Some(control), true) = (capsule_control, state.xf_capsule.dedicated_store) {
             // (#99) The dedicated capsule entry is stored WITHOUT the W-TinyLFU `admitted` gate
@@ -5402,7 +5665,7 @@ async fn store_reply(
                     entry,
                     headers,
                     body: bytes.clone(),
-                    content_type: content_type.clone(),
+                    content_type: content_type.to_owned(),
                     esi_template,
                     _leader: leader.take_if(|l| !l.buffered_only()),
                 }));
@@ -5439,7 +5702,7 @@ async fn store_reply(
                         leader,
                         submitted: &mut submitted,
                         vhost: &ctx.vhost_name,
-                        content_type: &content_type,
+                        content_type,
                         exact_body,
                     })
                 } else if after_reply {
@@ -5447,21 +5710,30 @@ async fn store_reply(
                         leader,
                         submitted: &mut submitted,
                         vhost: &ctx.vhost_name,
-                        content_type: &content_type,
+                        content_type,
                     }
                 } else {
                     Handoff::Now
                 };
-                finalize_targets.extend(store_admitted(
+                let committed = store_admitted(
                     state,
                     store,
                     entry,
                     &bytes,
                     build_headers,
-                    inline_at_rest.map_or(AtRest::Background, AtRest::Inline),
+                    if inline_at_rest {
+                        AtRest::Inline(&parts)
+                    } else {
+                        AtRest::Background
+                    },
                     &mut pre_encoded,
                     handoff,
-                ));
+                );
+                if inline_at_rest {
+                    submitted |= committed.is_some();
+                } else {
+                    finalize_targets.extend(committed);
+                }
             }
         }
         if let Some(started) = store_timer {
@@ -5480,14 +5752,14 @@ async fn store_reply(
                 bytes.clone(),
                 encoded,
             ));
-        } else if !esi_template && inline_at_rest.is_none() {
+        } else if !esi_template && !inline_at_rest {
             // One encode covers the capsule entry and its public mirror (same bytes).
             spawn_store_finalize(
                 state,
                 &ctx.vhost_name,
                 finalize_targets,
                 &bytes,
-                &content_type,
+                content_type,
             );
         }
     }
@@ -5620,7 +5892,7 @@ enum AtRest<'a> {
     /// None here: the body is stored as identity and the background pool encodes it.
     Background,
     /// Encoded now, the way the egress would encode it.
-    Inline(&'a hj_compress::Compress),
+    Inline(&'a http::response::Parts),
     /// The egress encode a streamed fill already made and sent.
     Streamed(Bytes),
 }
@@ -5720,7 +5992,7 @@ fn store_admitted(
     let cpu = (inline && decision.is_some_and(|d| d.opportunity)).then(thread_ns);
     let encoded = match at_rest {
         AtRest::Background => None,
-        AtRest::Inline(compress) => compress.encode_full(Encoding::Zstd, bytes),
+        AtRest::Inline(parts) => state.compress.encode_zstd_fill(parts, bytes),
         AtRest::Streamed(encoded) => Some(encoded),
     };
     recorder.observe(Phase::Encoding, encoding);
@@ -5835,9 +6107,9 @@ fn commit_entry(
         PageScope::Public => None,
     };
     let mut timing = sampled.map(|_| hj_pagecache::store::StoreTiming::default());
-    let stored = store.store_with_options(
+    let stored = store.store_with_options_ref(
         entry.key_hash,
-        entry.key.clone(),
+        &entry.key,
         response,
         entry.render_epoch,
         hj_pagecache::store::StoreOptions {
@@ -5950,7 +6222,11 @@ impl FillCommit {
                     &bytes,
                     || {
                         let mut headers = headers;
-                        ensure_stored_etag(status, &mut headers, &bytes);
+                        if !headers.iter().any(|(name, _)| name == ETAG)
+                            && let Some(value) = synthesized_etag(status, &bytes)
+                        {
+                            headers.push((ETAG, value));
+                        }
                         headers
                     },
                     encoded.map_or(AtRest::Background, AtRest::Streamed),
@@ -6035,7 +6311,7 @@ fn take_idle_large(
 /// else the smallest big pooled buffer that fits, else a fresh allocation.
 fn take_fill_buf(min: usize) -> Vec<u8> {
     if min <= hj_core::BODY_BUF_CAP {
-        return hj_core::BODY_BUFS.take_buf(min, hj_core::BODY_BUF_CAP);
+        return hj_core::recycle::take_open_body(min);
     }
     let mut pool = FILL_BIG_BUFS
         .lock()
@@ -6924,14 +7200,26 @@ fn read_resident_fill(file: &hj_core::FileBody, buf: &mut Vec<u8>) -> bool {
     {
         return false;
     }
-    *buf = vec![0; file.len as usize];
-    let read = rustix::io::preadv2(
-        fd,
-        &mut [std::io::IoSliceMut::new(buf)],
-        0,
-        rustix::io::ReadWriteFlags::NOWAIT,
-    );
-    matches!(read, Ok(n) if n == buf.len())
+    let len = file.len as usize;
+    buf.clear();
+    if buf.capacity() < len {
+        *buf = Vec::with_capacity(len);
+    }
+    use std::os::fd::AsRawFd;
+    let iov = libc::iovec {
+        iov_base: buf.spare_capacity_mut().as_mut_ptr().cast(),
+        iov_len: len,
+    };
+    // SAFETY: `fd` is a valid open file descriptor and `buf` has at least `len`
+    // bytes of writable spare capacity; `set_len(len)` runs only when the kernel
+    // confirms all `len` bytes were written.
+    let n = unsafe { libc::preadv2(fd.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+    if n == len as isize {
+        unsafe { buf.set_len(len) };
+        true
+    } else {
+        false
+    }
 }
 
 async fn blocking_file_fill(
@@ -7044,12 +7332,27 @@ async fn collect_body(
                     }
                 }
                 let bytes = usize::try_from(len).ok().and_then(|len| {
-                    use std::os::unix::fs::FileExt;
-                    if bytes.is_empty() {
-                        bytes = vec![0; len];
+                    let fd = f.file.as_ref()?;
+                    bytes.clear();
+                    if bytes.capacity() < len {
+                        bytes = Vec::with_capacity(len);
                     }
-                    debug_assert_eq!(bytes.len(), len);
-                    f.file.as_ref()?.read_exact_at(&mut bytes, start).ok()?;
+                    let mut done = 0usize;
+                    while done < len {
+                        let spare = bytes.spare_capacity_mut().get_mut(..len - done)?;
+                        match rustix::io::pread(fd, spare, start + done as u64) {
+                            Ok((init, _)) if !init.is_empty() => {
+                                let n = init.len();
+                                // SAFETY: `rustix::io::pread` initialized `n` bytes
+                                // starting at `bytes.len() == done`.
+                                unsafe { bytes.set_len(done + n) };
+                                done += n;
+                            }
+                            Ok(_) => return None,
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(_) => return None,
+                        }
+                    }
                     Some(Bytes::from(bytes))
                 });
                 (bytes, f)
@@ -7061,7 +7364,7 @@ async fn collect_body(
             if !lease.reserve(capacity_hint as u64) {
                 return Collected::Passthrough(Body::Stream(s));
             }
-            let mut buf = hj_core::BODY_BUFS.take_buf(capacity_hint, hj_core::BODY_BUF_CAP);
+            let mut buf = hj_core::recycle::take_open_body(capacity_hint);
             let freeze = |buf| hj_core::BODY_BUFS.freeze(buf, hj_core::BODY_BUF_CAP);
             loop {
                 match s.frame().await {

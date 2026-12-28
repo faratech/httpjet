@@ -271,6 +271,7 @@ mod record_pool {
 
     struct Pool {
         small: Vec<Vec<u8>>,
+        small_scatter: Vec<Vec<u8>>,
         large: Vec<Vec<u8>>,
     }
 
@@ -278,6 +279,7 @@ mod record_pool {
         static POOL: RefCell<Pool> = const {
             RefCell::new(Pool {
                 small: Vec::new(),
+                small_scatter: Vec::new(),
                 large: Vec::new(),
             })
         };
@@ -294,12 +296,11 @@ mod record_pool {
         };
         let pooled = POOL.with(|cell| {
             let mut p = cell.borrow_mut();
-            let bucket = if alloc_cap == SMALL_SLAB_CAP {
-                &mut p.small
+            if alloc_cap == SMALL_SLAB_CAP {
+                p.small.pop().or_else(|| p.small_scatter.pop())
             } else {
-                &mut p.large
-            };
-            bucket.pop()
+                p.large.pop()
+            }
         });
         match pooled {
             Some(mut v) => {
@@ -318,23 +319,19 @@ mod record_pool {
         if total_len > SMALL_SLAB_CAP {
             return None;
         }
-        let pooled = POOL.with(|cell| cell.borrow_mut().small.pop());
+        let pooled = POOL.with(|cell| cell.borrow_mut().small_scatter.pop());
         match pooled {
             Some(mut v) => {
                 if v.len() >= total_len {
                     v.truncate(total_len);
-                    Some(v)
-                } else if total_len - v.len() <= 256 {
-                    v.resize(total_len, 0);
-                    Some(v)
                 } else {
-                    recycle(v);
-                    None
+                    v.resize(total_len, 0);
                 }
+                Some(v)
             }
             None => {
-                let mut v = Vec::with_capacity(SMALL_SLAB_CAP);
-                v.resize(total_len, 0);
+                let mut v = alloc::vec![0u8; SMALL_SLAB_CAP];
+                v.truncate(total_len);
                 Some(v)
             }
         }
@@ -346,7 +343,10 @@ mod record_pool {
         if cap == SMALL_SLAB_CAP {
             let _ = POOL.try_with(|cell| {
                 let mut p = cell.borrow_mut();
-                if p.small.len() < BUCKET_LIMIT {
+                if p.small_scatter.len() < BUCKET_LIMIT {
+                    p.small_scatter.push(buf);
+                } else if p.small.len() < BUCKET_LIMIT {
+                    buf.clear();
                     p.small.push(buf);
                 }
             });
@@ -383,6 +383,20 @@ impl PrefixedPayload {
         Self(prefixed_payload)
     }
 
+    /// Take a small (`<= 4 KiB`) pooled record buffer pre-sized to
+    /// `HEADER_SIZE + payload_len` for out-of-place TLS 1.3 scatter encryption.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn try_with_small_initialized_len(payload_len: usize) -> Option<Self> {
+        record_pool::try_take_small_initialized(HEADER_SIZE + payload_len).map(Self)
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[inline]
+    pub(crate) fn try_with_small_initialized_len(_payload_len: usize) -> Option<Self> {
+        None
+    }
+
     /// A record buffer whose payload (`payload_len` bytes) `fill` appends to the given
     /// vector, which holds only the record header; `None` when `fill` returns false.
     /// Saves the copy into the buffer when the writer produces the payload itself (an
@@ -398,23 +412,6 @@ impl PrefixedPayload {
             return None;
         }
         Some(Self(v))
-    }
-
-    #[inline]
-    pub fn try_with_small_initialized_len(payload_len: usize) -> Option<Self> {
-        let total = HEADER_SIZE + payload_len;
-        #[cfg(feature = "std")]
-        {
-            record_pool::try_take_small_initialized(total).map(Self)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            if total <= 4096 {
-                Some(Self(alloc::vec![0u8; total]))
-            } else {
-                None
-            }
-        }
     }
 
     pub fn extend_from_slice(&mut self, slice: &[u8]) {

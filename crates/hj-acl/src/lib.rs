@@ -120,6 +120,10 @@ pub struct AccessControl {
     /// Every peer is trusted: an `ALL` rule exists (so every address matches some
     /// rule) and every rule is a trusted allow. Lets the XFF walk skip trust scans.
     all_trusted: bool,
+    /// True iff at least one v4 or v6 rule denies access. When false, every IP is
+    /// allowed and `check_peer` short-circuits in O(1) without scanning CIDR tables
+    /// or evicting trusted proxy peers from `PEER_CACHE`.
+    has_deny: bool,
     /// Compiled `accessDenyDir` globs.
     deny_globs: GlobSet,
 }
@@ -215,11 +219,14 @@ impl AccessControl {
         static NEXT_ACL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ACL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+        let has_deny = v4_rules.iter().any(|r| !r.allow) || v6_rules.iter().any(|r| !r.allow);
+
         Ok(AccessControl {
             id,
             v4_rules: v4_rules.into_boxed_slice(),
             v6_rules: v6_rules.into_boxed_slice(),
             all_trusted,
+            has_deny,
             deny_globs,
         })
     }
@@ -243,7 +250,11 @@ impl AccessControl {
     /// `deny <cidr>` entries blocks exactly those networks (first-deny within
     /// a network), and a base `deny ALL` with specific `allow <cidr>` entries
     /// permits only those networks.
+    #[inline]
     pub fn check_peer(&self, ip: IpAddr) -> AclDecision {
+        if !self.has_deny {
+            return AclDecision::Allow;
+        }
         self.classify_peer(ip).0
     }
 
@@ -482,7 +493,18 @@ impl AccessControl {
     /// caller falls back to the peer) when that entry does not parse: like OLS,
     /// an unparsable nearest hop never lets the walk skip left onto a forgeable one.
     fn rightmost_valid_xff(&self, headers: &HeaderMap) -> Option<IpAddr> {
-        xff_entries(headers).last().copied().flatten()
+        for value in headers.get_all("x-forwarded-for").iter().rev() {
+            let Ok(s) = value.to_str() else {
+                return None;
+            };
+            for part in s.rsplit(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    return parse_ip(trimmed);
+                }
+            }
+        }
+        None
     }
 
     /// Pick the left-most `X-Forwarded-For` entry that is not one of our own
@@ -783,25 +805,6 @@ fn partial_ipv4(spec: &str) -> Option<IpNet> {
         8 * octets.len() as u8,
     )
     .ok()
-}
-
-/// Every non-empty `X-Forwarded-For` entry across all header lines, in order,
-/// with `None` for one that does not parse (a non-UTF-8 line counts as one
-/// unparsable entry).
-fn xff_entries(headers: &HeaderMap) -> Vec<Option<IpAddr>> {
-    let mut out = Vec::new();
-    for value in headers.get_all("x-forwarded-for").iter() {
-        match value.to_str() {
-            Ok(s) => out.extend(
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(parse_ip),
-            ),
-            Err(_) => out.push(None),
-        }
-    }
-    out
 }
 
 /// Parse an IP address, tolerating an IPv6 zone id, surrounding brackets and a
@@ -2096,5 +2099,56 @@ mod ols_address_tests {
             assert!(!a.is_trusted(ip), "{ip}");
             assert_eq!(a.check_peer(ip), AclDecision::Allow);
         }
+    }
+
+    #[test]
+    fn allow_only_acl_short_circuits_check_peer_and_preserves_deny_when_present() {
+        let allow_only = AccessControl::from_security(&crate::tests::cf_security()).unwrap();
+        assert!(!allow_only.has_deny);
+        let peer: IpAddr = "173.245.48.1".parse().unwrap();
+        let visitor: IpAddr = "203.0.113.42".parse().unwrap();
+        assert_eq!(allow_only.check_peer(visitor), AclDecision::Allow);
+        assert_eq!(allow_only.check_client(peer, visitor), AclDecision::Allow);
+        assert_eq!(
+            allow_only.check_client_after_peer(peer, true, visitor),
+            AclDecision::Allow
+        );
+        assert!(allow_only.is_trusted(peer));
+        assert!(!allow_only.is_trusted(visitor));
+
+        let with_deny = acl(vec![rule("ALL", true), rule("203.0.113.0/24", false)]);
+        assert!(with_deny.has_deny);
+        assert_eq!(with_deny.check_peer(visitor), AclDecision::Deny);
+        assert_eq!(with_deny.check_client(peer, visitor), AclDecision::Deny);
+    }
+
+    #[test]
+    fn rightmost_valid_xff_zero_alloc_handles_edge_cases() {
+        let a = acl(vec![rule("ALL", true)]);
+        let peer: IpAddr = "198.51.100.1".parse().unwrap();
+
+        // Trailing empty header line after a valid header line still resolves the valid entry.
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
+        h.append("x-forwarded-for", " , ".parse().unwrap());
+        assert_eq!(
+            a.resolve_client_ip(peer, &h, 4, false),
+            "2.2.2.2".parse::<IpAddr>().unwrap()
+        );
+
+        // Unparsable rightmost entry fails closed to peer (never skips left).
+        let mut bad = HeaderMap::new();
+        bad.append("x-forwarded-for", "1.1.1.1".parse().unwrap());
+        bad.append("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert_eq!(a.resolve_client_ip(peer, &bad, 4, false), peer);
+
+        // Non-UTF-8 trailing header line fails closed to peer.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.append("x-forwarded-for", "1.1.1.1".parse().unwrap());
+        non_utf8.append(
+            "x-forwarded-for",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(a.resolve_client_ip(peer, &non_utf8, 4, false), peer);
     }
 }

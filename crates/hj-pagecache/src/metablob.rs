@@ -31,7 +31,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
-use crate::key::PageCacheKey;
+use crate::key::{PageCacheKey, PageCacheKeyRef};
 use crate::store::{CachedResponse, PageBody, PageScope};
 
 const MAGIC: [u8; 4] = *b"HJPM";
@@ -205,6 +205,20 @@ impl MetaBlob {
         &self,
         inspect: impl FnOnce(u16, &str) -> R,
     ) -> Result<R, MetaError> {
+        self.with_index_fields(|_, status, identity| inspect(status, identity))
+    }
+
+    /// Read the key of a departing node without rebuilding its response.
+    /// This is the resident blob, produced by encode, never a disk record.
+    /// The file sweep still validates the entire file metadata separately.
+    pub(crate) fn purge_key(&self) -> Result<PageCacheKey, MetaError> {
+        self.with_index_fields(|key, _, _| key.to_owned())
+    }
+
+    fn with_index_fields<R>(
+        &self,
+        inspect: impl FnOnce(PageCacheKeyRef<'_>, u16, &str) -> R,
+    ) -> Result<R, MetaError> {
         let raw_len = self.raw_len as usize;
         if self.compressed.len() > MAX_COMP_META || raw_len > MAX_RAW_META {
             return Err(MetaError::decode("metadata length over format bound"));
@@ -223,14 +237,9 @@ impl MetaBlob {
             let res = (|| {
                 let mut c = Cursor { buf: raw, pos: 0 };
                 if c.take(4)? != MAGIC || c.u16()? != VERSION {
-                    return Err(MetaError::decode("bad listing metadata header"));
+                    return Err(MetaError::decode("bad index metadata header"));
                 }
-                let _ = c.u32()?;
-                let _ = c.u8()?;
-                for _ in 0..4 {
-                    let _ = c.lp()?;
-                }
-                let _ = c.u64()?;
+                let key = c.key()?;
                 let status = c.u16()?;
                 let _ = c.u8()?;
                 let _ = c.u64()?;
@@ -250,7 +259,7 @@ impl MetaBlob {
                 if c.pos != raw.len() {
                     return Err(MetaError::decode("trailing metadata bytes"));
                 }
-                Ok(inspect(status, identity))
+                Ok(inspect(key, status, identity))
             })();
             if raw_buf.capacity() > MAX_SCRATCH_CAP {
                 *raw_buf = Vec::with_capacity(4096);
@@ -265,6 +274,15 @@ impl MetaBlob {
 
     pub fn raw_len(&self) -> usize {
         self.raw_len as usize
+    }
+
+    /// True when both blobs share the exact same immutable backing slice
+    /// (O(1) pointer+length check, zero zstd decode).
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.raw_len == other.raw_len
+            && self.compressed.len() == other.compressed.len()
+            && std::ptr::eq(self.compressed.as_ptr(), other.compressed.as_ptr())
     }
 }
 
@@ -368,13 +386,7 @@ fn decode_raw(raw: &[u8]) -> Result<DecodedMeta, MetaError> {
     if c.u16()? != VERSION {
         return Err(MetaError::decode("unknown metadata version"));
     }
-    let vhost_id = c.u32()?;
-    let secure = c.u8()? != 0;
-    let host = c.string()?;
-    let path = c.string()?;
-    let normalized_query = c.string()?;
-    let key_vary_value = c.string()?;
-    let private_owner = c.u64()?;
+    let key = c.key()?.to_owned();
     let status = c.u16()?;
     let is_private = c.u8()?;
     let scope_owner = c.u64()?;
@@ -406,15 +418,7 @@ fn decode_raw(raw: &[u8]) -> Result<DecodedMeta, MetaError> {
         PageScope::Public
     };
     Ok(DecodedMeta {
-        key: PageCacheKey {
-            vhost_id,
-            secure,
-            host,
-            path,
-            normalized_query,
-            vary_value: key_vary_value,
-            private_owner,
-        },
+        key,
         status,
         identity,
         headers,
@@ -476,6 +480,19 @@ impl<'a> Cursor<'a> {
 
     fn string(&mut self) -> Result<String, MetaError> {
         String::from_utf8(self.lp()?.to_vec()).map_err(|_| MetaError::decode("bad utf-8"))
+    }
+
+    fn key(&mut self) -> Result<PageCacheKeyRef<'a>, MetaError> {
+        let text = |s| std::str::from_utf8(s).map_err(|_| MetaError::decode("bad key utf-8"));
+        Ok(PageCacheKeyRef {
+            vhost_id: self.u32()?,
+            secure: self.u8()? != 0,
+            host: text(self.lp()?)?,
+            path: text(self.lp()?)?,
+            normalized_query: text(self.lp()?)?,
+            vary_value: text(self.lp()?)?,
+            private_owner: self.u64()?,
+        })
     }
 }
 
@@ -727,6 +744,24 @@ mod tests {
         assert_eq!(got.headers.len(), 8);
         assert_eq!(got.tags.len(), 3);
         assert_eq!(got.identity, e.identity);
+    }
+
+    #[test]
+    fn purge_key_preserves_every_dimension_and_rejects_a_truncated_blob() {
+        let key = PageCacheKey {
+            vhost_id: 193,
+            secure: false,
+            host: "alias.example".into(),
+            path: "/a/b/".into(),
+            normalized_query: "a=b".into(),
+            vary_value: "lang=es".into(),
+            private_owner: 42,
+        };
+        let mut blob = MetaBlob::encode(&key, &entry()).unwrap();
+        assert_eq!(blob.purge_key().unwrap(), key);
+        assert_eq!(blob.decode().unwrap().key, key);
+        blob.compressed.truncate(blob.compressed.len() / 2);
+        assert!(blob.purge_key().is_err());
     }
 
     #[test]

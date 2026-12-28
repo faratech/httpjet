@@ -191,49 +191,70 @@ pub fn pin_size_classes(min: usize, max: usize) -> Vec<Vec<u8>> {
     let mut size = min.max(1);
     while size <= max {
         pins.push(Vec::<u8>::with_capacity(size));
-        // SAFETY: `mi_good_size` only computes the block size mimalloc would use for
-        // `size`; it reads and writes no memory.
-        let block = unsafe { libmimalloc_sys::mi_good_size(size) };
+        let block = mimalloc::good_size(size);
         size = block.max(size) + 1;
     }
     pins
 }
 
-/// Pin `pages_per_class` distinct 64 KiB mimalloc pages per size class in `min..=max`
+/// Pin `pages_per_class` distinct mimalloc pages per size class in `min..=max`
 /// on the calling thread. Under `MIMALLOC_PURGE_DELAY=0`, high-concurrency H1/H2/H3
-/// bursts span multiple `mi_page`s of small/medium classes (`64..=4096 B`); holding
-/// one sentinel block per distinct 64 KiB page keeps secondary burst pages resident
+/// bursts span multiple `mi_page`s of small/medium classes (`64..=32768 B`); holding
+/// one sentinel block per distinct page keeps secondary burst pages resident
 /// across drain troughs with minimal retained memory.
+///
+/// In mimalloc v3 (`libmimalloc-sys 3.7.3`), small classes (`<= 10 KiB`) use
+/// `64 KiB` pages while medium classes (`16 KiB..=32 KiB`, including rustls's
+/// 20 KiB deframer bin) use `512 KiB` pages (8 × 64 KiB slices, aligned only to
+/// 64 KiB). Stepping medium classes by `(512 KiB / block)` blocks per sentinel
+/// ensures each pinned sentinel occupies a distinct `mi_page_t`.
 pub fn pin_burst_pages(min: usize, max: usize, pages_per_class: usize) -> Vec<Vec<u8>> {
-    const MI_PAGE_BYTES: usize = 64 * 1024;
+    const MI_SMALL_MAX_OBJ: usize = 10 * 1024;
+    const MI_SMALL_PAGE_BYTES: usize = 64 * 1024;
+    const MI_MEDIUM_PAGE_BYTES: usize = 512 * 1024;
     let mut pins = Vec::new();
     if pages_per_class == 0 {
         return pins;
     }
     let mut size = min.max(1);
     while size <= max {
-        // SAFETY: `mi_good_size` computes mimalloc's rounded block size without memory access.
-        let block = unsafe { libmimalloc_sys::mi_good_size(size) }.max(size);
-        let max_probes = (MI_PAGE_BYTES / block.max(1))
-            .saturating_add(1)
-            .saturating_mul(pages_per_class)
-            .min(8192);
-        let mut seen_pages: Vec<usize> = Vec::with_capacity(pages_per_class);
-        let mut temp: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..max_probes {
-            let buf = Vec::<u8>::with_capacity(size);
-            let page_id = (buf.as_ptr() as usize) / MI_PAGE_BYTES;
-            if !seen_pages.contains(&page_id) {
-                seen_pages.push(page_id);
-                pins.push(buf);
-                if seen_pages.len() >= pages_per_class {
-                    break;
+        let block = mimalloc::good_size(size).max(size);
+        let is_medium = block > MI_SMALL_MAX_OBJ && block != MI_SMALL_PAGE_BYTES;
+        if is_medium {
+            let per_page = (MI_MEDIUM_PAGE_BYTES / block.max(1)).max(1);
+            let mut temp: Vec<Vec<u8>> =
+                Vec::with_capacity(per_page.saturating_sub(1).saturating_mul(pages_per_class));
+            for page_idx in 0..pages_per_class {
+                pins.push(Vec::<u8>::with_capacity(size));
+                if page_idx + 1 < pages_per_class {
+                    for _ in 1..per_page {
+                        temp.push(Vec::<u8>::with_capacity(size));
+                    }
                 }
-            } else {
-                temp.push(buf);
             }
+            drop(temp);
+        } else {
+            let max_probes = (MI_SMALL_PAGE_BYTES / block.max(1))
+                .saturating_add(1)
+                .saturating_mul(pages_per_class)
+                .min(8192);
+            let mut seen_pages: Vec<usize> = Vec::with_capacity(pages_per_class);
+            let mut temp: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..max_probes {
+                let buf = Vec::<u8>::with_capacity(size);
+                let page_id = (buf.as_ptr() as usize) / MI_SMALL_PAGE_BYTES;
+                if !seen_pages.contains(&page_id) {
+                    seen_pages.push(page_id);
+                    pins.push(buf);
+                    if seen_pages.len() >= pages_per_class {
+                        break;
+                    }
+                } else {
+                    temp.push(buf);
+                }
+            }
+            drop(temp);
         }
-        drop(temp);
         size = block + 1;
     }
     pins
@@ -257,14 +278,16 @@ pub(crate) enum Transport {
 }
 
 pub(crate) fn worker_burst_pins(transport: Transport) -> Vec<Vec<u8>> {
+    let full = full_transport_reserve();
     let (small, large) = match transport {
-        Transport::Tls => (4, 8),
-        Transport::Plain if full_transport_reserve() => (4, 8),
-        Transport::Quic if full_transport_reserve() => (8, 8),
-        Transport::Plain | Transport::Quic => (2, 2),
+        Transport::Tls if full => (4, 4),
+        Transport::Tls => (4, 2),
+        Transport::Plain if full => (4, 4),
+        Transport::Quic if full => (8, 4),
+        Transport::Plain | Transport::Quic => (2, 1),
     };
-    let mut pins = pin_burst_pages(64, 8192, small);
-    pins.extend(pin_burst_pages(16384, 32768, large));
+    let mut pins = pin_burst_pages(64, 10 * 1024, small);
+    pins.extend(pin_burst_pages(10 * 1024 + 1, 32768, large));
     pins
 }
 
@@ -287,11 +310,7 @@ pub fn lower_background_thread_priority() {}
 
 /// Force a full mimalloc reclaim on the current thread.
 pub fn force_collect() {
-    // SAFETY: `mi_collect` is mimalloc's documented, thread-safe public entry point.
-    // It walks the allocator's own heaps/arenas, takes no pointer into our memory,
-    // and `force=true` runs the full reclaim. It is the same libmimalloc backing
-    // #[global_allocator], so there is no cross-allocator hazard.
-    unsafe { libmimalloc_sys::mi_collect(true) };
+    mimalloc::collect(true);
 }
 
 /// Force a reclaim and log before/after RSS. Intended for one-shot off-path burst cleanup.
@@ -432,5 +451,44 @@ mod tests {
         let b = request_thread_collect();
         assert!(b > a);
         collect_if_requested_on_thread();
+    }
+
+    #[test]
+    fn pin_burst_pages_spans_distinct_medium_pages() {
+        let pins = super::pin_burst_pages(20 * 1024, 20 * 1024, 2);
+        assert_eq!(pins.len(), 2);
+        let a = pins[0].as_ptr() as usize;
+        let b = pins[1].as_ptr() as usize;
+        assert!(
+            a.abs_diff(b) >= 256 * 1024,
+            "medium-class burst pins must span distinct 512 KiB pages (delta={} bytes)",
+            a.abs_diff(b)
+        );
+    }
+
+    #[test]
+    fn worker_burst_pins_cover_10_to_14_kib_size_classes() {
+        let pins = super::worker_burst_pins(super::Transport::Plain);
+        for target in [64, 10 * 1024, 12 * 1024, 14 * 1024] {
+            let class_cap = mimalloc::good_size(target).max(target);
+            assert!(
+                pins.iter().any(
+                    |buf| mimalloc::good_size(buf.capacity()).max(buf.capacity()) == class_cap
+                ),
+                "worker_burst_pins must pin mimalloc size class {class_cap} (for {target} B)"
+            );
+        }
+        let small_pins = super::pin_size_classes(8, 64);
+        for target in [8, 16, 24, 32, 48, 56, 64] {
+            let class_cap = mimalloc::good_size(target).max(target);
+            assert!(
+                small_pins
+                    .iter()
+                    .any(
+                        |buf| mimalloc::good_size(buf.capacity()).max(buf.capacity()) == class_cap
+                    ),
+                "pin_size_classes(8, 64) must pin mimalloc size class {class_cap} (for {target} B)"
+            );
+        }
     }
 }

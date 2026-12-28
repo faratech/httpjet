@@ -98,6 +98,10 @@ pub struct RuleSet {
     /// RewriteInput so the variable resolves from raw bytes (Apache documents
     /// THE_REQUEST as the original request line, never percent-decoded).
     pub uses_the_request: bool,
+    /// Precomputed at parse time: any cond/rule references `%{REMOTE_ADDR}`,
+    /// `%{REMOTE_HOST}`, or `%{SERVER_ADDR}`. When false, the pipeline skips
+    /// formatting both IP addresses into owned `String`s before evaluation.
+    pub reads_conn_addrs: bool,
     /// Precomputed at parse time: any cond/rule reads `%{QUERY_STRING}` (or
     /// `%{THE_REQUEST}`), writes a query string via `?` in the substitution,
     /// or discards the query string via `[QSD]`. When false, the rewrite outcome
@@ -656,7 +660,7 @@ impl RewriteOutcome {
 /// `regex` is SIMD-accelerated and avoids `fancy_regex`'s per-call backtracking,
 /// which profiling identified as httpjet's #1 CPU cost (per-rule, per-request).
 #[derive(Debug, Clone)]
-pub(crate) enum CompiledRegex {
+pub enum CompiledRegex {
     Fast(FastRegex),
     Fancy(Regex),
     /// A `fancy_regex` pattern that is only a conjunction of lookaheads, matched with
@@ -683,7 +687,11 @@ impl LookaheadConjunction {
             .map(|part| {
                 let re = meta::Regex::new(part).ok()?;
                 let id = FAST_REGEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(FastRegex { re, id })
+                Some(FastRegex {
+                    re,
+                    id,
+                    src: part.as_str().into(),
+                })
             })
             .collect::<Option<Box<[_]>>>()?;
         Some(LookaheadConjunction {
@@ -793,6 +801,7 @@ fn class_close(b: &[u8], open: usize) -> Option<usize> {
 pub struct FastRegex {
     re: meta::Regex,
     id: usize,
+    src: Box<str>,
 }
 
 /// Per-`FastRegex` ids are assigned from this monotonic counter at compile time and
@@ -1168,8 +1177,36 @@ pub(crate) fn pcre_literal_escapes(src: &str) -> std::borrow::Cow<'_, str> {
 
 impl CompiledRegex {
     #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            CompiledRegex::Fast(r) => &r.src,
+            CompiledRegex::Fancy(r) => r.as_str(),
+            CompiledRegex::Lookaheads(r) => r.fancy.as_str(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn can_fail_at_match_time(&self) -> bool {
         matches!(self, CompiledRegex::Fancy(_) | CompiledRegex::Lookaheads(_))
+    }
+
+    /// Compile an already-prepared pattern (PCRE escapes/flags already applied),
+    /// preferring the linear-time `regex_automata` engine and falling back to
+    /// `fancy_regex` only for unsupported features (lookaround, backrefs).
+    pub(crate) fn compile_prepared(prepared: &str) -> Result<CompiledRegex, fancy_regex::Error> {
+        if let Ok(re) = meta::Regex::new(prepared) {
+            let id = FAST_REGEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(CompiledRegex::Fast(FastRegex {
+                re,
+                id,
+                src: prepared.into(),
+            }));
+        }
+        let fancy = Regex::new(prepared)?;
+        Ok(match LookaheadConjunction::compile(prepared, &fancy) {
+            Some(conjunction) => CompiledRegex::Lookaheads(conjunction),
+            None => CompiledRegex::Fancy(fancy),
+        })
     }
 
     /// Compile `src` (case-insensitive when `nocase`), preferring the linear-time
@@ -1185,22 +1222,10 @@ impl CompiledRegex {
         } else {
             pcre.into_owned()
         };
-        // `meta::Regex` is the same engine the high-level `regex` crate is built on,
-        // so it accepts/rejects the identical pattern set with identical match
-        // semantics — a pattern it rejects (lookaround / backref) still falls back
-        // to `fancy_regex`, exactly as the former `regex::Regex::new` path did.
-        if let Ok(re) = meta::Regex::new(&prepared) {
-            let id = FAST_REGEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(CompiledRegex::Fast(FastRegex { re, id }));
-        }
-        let fancy = Regex::new(&prepared).map_err(|e| RewriteError::BadRegex {
+        Self::compile_prepared(&prepared).map_err(|e| RewriteError::BadRegex {
             line,
             pattern: src.to_string(),
             source: Box::new(e),
-        })?;
-        Ok(match LookaheadConjunction::compile(&prepared, &fancy) {
-            Some(conjunction) => CompiledRegex::Lookaheads(conjunction),
-            None => CompiledRegex::Fancy(fancy),
         })
     }
 

@@ -18,17 +18,24 @@ use std::time::{Duration, Instant};
 /// overrun by. Send-progress windows are seconds long.
 const SWEEP_EVERY: Duration = Duration::from_millis(100);
 
+const UNARMED: u32 = u32::MAX;
+
 struct Entry {
     deadline: Instant,
     waker: Waker,
     expired: bool,
     active: bool,
+    /// Dense position in `Table::armed`, or `UNARMED` when inactive.
+    armed_pos: u32,
 }
 
 #[derive(Default)]
 struct Table {
     entries: Vec<Option<Entry>>,
     free: Vec<usize>,
+    /// Dense slot indices of currently active entries so `sweep()` scans
+    /// `O(active)` entries rather than the historical peak `entries.len()`.
+    armed: Vec<u32>,
     live: usize,
     sweeping: bool,
     min_deadline: Option<Instant>,
@@ -41,6 +48,42 @@ impl Table {
             Some(cur) => cur.min(deadline),
             None => deadline,
         });
+    }
+
+    #[inline]
+    fn push_armed(&mut self, slot: usize) {
+        let Ok(slot_u32) = u32::try_from(slot) else {
+            return;
+        };
+        let Ok(pos_u32) = u32::try_from(self.armed.len()) else {
+            return;
+        };
+        if let Some(entry) = self.entries.get_mut(slot).and_then(Option::as_mut)
+            && entry.armed_pos == UNARMED
+        {
+            entry.armed_pos = pos_u32;
+            self.armed.push(slot_u32);
+        }
+    }
+
+    #[inline]
+    fn remove_armed_pos(&mut self, pos: u32) {
+        if pos == UNARMED {
+            return;
+        }
+        let idx = pos as usize;
+        if idx >= self.armed.len() {
+            return;
+        }
+        self.armed.swap_remove(idx);
+        if let Some(&moved_slot) = self.armed.get(idx)
+            && let Some(moved) = self
+                .entries
+                .get_mut(moved_slot as usize)
+                .and_then(Option::as_mut)
+        {
+            moved.armed_pos = pos;
+        }
     }
 }
 
@@ -97,10 +140,8 @@ impl Slot {
         self.armed_deadline = Some(deadline);
         TABLE.with(|t| {
             let mut t = t.borrow_mut();
-            if let Some(entry) = self
-                .index
-                .and_then(|slot| t.entries.get_mut(slot))
-                .and_then(Option::as_mut)
+            if let Some(slot) = self.index
+                && let Some(entry) = t.entries.get_mut(slot).and_then(Option::as_mut)
             {
                 entry.deadline = deadline;
                 entry.expired = false;
@@ -111,6 +152,7 @@ impl Slot {
                 entry.active = true;
                 if activated {
                     t.live += 1;
+                    t.push_armed(slot);
                 }
                 t.note_deadline(deadline);
                 if !t.sweeping {
@@ -125,6 +167,7 @@ impl Slot {
                 waker: waker.clone(),
                 expired: false,
                 active: true,
+                armed_pos: UNARMED,
             });
             let free = t.free.pop();
             let slot = match free.and_then(|slot| Some((slot, t.entries.get_mut(slot)?))) {
@@ -139,6 +182,7 @@ impl Slot {
             };
             self.index = Some(slot);
             t.live += 1;
+            t.push_armed(slot);
             t.note_deadline(deadline);
             if !t.sweeping {
                 t.sweeping = true;
@@ -170,6 +214,10 @@ impl Slot {
             return false;
         }
         if !self.active {
+            self.arm(desired, waker);
+            return false;
+        }
+        if coarse_now() < desired {
             self.arm(desired, waker);
             return false;
         }
@@ -225,13 +273,16 @@ impl Slot {
         };
         let _ = TABLE.try_with(|t| {
             let mut t = t.borrow_mut();
+            let mut old_pos = UNARMED;
             if let Some(entry) = t.entries.get_mut(slot).and_then(Option::as_mut)
                 && entry.active
             {
                 entry.active = false;
                 entry.expired = false;
+                old_pos = std::mem::replace(&mut entry.armed_pos, UNARMED);
                 t.live -= 1;
             }
+            t.remove_armed_pos(old_pos);
         });
     }
 }
@@ -249,6 +300,7 @@ impl Drop for Slot {
                 if old.active {
                     t.live -= 1;
                 }
+                t.remove_armed_pos(old.armed_pos);
                 t.free.push(slot);
             }
         });
@@ -299,6 +351,7 @@ impl Deadline {
                 waker: waker.clone(),
                 expired: false,
                 active: true,
+                armed_pos: UNARMED,
             });
             let free = t.free.pop();
             let slot = match free.and_then(|slot| Some((slot, t.entries.get_mut(slot)?))) {
@@ -313,6 +366,7 @@ impl Deadline {
             };
             self.slot = Some(slot);
             t.live += 1;
+            t.push_armed(slot);
             t.note_deadline(self.at);
             if !t.sweeping {
                 t.sweeping = true;
@@ -332,8 +386,9 @@ impl Drop for Deadline {
         let _ = TABLE.try_with(|t| {
             let mut t = t.borrow_mut();
             if let Some(entry) = t.entries.get_mut(slot)
-                && entry.take().is_some()
+                && let Some(old) = entry.take()
             {
+                t.remove_armed_pos(old.armed_pos);
                 t.free.push(slot);
                 t.live -= 1;
             }
@@ -349,11 +404,15 @@ async fn sweep() {
         COARSE_NOW.with(|c| c.set(Some(now)));
         let more = TABLE.with(|t| {
             let mut t = t.borrow_mut();
-            let should_scan = t.min_deadline.is_none_or(|min_dl| min_dl <= now);
+            let should_scan = t.min_deadline.is_some_and(|min_dl| min_dl <= now);
             if should_scan {
                 let mut next_min: Option<Instant> = None;
-                for entry in t.entries.iter_mut().flatten() {
-                    if entry.active && !entry.expired {
+                let Table { entries, armed, .. } = &mut *t;
+                for &slot in armed.iter() {
+                    if let Some(entry) = entries.get_mut(slot as usize).and_then(Option::as_mut)
+                        && entry.active
+                        && !entry.expired
+                    {
                         if entry.deadline <= now {
                             entry.expired = true;
                             due.push(entry.waker.clone());
@@ -532,6 +591,40 @@ mod tests {
             TABLE.with(|t| assert_eq!(t.borrow().live, 0));
             monoio::time::sleep(3 * SWEEP_EVERY).await;
             TABLE.with(|t| assert!(!t.borrow().sweeping));
+        });
+    }
+
+    #[test]
+    fn sweep_skips_slab_scan_when_min_deadline_is_none() {
+        let mut runtime = super::super::build_core_runtime().unwrap();
+        runtime.block_on(async {
+            let mut slot = Slot::default();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            std::future::poll_fn(|cx| {
+                slot.arm(deadline, cx.waker());
+                Poll::Ready(())
+            })
+            .await;
+            // Wait past the deadline so sweep marks it expired and clears min_deadline.
+            monoio::time::sleep(3 * SWEEP_EVERY).await;
+            assert!(slot.expired());
+            TABLE.with(|t| {
+                let t = t.borrow();
+                assert_eq!(t.live, 1);
+                assert!(t.min_deadline.is_none());
+            });
+            // Re-arming sets min_deadline again so the next deadline fires.
+            let next_deadline = Instant::now() + Duration::from_millis(50);
+            std::future::poll_fn(|cx| {
+                slot.arm(next_deadline, cx.waker());
+                Poll::Ready(())
+            })
+            .await;
+            TABLE.with(|t| assert!(t.borrow().min_deadline.is_some()));
+            monoio::time::sleep(3 * SWEEP_EVERY).await;
+            assert!(slot.expired());
+            drop(slot);
+            monoio::time::sleep(2 * SWEEP_EVERY).await;
         });
     }
 }

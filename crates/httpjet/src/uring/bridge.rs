@@ -29,7 +29,11 @@ use crate::serving_generation::RequestGeneration;
 #[derive(Clone)]
 pub(crate) enum PreparedPrefix {
     Checked(CheckedPrefix),
+    /// A completed PHP GET, paired with the request's single-use LsapiResume.
+    Rendered(crate::pipeline::RenderedPage),
     Route(crate::pipeline::early_route::EarlyRoute),
+    /// A percent-decoded path from a declined H2 probe. Policy still runs in full.
+    Decoded(crate::pipeline::DecodedPath),
 }
 
 /// Pre-validated request prefix computed on the monoio serving core when
@@ -84,6 +88,12 @@ pub(crate) struct BridgeCtx {
     /// Pre-validated routing + ACL + real-IP prefix carried from the monoio
     /// fast path into Tokio `handle_inner` when declining post-prefix.
     pub prepared_prefix: Option<Recycled<PreparedPrefix>>,
+    /// Sideband bridge-queue sample timestamp (replaces `req.extensions_mut()` `Queued`).
+    pub queued_at: Option<std::time::Instant>,
+    /// Sideband correlated path trace (replaces `req.extensions_mut()` `Trace`).
+    pub trace: Option<hj_core::timing::Trace>,
+    /// Sideband on-core LSAPI execution outcome (avoids `req.extensions_mut()` on rendered pages).
+    pub lsapi_resume: Option<hj_lsapi::LsapiResume>,
     /// This connection's share of the server-wide body budget for bridged
     /// response streams, shared by every request the connection carries
     /// (see [`CONNECTION_RESPONSE_MEM`]).
@@ -128,6 +138,9 @@ impl BridgeCtx {
             tls: None,
             request_generation: None,
             prepared_prefix: None,
+            queued_at: None,
+            trace: None,
+            lsapi_resume: None,
             response_budget: connection_response_budget(),
             tcp_fd: None,
         }
@@ -151,6 +164,9 @@ impl BridgeCtx {
             tls: None,
             request_generation: None,
             prepared_prefix: None,
+            queued_at: None,
+            trace: None,
+            lsapi_resume: None,
             response_budget: connection_response_budget(),
             tcp_fd: None,
         }
@@ -271,6 +287,8 @@ impl Future for PendingReply {
 
 struct BridgeReq {
     age_slot: u8,
+    /// Reported by [`pages_wait`] until it is taken from the finishing queue.
+    counted: bool,
     req: Request,
     ctx: BridgeCtx,
     resp: ReplyTo,
@@ -503,6 +521,17 @@ thread_local! {
     static BRIDGE_SHARD_RR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Shared bitmaps tracking which worker shards (0..64) currently have parked
+/// idle workers and which have non-empty queues, letting `enqueue_or_return`
+/// jump straight to an idle empty shard in one atomic load instead of scanning
+/// `2 * shard_count` cache lines per bridged request.
+#[repr(align(64))]
+#[derive(Default)]
+struct ShardMasks {
+    idle: AtomicU64,
+    nonempty: AtomicU64,
+}
+
 #[repr(align(64))]
 struct WorkerShard {
     ages: Option<Box<turns::Ages>>,
@@ -510,6 +539,8 @@ struct WorkerShard {
     queued: AtomicUsize,
     idle: AtomicUsize,
     steal_wake: tokio::sync::Notify,
+    mask_bit: u64,
+    masks: Option<Arc<ShardMasks>>,
 }
 
 impl WorkerShard {
@@ -529,7 +560,12 @@ impl WorkerShard {
                 .map_or(turns::NO_SLOT, |ages| ages.offer(std::time::Instant::now()));
             job
         };
-        self.queued.fetch_add(1, Ordering::SeqCst);
+        let prev = self.queued.fetch_add(1, Ordering::SeqCst);
+        if prev == 0
+            && let Some(masks) = &self.masks
+        {
+            masks.nonempty.fetch_or(self.mask_bit, Ordering::Release);
+        }
         match tx.try_send(job) {
             Ok(()) => None,
             Err(flume::TrySendError::Full(job) | flume::TrySendError::Disconnected(job)) => {
@@ -546,6 +582,37 @@ impl WorkerShard {
         }
         let depth = self.queued.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(depth > 0);
+        if depth == 1
+            && let Some(masks) = &self.masks
+        {
+            masks.nonempty.fetch_and(!self.mask_bit, Ordering::AcqRel);
+            if self.queued.load(Ordering::SeqCst) > 0 {
+                masks.nonempty.fetch_or(self.mask_bit, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_idle(&self) {
+        let prev = self.idle.fetch_add(1, Ordering::SeqCst);
+        if prev == 0
+            && let Some(masks) = &self.masks
+        {
+            masks.idle.fetch_or(self.mask_bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn unmark_idle(&self) {
+        let prev = self.idle.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1
+            && let Some(masks) = &self.masks
+        {
+            masks.idle.fetch_and(!self.mask_bit, Ordering::AcqRel);
+            if self.idle.load(Ordering::SeqCst) > 0 {
+                masks.idle.fetch_or(self.mask_bit, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -590,26 +657,58 @@ struct Finishing {
     taken: AtomicUsize,
 }
 
-static WAITING: AtomicUsize = AtomicUsize::new(0);
+#[repr(align(128))]
+struct Waiting(AtomicUsize);
+
+fn waiting(quic: bool) -> &'static AtomicUsize {
+    static TCP: Waiting = Waiting(AtomicUsize::new(0));
+    static QUIC: Waiting = Waiting(AtomicUsize::new(0));
+    if quic { &QUIC.0 } else { &TCP.0 }
+}
 
 /// Whether rendered pages wait for a pipeline worker.
-pub(crate) fn pages_wait() -> bool {
-    WAITING.load(Ordering::Relaxed) != 0
+pub(crate) fn pages_wait(quic: bool) -> bool {
+    waiting(quic).load(Ordering::Relaxed) != 0
+}
+
+/// Let a running worker claim an approved HTTP/2 page before assigning
+/// it to a parked task. Only the handoff of an already executed GET can
+/// use this shortcut. Normal requests still use the per-worker queues.
+pub(crate) fn h2_page_fifo() -> bool {
+    static FIFO: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !std::env::var("HJ_H2_PAGE_FIFO").is_ok_and(|v| v == "0"));
+    *FIFO
 }
 
 impl Finishing {
-    fn push(&self, tx: &flume::Sender<BridgeReq>, job: BridgeReq) -> Option<BridgeReq> {
-        WAITING.fetch_add(1, Ordering::Relaxed);
-        let unsent = self.jobs.enqueue_or_return(tx, job);
-        if unsent.is_some() {
-            WAITING.fetch_sub(1, Ordering::Relaxed);
+    /// `spare`: parked workers that have no other job coming. A page one of them is about to
+    /// take does not wait, so serving cores need not hand over theirs because of it.
+    fn push(
+        &self,
+        tx: &flume::Sender<BridgeReq>,
+        mut job: BridgeReq,
+        spare: usize,
+    ) -> Option<BridgeReq> {
+        job.counted = self.jobs.queued.load(Ordering::Relaxed) >= spare;
+        if job.counted {
+            waiting(job.ctx.proto == Proto::Http3).fetch_add(1, Ordering::Relaxed);
+        }
+        let mut unsent = self.jobs.enqueue_or_return(tx, job);
+        if let Some(job) = &mut unsent {
+            Self::uncount(job);
         }
         unsent
     }
 
+    fn uncount(job: &mut BridgeReq) {
+        if std::mem::take(&mut job.counted) {
+            waiting(job.ctx.proto == Proto::Http3).fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     fn pop(&self) -> Option<BridgeReq> {
-        let job = pop_ready(std::slice::from_ref(&self.jobs), &mut 0)?;
-        WAITING.fetch_sub(1, Ordering::Relaxed);
+        let mut job = pop_ready(std::slice::from_ref(&self.jobs), &mut 0)?;
+        Self::uncount(&mut job);
         self.taken.fetch_add(1, Ordering::Relaxed);
         Some(job)
     }
@@ -617,7 +716,11 @@ impl Finishing {
 
 impl Drop for Finishing {
     fn drop(&mut self) {
-        WAITING.fetch_sub(*self.jobs.queued.get_mut(), Ordering::Relaxed);
+        // No remaining producers or consumers can reach this queue.
+        // Release only the accounting owned by each abandoned request.
+        for mut job in self.jobs.rx.try_iter() {
+            Self::uncount(&mut job);
+        }
     }
 }
 
@@ -626,6 +729,7 @@ struct WorkerPool {
     // their parked workers even when other listeners keep the runtime alive.
     senders: Box<[flume::Sender<BridgeReq>]>,
     shards: Arc<[WorkerShard]>,
+    masks: Arc<ShardMasks>,
     finish: flume::Sender<BridgeReq>,
     /// Pages PHP has already rendered on a serving core, and whatever arrives while some
     /// wait here: first come, first served. A worker takes a job from here and one from the
@@ -637,6 +741,22 @@ struct WorkerPool {
 }
 
 impl WorkerPool {
+    fn enqueue_finish(&self, job: BridgeReq, start: usize) -> Option<BridgeReq> {
+        let spare = self
+            .shards
+            .iter()
+            .map(|s| {
+                let idle = s.idle.load(Ordering::Relaxed);
+                idle.saturating_sub(s.queued.load(Ordering::Relaxed))
+            })
+            .sum();
+        let unsent = self.finishing.push(&self.finish, job, spare);
+        if unsent.is_none() {
+            wake_spare_worker(&self.shards, start);
+        }
+        unsent
+    }
+
     /// Transfer ownership once. If all candidates decline, hand the original
     /// request and permit directly back to the caller for the spawn fallback.
     #[inline]
@@ -650,32 +770,74 @@ impl WorkerPool {
             c.set(v.wrapping_add(1));
             v % len
         });
-        let rendered = req
-            .req
-            .extensions()
-            .get::<hj_lsapi::LsapiResume>()
-            .is_some_and(hj_lsapi::LsapiResume::is_whole);
+        let prepared = matches!(
+            req.ctx.prepared_prefix.as_deref(),
+            Some(PreparedPrefix::Rendered(_))
+        );
+        // A parked worker may itself wait to be scheduled. For pages whose
+        // only remaining work is finalization, let the next running worker
+        // take the oldest one instead of handing it to a particular task.
+        if prepared && req.ctx.proto == Proto::Http2 && h2_page_fifo() {
+            return self.enqueue_finish(req, start);
+        }
         let sent_idx = 'sent: {
-            // Prefer a parked home worker with an empty queue.
-            for offset in 0..len {
-                let idx = (start + offset) % len;
-                if let Some(shard) = self.shards.get(idx)
-                    && shard.idle.load(Ordering::Relaxed) > 0
-                    && let Some(tx) = self.senders.get(idx)
-                    && shard.queued.load(Ordering::Relaxed) == 0
-                {
-                    let Some(unsent) = shard.enqueue_or_return(tx, req) else {
-                        break 'sent idx;
-                    };
-                    req = unsent;
+            // Prefer a parked home worker with an empty queue. Use the shared
+            // idle/nonempty bitmap (up to 64 shards) to jump directly to a
+            // candidate without scanning every shard's cache lines.
+            if len <= 64 {
+                let valid = if len == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << len) - 1
+                };
+                let mut candidates = self.masks.idle.load(Ordering::Relaxed)
+                    & !self.masks.nonempty.load(Ordering::Relaxed)
+                    & valid;
+                while candidates != 0 {
+                    let rotated = candidates.rotate_right(start as u32);
+                    let bit = (rotated.trailing_zeros() as usize + start) & 63;
+                    candidates &= !(1u64 << bit);
+                    if let Some(shard) = self.shards.get(bit)
+                        && shard.idle.load(Ordering::Relaxed) > 0
+                        && let Some(tx) = self.senders.get(bit)
+                        && shard.queued.load(Ordering::Relaxed) == 0
+                    {
+                        let Some(unsent) = shard.enqueue_or_return(tx, req) else {
+                            break 'sent bit;
+                        };
+                        req = unsent;
+                    }
+                }
+            } else {
+                for offset in 0..len {
+                    let idx = (start + offset) % len;
+                    if let Some(shard) = self.shards.get(idx)
+                        && shard.idle.load(Ordering::Relaxed) > 0
+                        && let Some(tx) = self.senders.get(idx)
+                        && shard.queued.load(Ordering::Relaxed) == 0
+                    {
+                        let Some(unsent) = shard.enqueue_or_return(tx, req) else {
+                            break 'sent idx;
+                        };
+                        req = unsent;
+                    }
                 }
             }
-            if rendered || self.finishing.jobs.queued.load(Ordering::Relaxed) != 0 {
-                let unsent = self.finishing.push(&self.finish, req);
-                if unsent.is_none() {
-                    wake_spare_worker(&self.shards, start);
-                }
-                return unsent;
+            if prepared
+                || self.finishing.jobs.queued.load(Ordering::Relaxed) != 0
+                || req
+                    .ctx
+                    .lsapi_resume
+                    .as_ref()
+                    .is_some_and(hj_lsapi::LsapiResume::is_whole)
+                || (!req.req.extensions().is_empty()
+                    && req
+                        .req
+                        .extensions()
+                        .get::<hj_lsapi::LsapiResume>()
+                        .is_some_and(hj_lsapi::LsapiResume::is_whole))
+            {
+                return self.enqueue_finish(req, start);
             }
             for offset in 0..len.min(2) {
                 let idx = (start + offset) % len;
@@ -753,9 +915,19 @@ impl Bridge {
 
     /// Send `req` (+ its connection context) to the tokio side-runtime and await
     /// the buffered response. `None` if the side-runtime is gone.
-    pub(crate) async fn dispatch(&self, mut req: Request, ctx: BridgeCtx) -> Option<BridgeResp> {
-        crate::telemetry::delivery::enqueue(&mut req);
-        if let Some(t) = req.extensions().get::<hj_core::timing::Trace>() {
+    pub(crate) async fn dispatch(
+        &self,
+        mut req: Request,
+        mut ctx: BridgeCtx,
+    ) -> Option<BridgeResp> {
+        ctx.queued_at = crate::telemetry::delivery::sample_enqueue();
+        if let Some(t) = ctx.trace.as_ref().or_else(|| {
+            if req.extensions().is_empty() {
+                None
+            } else {
+                req.extensions().get::<hj_core::timing::Trace>()
+            }
+        }) {
             t.enqueued();
         }
         // (security #263/M-2) Bound the WAIT for admission. A flood of slow streaming
@@ -784,7 +956,13 @@ impl Bridge {
                     _ = shed_timer => {
                         tracing::debug!("bridge admission wait exceeded; shedding request");
                         let mut unavailable=service_unavailable_resp();
-                        if let Some(t)=req.extensions().get::<hj_core::timing::Trace>() {
+                        if let Some(t) = ctx.trace.as_ref().or_else(|| {
+                            if req.extensions().is_empty() {
+                                None
+                            } else {
+                                req.extensions().get::<hj_core::timing::Trace>()
+                            }
+                        }) {
                             t.dequeued();
                             t.ready(None,false,false);
                             unavailable.completion=Some(t.completion());
@@ -794,12 +972,22 @@ impl Bridge {
                 }
             }
         };
-        if let Some(t) = req.extensions().get::<hj_core::timing::Trace>() {
+        if let Some(t) = ctx.trace.as_ref().or_else(|| {
+            if req.extensions().is_empty() {
+                None
+            } else {
+                req.extensions().get::<hj_core::timing::Trace>()
+            }
+        }) {
             t.admitted();
+        }
+        if ctx.proto == Proto::Http3 {
+            crate::pipeline::h3_pages::enqueue_with_resume(&mut req, ctx.lsapi_resume.as_ref());
         }
         let (rtx, rrx) = reply_channel();
         let bridge_req = BridgeReq {
             age_slot: turns::NO_SLOT,
+            counted: false,
             req,
             ctx,
             resp: rtx,
@@ -994,6 +1182,7 @@ impl http_body::Body for FrameChannelBody {
 /// Build the direct tokio-runtime spawner for `handler`: each bridged request spawns
 /// its `hj_core::Recycled` future directly onto the tokio runtime handle from
 /// `Bridge::dispatch`, avoiding a single-task `mpsc` + `JoinSet` funnel.
+#[cfg(test)]
 fn make_spawner<F, Fut>(handler: F) -> Arc<SpawnFn>
 where
     F: Fn(Request, BridgeCtx) -> Fut + Send + Sync + 'static,
@@ -1564,7 +1753,7 @@ async fn forward_file(
                 return;
             };
             match FilePiece::read(&file, at, want).await {
-                Ok(piece) if piece.len > 0 => {
+                Ok(piece) if (1..=want).contains(&piece.len) => {
                     let n = piece.len;
                     lease.release((want - n) as u64);
                     permit.send(Ok(leased_bytes(Bytes::from_owner(piece), lease)));
@@ -1601,9 +1790,12 @@ impl FilePiece {
         let mut buf = PIECES
             .take()
             .unwrap_or_else(|| vec![0; FILE_PIECE].into_boxed_slice());
+        let window = buf
+            .get_mut(..want)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
         let resident = rustix::io::preadv2(
             file,
-            &mut [std::io::IoSliceMut::new(&mut buf[..want])],
+            &mut [std::io::IoSliceMut::new(window)],
             at,
             rustix::io::ReadWriteFlags::NOWAIT,
         )
@@ -1616,7 +1808,14 @@ impl FilePiece {
         tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::FileExt;
             while piece.len < want {
-                match file.read_at(&mut piece.buf[piece.len..want], at + piece.len as u64) {
+                let dst = piece
+                    .buf
+                    .get_mut(piece.len..want)
+                    .ok_or(std::io::ErrorKind::InvalidInput)?;
+                let offset = at
+                    .checked_add(piece.len as u64)
+                    .ok_or(std::io::ErrorKind::InvalidInput)?;
+                match file.read_at(dst, offset) {
                     Ok(0) => break,
                     Ok(n) => piece.len += n,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1632,7 +1831,7 @@ impl FilePiece {
 
 impl AsRef<[u8]> for FilePiece {
     fn as_ref(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 }
 
@@ -1671,11 +1870,28 @@ async fn yield_after_skipped_frame(skipped: &mut usize) {
     }
 }
 
+/// Whether `Content-Type` identifies a gRPC stream (`application/grpc` or `application/grpc+*`),
+/// which relies on immediate unbuffered trailer framing.
+fn is_grpc_content_type(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let mime = ct.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("application/grpc")
+                || mime
+                    .get(..17)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc+"))
+        })
+}
+
 /// Forward a `Body::Stream`. SSE and an unbuffered proxied body stream immediately and a
-/// progressive body from its first byte; everything else buffers up to `STREAM_THRESHOLD`
-/// (so small dynamic responses stay `Full` + byte-identical) and only switches to
-/// incremental delivery past it. An error BEFORE the switch is a clean 502; after it, the
-/// stream is aborted. A receiver that goes away while buffering drops the body at once.
+/// progressive body from its first byte; everything else (including non-SSE, non-gRPC
+/// `ForwardTrailers` responses) buffers up to `STREAM_THRESHOLD` (so small dynamic/proxied
+/// responses stay `Full` + byte-identical when no trailers arrive) and switches cleanly to
+/// incremental delivery (`Stream` or `Frames`) if a trailer arrives or bytes exceed the cap.
+/// An error BEFORE the switch is a clean 502; after it, the stream is aborted. A receiver
+/// that goes away while buffering drops the body at once.
 async fn forward_stream(
     mut parts: http::response::Parts,
     mut s: hj_core::StreamBody,
@@ -1684,11 +1900,16 @@ async fn forward_stream(
     body_budget: &ResponseBudget,
 ) {
     use http_body_util::BodyExt;
-    if parts
+    let forward_trailers = parts
         .extensions
         .get::<hj_core::trailers::ForwardTrailers>()
-        .is_some()
-    {
+        .is_some();
+    let unbuffered = is_event_stream(&parts.headers) || is_unbuffered_proxy_body(&parts);
+    let progressive = parts
+        .extensions
+        .get::<hj_compress::ProgressiveBody>()
+        .is_some();
+    if forward_trailers && (unbuffered || progressive || is_grpc_content_type(&parts.headers)) {
         let length = declared_stream_len(&parts.headers);
         let status = parts.status;
         observe_response_head(&mut parts, status);
@@ -1709,7 +1930,7 @@ async fn forward_stream(
         pump_frames(s, tx, body_budget, length).await;
         return;
     }
-    if is_event_stream(&parts.headers) || is_unbuffered_proxy_body(&parts) {
+    if !forward_trailers && unbuffered {
         let status = parts.status;
         observe_response_head(&mut parts, status);
         let headers = strip_framing(parts.headers);
@@ -1731,15 +1952,7 @@ async fn forward_stream(
     }
     // A progressive body (a page-cache miss stored while it streams) switches at its first
     // byte: its early frames are the page head.
-    let threshold = if parts
-        .extensions
-        .get::<hj_compress::ProgressiveBody>()
-        .is_some()
-    {
-        0
-    } else {
-        STREAM_THRESHOLD
-    };
+    let threshold = if progressive { 0 } else { STREAM_THRESHOLD };
     // Presize from the declared length (bounded: the buffer never needs more than the stream
     // threshold before it switches to streaming) instead of doubling up from zero.
     let declared = parts
@@ -1750,10 +1963,10 @@ async fn forward_stream(
     let mut acc: Vec<u8> = if threshold == 0 {
         Vec::new()
     } else {
-        hj_core::BODY_BUFS.take_buf(
-            declared.map_or(0, |n| n.min(threshold)),
-            hj_core::BODY_BUF_CAP,
-        )
+        match declared {
+            Some(n) => hj_core::recycle::take_sized_body(n.min(threshold)),
+            None => hj_core::recycle::take_open_body(0),
+        }
     };
     let freeze = |acc: Vec<u8>| hj_core::BODY_BUFS.freeze(acc, hj_core::BODY_BUF_CAP);
     let mut skipped_frames = 0usize;
@@ -1769,9 +1982,14 @@ async fn forward_stream(
                 || (!parts.headers.contains_key(http::header::CONTENT_LENGTH)
                     && parts.headers.contains_key(http::header::CONTENT_ENCODING))
         });
-    let expected = early.and_then(|_| declared_stream_len(&parts.headers));
+    let expected = if forward_trailers {
+        declared_stream_len(&parts.headers)
+    } else {
+        early.and_then(|_| declared_stream_len(&parts.headers))
+    };
     let pace = early.is_some();
     let mut deadline = None;
+    let mut first_trailers: Option<http_body::Frame<Bytes>> = None;
     loop {
         // Let a complete burst retain the buffered error contract. Once we
         // have useful bytes, a stall on an opted-in route starts delivery.
@@ -1782,30 +2000,45 @@ async fn forward_stream(
             _ = async { if let Some(at)=deadline {tokio::time::sleep_until(at).await;} }, if deadline.is_some() => None,
         };
         let data = match next {
-            Some(Some(Ok(frame))) => match frame.into_data() {
-                Ok(d) if !d.is_empty() => {
-                    skipped_frames = 0;
-                    let total = acc.len().saturating_add(d.len());
-                    if expected.is_some_and(|n| total as u64 > n) {
+            Some(Some(Ok(frame))) => {
+                if forward_trailers && frame.is_trailers() {
+                    if let Some(trailers) = frame.trailers_ref()
+                        && (expected.is_some_and(|n| n != acc.len() as u64)
+                            || hj_core::trailers::validate_trailers(trailers, 64 * 1024).is_err())
+                    {
                         let _ = resp.send(bad_gateway_for(parts));
                         return;
                     }
-                    if total <= threshold {
-                        acc.extend_from_slice(&d);
-                        if pace && deadline.is_none() && expected != Some(total as u64) {
-                            deadline = Some(
-                                tokio::time::Instant::now() + std::time::Duration::from_millis(1),
-                            );
+                    first_trailers = Some(frame);
+                    Bytes::new()
+                } else {
+                    match frame.into_data() {
+                        Ok(d) if !d.is_empty() => {
+                            skipped_frames = 0;
+                            let total = acc.len().saturating_add(d.len());
+                            if expected.is_some_and(|n| total as u64 > n) {
+                                let _ = resp.send(bad_gateway_for(parts));
+                                return;
+                            }
+                            if total <= threshold {
+                                acc.extend_from_slice(&d);
+                                if pace && deadline.is_none() && expected != Some(total as u64) {
+                                    deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(1),
+                                    );
+                                }
+                                continue;
+                            }
+                            d
                         }
-                        continue;
+                        Ok(_) | Err(_) => {
+                            yield_after_skipped_frame(&mut skipped_frames).await;
+                            continue;
+                        }
                     }
-                    d
                 }
-                Ok(_) | Err(_) => {
-                    yield_after_skipped_frame(&mut skipped_frames).await;
-                    continue;
-                }
-            },
+            }
             Some(Some(Err(_))) => {
                 let _ = resp.send(bad_gateway_for(parts));
                 return;
@@ -1821,6 +2054,53 @@ async fn forward_stream(
             }
             None => Bytes::new(),
         };
+        if forward_trailers {
+            let length = declared_stream_len(&parts.headers);
+            let status = parts.status;
+            observe_response_head(&mut parts, status);
+            let in_hand = (acc.len() + data.len()) as u64;
+            let headers = strip_framing(parts.headers);
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+            let _ = resp.send(BridgeResp {
+                suppress_h2_hints: parts
+                    .extensions
+                    .get::<hj_core::SuppressH2EarlyHints>()
+                    .is_some(),
+                completion: take_response_completion(&mut parts.extensions),
+                status,
+                headers,
+                shared_headers: None,
+                body: BridgeBody::Frames { rx, len: length },
+                bw_rate,
+            });
+            if acc.is_empty() {
+                hj_core::BODY_BUFS.give_buf(acc, hj_core::BODY_BUF_CAP);
+            } else if send_leased_frame(&tx, body_budget, http_body::Frame::data(freeze(acc)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if !data.is_empty()
+                && send_leased_frame(&tx, body_budget, http_body::Frame::data(data))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if let Some(trailers) = first_trailers {
+                let _ = send_leased_frame(&tx, body_budget, trailers).await;
+                return;
+            }
+            pump_frames(
+                s,
+                tx,
+                body_budget,
+                length.map(|n| n.saturating_sub(in_hand)),
+            )
+            .await;
+            return;
+        }
         let status = parts.status;
         observe_response_head(&mut parts, status);
         let in_hand = (acc.len() + data.len()) as u64;
@@ -1840,11 +2120,17 @@ async fn forward_stream(
             body: BridgeBody::Stream { rx: rrx, len },
             bw_rate,
         });
-        if send_leased_chunk(&tx, body_budget, freeze(acc))
+        // Progressive replies already own their first frame. Skip creating
+        // a Bytes owner and a second send future for the empty prefix.
+        if acc.is_empty() {
+            hj_core::BODY_BUFS.give_buf(acc, hj_core::BODY_BUF_CAP);
+        } else if send_leased_chunk(&tx, body_budget, freeze(acc))
             .await
             .is_err()
-            || send_leased_chunk(&tx, body_budget, data).await.is_err()
         {
+            return;
+        }
+        if send_leased_chunk(&tx, body_budget, data).await.is_err() {
             return;
         }
         pump_body_bounded(s, tx, body_budget, len.map(|n| n - in_hand)).await;
@@ -1954,6 +2240,50 @@ async fn pump_body_bounded(
             return;
         }
     }
+}
+
+async fn send_leased_frame(
+    tx: &mpsc::Sender<Result<StreamFrame, ()>>,
+    budget: &ResponseBudget,
+    frame: http_body::Frame<Bytes>,
+) -> Result<(), ()> {
+    let permit = tx.reserve().await.map_err(|_| ())?;
+    let bytes = if let Some(data) = frame.data_ref() {
+        data.len()
+    } else if let Some(trailers) = frame.trailers_ref() {
+        trailers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+            .sum::<usize>()
+            .saturating_mul(2)
+    } else {
+        permit.send(Err(()));
+        return Err(());
+    };
+    let mut lease = budget.lease();
+    if !lease.global.reserve(bytes as u64) {
+        permit.send(Err(()));
+        return Err(());
+    }
+    let claimed = tokio::select! {
+        result = lease.connection.reserve_wait(budget.connection_share(bytes as u64)) => result,
+        _ = tx.closed() => false,
+    };
+    if !claimed {
+        return Err(());
+    }
+    let envelope = match frame.into_data() {
+        Ok(data) => StreamFrame {
+            frame: http_body::Frame::data(leased_bytes(data, lease)),
+            trailer_lease: None,
+        },
+        Err(frame) => StreamFrame {
+            frame,
+            trailer_lease: Some(lease),
+        },
+    };
+    permit.send(Ok(envelope));
+    Ok(())
 }
 
 async fn pump_frames(
@@ -2128,6 +2458,7 @@ pub(crate) mod turns;
 use turns::BRIDGE_TURN;
 use turns::BridgeTurn;
 
+#[cfg(test)]
 pub(crate) fn spawn_on_current_with_budget<F, Fut>(
     admission: BridgeAdmission,
     body_budget: Arc<hj_core::budget::BodyBufferBudget>,
@@ -2172,7 +2503,8 @@ where
     let mut senders = Vec::with_capacity(shard_count);
     let timer = tokio::runtime::Handle::current();
     let turn = BridgeTurn::new(&timer);
-    for _ in 0..shard_count {
+    let masks = Arc::new(ShardMasks::default());
+    for shard_idx in 0..shard_count {
         let (tx, rx) = flume::bounded::<BridgeReq>(per_shard_cap);
         senders.push(tx);
         shard_vec.push(WorkerShard {
@@ -2181,6 +2513,8 @@ where
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             steal_wake: tokio::sync::Notify::new(),
+            mask_bit: 1u64 << shard_idx,
+            masks: Some(Arc::clone(&masks)),
         });
     }
     let shards: Arc<[WorkerShard]> = Arc::from(shard_vec);
@@ -2192,6 +2526,8 @@ where
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             steal_wake: tokio::sync::Notify::new(),
+            mask_bit: 0,
+            masks: None,
         },
         taken: AtomicUsize::new(0),
     });
@@ -2225,10 +2561,10 @@ where
             };
             let mut turn = turn;
             let runtime = tokio::runtime::Handle::current().metrics();
-            struct IdleGuard<'a>(&'a AtomicUsize);
+            struct IdleGuard<'a>(&'a WorkerShard);
             impl Drop for IdleGuard<'_> {
                 fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    self.0.unmark_idle();
                 }
             }
             loop {
@@ -2237,12 +2573,13 @@ where
                     job
                 } else {
                     turn.idle();
+                    crate::pipeline::flush_access_chunks();
                     was_parked = true;
                     let notified = home_shard.steal_wake.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    home_shard.idle.fetch_add(1, Ordering::SeqCst);
-                    let _idle = IdleGuard(&home_shard.idle);
+                    home_shard.mark_idle();
+                    let _idle = IdleGuard(home_shard);
                     if let Some(job) = take_next(&mut next) {
                         job
                     } else {
@@ -2403,13 +2740,19 @@ where
     timer.spawn(async move {
         let rt = tokio::runtime::Handle::current();
         while checks.recv().await.is_some() {
+            // One long compression can keep every worker for a moment. Start with a few pages,
+            // so that the rest keep their order, and double while no worker comes back.
+            let mut batch = 4usize;
             while stalled.jobs.queued.load(Ordering::Acquire) != 0 {
                 let taken = stalled.taken.load(Ordering::Relaxed);
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 if stalled.taken.load(Ordering::Relaxed) == taken {
-                    while let Some(job) = stalled.pop() {
+                    for job in std::iter::from_fn(|| stalled.pop()).take(batch) {
                         drop(spill(job, &rt));
                     }
+                    batch = batch.saturating_mul(2);
+                } else {
+                    batch = 4;
                 }
             }
         }
@@ -2418,6 +2761,7 @@ where
         workers: Some(Arc::new(WorkerPool {
             senders: senders.into_boxed_slice(),
             shards,
+            masks,
             finish,
             finishing,
             check_finishing,
@@ -2520,15 +2864,19 @@ async fn read_uncached_file_body(f: hj_core::FileBody) -> (Bytes, bool) {
         let mut buf = std::mem::take(&mut out);
         let step = run_file_blocking(move || {
             let cur = buf.len();
-            buf.reserve(want);
+            if buf.try_reserve(want).is_err() {
+                return (buf, true, 0);
+            }
             let mut filled = 0usize;
             let mut err = false;
             while filled < want {
-                match rustix::io::pread(
-                    &*reader,
-                    &mut buf.spare_capacity_mut()[filled..want],
-                    off + filled as u64,
-                ) {
+                let Some(dst) = buf.spare_capacity_mut().get_mut(filled..want) else {
+                    return (buf, true, 0);
+                };
+                let Some(offset) = off.checked_add(filled as u64) else {
+                    return (buf, true, 0);
+                };
+                match rustix::io::pread(&*reader, dst, offset) {
                     Ok(([], _)) => break,
                     Ok((initialized, _)) => filled += initialized.len(),
                     Err(rustix::io::Errno::INTR) => {}
@@ -2864,6 +3212,9 @@ mod tests {
                 tls: None,
                 request_generation: None,
                 prepared_prefix: None,
+                queued_at: None,
+                trace: None,
+                lsapi_resume: None,
                 response_budget: connection_response_budget(),
                 tcp_fd: None,
             };
@@ -4833,6 +5184,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_file_piece_returns_a_read_error() {
+        let path = temp_file("oversize-piece", 16);
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let error = FilePiece::read(&file, 0, FILE_PIECE + 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn a_streamed_file_range_is_exact_and_reused_pieces_leak_nothing() {
         let path = temp_file("pieces", 0);
         let data: Vec<u8> = (0..FILE_PIECE * 3 + 777).map(|i| (i % 251) as u8).collect();
@@ -4875,10 +5238,13 @@ mod tests {
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             steal_wake: Notify::new(),
+            mask_bit: 0,
+            masks: None,
         };
         let admission = BridgeAdmission::fixed(2);
         let create = |seq| BridgeReq {
             age_slot: turns::NO_SLOT,
+            counted: false,
             req: test_request(seq),
             ctx: test_ctx(),
             resp: reply_channel().0,
@@ -4991,6 +5357,7 @@ mod tests {
                 let pool = bridge.workers.as_ref().unwrap();
                 let job = BridgeReq {
                     age_slot: turns::NO_SLOT,
+                    counted: false,
                     req: test_request(0),
                     ctx: test_ctx(),
                     resp,
@@ -5031,6 +5398,7 @@ mod tests {
             pending.push(rx);
             let job = BridgeReq {
                 age_slot: turns::NO_SLOT,
+                counted: false,
                 req: test_request(id),
                 ctx: test_ctx(),
                 resp,
@@ -5329,6 +5697,7 @@ mod tests {
             let (resp, reply) = reply_channel();
             let job = BridgeReq {
                 age_slot: turns::NO_SLOT,
+                counted: false,
                 req: test_request(seq),
                 ctx: test_ctx(),
                 resp,
@@ -5350,6 +5719,111 @@ mod tests {
             .expect("a parked worker must take it")
             .unwrap();
         assert_eq!(reply.status, http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_ready_h2_page_wakes_a_parked_worker_even_after_cancellation() {
+        let parked = ParkedPool::start(2).await;
+        let submit = |seq| {
+            let (resp, reply) = reply_channel();
+            let job = BridgeReq {
+                age_slot: turns::NO_SLOT,
+                counted: false,
+                req: rendered_request(seq),
+                ctx: BridgeCtx {
+                    proto: Proto::Http2,
+                    ..test_ctx()
+                },
+                resp,
+                permit: parked.admission.gate.try_acquire().unwrap(),
+                body_budget: parked.budget.clone(),
+            };
+            assert!(parked.pool.enqueue_finish(job, 0).is_none());
+            reply
+        };
+        // Both jobs arrive before a worker runs. The cancelled one must
+        // release its permit and leave the second wakeup effective.
+        drop(submit(1));
+        answered(submit(0)).await;
+        wait_for_count(&parked.admission.gate.active, 0).await;
+        assert_eq!(parked.pool.finishing.taken.load(Ordering::Relaxed), 2);
+        assert_eq!(parked.pool.finishing.jobs.queued.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn only_pages_beyond_the_parked_workers_count_as_waiting() {
+        let parked = ParkedPool::start(2).await;
+        let permits = BridgeAdmission::fixed(8);
+        for seq in 0..3 {
+            let job = BridgeReq {
+                age_slot: turns::NO_SLOT,
+                counted: false,
+                req: rendered_request(seq),
+                ctx: BridgeCtx {
+                    proto: Proto::Http2,
+                    ..test_ctx()
+                },
+                resp: reply_channel().0,
+                permit: permits.gate.try_acquire().unwrap(),
+                body_budget: parked.budget.clone(),
+            };
+            assert!(parked.pool.enqueue_finish(job, 0).is_none());
+        }
+        // No worker has run since: this test has not yielded.
+        let counted: Vec<bool> = parked
+            .pool
+            .finishing
+            .jobs
+            .rx
+            .try_iter()
+            .map(|mut job| {
+                parked.pool.finishing.jobs.taken(&job);
+                let counted = job.counted;
+                Finishing::uncount(&mut job);
+                counted
+            })
+            .collect();
+        assert_eq!(counted, [false, false, true]);
+    }
+
+    #[test]
+    fn a_quic_page_uses_its_own_wait_counter_through_rejection_and_shutdown() {
+        assert!(!std::ptr::eq(waiting(true), waiting(false)));
+        let (tx, rx) = flume::bounded(1);
+        let queue = Finishing {
+            jobs: WorkerShard {
+                ages: None,
+                rx,
+                queued: AtomicUsize::new(0),
+                idle: AtomicUsize::new(0),
+                steal_wake: tokio::sync::Notify::new(),
+                mask_bit: 0,
+                masks: None,
+            },
+            taken: AtomicUsize::new(0),
+        };
+        let admission = BridgeAdmission::fixed(4);
+        let job = || BridgeReq {
+            age_slot: turns::NO_SLOT,
+            counted: false,
+            req: rendered_request(0),
+            ctx: BridgeCtx {
+                proto: Proto::Http3,
+                ..test_ctx()
+            },
+            resp: reply_channel().0,
+            permit: admission.gate.try_acquire().unwrap(),
+            body_budget: Arc::new(hj_core::budget::BodyBufferBudget::new(4096)),
+        };
+        let before = waiting(true).load(Ordering::Relaxed);
+        assert!(queue.push(&tx, job(), 0).is_none());
+        assert!(queue.push(&tx, job(), 0).is_some());
+        assert_eq!(waiting(true).load(Ordering::Relaxed), before + 1);
+        assert!(queue.pop().is_some());
+        assert_eq!(waiting(true).load(Ordering::Relaxed), before);
+        assert!(queue.push(&tx, job(), 0).is_none());
+        drop(queue);
+        assert_eq!(waiting(true).load(Ordering::Relaxed), before);
     }
 
     fn rendered_request(seq: usize) -> Request {

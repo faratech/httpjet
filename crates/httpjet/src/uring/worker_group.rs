@@ -833,7 +833,20 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         let parent = CancellationToken::new();
         let mut group = WorkerGroup::new(&parent);
-        let retirement = group.register_acceptor(&listener).unwrap();
+        let mut retirement = group.register_acceptor(&listener).unwrap();
+        assert_eq!(retirement.raced.capacity(), Some(MAX_RACED_ACCEPTS));
+        // A service test runner may have fewer free descriptors than the
+        // production queue alone. Exercise overflow and drop on a smaller
+        // fixture in that case, without changing the process limit.
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        let capacity = if limit.is_some_and(|n| n < 2 * MAX_RACED_ACCEPTS as u64) {
+            let (tx, rx) = flume::bounded(8);
+            retirement.raced = tx.clone();
+            group.raced = Some((tx, rx));
+            8
+        } else {
+            MAX_RACED_ACCEPTS
+        };
         retirement.transfer(stream.try_clone().unwrap());
         assert_eq!(
             group.raced.as_ref().unwrap().1.len(),
@@ -841,10 +854,10 @@ mod tests {
             "no successor means no queueing"
         );
         let successor = group.accept_handoff().unwrap();
-        for _ in 0..MAX_RACED_ACCEPTS + 1 {
+        for _ in 0..=capacity {
             retirement.transfer(stream.try_clone().unwrap());
         }
-        assert_eq!(successor.raced.len(), MAX_RACED_ACCEPTS);
+        assert_eq!(successor.raced.len(), capacity);
         drop(stream);
         drop(successor);
         drop(retirement);

@@ -1,6 +1,9 @@
-use super::replay_batch::ReplayBatch;
+use super::replay_batch::{ReplayBatch, SharedLogPrefix};
 use super::*;
+use std::cell::RefCell;
 use std::rc::Rc;
+
+const HTTP_DATE_BYTES: usize = 29;
 
 /// Hints only borrow the worker memo's payload. The transport clones
 /// Bytes when it queues a write, so eviction never releases an in-flight
@@ -23,6 +26,7 @@ struct H2MemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    date_override: Option<[u8; HTTP_DATE_BYTES]>,
     expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
@@ -30,7 +34,7 @@ struct H2MemoHint {
     body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
-    log_prefix: Option<Box<[u8]>>,
+    log_prefix: Option<(Box<[u8]>, u16)>,
 }
 
 // Grow a worker's direct-mapped index only on *return* of an older
@@ -153,6 +157,60 @@ fn refresh_page_age_in_place(
     }
 }
 
+/// Refresh `Date`, `Expires` (if present), and `Age` (if `stamp_age`) on a
+/// 1-second `date_sec` tick. When there is no `Expires` header and no `Age`
+/// change, records the 29-byte ASCII date into `date_override` without calling
+/// `Arc::make_mut`, keeping all connections' `Weak<HeaderMap>` HPACK/QPACK
+/// wire caches alive across second boundaries.
+#[inline]
+fn refresh_hint_headers_on_tick(
+    headers: &mut Arc<http::HeaderMap>,
+    page: Option<&mut fast_memo::PageMemoServe>,
+    date_override: &mut Option<[u8; HTTP_DATE_BYTES]>,
+    date_sec: u64,
+    new_date: http::HeaderValue,
+    expires_delta_secs: Option<u64>,
+    now: std::time::Instant,
+) -> bool {
+    if headers.contains_key(http::header::EXPIRES) {
+        if !refresh_date_and_expires_in_place(headers, date_sec, new_date, expires_delta_secs) {
+            return false;
+        }
+        if let Some(page) = page {
+            refresh_page_age_in_place(page, headers, now);
+        }
+        *date_override = None;
+        return true;
+    }
+    let age_changed = page.as_ref().and_then(|p| {
+        if p.stamp_age {
+            let age_sec = now.saturating_duration_since(p.stored_at).as_secs();
+            (age_sec != p.stamped_age_sec).then_some(age_sec)
+        } else {
+            None
+        }
+    });
+    if let Some(age_sec) = age_changed {
+        let map = Arc::make_mut(headers);
+        map.insert(http::header::DATE, new_date);
+        map.insert(http::header::AGE, http::HeaderValue::from(age_sec));
+        if let Some(page) = page {
+            page.stamped_age_sec = age_sec;
+        }
+        *date_override = None;
+        return true;
+    }
+    if headers.contains_key(http::header::DATE)
+        && let Ok(arr) = <[u8; HTTP_DATE_BYTES]>::try_from(new_date.as_bytes())
+    {
+        *date_override = Some(arr);
+        return true;
+    }
+    Arc::make_mut(headers).insert(http::header::DATE, new_date);
+    *date_override = None;
+    true
+}
+
 /// Probe only a transport-validated, complete H2 GET head. Every application
 /// guard remains live; returning `false` grants nothing and uses the ordinary
 /// handler path. On a warm `H2_MEMO_HINTS` hit, invokes `visit` with borrowed
@@ -173,7 +231,12 @@ pub(crate) fn probe_borrowed_h2_memo(
     uri: &http::Uri,
     headers: &http::HeaderMap,
     batch_now: Option<std::time::Instant>,
-    visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes, bool) -> bool,
+    visit: &mut dyn FnMut(
+        &Arc<http::HeaderMap>,
+        &bytes::Bytes,
+        Option<&[u8; HTTP_DATE_BYTES]>,
+        bool,
+    ) -> bool,
 ) -> BorrowedMemoOutcome {
     if proto != Proto::Http2 {
         return BorrowedMemoOutcome::Bypassed;
@@ -233,25 +296,28 @@ pub(crate) fn probe_borrowed_h2_memo(
                     *slot = None;
                     return false;
                 };
-                // Phase-align `Age` and `Date` header updates onto the same 1-second
-                // `date_sec` tick so `Arc::make_mut` (which invalidates all 32 H2
-                // connections' HPACK caches) fires at most 1x/sec instead of 2x/sec.
+                // Phase-align `Age`, `Date`, and CLF timestamp updates onto the
+                // same 1-second `date_sec` tick. Updating the CLF timestamp and
+                // `date_override` in place avoids evicting hints and avoids
+                // `Arc::make_mut` invalidating all connections' HPACK caches.
                 let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
                 if let Some(new_date) = changed {
-                    if hint.log_prefix.is_some() {
+                    if let Some((prefix, ts_off)) = hint.log_prefix.as_mut()
+                        && !update_clf_timestamp_in_place(prefix, *ts_off, date_sec)
+                    {
                         *slot = None;
                         return false;
                     }
-                    if !refresh_date_and_expires_in_place(
+                    if !refresh_hint_headers_on_tick(
                         &mut hint.headers,
+                        hint.page.as_mut(),
+                        &mut hint.date_override,
                         date_sec,
                         new_date,
                         hint.expires_delta_secs,
+                        now,
                     ) {
                         return false;
-                    }
-                    if let Some(page) = hint.page.as_mut() {
-                        refresh_page_age_in_place(page, &mut hint.headers, now);
                     }
                     hint.date_sec = date_sec;
                 }
@@ -265,7 +331,12 @@ pub(crate) fn probe_borrowed_h2_memo(
                 }
                 let batch_eligible =
                     throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some());
-                let batch_seeded = visit(&hint.headers, &body, batch_eligible);
+                let batch_seeded = visit(
+                    &hint.headers,
+                    &body,
+                    hint.date_override.as_ref(),
+                    batch_eligible,
+                );
                 if !(batch_eligible && batch_seeded) {
                     page_core::note_requests(1);
                     state
@@ -287,7 +358,7 @@ pub(crate) fn probe_borrowed_h2_memo(
                         .record_replay(Proto::Http2, 200, hint.vhost_idx);
                     if let Some(log) = hint.log.as_ref() {
                         let req_id = hj_core::reqid::next().as_u64();
-                        if let Some(prefix) = hint.log_prefix.as_deref() {
+                        if let Some((prefix, _)) = hint.log_prefix.as_ref() {
                             record_prefixed_access_line(
                                 log,
                                 hint.log_chunk_slot,
@@ -338,7 +409,7 @@ pub(crate) fn probe_borrowed_h2_memo(
         None,
         Some(&mut probed_miss),
     ) {
-        visit(&hdrs, &body, false);
+        visit(&hdrs, &body, None, false);
         BorrowedMemoOutcome::Hit
     } else if probed_miss {
         BorrowedMemoOutcome::Missed
@@ -391,7 +462,7 @@ pub(crate) fn commit_borrowed_h2_memo_batch(
             .telemetry
             .record_requests_batch_200(Proto::Http2, hint.vhost_idx, count);
         if let Some(log) = hint.log.as_ref()
-            && let Some(prefix) = hint.log_prefix.as_deref()
+            && let Some((prefix, _)) = hint.log_prefix.as_ref()
         {
             record_prefixed_access_lines_batch(log, hint.log_chunk_slot, now, prefix, count);
         }
@@ -437,7 +508,7 @@ pub(crate) struct H1MemoHint {
     body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
-    log_prefix: Option<Rc<[u8]>>,
+    log_prefix: Option<(SharedLogPrefix, u16)>,
     batch: Option<Rc<ReplayBatch>>,
 }
 
@@ -519,12 +590,18 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
             .as_ref()
             .is_none_or(|page| now < page.deadline && page.lease.is_current())
     {
-        if let Some(page) = hint.page.as_mut() {
-            refresh_page_age_in_place(page, &mut hint.headers, now);
-        }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         let date_ok = if let Some(new_date) = changed {
-            if hint.log_prefix.is_some() {
+            let mut ts_ok = true;
+            if let Some((prefix, ts_off)) = hint.log_prefix.as_ref() {
+                // Flush the ending second's batched hits before mutating the
+                // shared prefix timestamp in place for the new second.
+                if let Some(batch) = &hint.batch {
+                    batch.flush();
+                }
+                ts_ok = update_clf_timestamp_in_place(&mut prefix.borrow_mut(), *ts_off, date_sec);
+            }
+            if !ts_ok {
                 false
             } else if hint.headers.contains_key(http::header::EXPIRES) {
                 if refresh_date_and_expires_in_place(
@@ -533,6 +610,9 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     new_date,
                     hint.expires_delta_secs,
                 ) {
+                    if let Some(page) = hint.page.as_mut() {
+                        refresh_page_age_in_place(page, &mut hint.headers, now);
+                    }
                     hint.date_sec = date_sec;
                     hint.date_override = None;
                     true
@@ -540,6 +620,9 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     false
                 }
             } else {
+                if let Some(page) = hint.page.as_mut() {
+                    refresh_page_age_in_place(page, &mut hint.headers, now);
+                }
                 hint.date_sec = date_sec;
                 hint.date_override = Some(new_date);
                 true
@@ -565,7 +648,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                             hint.page.as_ref(),
                             hint.log.as_ref(),
                             hint.log_chunk_slot,
-                            hint.log_prefix.as_ref(),
+                            hint.log_prefix.as_ref().map(|(p, _)| p),
                             now,
                         )
                     })
@@ -590,8 +673,9 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     .record_replay(Proto::Http1, 200, hint.vhost_idx);
                 if let Some(log) = hint.log.as_ref() {
                     let req_id = hj_core::reqid::next().as_u64();
-                    if let Some(prefix) = hint.log_prefix.as_deref() {
-                        record_prefixed_access_line(log, hint.log_chunk_slot, now, prefix, req_id);
+                    if let Some((prefix, _)) = hint.log_prefix.as_ref() {
+                        let prefix = prefix.borrow();
+                        record_prefixed_access_line(log, hint.log_chunk_slot, now, &prefix, req_id);
                     } else {
                         record_fast_memo_log_only(
                             log,
@@ -672,6 +756,7 @@ struct H3RawMemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    date_override: Option<[u8; HTTP_DATE_BYTES]>,
     expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
     page: Option<fast_memo::PageMemoServe>,
@@ -679,7 +764,7 @@ struct H3RawMemoHint {
     body: std::rc::Weak<bytes::Bytes>,
     log: Option<Arc<hj_log::AccessLogger>>,
     log_chunk_slot: usize,
-    log_prefix: Option<Rc<[u8]>>,
+    log_prefix: Option<(SharedLogPrefix, u16)>,
     batch: Option<Rc<ReplayBatch>>,
 }
 
@@ -725,7 +810,11 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
     has_client_cert: bool,
     raw_qpack: &[u8],
     now: std::time::Instant,
-    visit: &mut dyn FnMut(&Arc<http::HeaderMap>, &bytes::Bytes) -> bool,
+    visit: &mut dyn FnMut(
+        &Arc<http::HeaderMap>,
+        &bytes::Bytes,
+        Option<&[u8; HTTP_DATE_BYTES]>,
+    ) -> bool,
 ) -> bool {
     if raw_qpack.is_empty()
         || raw_qpack.len() > H3_RAW_QPACK_MAX
@@ -773,28 +862,32 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
             }
             return false;
         }
-        if let Some(page) = hint.page.as_mut() {
-            if now >= page.deadline || !page.lease.is_current() {
-                if let Some(batch) = &hint.batch {
-                    batch.flush();
-                }
-                return false;
+        if let Some(page) = hint.page.as_ref()
+            && (now >= page.deadline || !page.lease.is_current())
+        {
+            if let Some(batch) = &hint.batch {
+                batch.flush();
             }
-            refresh_page_age_in_place(page, &mut hint.headers, now);
+            return false;
         }
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         if let Some(new_date) = changed {
-            if hint.log_prefix.is_some() {
+            if let Some((prefix, ts_off)) = hint.log_prefix.as_ref() {
                 if let Some(batch) = &hint.batch {
                     batch.flush();
                 }
-                return false;
+                if !update_clf_timestamp_in_place(&mut prefix.borrow_mut(), *ts_off, date_sec) {
+                    return false;
+                }
             }
-            if !refresh_date_and_expires_in_place(
+            if !refresh_hint_headers_on_tick(
                 &mut hint.headers,
+                hint.page.as_mut(),
+                &mut hint.date_override,
                 date_sec,
                 new_date,
                 hint.expires_delta_secs,
+                now,
             ) {
                 if let Some(batch) = &hint.batch {
                     batch.flush();
@@ -817,7 +910,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         let Some(body) = hint.body.upgrade() else {
             return false;
         };
-        if !visit(&hint.headers, &body) {
+        if !visit(&hint.headers, &body, hint.date_override.as_ref()) {
             return false;
         }
         page_core::note_requests(1);
@@ -832,7 +925,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                         hint.page.as_ref(),
                         hint.log.as_ref(),
                         hint.log_chunk_slot,
-                        hint.log_prefix.as_ref(),
+                        hint.log_prefix.as_ref().map(|(p, _)| p),
                         now,
                     )
                 })
@@ -856,10 +949,11 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                 .telemetry
                 .record_replay(Proto::Http3, 200, hint.vhost_idx);
             if let Some(log) = hint.log.as_ref()
-                && let Some(prefix) = hint.log_prefix.as_deref()
+                && let Some((prefix, _)) = hint.log_prefix.as_ref()
             {
                 let req_id = hj_core::reqid::next().as_u64();
-                record_prefixed_access_line(log, hint.log_chunk_slot, now, prefix, req_id);
+                let prefix = prefix.borrow();
+                record_prefixed_access_line(log, hint.log_chunk_slot, now, &prefix, req_id);
             }
         }
         true
@@ -1218,7 +1312,7 @@ fn probe_borrowed_memo_inner(
             body: Rc::downgrade(&hit.body),
             log: log_owned,
             log_chunk_slot,
-            log_prefix: log_prefix.map(Rc::from),
+            log_prefix: log_prefix.map(|(buf, off)| (Rc::new(RefCell::new(buf)), off)),
             batch: None,
         });
     } else if proto == Proto::Http2 && template_id != 0 {
@@ -1262,6 +1356,7 @@ fn probe_borrowed_memo_inner(
                     vhost_idx,
                     client_ip,
                     date_sec,
+                    date_override: None,
                     expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                     expires: hit.expires,
                     page,
@@ -1322,6 +1417,7 @@ fn probe_borrowed_memo_inner(
                         vhost_idx,
                         client_ip,
                         date_sec,
+                        date_override: None,
                         expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                         expires: hit.expires,
                         page,
@@ -1329,7 +1425,7 @@ fn probe_borrowed_memo_inner(
                         body: Rc::downgrade(&hit.body),
                         log: log_owned,
                         log_chunk_slot,
-                        log_prefix: log_prefix.map(Rc::from),
+                        log_prefix: log_prefix.map(|(buf, off)| (Rc::new(RefCell::new(buf)), off)),
                         batch: None,
                     });
                 }
@@ -1425,5 +1521,71 @@ mod hint_tests {
         put(&mut table, CAP as u64 - 1);
         assert_eq!(table.len(), CAP);
         assert_eq!(table[CAP - 1], Some(CAP as u64 - 1));
+    }
+
+    #[tokio::test]
+    async fn clf_prefix_updates_timestamp_in_place_across_second_tick() {
+        let dir = std::env::temp_dir().join(format!(
+            "hj-clf-prefix-test-{}-{}",
+            std::process::id(),
+            hj_core::reqid::next().as_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = hj_log::AccessLogger::spawn(
+            dir.join("access.log"),
+            hj_log::LogFormat::CombinedHost,
+            10 * 1024 * 1024,
+            1,
+            false,
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("canon.test"),
+        );
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("probe/1.0"),
+        );
+        let uri: http::Uri = "/index.html?a=1".parse().unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + 1;
+        let (mut prefix, ts_off) = build_memo_log_prefix(
+            &logger,
+            ip,
+            false,
+            Proto::Http2,
+            &http::Method::GET,
+            &uri,
+            &headers,
+            t0,
+            200,
+            4096,
+        )
+        .expect("CLF prefix must expose timestamp offset");
+        let ptr_before = prefix.as_ptr();
+        assert!(update_clf_timestamp_in_place(&mut prefix, ts_off, t1));
+        assert_eq!(
+            prefix.as_ptr(),
+            ptr_before,
+            "timestamp patch must be in-place"
+        );
+        let (expected_t1, _) = build_memo_log_prefix(
+            &logger,
+            ip,
+            false,
+            Proto::Http2,
+            &http::Method::GET,
+            &uri,
+            &headers,
+            t1,
+            200,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(&*prefix, &*expected_t1);
+        logger.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

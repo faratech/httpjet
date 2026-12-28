@@ -306,7 +306,8 @@ class GenericStateTests(unittest.TestCase):
             self.assertNotIn("--clear-groups", arguments)
             self.assertIn("--no-multishot-accept", arguments)
             self.assertEqual(environment["NOTIFY_SOCKET"], "@test-notify")
-            self.assertEqual(set(environment), {"PATH","HTTPJET_LOG_DIR","RUST_LOG","NOTIFY_SOCKET"})
+            self.assertEqual(set(environment), {"PATH","HTTPJET_LOG_DIR","RUST_LOG","NOTIFY_SOCKET",
+                                                "MIMALLOC_ALLOW_THP","MIMALLOC_ARENA_PURGE_MULT"})
 
             settings.write_text("HTTPJET_HTTPS_ADDR=0.0.0.0:443\nHTTPJET_ACME_SITES=/etc/httpjet/acme-sites.json\n")
             generic.launch()

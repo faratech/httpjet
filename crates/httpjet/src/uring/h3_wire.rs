@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 
-use super::qpack::qpack_decode_limited;
+use super::qpack::qpack_decode_into;
 
 pub(super) const H3_NO_ERROR: u32 = 0x0100;
 pub(super) const H3_INTERNAL_ERROR: u32 = 0x0102;
@@ -52,54 +52,45 @@ pub(super) struct ParsedH3Request {
 /// A decoded request field section and its RFC 9114 §4.2.2 size.
 pub(super) type DecodedFieldSection = (Vec<(Vec<u8>, Vec<u8>)>, usize);
 
-/// The request head as the frame counter sees it. It is decoded when the first DATA
-/// frame header arrives (a body-less request is never decoded here), so a declared
-/// content-length bounds the body while it is received (#1049). Dispatch reuses it.
+/// The request head as the frame counter sees it. It is inspected without heap
+/// allocation when the first DATA frame header arrives (a body-less request is never
+/// decoded here), so a declared content-length bounds the body while it is received
+/// (#1049). Dispatch then runs `decode_h3_request_direct` once without duplicating
+/// `(Vec<u8>, Vec<u8>)` allocations.
 #[derive(Default)]
 pub(super) enum H3RequestHead {
     #[default]
     Pending,
     /// QPACK rejected the field section; dispatch answers 400.
     Undecodable,
-    Decoded {
-        fields: DecodedFieldSection,
-        content_length: Option<usize>,
-    },
+    /// Validated QPACK field section with optional resolved `Content-Length`.
+    Inspected { content_length: Option<usize> },
 }
 
-fn decode_request_head(field: &[u8], max_header_bytes: usize) -> H3RequestHead {
-    let Some(fields) = qpack_decode_limited(field, max_header_bytes) else {
+fn inspect_request_head(field: &[u8], max_header_bytes: usize) -> H3RequestHead {
+    let mut cl: Option<usize> = None;
+    let mut cl_invalid = false;
+    let ok = qpack_decode_into(field, max_header_bytes, |name, value| {
+        if name == b"content-length" && !cl_invalid {
+            match super::codec::resolve_content_length(std::iter::once(value)) {
+                Ok(Some(v)) => match cl {
+                    None => cl = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => cl_invalid = true,
+                },
+                Ok(None) => {}
+                Err(()) => cl_invalid = true,
+            }
+        }
+        true
+    })
+    .is_some();
+    if !ok {
         return H3RequestHead::Undecodable;
-    };
-    // An unresolvable length is left to dispatch, which answers 400 for it.
-    let content_length = super::codec::resolve_content_length(
-        fields
-            .0
-            .iter()
-            .filter(|(name, _)| name.as_slice() == b"content-length")
-            .map(|(_, value)| value.as_slice()),
-    )
-    .ok()
-    .flatten();
-    H3RequestHead::Decoded {
-        fields,
-        content_length,
     }
-}
-
-/// Heap a decoded field section retains until dispatch: each field's slot and its
-/// owned name and value, plus RFC 9114's 32 bytes per field for allocator rounding.
-/// A one-byte static reference decodes to about 80 bytes, so this, not the wire
-/// size, is what the request must hold against its budgets.
-fn decoded_head_footprint(fields: &[(Vec<u8>, Vec<u8>)], slots: usize) -> usize {
-    fields.iter().fold(
-        slots.saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()),
-        |sum, (name, value)| {
-            sum.saturating_add(32)
-                .saturating_add(name.capacity())
-                .saturating_add(value.capacity())
-        },
-    )
+    H3RequestHead::Inspected {
+        content_length: (!cl_invalid).then_some(cl).flatten(),
+    }
 }
 
 /// Frames one request may carry that advance neither its head nor its body: empty
@@ -284,20 +275,13 @@ impl H3FrameCounter {
         if matches!(self.head, H3RequestHead::Pending)
             && let Some(field) = self.field.as_deref()
         {
-            self.head = decode_request_head(field, limits.max_header_bytes);
-            if let H3RequestHead::Decoded {
-                fields: (fields, _),
-                ..
-            } = &self.head
-            {
-                self.head_footprint = decoded_head_footprint(fields, fields.capacity());
-            }
+            self.head = inspect_request_head(field, limits.max_header_bytes);
         }
         let Some(total) = self.body_bytes.checked_add(length) else {
             return Err(RequestFrameError::Limit);
         };
         let declared = match &self.head {
-            H3RequestHead::Decoded { content_length, .. } => Some(*content_length),
+            H3RequestHead::Inspected { content_length } => Some(*content_length),
             _ => None,
         };
         if let Some(Some(content_length)) = declared {
@@ -363,24 +347,20 @@ impl H3FrameCounter {
                 None => Bytes::from(body),
             }
         };
-        let head = match self.head {
-            H3RequestHead::Decoded { fields, .. } => Some(fields),
-            _ => None,
-        };
         Some((
             ParsedH3Request {
                 field,
                 body,
                 trailers: self.trailers,
             },
-            head,
+            None,
         ))
     }
 
     #[cfg(test)]
-    pub(super) fn decoded_head(&self) -> Option<&DecodedFieldSection> {
+    pub(super) fn inspected_content_length(&self) -> Option<Option<usize>> {
         match &self.head {
-            H3RequestHead::Decoded { fields, .. } => Some(fields),
+            H3RequestHead::Inspected { content_length } => Some(*content_length),
             _ => None,
         }
     }
@@ -443,11 +423,33 @@ impl H3ConnectionError {
 pub(super) struct SettingsParser {
     pub(super) varint: IncrementalVarInt,
     pub(super) pending_id: Option<u64>,
-    pub(super) seen: std::collections::HashSet<u64>,
+    seen_inline: [u64; 8],
+    seen_len: u8,
+    seen_overflow: Vec<u64>,
     pub(super) parsed: PeerSettings,
 }
 
 impl SettingsParser {
+    #[inline]
+    fn record_setting_id(&mut self, id: u64) -> bool {
+        let n = usize::from(self.seen_len);
+        if self
+            .seen_inline
+            .get(..n)
+            .is_some_and(|slice| slice.contains(&id))
+            || self.seen_overflow.contains(&id)
+        {
+            return false;
+        }
+        if let Some(slot) = self.seen_inline.get_mut(n) {
+            *slot = id;
+            self.seen_len += 1;
+        } else {
+            self.seen_overflow.push(id);
+        }
+        true
+    }
+
     pub(super) fn consume(&mut self, input: &[u8]) -> Result<(), H3ConnectionError> {
         let mut pos = 0;
         while pos < input.len() {
@@ -455,7 +457,7 @@ impl SettingsParser {
                 break;
             };
             if let Some(id) = self.pending_id.take() {
-                if !self.seen.insert(id) {
+                if !self.record_setting_id(id) {
                     return Err(H3ConnectionError::new(
                         H3_SETTINGS_ERROR,
                         b"duplicate HTTP/3 setting",

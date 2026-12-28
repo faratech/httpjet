@@ -434,9 +434,9 @@ impl Job {
             None
         };
         let mut timing = self.sample.map(|_| StoreTiming::default());
-        let stored = self.store.store_with_options(
+        let stored = self.store.store_with_options_ref(
             self.target.key_hash,
-            self.target.key.clone(),
+            &self.target.key,
             self.response,
             self.epoch,
             hj_pagecache::store::StoreOptions {

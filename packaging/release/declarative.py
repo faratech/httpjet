@@ -16,7 +16,7 @@ import uuid
 import guix_bootstrap
 
 ROOT = Path(__file__).resolve().parents[2]
-DEBIAN_BUILDER = 'rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea'
+DEBIAN_BUILDER = 'rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d'
 SYSTEMS = {'amd64': 'x86_64-linux', 'arm64': 'aarch64-linux'}
 
 

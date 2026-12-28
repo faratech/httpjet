@@ -108,8 +108,8 @@ use crate::metablob::{DecodedMeta, MetaBlob, MetaError, cloned_file_path};
 
 /// Mask for the low-bits shard selector (`SHARDS` is a power of two).
 const SHARD_MASK: u64 = SHARDS as u64 - 1;
-const DICT_ATTEMPT_VARIANT_TOKEN: &str = "__hj_dict_attempted";
-const COMPACT_ZSTD_ATTEMPT: &str = "__hj_compact_zstd_attempted";
+const ATTEMPT_DICT: u8 = 1 << 0;
+const ATTEMPT_COMPACT_ZSTD: u8 = 1 << 1;
 /// Exact durable tag tombstones stay precise through ordinary restarts. Only an exceptional
 /// cardinality overflow falls back to the conservative all-tag wall floor.
 const MAX_TAG_PURGE_TOMBSTONES: usize = 262_144;
@@ -157,13 +157,13 @@ fn bound_tag_purge_stamps(
     }
 
     let retain = retain.min(hard_cap);
-    let remove = stamps.len().saturating_sub(retain);
-    let mut by_age: Vec<(u64, u64)> = stamps
-        .iter()
-        .map(|(&tag_hash, &wall_ms)| (wall_ms, tag_hash))
-        .collect();
-    by_age.sort_unstable();
-    *floor_ms = (*floor_ms).max(by_age[remove - 1].0);
+    // Only the cutoff matters. All tags tied at that timestamp are
+    // covered by the floor. Avoid copying their hashes and sorting them.
+    let mut by_age: Vec<u64> = stamps.values().copied().collect();
+    // retain <= hard_cap < len, so the last removed rank is in bounds.
+    let last_removed = by_age.len() - retain - 1;
+    let (_, cutoff, _) = by_age.select_nth_unstable(last_removed);
+    *floor_ms = (*floor_ms).max(*cutoff);
     stamps.retain(|_, wall_ms| *wall_ms > *floor_ms);
     true
 }
@@ -511,6 +511,7 @@ impl PageBody {
 pub struct PrebuiltHeaders {
     pub map: HeaderMap,
     encodable: std::sync::atomic::AtomicU8,
+    attempt_flags: std::sync::atomic::AtomicU8,
     frame_content_len: std::sync::atomic::AtomicU32,
     encoded_maps: [OnceLock<HeaderMap>; 3],
 }
@@ -520,9 +521,25 @@ impl PrebuiltHeaders {
         Self {
             map,
             encodable: std::sync::atomic::AtomicU8::new(0),
+            attempt_flags: std::sync::atomic::AtomicU8::new(0),
             frame_content_len: std::sync::atomic::AtomicU32::new(u32::MAX),
             encoded_maps: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
         }
+    }
+
+    #[inline]
+    pub(crate) fn attempt_flags(&self) -> u8 {
+        self.attempt_flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_attempt_flags(&self, flags: u8) {
+        self.attempt_flags.store(flags, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn mark_attempt_flags(&self, bits: u8) {
+        self.attempt_flags.fetch_or(bits, Ordering::Release);
     }
 
     /// Return the lazily-cached hit `HeaderMap` for a standard encoding slot
@@ -653,17 +670,17 @@ impl CachedResponse {
 
     /// Whether the ordinary Zstd variant was considered for compact encoding.
     pub fn compact_zstd_attempted(&self) -> bool {
-        self.variants
-            .iter()
-            .any(|(token, _)| token == COMPACT_ZSTD_ATTEMPT)
+        self.prebuilt_headers
+            .as_ref()
+            .is_some_and(|p| (p.attempt_flags() & ATTEMPT_COMPACT_ZSTD) != 0)
     }
 
     /// Whether dictionary recompression has already been attempted for this resident version.
-    /// The marker lives in the non-persisted variant vector, so a restart may retry once.
+    /// Non-persisted bitflag on the resident node/snapshot, so a restart may retry once.
     pub fn dict_compression_attempted(&self) -> bool {
-        self.variants
-            .iter()
-            .any(|(token, _)| token == DICT_ATTEMPT_VARIANT_TOKEN)
+        self.prebuilt_headers
+            .as_ref()
+            .is_some_and(|p| (p.attempt_flags() & ATTEMPT_DICT) != 0)
     }
 }
 
@@ -874,6 +891,7 @@ struct Node {
     body: PageBody,
     variants: Vec<(String, Bytes)>,
     variants_filled: bool,
+    attempt_flags: u8,
     dict_gen: u32,
     /// [`crate::urlvary::path_filter_hash`] of the key, for rebuilding the path-presence filter.
     path_hash: u64,
@@ -949,10 +967,14 @@ impl Node {
             decoded_key: OnceLock::new(),
             resp_snapshot: OnceLock::new(),
             snapshot_lease: OnceLock::new(),
-            tags: entry.tags.clone(),
+            tags: entry.tags,
             body: entry.body,
             variants: entry.variants,
             variants_filled: entry.variants_filled,
+            attempt_flags: entry
+                .prebuilt_headers
+                .as_ref()
+                .map_or(0, |p| p.attempt_flags()),
             dict_gen: entry.dict_gen,
             path_hash: crate::urlvary::path_filter_hash(key.vhost_id, &key.path),
             render_epoch,
@@ -969,7 +991,10 @@ impl Node {
 
     /// Build (and install) the shared serve snapshot from current fields. Caller holds the
     /// shard lock. Returns a clone for immediate use.
-    fn build_snapshot(&self) -> Result<Arc<CachedResponse>, MetaError> {
+    fn build_snapshot(
+        &self,
+        decoded_entries: &AtomicU64,
+    ) -> Result<Arc<CachedResponse>, MetaError> {
         let decoded = self.meta.decode()?;
         let (key, cached) = decoded.into_cached_response(
             self.body.clone(),
@@ -981,7 +1006,12 @@ impl Node {
             self.swr,
             self.sie,
         );
-        let _ = self.decoded_key.set(key);
+        if let Some(pre) = cached.prebuilt_headers.as_ref() {
+            pre.set_attempt_flags(self.attempt_flags);
+        }
+        if self.decoded_key.set(key).is_ok() {
+            decoded_entries.fetch_add(1, Ordering::Relaxed);
+        }
         let resp = Arc::new(cached);
         let _ = self.resp_snapshot.set(Arc::clone(&resp));
         Ok(resp)
@@ -1612,6 +1642,18 @@ pub struct ExclusiveHolds {
     pub longest_us: u64,
 }
 
+/// Work done under the commit gate by tag purges. The three durations are
+/// disjoint. Counts exclude untagged entries and unrelated LRU evictions.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TagPurgeWork {
+    pub entries: u64,
+    pub file_keys: u64,
+    pub leaf_scans: u64,
+    pub teardown: Duration,
+    pub unlink: Duration,
+    pub sweep: Duration,
+}
+
 #[derive(Default)]
 struct ExclusiveHoldCounters {
     count: AtomicU64,
@@ -1648,6 +1690,7 @@ pub struct CacheStats {
     pub store_commit_calls: u64,
     /// Exclusive holds of the page-commit gate, in the order of [`ExclusiveUse::ALL`].
     pub exclusive_holds: [ExclusiveHolds; 3],
+    pub tag_purge_work: TagPurgeWork,
     /// Store attempts rejected because a relevant tag/global purge happened
     /// after the backend render began.
     pub store_purge_rejections: u64,
@@ -1901,6 +1944,8 @@ impl TagMembers {
 #[derive(Default)]
 struct TagShard {
     map: HbHashMap<Arc<str>, TagMembers>,
+    memberships: u64,
+    set_alloc_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1921,20 +1966,48 @@ impl TagIndex {
 
     fn insert(&self, tag: Arc<str>, id: CacheKeyId) {
         let mut shard = self.shards[tag_shard(&tag)].0.lock();
-        shard.map.entry(tag).or_default().insert(id);
+        let set = shard.map.entry(tag).or_default();
+        let before_len = set.len() as u64;
+        let before_alloc = set.allocation_size() as u64;
+        set.insert(id);
+        let after_len = set.len() as u64;
+        let after_alloc = set.allocation_size() as u64;
+        shard.memberships = shard
+            .memberships
+            .wrapping_add(after_len.wrapping_sub(before_len));
+        shard.set_alloc_bytes = shard
+            .set_alloc_bytes
+            .wrapping_add(after_alloc.wrapping_sub(before_alloc));
     }
 
     fn remove_membership(&self, tag: &Arc<str>, id: &CacheKeyId) {
         let mut shard = self.shards[tag_shard(tag)].0.lock();
-        let empty = match shard.map.get_mut(tag) {
-            Some(set) => {
-                set.remove(id);
-                set.is_empty()
+        let delta = shard.map.get_mut(tag).map(|set| {
+            let before_len = set.len() as u64;
+            let before_alloc = set.allocation_size() as u64;
+            set.remove(id);
+            let after_len = set.len() as u64;
+            let after_alloc = set.allocation_size() as u64;
+            (
+                before_len,
+                before_alloc,
+                after_len,
+                after_alloc,
+                set.is_empty(),
+            )
+        });
+        if let Some((before_len, before_alloc, after_len, after_alloc, empty)) = delta {
+            shard.memberships = shard
+                .memberships
+                .saturating_sub(before_len.saturating_sub(after_len));
+            shard.set_alloc_bytes = shard
+                .set_alloc_bytes
+                .wrapping_add(after_alloc.wrapping_sub(before_alloc));
+            if empty && let Some(removed) = shard.map.remove(tag) {
+                shard.set_alloc_bytes = shard
+                    .set_alloc_bytes
+                    .saturating_sub(removed.allocation_size() as u64);
             }
-            None => false,
-        };
-        if empty {
-            shard.map.remove(tag);
         }
     }
 
@@ -1946,12 +2019,21 @@ impl TagIndex {
 
     fn remove_tag(&self, tag: &str) -> Option<HbHashSet<CacheKeyId>> {
         let mut shard = self.shards[tag_shard(tag)].0.lock();
-        shard.map.remove(tag).map(TagMembers::into_set)
+        shard.map.remove(tag).map(|members| {
+            shard.memberships = shard.memberships.saturating_sub(members.len() as u64);
+            shard.set_alloc_bytes = shard
+                .set_alloc_bytes
+                .saturating_sub(members.allocation_size() as u64);
+            members.into_set()
+        })
     }
 
     fn clear(&self) {
         for shard in self.shards.iter() {
-            shard.0.lock().map.clear();
+            let mut shard = shard.0.lock();
+            shard.map.clear();
+            shard.memberships = 0;
+            shard.set_alloc_bytes = 0;
         }
     }
 
@@ -1964,11 +2046,8 @@ impl TagIndex {
         for shard in self.shards.iter() {
             let shard = shard.0.lock();
             stats.keys += shard.map.len() as u64;
-            stats.bytes += shard.map.allocation_size() as u64;
-            for set in shard.map.values() {
-                stats.memberships += set.len() as u64;
-                stats.bytes += set.allocation_size() as u64;
-            }
+            stats.memberships += shard.memberships;
+            stats.bytes += shard.map.allocation_size() as u64 + shard.set_alloc_bytes;
         }
         stats
     }
@@ -1999,6 +2078,9 @@ struct StoreEvict {
     /// today (it was the old `PageStore.evictions`), kept so the teardown path stays cheap to
     /// instrument if a counter is ever wanted.
     evictions: Arc<AtomicU64>,
+    meta_compressed_bytes: Arc<AtomicU64>,
+    meta_raw_bytes: Arc<AtomicU64>,
+    decoded_entries: Arc<AtomicU64>,
 }
 
 /// Slots of the [`GhostTable`]; a power of two.
@@ -2078,6 +2160,9 @@ thread_local! {
     /// successor file from a same-key re-store.
     static PENDING_UNLINKS: std::cell::RefCell<Vec<Arc<Path>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    // Only the thread executing purge_tags_locked drains its own unlinks.
+    // Time each shard batch, not every file, and never count other workers.
+    static TAG_UNLINK_TIME: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 impl StoreEvict {
@@ -2100,6 +2185,13 @@ impl OnEvict<CacheKeyId, StoredEntry> for StoreEvict {
     fn on_evict(&self, id: &CacheKeyId, entry: &StoredEntry, cause: EvictCause) {
         match entry {
             CacheEntry::Page(node) => {
+                self.meta_compressed_bytes
+                    .fetch_sub(node.meta.compressed_len() as u64, Ordering::Relaxed);
+                self.meta_raw_bytes
+                    .fetch_sub(node.meta.raw_len() as u64, Ordering::Relaxed);
+                if node.decoded_key.get().is_some() {
+                    self.decoded_entries.fetch_sub(1, Ordering::Relaxed);
+                }
                 if let Some(shadow) = &self.shadow {
                     shadow.removed(
                         id.0,
@@ -2129,10 +2221,19 @@ impl OnEvict<CacheKeyId, StoredEntry> for StoreEvict {
     fn after_unlock(&self) {
         PENDING_UNLINKS.with(|q| {
             let mut q = q.borrow_mut();
+            if q.is_empty() {
+                return;
+            }
+            let start = TAG_UNLINK_TIME
+                .get()
+                .map(|elapsed| (elapsed, Instant::now()));
             for path in q.drain(..) {
                 if let Some(disk) = &self.disk {
                     disk.remove(&path);
                 }
+            }
+            if let Some((elapsed, at)) = start {
+                TAG_UNLINK_TIME.set(Some(elapsed + at.elapsed()));
             }
             // A purge-all drains one shard's worth of paths at a time; don't
             // let that burst pin its capacity on the thread forever.
@@ -2271,11 +2372,18 @@ pub struct PageStore {
     store_commit_hold_us: hj_cache::ShardedCounter,
     store_commit_calls: hj_cache::ShardedCounter,
     exclusive_holds: [ExclusiveHoldCounters; 3],
+    tag_purge_work: Mutex<TagPurgeWork>,
     store_purge_rejections: AtomicU64,
     /// `Arc`-shared with [`StoreEvict`] (bumped on a disk-budget eviction).
     disk_evictions: Arc<AtomicU64>,
     /// `Arc`-shared with [`StoreEvict`]: every teardown through the funnel.
     evictions: Arc<AtomicU64>,
+    /// Incrementally tracked page-entry metadata sums so `PageStore::stats()` runs
+    /// in O(1) without locking all 64 shards across 300k+ entries during `/metrics`.
+    meta_compressed_bytes: Arc<AtomicU64>,
+    meta_raw_bytes: Arc<AtomicU64>,
+    decoded_entries: Arc<AtomicU64>,
+    tag_purge_tombstones: AtomicU64,
     /// `Arc`-shared with [`StoreEvict`]: age-at-eviction buckets (<1h, 1-6h, 6-24h, >=24h).
     disk_evict_ages: Arc<[AtomicU64; 4]>,
     /// `Arc`-shared with [`StoreEvict`]: the keys it disk-evicted most recently.
@@ -2437,11 +2545,15 @@ impl PageStore {
         for (&tag_hash, &wall_ms) in &persisted_tag_stamps {
             tag_purge_wall.insert(tag_hash, wall_ms);
         }
+        let initial_tombstones = tag_purge_wall.len() as u64;
         let disk_evictions = Arc::new(AtomicU64::new(0));
         let disk_evict_ages: Arc<[AtomicU64; 4]> = Arc::new(Default::default());
         let ghosts = Arc::new(GhostTable::new(disk.is_some()));
         let shadow = crate::shadow::Shadow::configured(disk.is_some(), disk_max_bytes);
         let evictions = Arc::new(AtomicU64::new(0));
+        let meta_compressed_bytes = Arc::new(AtomicU64::new(0));
+        let meta_raw_bytes = Arc::new(AtomicU64::new(0));
+        let decoded_entries = Arc::new(AtomicU64::new(0));
 
         // A few large files can hash to the same shard even on a nearly
         // empty tier. Allow at most one additional local share, capped
@@ -2464,6 +2576,9 @@ impl PageStore {
                 disk_evict_ages: disk_evict_ages.clone(),
                 ghosts: ghosts.clone(),
                 evictions: evictions.clone(),
+                meta_compressed_bytes: meta_compressed_bytes.clone(),
+                meta_raw_bytes: meta_raw_bytes.clone(),
+                decoded_entries: decoded_entries.clone(),
             },
         )
         .with_spare_disk(if spare_disk { 4 * 1024 * 1024 } else { 0 });
@@ -2515,9 +2630,14 @@ impl PageStore {
             store_commit_hold_us: hj_cache::ShardedCounter::new(0),
             store_commit_calls: hj_cache::ShardedCounter::new(0),
             exclusive_holds: Default::default(),
+            tag_purge_work: Mutex::default(),
             store_purge_rejections: AtomicU64::new(0),
             disk_evictions,
             evictions,
+            meta_compressed_bytes,
+            meta_raw_bytes,
+            decoded_entries,
+            tag_purge_tombstones: AtomicU64::new(initial_tombstones),
             disk_evict_ages,
             swept_expired: AtomicU64::new(0),
             shadow,
@@ -2684,7 +2804,7 @@ impl PageStore {
     /// bytes are re-rendered, never partially served.
     pub fn body_bytes(&self, entry: &CachedResponse) -> Option<Bytes> {
         let transient_read = entry.dict_gen != 0 && entry.dict_gen != u32::MAX;
-        self.body_bytes_inner(&entry.body, entry.dict_gen == 0, transient_read, None)
+        self.body_bytes_inner(&entry.body, !transient_read, transient_read, None)
     }
 
     /// [`Self::body_bytes`] for a hit attempt that a concurrently swapped
@@ -2702,12 +2822,7 @@ impl PageStore {
         // zstd returned directly to outbound responses) may borrow a pooled
         // scratch buffer.
         let transient_read = entry.dict_gen != 0 && entry.dict_gen != u32::MAX;
-        self.body_bytes_inner(
-            &entry.body,
-            entry.dict_gen == 0,
-            transient_read,
-            Some(failures),
-        )
+        self.body_bytes_inner(&entry.body, !transient_read, transient_read, Some(failures))
     }
 
     /// Resolve stored-form body bytes for background jobs that need the payload
@@ -3268,7 +3383,7 @@ impl PageStore {
                 let (snap, key_matches, identity_ok, body_is_file) = {
                     if node.resp_snapshot.get().is_none() {
                         // First hit / post-mutation rebuild: decode-once + build-once.
-                        if let Err(e) = node.build_snapshot() {
+                        if let Err(e) = node.build_snapshot(&self.decoded_entries) {
                             self.meta_decode_errors.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(error = ?e, "hj-pagecache: resident metadata decode failed — invalidating entry");
                             acc.teardown(&id, EvictCause::Explicit);
@@ -3604,6 +3719,19 @@ impl PageStore {
         &self,
         key_hash: u64,
         key: PageCacheKey,
+        entry: CachedResponse,
+        render_epoch: u64,
+        options: StoreOptions<'_>,
+    ) -> bool {
+        self.store_with_options_ref(key_hash, &key, entry, render_epoch, options)
+    }
+
+    /// The caller keeps its key for post-commit validation and finalization.
+    /// Both the file container and the resident node serialize the key here.
+    pub fn store_with_options_ref(
+        &self,
+        key_hash: u64,
+        key: &PageCacheKey,
         mut entry: CachedResponse,
         render_epoch: u64,
         options: StoreOptions<'_>,
@@ -3624,7 +3752,7 @@ impl PageStore {
                 || !matches!(entry.scope, PageScope::Public)
                 || entry.status != 200
                 || key.private_owner != 0
-                || index_hash::key_hash(&key) != key_hash)
+                || index_hash::key_hash(key) != key_hash)
         {
             return false;
         }
@@ -3650,7 +3778,7 @@ impl PageStore {
         let persist = true;
         if persist && let (Some(disk), PageBody::InMem(bytes)) = (self.disk.as_ref(), &entry.body) {
             let stored_unix_ms = wall_ms_of(entry.stored_at);
-            match disk.prepare_entry(&key, &entry, entry.dict_gen, bytes, stored_unix_ms) {
+            match disk.prepare_entry(key, &entry, entry.dict_gen, bytes, stored_unix_ms) {
                 Ok(p) => prepared = Some((disk.clone(), p, bytes.len() as u32)),
                 Err(e) => {
                     self.disk_write_errors.fetch_add(1, Ordering::Relaxed);
@@ -3669,8 +3797,12 @@ impl PageStore {
         {
             *bytes = Bytes::copy_from_slice(bytes);
         }
-        let tags = entry.tags.clone();
-        let mut node = match Node::from_cached(&key, entry, render_epoch) {
+        let tags = if entry.tags.is_empty() {
+            Vec::new()
+        } else {
+            entry.tags.clone()
+        };
+        let mut node = match Node::from_cached(key, entry, render_epoch) {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(error = ?e, "hj-pagecache: metadata compression failed — bypassing store");
@@ -3735,7 +3867,7 @@ impl PageStore {
             let mut previous_tags = Vec::new();
             if let Some(prev) = acc.get(&id).and_then(CacheEntry::as_page) {
                 previous_tags = prev.tags.clone();
-                match prev.with_decoded(|d| d.key == key) {
+                match prev.with_decoded(|d| &d.key == key) {
                     Ok(same_key) => {
                         if !same_key {
                             // Same power-of-two rate limit as the lookup-side warn (audit).
@@ -3826,12 +3958,17 @@ impl PageStore {
             // tags when a predecessor was torn down (fresh stores already registered all tags in
             // the provisional loop above), then enforce budgets with the just-inserted key
             // protected.
+            let meta_comp = node.meta.compressed_len() as u64;
+            let meta_raw = node.meta.raw_len() as u64;
             if !acc.insert_replacing(&id, CacheEntry::Page(node)) {
                 for tag in &provisional_tags {
                     self.tag_index.remove_membership(tag, &id);
                 }
                 return false;
             }
+            self.meta_compressed_bytes
+                .fetch_add(meta_comp, Ordering::Relaxed);
+            self.meta_raw_bytes.fetch_add(meta_raw, Ordering::Relaxed);
             if had_predecessor {
                 for tag in &tags {
                     self.tag_index.insert(tag.clone(), id);
@@ -3889,22 +4026,31 @@ impl PageStore {
     ) -> bool {
         let id = CacheKeyId::new(key);
         self.inner.with_shard(&id, |acc| {
-            // Re-validate under the lock: a decode-corrupt entry is torn down; a key/identity/
-            // stored_at mismatch (purged + replaced, or a fresher re-store) aborts the fill.
+            // Re-validate under the lock: check cheap `stored_at` first, then
+            // reuse already-decoded `(decoded_key, resp_snapshot)` to avoid
+            // zstd MetaBlob decompression under the shard lock.
             match acc.get(&id).and_then(CacheEntry::as_page) {
                 None => return false,
                 Some(node) => {
-                    match node.with_decoded(|d| d.key == *key && d.identity == identity) {
-                        Ok(matches) => {
-                            if !matches || node.stored_at != stored_at {
+                    if node.stored_at != stored_at {
+                        return false;
+                    }
+                    let matches = if let (Some(dk), Some(snap)) =
+                        (node.decoded_key.get(), node.resp_snapshot.get())
+                    {
+                        *dk == *key && snap.identity == identity
+                    } else {
+                        match node.with_decoded(|d| d.key == *key && d.identity == identity) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                self.meta_decode_errors.fetch_add(1, Ordering::Relaxed);
+                                acc.teardown(&id, EvictCause::Explicit);
                                 return false;
                             }
                         }
-                        Err(_) => {
-                            self.meta_decode_errors.fetch_add(1, Ordering::Relaxed);
-                            acc.teardown(&id, EvictCause::Explicit);
-                            return false;
-                        }
+                    };
+                    if !matches {
+                        return false;
                     }
                 }
             }
@@ -3935,16 +4081,9 @@ impl PageStore {
             if n.variants_filled {
                 return false;
             }
-            let dict_attempted = n
-                .variants
-                .iter()
-                .any(|(token, _)| token == DICT_ATTEMPT_VARIANT_TOKEN);
+            let dict_attempted = (n.attempt_flags & ATTEMPT_DICT) != 0;
             let has_servable_variant = !variants.is_empty();
             n.variants = variants;
-            if dict_attempted {
-                n.variants
-                    .push((DICT_ATTEMPT_VARIANT_TOKEN.to_owned(), Bytes::new()));
-            }
             n.variants_filled = true;
             n.invalidate_snapshot();
             // VARIANT-PRIMARY: drop the redundant identity body when the caller verified a stored
@@ -3963,6 +4102,8 @@ impl PageStore {
     }
 
     /// Claim the compact encode for this exact cached version.
+    /// Updates the in-place bitflag on both the node and any resident serve snapshot
+    /// without allocating a sentinel `String` or invalidating `resp_snapshot`.
     pub fn mark_compact_zstd_attempt(
         &self,
         key: &PageCacheKey,
@@ -3971,17 +4112,17 @@ impl PageStore {
     ) -> bool {
         self.mutate_if_matches(key, identity, stored_at, |node| {
             if !node.variants_filled
+                || (node.attempt_flags & ATTEMPT_COMPACT_ZSTD) != 0
                 || !node.variants.iter().any(|(token, _)| token == "zstd")
-                || node
-                    .variants
-                    .iter()
-                    .any(|(token, _)| token == COMPACT_ZSTD_ATTEMPT)
             {
                 return false;
             }
-            node.variants
-                .push((COMPACT_ZSTD_ATTEMPT.to_owned(), Bytes::new()));
-            node.invalidate_snapshot();
+            node.attempt_flags |= ATTEMPT_COMPACT_ZSTD;
+            if let Some(snap) = node.resp_snapshot.get()
+                && let Some(pre) = snap.prebuilt_headers.as_ref()
+            {
+                pre.mark_attempt_flags(ATTEMPT_COMPACT_ZSTD);
+            }
             true
         })
     }
@@ -3995,11 +4136,7 @@ impl PageStore {
         body: Bytes,
     ) -> bool {
         self.mutate_if_matches(key, identity, stored_at, |node| {
-            if !node
-                .variants
-                .iter()
-                .any(|(token, _)| token == COMPACT_ZSTD_ATTEMPT)
-            {
+            if (node.attempt_flags & ATTEMPT_COMPACT_ZSTD) == 0 {
                 return false;
             }
             let Some((_, current)) = node.variants.iter_mut().find(|(token, _)| token == "zstd")
@@ -4016,7 +4153,8 @@ impl PageStore {
     }
 
     /// Claim the one dictionary-recompression attempt for this exact resident version.
-    /// The zero-byte marker is ignored by content negotiation and preserved by variant fill.
+    /// Updates the in-place bitflag on both the node and any resident serve snapshot
+    /// without allocating a sentinel `String` or invalidating `resp_snapshot`.
     pub fn mark_dict_compression_attempted(
         &self,
         key: &PageCacheKey,
@@ -4024,17 +4162,15 @@ impl PageStore {
         stored_at: Instant,
     ) -> bool {
         self.mutate_if_matches(key, identity, stored_at, |node| {
-            if node.dict_gen != 0
-                || node
-                    .variants
-                    .iter()
-                    .any(|(token, _)| token == DICT_ATTEMPT_VARIANT_TOKEN)
-            {
+            if node.dict_gen != 0 || (node.attempt_flags & ATTEMPT_DICT) != 0 {
                 return false;
             }
-            node.variants
-                .push((DICT_ATTEMPT_VARIANT_TOKEN.to_owned(), Bytes::new()));
-            node.invalidate_snapshot();
+            node.attempt_flags |= ATTEMPT_DICT;
+            if let Some(snap) = node.resp_snapshot.get()
+                && let Some(pre) = snap.prebuilt_headers.as_ref()
+            {
+                pre.mark_attempt_flags(ATTEMPT_DICT);
+            }
             true
         })
     }
@@ -4092,15 +4228,19 @@ impl PageStore {
         enum PreCheck {
             /// Bail out (purged / replaced / collision / decode error).
             Bail,
-            /// Body never reached tmpfs (degraded InMem, or no disk tier): swap in RAM.
-            DegradeRam,
-            /// Still the identity File version: recompress, carrying its decoded view for `write_entry`.
-            Recompress(Box<CachedResponse>),
+            /// Still matches `stored_at`/`dict_gen == 0`: decode off-lock so zstd
+            /// decompression never holds the shard's exclusive mutex.
+            Candidate {
+                meta: MetaBlob,
+                is_file: bool,
+                ttl: Duration,
+                swr: Duration,
+                sie: Duration,
+            },
         }
 
-        // Pre-check (under the lock, cheap): is the entry still the identity File version we mean
-        // to recompress? Also decide the RAM-degrade path while holding the lock so we have the
-        // decoded response for the prepared container below.
+        // Pre-check (under the lock, O(1)): verify version & clone the small MetaBlob
+        // Bytes refcount + durations; run zstd decode outside the shard lock.
         let pre = self.inner.with_shard(&id, |acc| {
             match acc.get(&id).and_then(CacheEntry::as_page) {
                 None => PreCheck::Bail,
@@ -4108,51 +4248,47 @@ impl PageStore {
                     if node.stored_at != stored_at || node.dict_gen != 0 {
                         return PreCheck::Bail;
                     }
-                    // The container rebuild needs the full response, so decode transiently:
-                    // this is a background re-encode, not a hit, and must not pin the decode.
-                    let is_file = matches!(node.body, PageBody::File { .. });
-                    let view = node.meta.decode().map(|d| {
-                        (d.key == *key && d.identity == identity).then(|| {
-                            is_file.then(|| {
-                                d.into_cached_response(
-                                    node.body.clone(),
-                                    node.variants.clone(),
-                                    node.variants_filled,
-                                    node.dict_gen,
-                                    node.stored_at,
-                                    node.ttl,
-                                    node.swr,
-                                    node.sie,
-                                )
-                                .1
-                            })
-                        })
-                    });
-                    match view {
-                        Ok(Some(Some(exp))) => PreCheck::Recompress(Box::new(exp)),
-                        Ok(Some(None)) => PreCheck::DegradeRam,
-                        Ok(None) | Err(_) => PreCheck::Bail,
+                    PreCheck::Candidate {
+                        meta: node.meta.clone(),
+                        is_file: matches!(node.body, PageBody::File { .. }),
+                        ttl: node.ttl,
+                        swr: node.swr,
+                        sie: node.sie,
                     }
                 }
             }
         });
-        let cur_expanded = match pre {
+        let (meta, is_file, ttl, swr, sie) = match pre {
             PreCheck::Bail => return false,
-            PreCheck::DegradeRam => {
-                return self.fill_dict_body(key, identity, stored_at, compressed, dict_gen);
-            }
-            PreCheck::Recompress(exp) => *exp,
+            PreCheck::Candidate {
+                meta,
+                is_file,
+                ttl,
+                swr,
+                sie,
+            } => (meta, is_file, ttl, swr, sie),
         };
+        let Ok(decoded) = meta.decode() else {
+            return false;
+        };
+        if decoded.key != *key || decoded.identity != identity {
+            return false;
+        }
+        if !is_file {
+            return self.fill_dict_body(key, identity, stored_at, compressed, dict_gen);
+        }
         let Some(disk) = self.disk.clone() else {
             return self.fill_dict_body(key, identity, stored_at, compressed, dict_gen);
         };
-        // SLOW PART, off the lock: build a complete private temp container. Final publication
-        // takes the same exclusive guard as a purge, so a completed tag purge can never leave a
-        // newer unindexed version for the next boot scan to resurrect.
+        // SLOW PART, off the lock: build a complete private temp container directly
+        // from `DecodedMeta` without allocating a throwaway 45-slot `HeaderMap`.
         let stored_unix_ms = wall_ms_of(stored_at);
-        let prepared = match disk.prepare_entry(
+        let prepared = match disk.prepare_decoded_entry(
             key,
-            &cur_expanded,
+            &decoded,
+            ttl,
+            swr,
+            sie,
             dict_gen,
             &compressed,
             stored_unix_ms,
@@ -4169,7 +4305,11 @@ impl PageStore {
         };
         let new_body_id = self.body_id_seq.fetch_add(1, Ordering::Relaxed);
         let new_len = compressed.len() as u32;
-        let _page_commit = self.commit_exclusively(ExclusiveUse::Swap);
+        // Read-lock `page_commit` (same as foreground stores): this remains
+        // mutually exclusive with `Purge` and `Upkeep` (`page_commit.write()`),
+        // while `with_shard(&id)` serializes against same-key foreground stores
+        // without blocking stores on the other 255 shards.
+        let _page_commit = self.page_commit.read();
         let mut prepared = Some(prepared);
         let mut published_path = None;
 
@@ -4184,9 +4324,16 @@ impl PageStore {
                         if node.stored_at == stored_at && node.dict_gen == 0 =>
                     {
                         let old_file = Some((path.clone(), *body_id));
-                        let ok = node
-                            .with_decoded(|d| d.key == *key && d.identity == identity)
-                            .unwrap_or(false);
+                        let ok = if node.meta.ptr_eq(&meta) {
+                            true
+                        } else if let (Some(dk), Some(snap)) =
+                            (node.decoded_key.get(), node.resp_snapshot.get())
+                        {
+                            *dk == *key && snap.identity == identity
+                        } else {
+                            node.with_decoded(|d| d.key == *key && d.identity == identity)
+                                .unwrap_or(false)
+                        };
                         (ok, old_file)
                     }
                     _ => (false, None),
@@ -4196,11 +4343,10 @@ impl PageStore {
             if !still_match {
                 return (false, None);
             }
-            let (new_path, new_disk_total) = match disk.publish_entry(
-                prepared
-                    .take()
-                    .expect("prepared recompress file published at most once"),
-            ) {
+            let Some(prepared_file) = prepared.take() else {
+                return (false, None);
+            };
+            let (new_path, new_disk_total) = match disk.publish_entry(prepared_file) {
                 Ok(published) => published,
                 Err(e) => {
                     self.disk_write_errors.fetch_add(1, Ordering::Relaxed);
@@ -4526,9 +4672,14 @@ impl PageStore {
                     // in-index version (unlinks its file synchronously via the teardown hook).
                 }
             }
+            let meta_comp = node.meta.compressed_len() as u64;
+            let meta_raw = node.meta.raw_len() as u64;
             if !acc.insert_replacing(&id, CacheEntry::Page(node)) {
                 return false;
             }
+            self.meta_compressed_bytes
+                .fetch_add(meta_comp, Ordering::Relaxed);
+            self.meta_raw_bytes.fetch_add(meta_raw, Ordering::Relaxed);
             for tag in &tags {
                 self.tag_index.insert(tag.clone(), id);
             }
@@ -4731,15 +4882,20 @@ impl PageStore {
             None => Action::None,
             Some(node) if !node.tags.iter().any(|t| t == tag) => Action::None,
             Some(node) if node.render_epoch >= purge_epoch => Action::KeepFresh,
-            Some(node) => match node.with_decoded(|d| d.key.clone()) {
-                Ok(full_key) => Action::Remove(
-                    file_body_version_seq(&node.body).map(|version_seq| (full_key, version_seq)),
-                ),
-                Err(_) => {
-                    self.meta_decode_errors.fetch_add(1, Ordering::Relaxed);
-                    Action::Remove(None)
-                }
-            },
+            Some(node) => Action::Remove(file_body_version_seq(&node.body).and_then(|seq| {
+                // A RAM-only victim needs no file sweep. For a cold file
+                // avoid rebuilding all headers, values and tags merely to
+                // recover the key. Hot nodes already own that exact key.
+                let key = node.decoded_key.get().cloned().or_else(|| {
+                    node.meta
+                        .purge_key()
+                        .inspect_err(|_| {
+                            self.meta_decode_errors.fetch_add(1, Ordering::Relaxed);
+                        })
+                        .ok()
+                })?;
+                Some((key, seq))
+            })),
         };
 
         match action {
@@ -4771,30 +4927,46 @@ impl PageStore {
         // sweeping outside it let a just-published live file (prepared with a
         // lower version_seq, published in the gap) be unlinked by seq alone.
         let _page_commit = self.commit_exclusively(ExclusiveUse::Purge);
-        let sweeps = self.purge_tags_locked(tags);
-        if let Some(disk) = &self.disk {
-            for (key, max_version_seq) in sweeps {
-                // Never unlink the version the live index entry (a re-store
-                // that survived this purge) currently resolves to.
-                let live_version = self.inner.with_shard(&CacheKeyId::new(&key), |acc| {
-                    acc.get(&CacheKeyId::new(&key))
+        let start = Instant::now();
+        TAG_UNLINK_TIME.set(Some(Duration::ZERO));
+        let (sweeps, entries) = self.purge_tags_locked(tags);
+        let unlink = TAG_UNLINK_TIME.take().unwrap_or_default();
+        let sweeping = Instant::now();
+        let file_keys = sweeps.len() as u64;
+        let leaf_scans = self.disk.as_ref().map_or(0, |disk| {
+            #[cfg(test)]
+            if !sweeps.is_empty()
+                && let Some(hook) = self.purge_sweep_probe.lock().take()
+            {
+                hook(self);
+            }
+            disk.sweep_tag_versions(&sweeps, |key| {
+                // A removed current file generally has no older sibling.
+                // Only a matching old container needs a live-version check.
+                let id = CacheKeyId::new(key);
+                self.inner.with_shard(&id, |acc| {
+                    acc.get(&id)
                         .and_then(CacheEntry::as_page)
                         .and_then(|node| file_body_version_seq(&node.body))
-                });
-                #[cfg(test)]
-                if let Some(hook) = self.purge_sweep_probe.lock().take() {
-                    hook(self);
-                }
-                disk.remove_key_versions_through_except(&key, max_version_seq, live_version);
-            }
-        }
+                })
+            })
+        });
+        drop(sweeps);
+        let sweep = sweeping.elapsed();
+        let mut work = self.tag_purge_work.lock();
+        work.entries += entries;
+        work.file_keys += file_keys;
+        work.leaf_scans += leaf_scans;
+        work.teardown += sweeping.duration_since(start).saturating_sub(unlink);
+        work.unlink += unlink;
+        work.sweep += sweep;
     }
 
-    fn purge_tags_locked(&self, tags: &[&str]) -> Vec<(PageCacheKey, u64)> {
+    fn purge_tags_locked(&self, tags: &[&str]) -> (Vec<(PageCacheKey, u64)>, u64) {
         let mut sweeps: Vec<(PageCacheKey, u64)> = Vec::new();
         let wall_ms = wall_now_ms();
         let epoch = self.purge_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut removed_any = false;
+        let mut removed = 0;
         let mut scan_pending = false;
         if self.disk.is_some() {
             let mut buf = self.scan_purge.lock();
@@ -4811,10 +4983,17 @@ impl PageStore {
                 .insert(ta.clone(), TagPurgeStamp { epoch });
             if let Some(disk) = &self.disk {
                 let tag_hash = stable_tag_hash(t);
+                let mut inserted = false;
                 self.tag_purge_wall
                     .entry(tag_hash)
                     .and_modify(|old| *old = (*old).max(wall_ms))
-                    .or_insert(wall_ms);
+                    .or_insert_with(|| {
+                        inserted = true;
+                        wall_ms
+                    });
+                if inserted {
+                    self.tag_purge_tombstones.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Err(error) = disk.append_tag_purge_stamp(tag_hash, wall_ms) {
                     tracing::warn!(%error, "jetcache: tag-purge stamp append failed");
                     self.tag_purge_journal_appends
@@ -4832,7 +5011,7 @@ impl PageStore {
                 self.inner.with_shard_groups(&mut ids, |acc, group| {
                     for id in group {
                         if let Some(sweep) = self.purge_tagged_id_locked(&ta, *id, epoch, acc) {
-                            removed_any = true;
+                            removed += 1;
                             // Still under the shard lock that tore the entry down, so a
                             // boot-scan install of this key either ran before the teardown
                             // or sees this record. Lock order: shard, then `scan_purge`.
@@ -4867,11 +5046,11 @@ impl PageStore {
         {
             self.persist_tag_purge_state_locked();
         }
-        if removed_any {
+        if removed != 0 {
             self.memo_seq.fetch_add(1, Ordering::AcqRel);
         }
         self.purges.fetch_add(1, Ordering::Relaxed);
-        sweeps
+        (sweeps, removed)
     }
 
     /// Purge everything (handles `X-LiteSpeed-Purge: *`).
@@ -4889,6 +5068,7 @@ impl PageStore {
                 .fetch_max(stamp, Ordering::AcqRel)
                 .max(stamp);
             self.tag_purge_wall.clear();
+            self.tag_purge_tombstones.store(0, Ordering::Relaxed);
             floor
         } else {
             0
@@ -4996,26 +5176,18 @@ impl PageStore {
     /// per entry: two length reads, no decode). Keep this OFF the request path; it is for the
     /// loopback metrics/debug listeners only.
     pub fn stats(&self) -> CacheStats {
-        // Index-level aggregates (entries + both byte accumulators) from the primitive.
+        // Index-level aggregates (entries + both byte accumulators) and metadata
+        // totals are maintained incrementally, so `/metrics` runs in O(1) without
+        // locking all 64 ShardedLru shards or scanning 300k+ entries.
         let index = self.inner.stats();
         let entries = index.entries;
         let tag_index = self.tag_index.stats();
         let memory_bytes = index.ram_bytes + tag_index.bytes;
         let disk_bytes = index.disk_bytes;
-        // The page-specific metadata-byte sums need to read each value, via `for_each`.
-        let mut meta_compressed_bytes = 0u64;
-        let mut meta_raw_bytes = 0u64;
-        let mut decoded_entries = 0u64;
-        self.inner.for_each(|_, e| {
-            let Some(e) = e.as_page() else {
-                return;
-            };
-            meta_compressed_bytes += e.meta.compressed_len() as u64;
-            meta_raw_bytes += e.meta.raw_len() as u64;
-            if e.decoded_key.get().is_some() {
-                decoded_entries += 1;
-            }
-        });
+        let meta_compressed_bytes = self.meta_compressed_bytes.load(Ordering::Relaxed);
+        let meta_raw_bytes = self.meta_raw_bytes.load(Ordering::Relaxed);
+        let decoded_entries = self.decoded_entries.load(Ordering::Relaxed);
+        let tag_purge_work = *self.tag_purge_work.lock();
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -5028,6 +5200,7 @@ impl PageStore {
                 total_us: c.total_us.load(Ordering::Relaxed),
                 longest_us: c.longest_us.load(Ordering::Relaxed),
             }),
+            tag_purge_work,
             store_purge_rejections: self.store_purge_rejections.load(Ordering::Relaxed),
             entries,
             memory_bytes,
@@ -5062,7 +5235,7 @@ impl PageStore {
             tag_keys: tag_index.keys,
             tag_memberships: tag_index.memberships,
             tag_index_bytes: tag_index.bytes,
-            tag_purge_tombstones: self.tag_purge_wall.len() as u64,
+            tag_purge_tombstones: self.tag_purge_tombstones.load(Ordering::Relaxed),
             tag_purge_floor_ms: self.tag_purge_floor_ms.load(Ordering::Relaxed),
             meta_decode_errors: self.meta_decode_errors.load(Ordering::Relaxed),
             key_id_collisions: self.key_id_collisions.load(Ordering::Relaxed),
@@ -5136,7 +5309,13 @@ impl PageStore {
         coding: StaticCoding,
         encoded: &Bytes,
     ) -> bool {
-        if !matches!(coding.codec, "br" | "gzip" | "zstd") || encoded.is_empty() {
+        // A file-tier hit may have a very small RAM allowance. If the
+        // variant alone consumes it, skip copying the frame, constructing a
+        // replacement entry and taking the shard's exclusive lock.
+        if !matches!(coding.codec, "br" | "gzip" | "zstd")
+            || encoded.is_empty()
+            || encoded.len() as u64 >= self.inner.ram_budget_per_shard()
+        {
             return false;
         }
         // Transient encoder buffers can retain their full uncompressed capacity.
@@ -5370,7 +5549,13 @@ impl PageStore {
             .tag_purge_floor_ms
             .fetch_max(floor_ms, Ordering::AcqRel)
             .max(floor_ms);
-        self.tag_purge_wall.retain(|_, wall_ms| *wall_ms > floor_ms);
+        let mut kept = 0u64;
+        self.tag_purge_wall.retain(|_, wall_ms| {
+            let keep = *wall_ms > floor_ms;
+            kept += u64::from(keep);
+            keep
+        });
+        self.tag_purge_tombstones.store(kept, Ordering::Relaxed);
 
         self.persist_tag_purge_state_locked();
     }
@@ -5842,7 +6027,8 @@ mod tests {
         );
         let probe = Node::from_cached(&key, cached.clone(), 0).unwrap();
         let compressed_only_weight = probe.ram_weight();
-        probe.build_snapshot().unwrap();
+        let dummy = AtomicU64::new(0);
+        probe.build_snapshot(&dummy).unwrap();
         assert!(probe.decoded_key.get().is_some());
         assert!(
             probe.ram_weight() > compressed_only_weight,
@@ -6040,6 +6226,48 @@ mod tests {
             assert_eq!(store.inner.ram_bytes(), 0);
             assert_eq!(store.inner.disk_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn optional_static_encoding_cannot_consume_the_whole_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let body = Bytes::from(vec![b'a'; 8192]);
+        std::fs::write(source.path(), &body).unwrap();
+        let file_id = FileId::stat(source.path()).unwrap();
+        let store = PageStore::new(StoreConfig {
+            max_mem_bytes: 4096 * hj_cache::sharded::SHARDS as u64,
+            ..disk_cfg(dir.path(), 1 << 20)
+        });
+        assert!(store.store_static(
+            7,
+            source.path(),
+            file_id,
+            body.clone(),
+            "text/css".into(),
+            String::new(),
+            String::new(),
+        ));
+        let (identity, snapshot) = store
+            .get_static_with_encodings(7, source.path(), &file_id)
+            .unwrap();
+        assert_eq!(identity, body);
+        let coding = StaticCoding {
+            codec: "zstd",
+            generation: 1,
+            sliced: false,
+        };
+        let before = store.inner.ram_bytes();
+        assert!(!store.remember_static_encoding(&snapshot, coding, &body.slice(..4096)));
+        assert_eq!(store.inner.ram_bytes(), before);
+        // A refused variant does not replace the installation or prevent a smaller one.
+        assert!(store.remember_static_encoding(&snapshot, coding, &body.slice(..128)));
+        let (identity, current) = store
+            .get_static_with_encodings(7, source.path(), &file_id)
+            .unwrap();
+        assert_eq!(identity, body);
+        assert_eq!(current.get(coding), Some(body.slice(..128)));
+        assert!(store.inner.ram_bytes() <= 4096);
     }
 
     #[test]
@@ -6563,12 +6791,54 @@ mod tests {
         s.purge_tags(&["t"]);
         let st = s.stats();
         assert_eq!(st.entries, 0, "purged entry left the index immediately");
+        assert_eq!(st.tag_purge_work.entries, 1);
+        assert_eq!(st.tag_purge_work.file_keys, 1);
+        assert_eq!(st.tag_purge_work.leaf_scans, 1);
+        s.purge_tags(&["t"]);
+        assert_eq!(s.stats().tag_purge_work.entries, 1);
         assert_eq!(
             st.disk_bytes, 0,
             "purged file body weight left the disk accounting immediately"
         );
         assert_eq!(pc_files(dir.path()), 0, "purged file was unlinked");
         assert!(s.lookup(&k, "h\n/purge", Instant::now()).is_none());
+    }
+
+    #[test]
+    fn overlapping_tags_sweep_one_leaf_and_leave_the_untagged_body_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        store.load_from_disk(|_| {});
+        let mut leaves = HashMap::new();
+        let (a, b) = (0..=4096)
+            .find_map(|n| {
+                let key = PageCacheKey::public(1, true, "h", format!("/route/{n}"), "");
+                let leaf = crate::diskstore::key_hash(&key) >> 52;
+                leaves.insert(leaf, key.clone()).map(|old| (old, key))
+            })
+            .expect("4097 keys cannot all use different leaves");
+        let keep = PageCacheKey::public(1, true, "h", "/keep", "");
+        for (k, tags) in [
+            (&a, &["one", "both"][..]),
+            (&b, &["both"][..]),
+            (&keep, &["unrelated"][..]),
+        ] {
+            let identity = format!("h\n{}", k.path);
+            store.store(
+                k.clone(),
+                entry_id(b"body", tags, Duration::from_secs(600), &identity),
+            );
+        }
+        assert_eq!(pc_files(dir.path()), 3);
+        store.purge_tags(&["one", "both", "both"]);
+        let work = store.stats().tag_purge_work;
+        assert_eq!((work.entries, work.file_keys, work.leaf_scans), (2, 2, 1));
+        assert_eq!(pc_files(dir.path()), 1);
+        drop(store);
+        let reopened = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        reopened.load_from_disk(|_| {});
+        assert_eq!(reopened.entry_count(), 1);
+        assert!(reopened.lookup(&keep, "h\n/keep", Instant::now()).is_some());
     }
 
     #[test]
@@ -7454,6 +7724,35 @@ mod tests {
         );
         assert!(!restarted.adopt_entry(CacheKeyId::new(&key).0, &bytes, restarted.purge_epoch()));
         assert_eq!(count_pc_files(dir_b.path()), 0);
+    }
+
+    #[test]
+    fn purge_cutoff_matches_sorted_stamps_including_ties_and_empty_limits() {
+        for count in [0, 1, 2, 8, 23, 64] {
+            for cap in [0, 1, 7, 10, 64] {
+                for retain in [0, 1, 3, 8, 64] {
+                    let mut stamps: HashMap<u64, u64> =
+                        (0..count).map(|i| (i, (i * 17 + 3) % 11)).collect();
+                    let mut floor = 1;
+                    let mut expected = stamps.clone();
+                    expected.retain(|_, t| *t > 1);
+                    let changed = expected.len() > cap;
+                    let mut cutoff = 1;
+                    if changed {
+                        let mut times: Vec<_> = expected.values().copied().collect();
+                        times.sort_unstable();
+                        cutoff = times[times.len() - retain.min(cap) - 1];
+                        expected.retain(|_, t| *t > cutoff);
+                    }
+                    assert_eq!(
+                        bound_tag_purge_stamps(&mut floor, &mut stamps, cap, retain),
+                        changed
+                    );
+                    assert_eq!(floor, cutoff);
+                    assert_eq!(stamps, expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -8598,5 +8897,119 @@ mod tests {
             .lookup(&key, "id", Instant::now())
             .expect("the newer version is restored");
         assert_eq!(&store.body_bytes(&hit).unwrap()[..], b"newer");
+    }
+
+    #[test]
+    fn plain_generation_file_backed_hits_promote_into_hot_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        let key = PageCacheKey::public(1, true, "forum.example", "/at-rest/", "");
+        let mut e = entry(b"plain-zstd-payload", &["t1"], Duration::from_secs(3600));
+        e.dict_gen = u32::MAX; // hj_compress::PLAIN_GENERATION
+        assert!(store.store(key.clone(), e));
+        let hit = store.lookup(&key, "id", Instant::now()).unwrap();
+        assert_eq!(hit.dict_gen, u32::MAX);
+        assert_eq!(store.stats().hot_bytes, 0);
+        let bytes = store.body_bytes(&hit).unwrap();
+        assert_eq!(&bytes[..], b"plain-zstd-payload");
+        assert!(
+            store.stats().hot_bytes > 0,
+            "PLAIN_GENERATION hit must populate HotTier"
+        );
+    }
+
+    #[test]
+    fn o1_stats_match_exact_scan_across_store_decode_replace_purge_and_evict() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::new(disk_cfg(dir.path(), 64 * 1024 * 1024));
+        let assert_exact = |label: &str| {
+            let s = store.stats();
+            let mut comp = 0u64;
+            let mut raw = 0u64;
+            let mut dec = 0u64;
+            store.inner.for_each(|_, e| {
+                if let Some(p) = e.as_page() {
+                    comp += p.meta.compressed_len() as u64;
+                    raw += p.meta.raw_len() as u64;
+                    if p.decoded_key.get().is_some() {
+                        dec += 1;
+                    }
+                }
+            });
+            assert_eq!(
+                s.meta_compressed_bytes, comp,
+                "{label}: meta_compressed_bytes"
+            );
+            assert_eq!(s.meta_raw_bytes, raw, "{label}: meta_raw_bytes");
+            assert_eq!(s.decoded_entries, dec, "{label}: decoded_entries");
+            assert_eq!(
+                s.tag_purge_tombstones,
+                store.tag_purge_wall.len() as u64,
+                "{label}: tag_purge_tombstones"
+            );
+            let mut expected_keys = 0u64;
+            let mut expected_memberships = 0u64;
+            let mut expected_bytes = size_of::<TagIndex>() as u64
+                + (store.tag_index.shards.len() * size_of::<PaddedTagShard>()) as u64;
+            for shard in store.tag_index.shards.iter() {
+                let g = shard.0.lock();
+                expected_keys += g.map.len() as u64;
+                expected_bytes += g.map.allocation_size() as u64;
+                for set in g.map.values() {
+                    expected_memberships += set.len() as u64;
+                    expected_bytes += set.allocation_size() as u64;
+                }
+            }
+            assert_eq!(s.tag_keys, expected_keys, "{label}: tag_keys");
+            assert_eq!(
+                s.tag_memberships, expected_memberships,
+                "{label}: tag_memberships"
+            );
+            assert_eq!(
+                s.tag_index_bytes, expected_bytes,
+                "{label}: tag_index_bytes"
+            );
+        };
+
+        assert_exact("empty");
+        for i in 0..8 {
+            let key = PageCacheKey::public(1, true, "forum.example", &format!("/p/{i}"), "");
+            assert!(store.store(
+                key,
+                entry(
+                    b"body-1",
+                    &["shared", &format!("t{i}")],
+                    Duration::from_secs(3600)
+                )
+            ));
+        }
+        assert_exact("after store 8 (promotes TagMembers::Inline -> Set)");
+
+        // Trigger decode on 3 entries.
+        for i in 0..3 {
+            let key = PageCacheKey::public(1, true, "forum.example", &format!("/p/{i}"), "");
+            assert!(store.lookup(&key, "id", Instant::now()).is_some());
+        }
+        assert_exact("after decode 3");
+
+        // Replace one decoded entry and one undecoded entry.
+        for i in [0, 5] {
+            let key = PageCacheKey::public(1, true, "forum.example", &format!("/p/{i}"), "");
+            assert!(store.store(
+                key,
+                entry(
+                    b"body-2-longer",
+                    &["shared", "replaced"],
+                    Duration::from_secs(3600)
+                )
+            ));
+        }
+        assert_exact("after replace 2");
+
+        // Tag purge a single tag, then purge_all.
+        store.purge_tags(&["t1", "t2"]);
+        assert_exact("after tag purge");
+        store.purge_all();
+        assert_exact("after purge_all");
     }
 }

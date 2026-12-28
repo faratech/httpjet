@@ -23,9 +23,7 @@ mod scope_index;
 
 use std::collections::BTreeMap;
 
-use fancy_regex::Regex;
-
-use crate::rules::RuleSet;
+use crate::rules::{CompiledRegex, RuleSet};
 
 pub use cache::{CacheDirectives, CacheKeyModifier, cache_directives, chain_cacheable_for_default};
 pub use mod_access::{AccessOrder, AccessSubject, HostAccess, HostEntry, LimitedAccess};
@@ -111,7 +109,7 @@ pub struct Scope {
     /// Compiled matcher for the scope (basename for `Files*`, path for
     /// `DirectoryMatch`/`If`). `None` if the block's argument could not be
     /// understood (then the consumer treats the scope leniently).
-    pub regex: Option<Regex>,
+    pub regex: Option<CompiledRegex>,
     /// For `<If>`: whether the URI test was negated (`!~`). Ignored otherwise.
     pub negate: bool,
     /// For `<If>`: the modelled `%{REQUEST_URI} =~|!~ ...` boolean expression.
@@ -121,7 +119,7 @@ pub struct Scope {
 
 #[derive(Debug, Clone)]
 pub struct UriCond {
-    pub regex: Option<Regex>,
+    pub regex: Option<CompiledRegex>,
     pub negate: bool,
 }
 
@@ -138,9 +136,9 @@ impl UriExpr {
     pub(crate) fn matches(&self, path: &str, on_err: bool) -> bool {
         match self {
             UriExpr::Cond(test) => match &test.regex {
-                Some(re) => match re.is_match(path) {
+                Some(re) => match re.is_match_checked(path) {
                     Ok(m) => m != test.negate,
-                    Err(_) => on_err,
+                    Err(()) => on_err,
                 },
                 None => on_err,
             },
@@ -164,9 +162,8 @@ impl UriExpr {
                 .regex
                 .as_ref()
                 .ok_or(())?
-                .is_match(path)
-                .map(|matched| matched != test.negate)
-                .map_err(|_| ()),
+                .is_match_checked(path)
+                .map(|matched| matched != test.negate),
             UriExpr::And(parts) => {
                 for part in parts {
                     if !part.matches_result(path)? {
@@ -488,7 +485,7 @@ pub(crate) enum ExpiresDirectiveKind {
 #[derive(Debug, Clone)]
 pub(crate) enum ExpiresScope {
     Standard(Scope),
-    LocationMatch(Option<Regex>),
+    LocationMatch(Option<CompiledRegex>),
 }
 
 #[derive(Debug, Clone)]
@@ -540,24 +537,14 @@ impl ExpiresTypeGlob {
 impl ExpiresScope {
     fn matches(&self, rel_path: &str, request_path: &str, basename: &str) -> Result<bool, ()> {
         match self {
-            Self::LocationMatch(regex) => regex
-                .as_ref()
-                .ok_or(())?
-                .is_match(request_path)
-                .map_err(|_| ()),
+            Self::LocationMatch(regex) => regex.as_ref().ok_or(())?.is_match_checked(request_path),
             Self::Standard(scope) => match scope.kind {
-                ScopeKind::Files | ScopeKind::FilesMatch => scope
-                    .regex
-                    .as_ref()
-                    .ok_or(())?
-                    .is_match(basename)
-                    .map_err(|_| ()),
-                ScopeKind::Directory | ScopeKind::DirectoryMatch => scope
-                    .regex
-                    .as_ref()
-                    .ok_or(())?
-                    .is_match(rel_path)
-                    .map_err(|_| ()),
+                ScopeKind::Files | ScopeKind::FilesMatch => {
+                    scope.regex.as_ref().ok_or(())?.is_match_checked(basename)
+                }
+                ScopeKind::Directory | ScopeKind::DirectoryMatch => {
+                    scope.regex.as_ref().ok_or(())?.is_match_checked(rel_path)
+                }
                 ScopeKind::If => scope
                     .uri_expr
                     .as_ref()
@@ -581,14 +568,17 @@ pub(crate) enum SectionKind {
 #[derive(Debug, Clone)]
 pub enum AccessMatcher {
     /// `<Files "glob">` / `<Files ~ re>` / `<FilesMatch re>` — match the basename.
-    Basename(Regex),
+    Basename(CompiledRegex),
     /// `<Directory>` / `<DirectoryMatch re>` — match the full request path.
-    Path(Regex),
+    Path(CompiledRegex),
     /// `<If "%{REQUEST_URI} (=~|!~) m#re#">` — match (or, when `negate`, NOT
     /// match) the request path. `regex == None` means the `<If>` expression
     /// could not be modelled; such a matcher is treated as "always satisfied"
     /// so the rule still applies (fail-safe for a deny).
-    IfUri { regex: Option<Regex>, negate: bool },
+    IfUri {
+        regex: Option<CompiledRegex>,
+        negate: bool,
+    },
     /// Compound `<If>` expression preserving boolean grouping and precedence.
     IfUriExpr(UriExpr),
     /// `<Limit METHODS>` (or, with `except`, `<LimitExcept METHODS>`). Apache
@@ -605,14 +595,14 @@ impl AccessMatcher {
     /// denied path through whenever its pattern errored.
     pub(crate) fn matches(&self, rel_path: &str, basename: &str, on_err: bool) -> bool {
         match self {
-            AccessMatcher::Basename(re) => re.is_match(basename).unwrap_or(on_err),
+            AccessMatcher::Basename(re) => re.is_match_checked(basename).unwrap_or(on_err),
             AccessMatcher::Path(re) => {
                 // `<Directory>`/`<DirectoryMatch>` apply to the matched directory
                 // AND everything beneath it (Apache). Match the request path and
                 // every ancestor directory prefix, so a file *inside* a denied
                 // directory (e.g. `/internal_data/x`, `/.git/config`) is denied
                 // even though the file path itself does not match the dir regex.
-                let hit = |s: &str| re.is_match(s).unwrap_or(on_err);
+                let hit = |s: &str| re.is_match_checked(s).unwrap_or(on_err);
                 if hit(rel_path) {
                     true
                 } else {
@@ -633,9 +623,9 @@ impl AccessMatcher {
                 }
             }
             AccessMatcher::IfUri { regex, negate } => match regex {
-                Some(re) => match re.is_match(rel_path) {
+                Some(re) => match re.is_match_checked(rel_path) {
                     Ok(m) => m != *negate,
-                    Err(_) => on_err,
+                    Err(()) => on_err,
                 },
                 None => true,
             },
@@ -680,7 +670,7 @@ pub struct AccessRule {
 pub(crate) struct AliasRedirect {
     /// `Redirect`: the URL-path prefix. `RedirectMatch`: `None`, and `regex` decides.
     pub(crate) prefix: Option<String>,
-    pub(crate) regex: Option<Regex>,
+    pub(crate) regex: Option<CompiledRegex>,
     pub(crate) status: u16,
     pub(crate) target: String,
     /// The enclosing `<Files*>` / `<If>` / `<Limit>` sections, as an access rule's
@@ -728,7 +718,7 @@ impl Htaccess {
                     same_host_path(format!("{}{slash}{}", redirect.target, encode(rest))),
                 ));
             }
-            let captures = redirect.regex.as_ref()?.captures(url_path).ok()??;
+            let captures = redirect.regex.as_ref()?.captures_checked(url_path).ok()??;
             let target = redirect.target.as_str();
             // The authority of an absolute target, as the operator wrote it: from
             // after `://` (only when that opens the target) to the first `/`, `?` or
@@ -760,7 +750,7 @@ impl Htaccess {
                     continue;
                 };
                 at += 2;
-                let capture = captures.get(group as usize).map_or("", |m| m.as_str());
+                let capture = captures.get(group as usize).unwrap_or("");
                 let Some(span) = authority
                     .as_ref()
                     .filter(|span| !path_begun && span.contains(&(at - 2)))
@@ -1017,6 +1007,10 @@ pub struct Htaccess {
     /// Some directive or rewrite rule may set or unset `HTTP_ACCEPT_ENCODING` or
     /// `QUERY_STRING`, which a route memo takes from each request it answers.
     pub sets_per_request_env: bool,
+    /// Precomputed sorted, deduplicated header-vary metadata for the page cache
+    /// (`memo.vary_headers` + `rules.header_reads` + `rules.cache_key_vars`),
+    /// avoiding per-miss `BTreeSet` + `Vec` allocations on single-file chains.
+    pub header_vary: PrecomputedHeaderVary,
     /// Some `Allow from`/`Deny from` operand is `env=NAME`, so this file's access
     /// verdict depends on the request env.
     pub(crate) access_reads_env: bool,
@@ -1108,9 +1102,26 @@ pub struct Htaccess {
     pub(crate) header_memo: [access_memo::AccessMatchMemo; 2],
     /// Some header directive has a scope or `expr=` matcher, so the memo pays off.
     pub(crate) header_memo_useful: bool,
+    /// Ascending source indices of `headers` carrying an `expr=` matcher. Evaluated
+    /// against `request_path` and merge-joined with the URL-independent `header_memo`
+    /// so high-cardinality request URLs never poison non-`expr` header memo hits.
+    pub(crate) expr_header_indices: Box<[u16]>,
     /// Some header directive has an `expr=` matcher, the only one that reads the requested
     /// URL. Without one the pages of a front controller share a single memo entry.
     pub(crate) header_memo_by_url: bool,
+}
+
+/// Precomputed sorted header-vary inputs for a single `.htaccess` file.
+#[derive(Debug, Clone, Default)]
+pub struct PrecomputedHeaderVary {
+    /// Sorted, deduplicated lowercase request header names excluding `"user-agent"`.
+    pub names: Box<[Box<str>]>,
+    /// True iff any `SetEnvIf` directive in this file reads `User-Agent`.
+    pub setenv_reads_user_agent: bool,
+    /// True iff any `RewriteCond`/`RewriteRule` in this file reads `Cookie`.
+    pub rewrite_reads_cookie: bool,
+    /// True iff `"cookie"` appears in `names`.
+    pub has_cookie: bool,
 }
 
 #[derive(Debug, Clone)]

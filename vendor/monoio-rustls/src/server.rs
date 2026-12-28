@@ -16,6 +16,7 @@ pub type TlsStreamWriteHalf<IO> = OwnedWriteHalf<TlsStream<IO>>;
 #[derive(Clone)]
 pub struct TlsAcceptor {
     inner: Arc<ServerConfig>,
+    owned_ciphertext_writes: bool,
     #[cfg(feature = "unsafe_io")]
     unsafe_io: bool,
 }
@@ -24,6 +25,7 @@ impl From<Arc<ServerConfig>> for TlsAcceptor {
     fn from(inner: Arc<ServerConfig>) -> TlsAcceptor {
         TlsAcceptor {
             inner,
+            owned_ciphertext_writes: false,
             #[cfg(feature = "unsafe_io")]
             unsafe_io: false,
         }
@@ -34,6 +36,7 @@ impl From<ServerConfig> for TlsAcceptor {
     fn from(inner: ServerConfig) -> TlsAcceptor {
         TlsAcceptor {
             inner: Arc::new(inner),
+            owned_ciphertext_writes: false,
             #[cfg(feature = "unsafe_io")]
             unsafe_io: false,
         }
@@ -41,6 +44,12 @@ impl From<ServerConfig> for TlsAcceptor {
 }
 
 impl TlsAcceptor {
+    /// Opt into owned-ciphertext `writev` flushes starting from the TLS handshake.
+    pub fn with_owned_ciphertext_writes(mut self, enabled: bool) -> Self {
+        self.owned_ciphertext_writes = enabled;
+        self
+    }
+
     /// Enable unsafe-io.
     /// # Safety
     /// Users must make sure the buffer ptr and len is valid until io finished.
@@ -68,6 +77,9 @@ impl TlsAcceptor {
         };
         #[cfg(not(feature = "unsafe_io"))]
         let mut stream = Stream::new(stream, session);
+        if self.owned_ciphertext_writes {
+            stream.enable_owned_ciphertext_writes();
+        }
         stream.handshake(true).await?;
         Ok(stream)
     }

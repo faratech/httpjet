@@ -75,20 +75,15 @@ impl PurgeEndpoint {
         state: &Arc<ServerState>,
     ) -> Option<Inbound> {
         let path = req.uri().path();
-        // A browser on this host (DNS rebinding, a page fetching 127.0.0.1) sends
-        // `Origin`; local ops tools do not. Such a request never reaches either
-        // endpoint, like the admin and metrics listeners.
-        if (path == READY_PATH || path == PURGE_PATH)
-            && req.headers().contains_key(http::header::ORIGIN)
+        if (path != READY_PATH && path != PURGE_PATH)
+            || !source_trusted(peer_ip)
+            || req.headers().contains_key(http::header::ORIGIN)
         {
             return None;
         }
         // Readiness probe: same loopback source gate as the purge endpoint, invisible to
         // anyone else. 200 once the boot warm-scan is done, 503 while warming.
         if path == READY_PATH {
-            if !source_trusted(peer_ip) {
-                return None; // untrusted source → normal handling (404), endpoint stays invisible
-            }
             if !ready_method_allowed(req.method()) {
                 return Some(Inbound::Respond(method_not_allowed("GET, HEAD")));
             }
@@ -219,18 +214,17 @@ fn ready_method_allowed(method: &http::Method) -> bool {
 }
 
 fn method_not_allowed(allow: &'static str) -> Response {
-    http::Response::builder()
-        .status(StatusCode::METHOD_NOT_ALLOWED)
-        .header(http::header::ALLOW, allow)
-        .body(Body::Empty)
-        .unwrap()
+    let mut resp = Response::new(Body::Empty);
+    *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    resp.headers_mut()
+        .insert(http::header::ALLOW, http::HeaderValue::from_static(allow));
+    resp
 }
 
 fn ack(status: StatusCode) -> Response {
-    http::Response::builder()
-        .status(status)
-        .body(Body::Empty)
-        .unwrap()
+    let mut resp = Response::new(Body::Empty);
+    *resp.status_mut() = status;
+    resp
 }
 
 /// Readiness response. Carries `x-hj-cache-ready: 1|0` (so a client can DISTINGUISH the real
@@ -244,12 +238,17 @@ fn ready_ack(warm: bool, loaded: u64) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "0")
     };
-    http::Response::builder()
-        .status(status)
-        .header("x-hj-cache-ready", flag)
-        .header("x-hj-cache-loaded", loaded.to_string())
-        .body(Body::Empty)
-        .unwrap()
+    let mut resp = Response::new(Body::Empty);
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        http::header::HeaderName::from_static("x-hj-cache-ready"),
+        http::HeaderValue::from_static(flag),
+    );
+    resp.headers_mut().insert(
+        http::header::HeaderName::from_static("x-hj-cache-loaded"),
+        http::HeaderValue::from(loaded),
+    );
+    resp
 }
 
 #[cfg(test)]

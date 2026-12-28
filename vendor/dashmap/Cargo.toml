@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 name = "dashmap"
 version = "7.0.0-rc2"
 authors = ["Joel Wejdenstål <jwejdenstal@icloud.com>"]
@@ -53,10 +53,10 @@ version = "0.17.2"
 default-features = false
 
 [dependencies.lock_api]
-version = "0.4.12"
+version = "0.5"
 
 [dependencies.parking_lot_core]
-version = "0.9.10"
+version = "0.10"
 
 [dependencies.rayon]
 version = "1.10.0"

@@ -5,6 +5,10 @@ use super::*;
 struct CachedH3CoalescedWire {
     headers: std::sync::Weak<http::HeaderMap>,
     body_ref: Bytes,
+    template: Box<[u8]>,
+    date_offset: Option<u16>,
+    original_date: [u8; 29],
+    applied_date: [u8; 29],
     wire: Bytes,
 }
 
@@ -18,6 +22,7 @@ thread_local! {
 fn with_cached_h3_coalesced_wire<R>(
     shared_headers: &Arc<http::HeaderMap>,
     body: &Bytes,
+    date_override: Option<&[u8; 29]>,
     f: impl FnOnce(&Bytes) -> R,
 ) -> R {
     let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
@@ -26,20 +31,40 @@ fn with_cached_h3_coalesced_wire<R>(
     let idx = ((hdr_ptr >> 4) ^ (body_ptr >> 4) ^ body_len) & (H3_COALESCED_WIRE_SLOTS - 1);
     H3_COALESCED_WIRE.with(|cell| {
         let mut table = cell.borrow_mut();
-        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+        if let Some(slot) = table.get_mut(idx).and_then(Option::as_mut)
             && slot.headers.as_ptr() as usize == hdr_ptr
             && slot.body_ref.as_ptr() as usize == body_ptr
             && slot.body_ref.len() == body_len
         {
-            return f(&slot.wire);
+            if let Some(off) = slot.date_offset {
+                let desired = date_override.unwrap_or(&slot.original_date);
+                if *desired != slot.applied_date
+                    && let Some(dst) = slot
+                        .template
+                        .get_mut(usize::from(off)..usize::from(off) + 29)
+                {
+                    dst.copy_from_slice(desired);
+                    slot.applied_date = *desired;
+                    slot.wire = Bytes::copy_from_slice(&slot.template);
+                }
+                return f(&slot.wire);
+            } else if date_override.is_none() {
+                return f(&slot.wire);
+            }
         }
-        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, body_len + 4);
+        let (mut data, date_offset, original_date, applied_date) =
+            encode_cached_h3_shared_headers_with_meta(shared_headers, body_len + 4, date_override);
         encode_h3_data_frame(&mut data, body);
+        let template: Box<[u8]> = data.as_slice().into();
         let wire = Bytes::from(data);
         if let Some(slot) = table.get_mut(idx) {
             let inserted = slot.insert(CachedH3CoalescedWire {
                 headers: Arc::downgrade(shared_headers),
                 body_ref: body.clone(),
+                template,
+                date_offset,
+                original_date,
+                applied_date,
                 wire,
             });
             return f(&inserted.wire);
@@ -51,6 +76,10 @@ fn with_cached_h3_coalesced_wire<R>(
 struct CachedH3FramedHead {
     headers: std::sync::Weak<http::HeaderMap>,
     body_len: usize,
+    template: Box<[u8]>,
+    date_offset: Option<u16>,
+    original_date: [u8; 29],
+    applied_date: [u8; 29],
     framed_head: Bytes,
 }
 
@@ -64,26 +93,47 @@ thread_local! {
 fn with_cached_h3_framed_head_bytes<R>(
     shared_headers: &Arc<http::HeaderMap>,
     body_len: usize,
+    date_override: Option<&[u8; 29]>,
     f: impl FnOnce(&Bytes) -> R,
 ) -> R {
     let hdr_ptr = Arc::as_ptr(shared_headers) as usize;
     let idx = ((hdr_ptr >> 4) ^ body_len) & (H3_FRAMED_HEAD_SLOTS - 1);
     H3_FRAMED_HEAD.with(|cell| {
         let mut table = cell.borrow_mut();
-        if let Some(slot) = table.get(idx).and_then(Option::as_ref)
+        if let Some(slot) = table.get_mut(idx).and_then(Option::as_mut)
             && slot.headers.as_ptr() as usize == hdr_ptr
             && slot.body_len == body_len
         {
-            return f(&slot.framed_head);
+            if let Some(off) = slot.date_offset {
+                let desired = date_override.unwrap_or(&slot.original_date);
+                if *desired != slot.applied_date
+                    && let Some(dst) = slot
+                        .template
+                        .get_mut(usize::from(off)..usize::from(off) + 29)
+                {
+                    dst.copy_from_slice(desired);
+                    slot.applied_date = *desired;
+                    slot.framed_head = Bytes::copy_from_slice(&slot.template);
+                }
+                return f(&slot.framed_head);
+            } else if date_override.is_none() {
+                return f(&slot.framed_head);
+            }
         }
-        let mut data = encode_cached_h3_shared_headers_with_extra(shared_headers, 16);
+        let (mut data, date_offset, original_date, applied_date) =
+            encode_cached_h3_shared_headers_with_meta(shared_headers, 16, date_override);
         write_varint(&mut data, 0x00);
         write_varint(&mut data, body_len as u64);
+        let template: Box<[u8]> = data.as_slice().into();
         let framed_head = Bytes::from(data);
         if let Some(slot) = table.get_mut(idx) {
             let inserted = slot.insert(CachedH3FramedHead {
                 headers: Arc::downgrade(shared_headers),
                 body_len,
+                template,
+                date_offset,
+                original_date,
+                applied_date,
                 framed_head,
             });
             return f(&inserted.framed_head);
@@ -98,15 +148,19 @@ pub(super) fn write_h3_memo_hit_direct(
     stream: StreamId,
     shared_headers: &Arc<http::HeaderMap>,
     body: &Bytes,
+    date_override: Option<&[u8; 29]>,
 ) -> bool {
     if st.control_setup
         && st.qpack_dyn.is_enabled()
         && shared_headers.len() >= qpack_dyn::MIN_DYNAMIC_HEADERS
     {
         let stream_u64 = u64::from(stream);
-        let head =
-            st.qpack_dyn
-                .encode_shared_200_with_body_len(stream_u64, shared_headers, body.len());
+        let head = st.qpack_dyn.encode_shared_200_with_body_len_and_date(
+            stream_u64,
+            shared_headers,
+            body.len(),
+            date_override,
+        );
         let _ = flush_qpack_encoder_stream(conn, st);
         if body.is_empty() {
             let mut ss = conn.send_stream(stream);
@@ -228,6 +282,7 @@ pub(super) fn write_h3_memo_hit_direct(
                             completion: None,
                             parts,
                             fin: true,
+                            headers_on_wire: wrote_any,
                             stall: advance_send_stall(None, 0, true, Instant::now()),
                         },
                     );
@@ -278,9 +333,13 @@ pub(super) fn write_h3_memo_hit_direct(
                 }
             };
             if body.is_empty() {
-                with_cached_h3_shared_headers_bytes(shared_headers, &mut try_write)
+                with_cached_h3_shared_headers_bytes_with_date(
+                    shared_headers,
+                    date_override,
+                    &mut try_write,
+                )
             } else {
-                with_cached_h3_coalesced_wire(shared_headers, body, &mut try_write)
+                with_cached_h3_coalesced_wire(shared_headers, body, date_override, &mut try_write)
             }
         };
         match outcome {
@@ -347,33 +406,38 @@ pub(super) fn write_h3_memo_hit_direct(
             },
         }
 
-        let outcome = with_cached_h3_framed_head_bytes(shared_headers, body.len(), |framed_head| {
-            let mut ss = conn.send_stream(stream);
-            let mut chunks = [framed_head.clone(), body.clone()];
-            let res = ss.write_chunks(&mut chunks);
-            let [head_rem, body_rem] = chunks;
-            match res {
-                Ok(_) if head_rem.is_empty() && body_rem.is_empty() => {
-                    if ss.finish().is_ok() {
-                        LargeWrite::Done
-                    } else {
-                        LargeWrite::Error
+        let outcome = with_cached_h3_framed_head_bytes(
+            shared_headers,
+            body.len(),
+            date_override,
+            |framed_head| {
+                let mut ss = conn.send_stream(stream);
+                let mut chunks = [framed_head.clone(), body.clone()];
+                let res = ss.write_chunks(&mut chunks);
+                let [head_rem, body_rem] = chunks;
+                match res {
+                    Ok(_) if head_rem.is_empty() && body_rem.is_empty() => {
+                        if ss.finish().is_ok() {
+                            LargeWrite::Done
+                        } else {
+                            LargeWrite::Error
+                        }
                     }
+                    Ok(written) => LargeWrite::Remaining {
+                        head_rem,
+                        body_rem,
+                        wrote_any: written.bytes > 0,
+                    },
+                    Err(WriteError::Blocked) => LargeWrite::Remaining {
+                        head_rem,
+                        body_rem,
+                        wrote_any: false,
+                    },
+                    Err(WriteError::Stopped(_)) => LargeWrite::Stopped,
+                    Err(_) => LargeWrite::Error,
                 }
-                Ok(written) => LargeWrite::Remaining {
-                    head_rem,
-                    body_rem,
-                    wrote_any: written.bytes > 0,
-                },
-                Err(WriteError::Blocked) => LargeWrite::Remaining {
-                    head_rem,
-                    body_rem,
-                    wrote_any: false,
-                },
-                Err(WriteError::Stopped(_)) => LargeWrite::Stopped,
-                Err(_) => LargeWrite::Error,
-            }
-        });
+            },
+        );
 
         match outcome {
             LargeWrite::Done => {

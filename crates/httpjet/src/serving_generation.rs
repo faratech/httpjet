@@ -60,6 +60,7 @@ impl ServingView {
 
     /// Prepare against a candidate without publishing it. A fresh trust epoch
     /// keeps this view on the candidate until the live holder publishes it.
+    #[cfg(test)]
     pub(crate) fn candidate(live: Arc<ArcSwap<ServerState>>, pinned: Arc<ServerState>) -> Self {
         Self {
             live,

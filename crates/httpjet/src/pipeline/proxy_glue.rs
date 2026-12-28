@@ -104,7 +104,7 @@ pub(super) struct ProxyHandler {
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     pub response_timeout_override: Option<u64>,
     pub proxy: Arc<Proxy>,
-    pub target: ProxyTarget,
+    pub target: Arc<ProxyTarget>,
 }
 
 #[async_trait]
@@ -119,8 +119,9 @@ impl Handler for ProxyHandler {
             req
         };
         // Capture before `forward` consumes `req`, for the 5xx-with-cause log.
+        // `Uri::clone` is a `Bytes` refcount bump (zero heap allocation on 200 OK).
         let method = req.method().clone();
-        let path = req.uri().path().to_string();
+        let uri = req.uri().clone();
         // (Tier 1.5) Upstream forward latency: checkout through response head — the
         // reverse-proxy's one observable so backend degradation is visible in metrics.
         self.telemetry.shard().phase_upstream.eligible();
@@ -148,7 +149,7 @@ impl Handler for ProxyHandler {
                 let status = e.status();
                 // (item 4) Proxy faults are 502/503/504 — always server errors; correlate.
                 tracing::warn!(
-                    vhost = %ctx.vhost_name, method = %method, path = %path,
+                    vhost = %ctx.vhost_name, method = %method, path = %uri.path(),
                     upstream = %self.target.authority, status = status.as_u16(), cause = %e,
                     "proxy 5xx"
                 );
@@ -232,15 +233,15 @@ async fn proxy_websocket_inner(
         return resp;
     }
 
+    let Some(client_on_upgrade) = client_on_upgrade else {
+        return error_page(StatusCode::BAD_GATEWAY);
+    };
     // After we return `resp` (101), hyper upgrades the client connection; the
     // future resolves with the client IO, which we bridge to the upstream.
     tokio::spawn(async move {
         let _reservation = reservation;
         let _permit = permit;
-        match client_on_upgrade
-            .expect("hyper upgrade future present")
-            .await
-        {
+        match client_on_upgrade.await {
             Ok(client_upgraded) => {
                 let client_io = hyper_util::rt::TokioIo::new(client_upgraded);
                 if let Err(e) = hj_proxy::Proxy::relay_upgraded(client_io, upstream_io).await {
@@ -551,30 +552,37 @@ pub(super) fn matching_proxy_context<'a>(
     matching_proxy_context_in(&ctx.vhost.contexts, path)
 }
 
-/// Resolve a proxy-context handler name to a [`ProxyTarget`]. (#3) Vhost-local
-/// `<extProcessorList>` entries win over the global server map so a per-vhost
-/// processor (e.g. status.forum.example's `stats_api`) is reachable and
-/// cannot be shadowed by a same-named global processor.
+/// Resolve a proxy-context handler name to a pre-materialized [`ProxyTarget`].
+/// (#3) Vhost-local `<extProcessorList>` entries win over the global server map
+/// so a per-vhost processor (e.g. status.forum.example's `stats_api`) is reachable
+/// and cannot be shadowed by a same-named global processor.
 pub(super) fn resolve_proxy_target(
     state: &ServerState,
     ctx: &ReqCtx,
     handler: &str,
-) -> Option<ProxyTarget> {
-    if let Some(ep) = ctx
-        .vhost
-        .extra_ext_processors
-        .iter()
-        .find(|e| e.name == handler)
+) -> Option<Arc<ProxyTarget>> {
+    if !ctx.vhost.extra_ext_processors.is_empty()
+        && let Some(ep) = ctx
+            .vhost
+            .extra_ext_processors
+            .iter()
+            .find(|e| e.name == handler)
     {
-        return (ep.kind == hj_core::config::ExtKind::Proxy).then(|| {
-            ProxyTarget::from_ext_processor(ep).in_scope(format!("vhost:{}", ctx.vhost_name))
-        });
+        if ep.kind != hj_core::config::ExtKind::Proxy {
+            return None;
+        }
+        return state
+            .vhost_proxy_targets
+            .get(&(ctx.vhost_name.clone(), handler.to_owned()))
+            .cloned()
+            .or_else(|| {
+                Some(Arc::new(
+                    ProxyTarget::from_ext_processor(ep)
+                        .in_scope(format!("vhost:{}", ctx.vhost_name)),
+                ))
+            });
     }
-    state
-        .ext_by_name
-        .get(handler)
-        .filter(|processor| processor.kind == hj_core::config::ExtKind::Proxy)
-        .map(ProxyTarget::from_ext_processor)
+    state.proxy_targets.get(handler).cloned()
 }
 
 #[cfg(test)]

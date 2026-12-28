@@ -75,12 +75,17 @@ impl<V: Copy> TtlMap<V> {
     }
 
     fn insert(&self, path: &Path, value: V, present: bool) {
+        let now = Instant::now();
+        if present && let Some(mut existing) = self.map.get_mut(path.as_os_str()) {
+            *existing = (now, value);
+            return;
+        }
         if (present
             || (path.as_os_str().len() <= MAX_KEY_BYTES
                 && (self.count.load(Ordering::Relaxed) < self.cap || self.sweep_expired())))
             && self
                 .map
-                .insert(path.as_os_str().to_owned(), (Instant::now(), value))
+                .insert(path.as_os_str().to_owned(), (now, value))
                 .is_none()
         {
             self.count.fetch_add(1, Ordering::Relaxed);
@@ -90,7 +95,8 @@ impl<V: Copy> TtlMap<V> {
     /// Once the map is full, drop entries past their TTL (they would be re-stat'd
     /// on next use anyway), at most once per TTL. Returns whether room was made.
     fn sweep_expired(&self) -> bool {
-        let now_ms = self.created.elapsed().as_millis() as u64 + 1;
+        let now = Instant::now();
+        let now_ms = now.saturating_duration_since(self.created).as_millis() as u64 + 1;
         let last = self.last_sweep_ms.load(Ordering::Relaxed);
         if last != 0 && now_ms.saturating_sub(last) < self.ttl.as_millis() as u64 {
             return false;
@@ -104,7 +110,7 @@ impl<V: Copy> TtlMap<V> {
         }
         let mut removed = 0;
         self.map.retain(|_, e| {
-            let keep = e.0.elapsed() < self.ttl;
+            let keep = now.saturating_duration_since(e.0) < self.ttl;
             removed += usize::from(!keep);
             keep
         });
@@ -122,6 +128,9 @@ pub struct StatCache {
     tests: TtlMap<Option<FileTests>>,
     /// Regular files last opened without crossing a symlink.
     plain: TtlMap<()>,
+    /// `(doc_root_hash, verdict)` for `!allow_symbol_link` PHP script checks,
+    /// eliminating per-request `openat`/`fstat`/`close` walks on hot scripts.
+    no_symlink: TtlMap<(u64, bool)>,
 }
 
 impl StatCache {
@@ -131,6 +140,39 @@ impl StatCache {
         Self {
             tests: TtlMap::new(ttl),
             plain: TtlMap::new(ttl),
+            no_symlink: TtlMap::new(ttl),
+        }
+    }
+
+    /// Memoize a `!allow_symbol_link` verdict for `(doc_root, candidate)` for
+    /// one TTL, keyed by `candidate` plus a 64-bit hash of `doc_root`.
+    pub fn no_symlink_under_root(
+        &self,
+        doc_root: &Path,
+        candidate: &Path,
+        check: impl FnOnce(&Path, &Path) -> bool,
+    ) -> bool {
+        if self.no_symlink.ttl.is_zero() {
+            return check(doc_root, candidate);
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        doc_root.hash(&mut hasher);
+        let root_hash = hasher.finish();
+        match self.no_symlink.get(candidate) {
+            Ok((cached_root, verdict)) if cached_root == root_hash => verdict,
+            Ok(_) => {
+                let verdict = check(doc_root, candidate);
+                self.no_symlink
+                    .insert(candidate, (root_hash, verdict), true);
+                verdict
+            }
+            Err(present) => {
+                let verdict = check(doc_root, candidate);
+                self.no_symlink
+                    .insert(candidate, (root_hash, verdict), present);
+                verdict
+            }
         }
     }
 
@@ -145,9 +187,13 @@ impl StatCache {
             Err(_) if self.below_absent(path) => None,
             Err(present) => {
                 let tests = Self::stat(path);
-                self.tests.insert(path, tests, present);
                 if tests.is_none() {
-                    self.note_absent_directory(path);
+                    let covered_by_ancestor = self.note_absent_directory(path);
+                    if present || !covered_by_ancestor {
+                        self.tests.insert(path, tests, present);
+                    }
+                } else {
+                    self.tests.insert(path, tests, present);
                 }
                 tests
             }
@@ -165,7 +211,9 @@ impl StatCache {
     }
 
     /// Remember the topmost missing directory above `path`, which is missing itself.
-    fn note_absent_directory(&self, path: &Path) {
+    /// Returns `true` when an absent ancestor directory was recorded (so the caller
+    /// can skip inserting a leaf virtual-URL entry under it).
+    fn note_absent_directory(&self, path: &Path) -> bool {
         let mut topmost = None;
         for above in path.ancestors().skip(1).take(MAX_ABSENT_LEVELS) {
             let known = self.tests.get(above);
@@ -183,6 +231,9 @@ impl StatCache {
         }
         if let Some((above, present)) = topmost {
             self.tests.insert(above, None, present);
+            true
+        } else {
+            false
         }
     }
 
@@ -376,5 +427,41 @@ mod tests {
         // No TTL window → the very next call sees the new state.
         assert!(c.tests(&file).unwrap().is_file);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn no_symlink_under_root_memoizes_and_catches_symlink_swap_after_ttl() {
+        let dir =
+            std::env::temp_dir().join(format!("httpjet_statcache_nosym_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("index.php");
+        let outside = dir.join("secret.php");
+        std::fs::write(&file, b"<?php echo 1;").unwrap();
+        std::fs::write(&outside, b"<?php echo 2;").unwrap();
+
+        let static_handler = hj_static::StaticFiles::new();
+        let cache = StatCache::new(Duration::from_millis(25));
+        let calls = std::cell::Cell::new(0usize);
+        let check = |root: &Path, cand: &Path| {
+            calls.set(calls.get() + 1);
+            static_handler.verify_regular_file_no_symlinks(root, cand)
+        };
+
+        assert!(cache.no_symlink_under_root(&dir, &file, check));
+        assert_eq!(calls.get(), 1);
+        // Warm hit within TTL does not invoke `check` (0 syscalls).
+        assert!(cache.no_symlink_under_root(&dir, &file, check));
+        assert_eq!(calls.get(), 1);
+
+        // Replace regular file with a symlink and wait past TTL.
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+
+        assert!(!cache.no_symlink_under_root(&dir, &file, check));
+        assert_eq!(calls.get(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

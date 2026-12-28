@@ -29,7 +29,12 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let sent = self.sent();
-        if let Some(callback) = self.callback.get_mut().unwrap().take() {
+        if let Some(callback) = self
+            .callback
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             callback(ResponseEnd::Cancelled, sent);
         }
     }
@@ -137,7 +142,12 @@ impl ResponseCompletion {
     }
     pub fn finish(self, end: ResponseEnd) {
         let sent = self.0.sent();
-        let callback = self.0.callback.lock().unwrap().take();
+        let callback = self
+            .0
+            .callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(callback) = callback {
             callback(end, sent);
         }

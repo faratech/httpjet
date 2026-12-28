@@ -882,10 +882,12 @@ impl DiskStore {
             let metadata = validate_owned_file(&file, path, harden)?;
             return Ok((file, metadata));
         }
-        let leaf_relative = relative.parent().expect("validated locator has a parent");
-        let name = relative
-            .file_name()
-            .expect("validated locator has a file name");
+        let (Some(leaf_relative), Some(name)) = (relative.parent(), relative.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid page-cache file locator",
+            ));
+        };
         let leaf = self.open_leaf_relative(leaf_relative)?;
         open_owned_file_at_with_metadata(&leaf, name, path, harden)
     }
@@ -927,42 +929,129 @@ impl DiskStore {
         body: &[u8],
         stored_unix_ms: u64,
     ) -> io::Result<PreparedEntry> {
+        self.prepare_entry_with_meta(
+            key,
+            entry.scope,
+            entry.status,
+            entry.ttl,
+            entry.swr,
+            entry.sie,
+            dict_gen,
+            body,
+            stored_unix_ms,
+            |buf| {
+                encode_meta_fields_into(
+                    buf,
+                    key,
+                    &entry.identity,
+                    &entry.vary_cookie_name,
+                    &entry.vary_value,
+                    &entry.tags,
+                    entry.headers.len(),
+                    entry
+                        .headers
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.as_bytes())),
+                )
+            },
+        )
+    }
+
+    /// Variant of [`Self::prepare_entry`] that encodes straight from a
+    /// [`crate::metablob::DecodedMeta`] without constructing an intermediate
+    /// `CachedResponse` / 45-slot `http::HeaderMap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_decoded_entry(
+        &self,
+        key: &PageCacheKey,
+        decoded: &crate::metablob::DecodedMeta,
+        ttl: Duration,
+        swr: Duration,
+        sie: Duration,
+        dict_gen: u32,
+        body: &[u8],
+        stored_unix_ms: u64,
+    ) -> io::Result<PreparedEntry> {
+        self.prepare_entry_with_meta(
+            key,
+            decoded.scope,
+            decoded.status,
+            ttl,
+            swr,
+            sie,
+            dict_gen,
+            body,
+            stored_unix_ms,
+            |buf| {
+                encode_meta_fields_into(
+                    buf,
+                    key,
+                    &decoded.identity,
+                    &decoded.vary_cookie_name,
+                    &decoded.vary_value,
+                    &decoded.tags,
+                    decoded.headers.len(),
+                    decoded
+                        .headers
+                        .iter()
+                        .map(|(n, v)| (n.as_str(), v.as_bytes())),
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_entry_with_meta(
+        &self,
+        key: &PageCacheKey,
+        scope: PageScope,
+        status: u16,
+        ttl: Duration,
+        swr: Duration,
+        sie: Duration,
+        dict_gen: u32,
+        body: &[u8],
+        stored_unix_ms: u64,
+        encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<PreparedEntry> {
         if body.len() as u64 > MAX_BODY_LEN as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "body over format bound",
             ));
         }
-        let meta = encode_meta(key, entry)?;
+        with_meta_scratch(|meta| {
+            encode(meta)?;
 
-        let hash = key_hash(key);
-        let hex = format!("{hash:016x}");
+            let hash = key_hash(key);
+            let hex = format!("{hash:016x}");
 
-        let mut header = [0u8; HEADER_LEN as usize];
-        header[0..4].copy_from_slice(&MAGIC);
-        header[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        let flags = match entry.scope {
-            PageScope::Public => 0u16,
-            PageScope::Private { .. } => FLAG_PRIVATE,
-        };
-        header[6..8].copy_from_slice(&flags.to_le_bytes());
-        header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
-        header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        header[16..18].copy_from_slice(&entry.status.to_le_bytes());
-        // 18..20 reserved = 0
-        header[20..24].copy_from_slice(&dict_gen.to_le_bytes());
-        header[24..32].copy_from_slice(&stored_unix_ms.to_le_bytes());
-        header[32..40].copy_from_slice(&ms_u64(entry.ttl).to_le_bytes());
-        header[40..48].copy_from_slice(&ms_u64(entry.swr).to_le_bytes());
-        header[48..56].copy_from_slice(&ms_u64(entry.sie).to_le_bytes());
-        header[56..64].copy_from_slice(&key.private_owner.to_le_bytes());
-        // (security #260) Integrity tag over the identity-bearing fields + meta.
-        let tag = integrity_tag(&header[..64], &meta);
-        header[64..80].copy_from_slice(&tag);
+            let mut header = [0u8; HEADER_LEN as usize];
+            header[0..4].copy_from_slice(&MAGIC);
+            header[4..6].copy_from_slice(&VERSION.to_le_bytes());
+            let flags = match scope {
+                PageScope::Public => 0u16,
+                PageScope::Private { .. } => FLAG_PRIVATE,
+            };
+            header[6..8].copy_from_slice(&flags.to_le_bytes());
+            header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+            header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            header[16..18].copy_from_slice(&status.to_le_bytes());
+            // 18..20 reserved = 0
+            header[20..24].copy_from_slice(&dict_gen.to_le_bytes());
+            header[24..32].copy_from_slice(&stored_unix_ms.to_le_bytes());
+            header[32..40].copy_from_slice(&ms_u64(ttl).to_le_bytes());
+            header[40..48].copy_from_slice(&ms_u64(swr).to_le_bytes());
+            header[48..56].copy_from_slice(&ms_u64(sie).to_le_bytes());
+            header[56..64].copy_from_slice(&key.private_owner.to_le_bytes());
+            // (security #260) Integrity tag over the identity-bearing fields + meta.
+            let tag = integrity_tag(&header[..64], meta);
+            header[64..80].copy_from_slice(&tag);
 
-        let logical_total = HEADER_LEN + meta.len() as u64 + body.len() as u64;
-        self.prepare_container(hex, ".pc", logical_total, |f| {
-            write_all_vectored3(f, &header, &meta, body)
+            let logical_total = HEADER_LEN + meta.len() as u64 + body.len() as u64;
+            self.prepare_container(hex, ".pc", logical_total, |f| {
+                write_all_vectored3(f, &header, meta, body)
+            })
         })
     }
 
@@ -1512,34 +1601,99 @@ impl DiskStore {
         max_version_seq: u64,
         except_version_seq: Option<u64>,
     ) {
-        let hash = key_hash(key);
-        let hex = format!("{hash:016x}");
+        self.sweep_leaf(&[(key_hash(key), key, max_version_seq)], &|_| {
+            except_version_seq
+        });
+    }
+
+    /// Visit a leaf only once even when a tag spans thousands of keys. The
+    /// data being sorted consists of locators and references, never copies of
+    /// the (often long) URLs or cookie values. Caller holds the commit gate.
+    /// Return the number of leaf scans requested, including missing leaves.
+    pub(crate) fn sweep_tag_versions(
+        &self,
+        keys: &[(PageCacheKey, u64)],
+        live: impl Fn(&PageCacheKey) -> Option<u64>,
+    ) -> u64 {
+        if let [(key, through)] = keys {
+            self.sweep_leaf(&[(key_hash(key), key, *through)], &live);
+            return 1;
+        }
+        let mut sorted: Vec<_> = keys
+            .iter()
+            .map(|(key, through)| (key_hash(key), key, *through))
+            .collect();
+        sorted.sort_unstable_by_key(|s| s.0);
+        // The first three hex digits select the same leaf as open_leaf.
+        let mut scans = 0;
+        for group in sorted.chunk_by(|a, b| a.0 >> 52 == b.0 >> 52) {
+            self.sweep_leaf(group, &live);
+            scans += 1;
+        }
+        scans
+    }
+
+    fn sweep_leaf(
+        &self,
+        group: &[(u64, &PageCacheKey, u64)],
+        live: &impl Fn(&PageCacheKey) -> Option<u64>,
+    ) {
+        let Some((first, ..)) = group.first() else {
+            return;
+        };
+        let hex = format!("{first:016x}");
         let Ok(leaf) = self.open_leaf(&hex) else {
             return;
         };
         let dir = self.display_dir(&hex);
-        let prefix = format!("{hex}-");
         // Dir::read_from opens an independent "." descriptor internally, so
         // enumeration never changes the caller's directory offset.
         for name_os in read_dir_names(&leaf).unwrap_or_default() {
-            let Some(name) = name_os.to_str() else {
+            let Some((locator, suffix)) = name_os.to_str().and_then(|s| s.split_once('-')) else {
                 continue;
             };
-            if !name.starts_with(&prefix) {
+            if !suffix.ends_with(".pc") || locator.len() != 16 {
                 continue;
             }
+            let (hash, matches) = if locator == hex {
+                (*first, group)
+            } else {
+                // Small purges usually have just one key per directory.
+                if group.len() == 1
+                    || !locator
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    continue;
+                }
+                let Ok(hash) = u64::from_str_radix(locator, 16) else {
+                    continue;
+                };
+                let pos = group.partition_point(|s| s.0 < hash);
+                let Some(matches) = group
+                    .get(pos..)
+                    .filter(|g| g.first().is_some_and(|s| s.0 == hash))
+                else {
+                    continue;
+                };
+                (hash, matches)
+            };
             let file = dir.join(&name_os);
-            if name.ends_with(".pc")
-                && open_owned_file_at_with_metadata(&leaf, &name_os, &file, false)
-                    .map_err(ReadError::Io)
-                    .and_then(|(opened, metadata)| {
-                        read_meta_file_with_metadata(opened, &file, metadata)
-                    })
-                    .is_ok_and(|e| {
-                        &e.key == key
-                            && e.version_seq <= max_version_seq
-                            && Some(e.version_seq) != except_version_seq
-                    })
+            // The file locator isn't an identity. Keep every colliding target
+            // until the container's complete key and per-key cutoff agree.
+            let Ok((opened, metadata)) =
+                open_owned_file_at_with_metadata(&leaf, &name_os, &file, false)
+            else {
+                continue;
+            };
+            let Ok(entry) = read_meta_file_with_metadata(opened, &file, metadata) else {
+                continue;
+            };
+            if matches
+                .iter()
+                .take_while(|s| s.0 == hash)
+                .any(|(_, key, through)| *key == &entry.key && entry.version_seq <= *through)
+                && live(&entry.key) != Some(entry.version_seq)
             {
                 let _ = Self::unlink_at(&leaf, &name_os);
             }
@@ -2135,8 +2289,40 @@ pub fn static_key_hash(vhost_id: u32, path: &str) -> u64 {
     h
 }
 
-fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>> {
-    if entry.tags.len() > u16::MAX as usize || entry.headers.len() > u16::MAX as usize {
+fn with_meta_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    const MAX_DISK_META_SCRATCH: usize = 64 * 1024;
+    thread_local! {
+        static DISK_META_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(Vec::with_capacity(4096));
+    }
+    DISK_META_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            let res = f(&mut buf);
+            if buf.capacity() > MAX_DISK_META_SCRATCH {
+                *buf = Vec::new();
+            }
+            res
+        }
+        Err(_) => {
+            let mut buf = Vec::with_capacity(4096);
+            f(&mut buf)
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_meta_fields_into<'a>(
+    m: &mut Vec<u8>,
+    key: &PageCacheKey,
+    identity: &str,
+    vary_cookie_name: &str,
+    vary_value: &str,
+    tags: &[Arc<str>],
+    header_count: usize,
+    headers: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
+) -> io::Result<()> {
+    if tags.len() > u16::MAX as usize || header_count > u16::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "tag/header count over format bound",
@@ -2150,19 +2336,14 @@ fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>
         key.path.len(),
         key.normalized_query.len(),
         key.vary_value.len(),
-        entry.identity.len(),
-        entry.vary_cookie_name.len(),
-        entry.vary_value.len(),
+        identity.len(),
+        vary_cookie_name.len(),
+        vary_value.len(),
     ];
     let length = fields
         .into_iter()
-        .chain(entry.tags.iter().map(|s| s.len()))
-        .chain(
-            entry
-                .headers
-                .iter()
-                .flat_map(|(n, v)| [n.as_str().len(), v.len()]),
-        )
+        .chain(tags.iter().map(|s| s.len()))
+        .chain(headers.clone().flat_map(|(n, v)| [n.len(), v.len()]))
         .fold(fixed as usize, |sum, n| {
             sum.saturating_add(4).saturating_add(n)
         });
@@ -2172,26 +2353,48 @@ fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>
             "meta block over format bound",
         ));
     }
-    let mut m = Vec::with_capacity(length);
+    m.clear();
+    if m.capacity() < length {
+        m.reserve(length - m.len());
+    }
     m.extend_from_slice(&key.vhost_id.to_le_bytes());
     m.push(key.secure as u8);
-    push_lp(&mut m, key.host.as_bytes());
-    push_lp(&mut m, key.path.as_bytes());
-    push_lp(&mut m, key.normalized_query.as_bytes());
-    push_lp(&mut m, key.vary_value.as_bytes());
-    push_lp(&mut m, entry.identity.as_bytes());
-    push_lp(&mut m, entry.vary_cookie_name.as_bytes());
-    push_lp(&mut m, entry.vary_value.as_bytes());
-    m.extend_from_slice(&(entry.tags.len() as u16).to_le_bytes());
-    for t in &entry.tags {
-        push_lp(&mut m, t.as_bytes());
+    push_lp(m, key.host.as_bytes());
+    push_lp(m, key.path.as_bytes());
+    push_lp(m, key.normalized_query.as_bytes());
+    push_lp(m, key.vary_value.as_bytes());
+    push_lp(m, identity.as_bytes());
+    push_lp(m, vary_cookie_name.as_bytes());
+    push_lp(m, vary_value.as_bytes());
+    m.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+    for t in tags {
+        push_lp(m, t.as_bytes());
     }
-    m.extend_from_slice(&(entry.headers.len() as u16).to_le_bytes());
-    for (n, v) in &entry.headers {
-        push_lp(&mut m, n.as_str().as_bytes());
-        push_lp(&mut m, v.as_bytes());
+    m.extend_from_slice(&(header_count as u16).to_le_bytes());
+    for (n, v) in headers {
+        push_lp(m, n.as_bytes());
+        push_lp(m, v);
     }
     debug_assert_eq!(m.len(), length);
+    Ok(())
+}
+
+#[cfg(test)]
+fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>> {
+    let mut m = Vec::new();
+    encode_meta_fields_into(
+        &mut m,
+        key,
+        &entry.identity,
+        &entry.vary_cookie_name,
+        &entry.vary_value,
+        &entry.tags,
+        entry.headers.len(),
+        entry
+            .headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_bytes())),
+    )?;
     Ok(m)
 }
 
@@ -2226,14 +2429,36 @@ fn encode_static_meta(
 
 /// The validation invariant: magic + version + `file size == 64 + meta + body`.
 fn validate_header(header: &[u8], hlen: u64, file_len: u64) -> Result<(u32, u32), ReadError> {
-    if header[0..4] != MAGIC {
+    let &[
+        m0,
+        m1,
+        m2,
+        m3,
+        v0,
+        v1,
+        _,
+        _,
+        ml0,
+        ml1,
+        ml2,
+        ml3,
+        bl0,
+        bl1,
+        bl2,
+        bl3,
+        ..,
+    ] = header
+    else {
+        return Err(ReadError::Corrupt("short header"));
+    };
+    if [m0, m1, m2, m3] != MAGIC {
         return Err(ReadError::Corrupt("bad magic"));
     }
-    if u16::from_le_bytes([header[4], header[5]]) != VERSION {
+    if u16::from_le_bytes([v0, v1]) != VERSION {
         return Err(ReadError::Corrupt("unknown version"));
     }
-    let meta_len = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    let body_len = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    let meta_len = u32::from_le_bytes([ml0, ml1, ml2, ml3]);
+    let body_len = u32::from_le_bytes([bl0, bl1, bl2, bl3]);
     if meta_len > MAX_META_LEN || body_len > MAX_BODY_LEN {
         return Err(ReadError::Corrupt("length over format bound"));
     }
@@ -2481,6 +2706,15 @@ mod tests {
     fn store() -> (tempfile::TempDir, DiskStore) {
         let td = tempfile::tempdir().unwrap();
         let ds = DiskStore::open(td.path()).unwrap();
+        (td, ds)
+    }
+
+    // These tests exercise specific descriptor lifetimes independently of
+    // the runner's RLIMIT_NOFILE. No process limits change in the test.
+    fn store_with_leaf_cache(cached: bool) -> (tempfile::TempDir, DiskStore) {
+        let (td, mut ds) = store();
+        let count = if cached { LEAVES } else { 0 };
+        ds.leaves = (0..count).map(|_| RwLock::new(None)).collect();
         (td, ds)
     }
 
@@ -3095,7 +3329,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn remove_opens_leaf_from_pinned_root() {
-        let (_td, ds) = store();
+        let (_td, ds) = store_with_leaf_cache(true);
         let (path, _) = ds
             .write_entry(
                 &key(),
@@ -3134,7 +3368,7 @@ mod tests {
     /// A leaf that was moved away takes writes only until a read has missed it.
     #[test]
     fn a_failed_read_reopens_the_leaf_by_name() {
-        let (td, ds) = store();
+        let (td, ds) = store_with_leaf_cache(true);
         let write = |body: &[u8]| {
             let written = ds.write_entry(&key(), &entry(PageScope::Public), 0, body, 1);
             written.unwrap().0
@@ -3148,6 +3382,23 @@ mod tests {
         let found = write(b"found");
         assert_eq!(&ds.read_body(&found, 5).unwrap()[..], b"found");
         assert_eq!(ds.fanout_recreations(), 1);
+    }
+
+    #[test]
+    fn uncached_leaf_is_reopened_immediately_after_a_move() {
+        let (td, ds) = store_with_leaf_cache(false);
+        let write = |body: &[u8]| {
+            ds.write_entry(&key(), &entry(PageScope::Public), 0, body, 1)
+                .unwrap()
+                .0
+        };
+        let first = write(b"first");
+        fs::rename(first.parent().unwrap(), td.path().join("moved")).unwrap();
+        let fresh = write(b"fresh");
+        assert_eq!(&ds.read_body(&fresh, 5).unwrap()[..], b"fresh");
+        assert_eq!(ds.fanout_recreations(), 1);
+        ds.remove(&fresh);
+        assert!(!fresh.exists());
     }
 
     #[cfg(unix)]
@@ -3971,6 +4222,84 @@ mod tests {
 
         assert!(!old.exists(), "superseded version is removed");
         assert!(live.exists(), "live excepted version must survive");
+    }
+
+    #[test]
+    fn tag_sweep_visits_each_leaf_once_and_applies_each_keys_own_cutoff() {
+        let (_td, ds) = store();
+        // Three different keys in one directory and another in a different
+        // directory. Find them from the actual disk layout, not index hashes.
+        let mut leaves = HashMap::new();
+        let mut shared_leaf = None;
+        for n in 0..=8192 {
+            let k = PageCacheKey::public(7, true, "forum.example", format!("/item/{n}"), "");
+            let leaf = key_hash(&k) >> 52;
+            let keys = leaves.entry(leaf).or_insert_with(Vec::new);
+            keys.push(k);
+            if keys.len() == 3 {
+                shared_leaf = Some(leaf);
+                break;
+            }
+        }
+        let same = leaves.remove(&shared_leaf.unwrap()).unwrap();
+        let [a, b, untouched] = same.as_slice() else {
+            panic!("three keys in one leaf")
+        };
+        let other = leaves.values().flatten().next().unwrap();
+        let write = |k: &PageCacheKey| {
+            ds.write_entry(k, &entry(PageScope::Public), 0, b"body", 100)
+                .unwrap()
+                .0
+        };
+        let a_old = write(a);
+        let b_old = write(b);
+        let b_live = write(b);
+        let a_newer = write(a);
+        let other_old = write(other);
+        let unrelated = write(untouched);
+        let tmp = a_old.with_extension("pc.tmp");
+        fs::write(&tmp, b"pending").unwrap();
+        let seq = |path: &Path| read_meta(path).unwrap().version_seq;
+        let bound = seq(&a_old);
+        let live = seq(&b_live);
+        let targets = [
+            (b.clone(), live),
+            (other.clone(), seq(&other_old)),
+            (a.clone(), bound),
+        ];
+        assert_eq!(
+            ds.sweep_tag_versions(&targets, |key| (key == b).then_some(live)),
+            2
+        );
+        assert!(!a_old.exists() && !b_old.exists() && !other_old.exists());
+        assert!(a_newer.exists() && b_live.exists() && unrelated.exists() && tmp.exists());
+        assert_eq!(ds.sweep_tag_versions(&[], |_| None), 0);
+    }
+
+    #[test]
+    fn sweep_uses_full_metadata_key_even_for_equal_locators() {
+        let (_td, ds) = store();
+        let actual = key();
+        let mut other = actual.clone();
+        other.private_owner = 11;
+        let (file, _) = ds
+            .write_entry(&actual, &entry(PageScope::Public), 0, b"body", 100)
+            .unwrap();
+        let hash = key_hash(&actual);
+        let seq = read_meta(&file).unwrap().version_seq;
+        // Give a different key the same locator and a permissive cutoff.
+        let queried = std::cell::Cell::new(false);
+        ds.sweep_leaf(
+            &[(hash, &other, u64::MAX), (hash, &actual, seq - 1)],
+            &|_| {
+                queried.set(true);
+                None
+            },
+        );
+        assert!(!queried.get(), "neither cutoff matched the exact key");
+        assert!(file.exists());
+        ds.sweep_leaf(&[(hash, &other, u64::MAX), (hash, &actual, seq)], &|_| None);
+        assert!(!file.exists());
     }
 
     #[test]

@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn page_scheduling_tracks_overlapping_handlers_on_this_connection() {
+    let mut first = H3State::default();
+    let mut other = H3State::default();
+    let (a, load) = first.enter_handler();
+    assert_eq!(load.live(), 1);
+    let (b, next) = first.enter_handler();
+    let (_c, unrelated) = other.enter_handler();
+    assert_eq!(load.peak, 1);
+    assert_eq!(load.live(), 2);
+    assert_eq!(next.live(), 2);
+    assert_eq!(unrelated.live(), 1);
+    drop(b);
+    assert_eq!(load.live(), 1);
+    drop(first);
+    drop(a);
+    assert_eq!(load.live(), 0);
+}
+
+#[test]
 fn run_queue_reactivation_is_bounded_even_above_the_slab() {
     for id in [0, CONN_SLAB_CAP - 1, CONN_SLAB_CAP, usize::MAX] {
         let mut q = ConnRunQueue::default();
@@ -1426,12 +1445,13 @@ mod h3_codec_tests {
             let mut counter = H3FrameCounter::default();
             assert!(consume_in_chunks(&mut counter, &exact, chunk, limits).is_ok());
             assert_eq!(counter.body_bytes, 10);
-            let parsed = parse_h3_request(exact).unwrap();
             assert_eq!(
-                counter.decoded_head().cloned(),
-                qpack_decode_limited(&parsed.field, limits.max_header_bytes),
-                "dispatch reuses the head decoded while receiving (chunk={chunk})"
+                counter.inspected_content_length(),
+                Some(Some(10)),
+                "receive path validates QPACK + Content-Length without allocating decoded vecs (chunk={chunk})"
             );
+            let parsed = parse_h3_request(exact).unwrap();
+            assert!(qpack_decode_limited(&parsed.field, limits.max_header_bytes).is_some());
         }
         // A request without a body is never decoded on the receive path.
         let mut bodiless = H3FrameCounter::default();
@@ -1440,7 +1460,7 @@ mod h3_codec_tests {
                 .consume(&request_stream(&fields, &[]), &mut Vec::new(), limits)
                 .is_ok()
         );
-        assert!(bodiless.decoded_head().is_none());
+        assert!(bodiless.inspected_content_length().is_none());
     }
 
     #[test]
@@ -1648,16 +1668,6 @@ mod h3_codec_tests {
         wire
     }
 
-    /// Heap the decoded head of `frames` occupies, at least.
-    fn decoded_heap(frames: &H3FrameCounter) -> usize {
-        let (fields, _) = frames.decoded_head().expect("decoded head");
-        fields.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
-            + fields
-                .iter()
-                .map(|(name, value)| name.capacity() + value.capacity())
-                .sum::<usize>()
-    }
-
     #[test]
     fn decoded_request_heads_are_charged_to_every_request_budget() {
         const REFS: usize = 455;
@@ -1666,8 +1676,8 @@ mod h3_codec_tests {
         let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 20));
         let mut connections: Vec<H3State> = Vec::new();
         let mut accepted = 0usize;
-        let mut decoded = 0usize;
-        // 20 connections of 256 streams: the probe that grew RSS 168 MB on 2.4 MB charged.
+        // 20 connections of 256 streams: zero-alloc receive inspection retains no
+        // decoded `(Vec<u8>, Vec<u8>)` heap, so only wire bytes consume budget.
         'probe: for _ in 0..20 {
             let mut st = H3State {
                 body_budget: Some(budget.clone()),
@@ -1681,18 +1691,15 @@ mod h3_codec_tests {
                     break 'probe;
                 }
                 let frames = &st.inflight_requests[&id].frames;
-                assert!(frames.head_footprint >= REFS * 80);
-                assert_eq!(frames.charged, wire.len() + frames.head_footprint);
-                decoded += decoded_heap(frames);
+                assert_eq!(frames.head_footprint, 0);
+                assert_eq!(frames.inspected_content_length(), Some(None));
+                assert_eq!(frames.charged, wire.len());
                 accepted += 1;
             }
             connections.push(st);
         }
-        assert!(
-            accepted < (1 << 20) / (REFS * 80),
-            "{accepted} decoded heads fit a budget meant for far fewer"
-        );
-        assert!(budget.in_flight() >= (decoded + accepted * wire.len()) as u64);
+        assert!(accepted > 0);
+        assert_eq!(budget.in_flight(), (accepted * wire.len()) as u64);
         let charged: usize = connections.iter().map(|st| st.total_req_bytes.get()).sum();
         assert_eq!(charged as u64, budget.in_flight());
         for st in &mut connections {
@@ -1713,16 +1720,20 @@ mod h3_codec_tests {
         st.inflight_requests.entry(id).or_default();
         let wire = static_ref_request(100, b"body");
         append_request_bytes(&mut st, id, &wire, H3RequestLimits::new(16_380, 1024)).unwrap();
-        let footprint = st.inflight_requests[&id].frames.head_footprint;
-        assert_eq!(budget.in_flight(), (wire.len() + footprint) as u64);
+        assert_eq!(st.inflight_requests[&id].frames.head_footprint, 0);
+        assert_eq!(
+            st.inflight_requests[&id].frames.inspected_content_length(),
+            Some(None)
+        );
+        assert_eq!(budget.in_flight(), wire.len() as u64);
         let taken = take_request_for_dispatch(&mut st, id);
         let charge = RequestChargeGuard {
             total: st.total_req_bytes.clone(),
             bytes: taken.frames.charged,
         };
-        assert_eq!(st.total_req_bytes.get(), wire.len() + footprint);
+        assert_eq!(st.total_req_bytes.get(), wire.len());
         let (parsed, head) = taken.frames.finish(taken.body, taken.lease).unwrap();
-        assert_eq!(head.map(|(fields, _)| fields.len()), Some(100));
+        assert!(head.is_none());
         assert_eq!(
             budget.in_flight(),
             wire.len() as u64,
@@ -2064,6 +2075,7 @@ mod h3_codec_tests {
             completion: None,
             parts: std::iter::once(PendingPart::contiguous(vec![1, 2, 3], Some(lease))).collect(),
             fin: true,
+            headers_on_wire: false,
             stall: None,
         };
         assert_eq!(global.in_flight(), 8);
@@ -2251,6 +2263,7 @@ mod h3_codec_tests {
             completion: None,
             parts: std::iter::once(part).collect(),
             fin: false,
+            headers_on_wire: false,
             stall: None,
         };
         assert_eq!(ack.state.get(), 0);
@@ -2269,6 +2282,7 @@ mod h3_codec_tests {
                 })),
                 parts: std::iter::once(PendingPart::contiguous(vec![1, 2, 3], None)).collect(),
                 fin: false,
+                headers_on_wire: false,
                 stall: None,
             };
             assert!(!pending.finish_if_drained(|| panic!("body not drained")));
@@ -2325,6 +2339,7 @@ mod h3_codec_tests {
             completion: None,
             parts: std::iter::once(part).collect(),
             fin: false,
+            headers_on_wire: false,
             stall: None,
         };
         drop(pending);
@@ -2373,6 +2388,7 @@ mod h3_codec_tests {
                     completion: None,
                     parts: std::iter::once(PendingPart::contiguous(vec![0; 64], None)).collect(),
                     fin: false,
+                    headers_on_wire: false,
                     stall,
                 },
             );
@@ -2437,6 +2453,7 @@ mod h3_codec_tests {
                 ))
                 .collect(),
                 fin: false,
+                headers_on_wire: false,
                 stall: None,
             },
         );
@@ -4049,7 +4066,7 @@ mod admission_tests {
         let peer_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = peer_socket.local_addr().unwrap();
         let policy = h.policy();
-        let mut slots = recv_slots();
+        let mut slots = Some(Box::new(recv_slots()));
         let mut metas = [quinn_udp::RecvMeta::default(); GRO_BATCH];
         let mut scratch = Vec::new();
         let mut tx_scratch = Vec::new();
@@ -4165,6 +4182,7 @@ mod admission_tests {
                 completion: None,
                 parts: std::iter::once(PendingPart::contiguous(vec![0x3c; 4096], None)).collect(),
                 fin: true,
+                headers_on_wire: false,
                 stall: None,
             },
         );
@@ -4215,7 +4233,7 @@ mod admission_tests {
         socket.set_nonblocking(true).unwrap();
         let local = socket.local_addr().unwrap();
         let policy = h.policy();
-        let mut slots = recv_slots();
+        let mut slots = Some(Box::new(recv_slots()));
         let mut metas = [quinn_udp::RecvMeta::default(); GRO_BATCH];
         let mut scratch = Vec::new();
         let mut tx_scratch = Vec::new();
@@ -4311,8 +4329,13 @@ mod admission_tests {
                 .send_to(&buf[..transmit.size], server_addr)
                 .unwrap();
         }
-        let mut slots = recv_slots();
-        let bases: Vec<*const u8> = slots.iter().map(|slot| slot.as_ptr()).collect();
+        let mut slots = Some(Box::new(recv_slots()));
+        let bases: Vec<*const u8> = slots
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.as_ptr())
+            .collect();
         let mut metas = [quinn_udp::RecvMeta::default(); GRO_BATCH];
         let mut scratch = Vec::new();
         let mut conns = FxConnMap::default();
@@ -4356,6 +4379,7 @@ mod admission_tests {
         );
         assert!(affected.contains(&pending_send));
         assert_eq!(conns.len(), 1);
+        let slots = slots.as_deref().unwrap();
         let after: Vec<*const u8> = slots.iter().map(|slot| slot.as_ptr()).collect();
         assert_eq!(bases, after, "recv slots are reused in place");
         assert!(slots.iter().all(|slot| slot.len() == MAX_DATAGRAM));
@@ -4854,9 +4878,9 @@ mod admission_tests {
         assert!(
             st.inflight_requests
                 .get(&ids[3])
-                .and_then(|r| r.frames.decoded_head())
+                .and_then(|r| r.frames.inspected_content_length())
                 .is_some(),
-            "the accepted upload carries its decoded head to dispatch"
+            "the accepted upload validated its head without allocating decoded vecs"
         );
         for id in &ids[..3] {
             assert!(
@@ -6347,6 +6371,7 @@ mod admission_tests {
                     parts: std::iter::once(PendingPart::contiguous(vec![fill; 48 * 1024], None))
                         .collect(),
                     fin: true,
+                    headers_on_wire: false,
                     stall: None,
                 },
             );
@@ -6354,7 +6379,7 @@ mod admission_tests {
         // 48 KiB + 48 KiB = 96 KiB > 64 KiB connection receive window:
         // fair 16 KiB round-robin interleaving must advance BOTH streams equally (32 KiB each)
         // instead of letting s1 drain all 48 KiB and starving s2 to 16 KiB.
-        pump_streams_fair(conn, st, vec![s1, s2]);
+        pump_streams_fair(conn, st, &[s1, s2]);
         let rem = |id: StreamId| match st.pending.get(&id).and_then(|p| p.parts.front()) {
             Some(PendingPart::Contiguous { data, .. }) => data.len(),
             _ => 0,
@@ -6548,4 +6573,65 @@ fn cancelled_requests_end_with_their_core() {
     drop(runtime);
     let waiting = senders.iter().filter(|sender| !sender.is_closed()).count();
     assert_eq!(waiting, 0, "requests still held by a core that is gone");
+}
+
+#[test]
+fn offset0_stalled_send_rolls_back_qpack_stream_ric_and_advances_floor() {
+    let mut st = H3State::default();
+    st.send_stall_timeout = Some(Duration::from_secs(1));
+    st.qpack_dyn.configure_peer_capacity(1024);
+
+    // Seed entry 0 and acknowledge it via Insert Count Increment.
+    let mut seed = http::HeaderMap::new();
+    seed.insert("x-seed-entry", http::HeaderValue::from_static("alpha-0001"));
+    let seed_arc = Arc::new(seed);
+    let _ = st.qpack_dyn.encode_shared_200(0, &seed_arc);
+    st.qpack_dyn
+        .advance_encoder_bytes(st.qpack_dyn.pending_encoder_bytes().len());
+    st.qpack_dyn.consume_decoder_bytes(&[0x01]).unwrap(); // krc = 1
+
+    // Encode dynamic HEADERS for stream 4 referencing entry 0, but simulate
+    // immediate QUIC flow-control blockage at offset 0 (`headers_on_wire == false`).
+    let stream4 = StreamId::from(quinn_proto::VarInt::from_u32(4));
+    let head4 = st
+        .qpack_dyn
+        .encode_shared_200(u64::from(stream4), &seed_arc);
+    assert_eq!(st.qpack_dyn.stream_rics_len(), 1);
+    let started = Instant::now();
+    st.pending.insert(
+        stream4,
+        PendingSend {
+            completion: None,
+            parts: std::iter::once(PendingPart::contiguous(head4, None)).collect(),
+            fin: true,
+            headers_on_wire: false,
+            stall: Some(SendStall {
+                since: started,
+                progressed: 0,
+            }),
+        },
+    );
+
+    // Stall expires before a single byte of HEADERS entered QUIC.
+    let expired = reclaim_stalled_sends(&mut st, started + Duration::from_secs(2), |_| None);
+    assert_eq!(expired, vec![stream4]);
+    assert_eq!(
+        st.qpack_dyn.stream_rics_len(),
+        0,
+        "offset-0 stalled stream must roll back its QPACK stream_rics reservation"
+    );
+
+    // Because stream 4's reservation was rolled back, protected_floor is no longer
+    // pinned at abs_index 0 and subsequent large insertions can evict entry 0.
+    let mut overflow = http::HeaderMap::new();
+    for i in 0..5 {
+        let name = http::header::HeaderName::from_bytes(format!("x-evict-{i}").as_bytes()).unwrap();
+        let val = http::HeaderValue::from_str(&"z".repeat(220)).unwrap();
+        overflow.insert(name, val);
+    }
+    let _ = st.qpack_dyn.encode_shared_200(8, &Arc::new(overflow));
+    assert!(
+        st.qpack_dyn.dropped_count() > 0,
+        "dynamic table must evict entry 0 once offset-0 stalled stream rolled back"
+    );
 }

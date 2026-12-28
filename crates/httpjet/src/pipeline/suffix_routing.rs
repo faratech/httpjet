@@ -236,14 +236,22 @@ pub(super) fn path_may_resolve_to_precompressed_script(
 fn logical_precompressed_basename(mut basename: &str) -> Option<&str> {
     let original_len = basename.len();
     loop {
-        let bytes = basename.as_bytes();
-        if bytes.len() < 3
-            || (!bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".br")
-                && !bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".gz"))
+        let len = basename.len();
+        if let Some((head, tail)) = len
+            .checked_sub(4)
+            .and_then(|split| basename.split_at_checked(split))
+            && tail.eq_ignore_ascii_case(".zst")
         {
+            basename = head;
+        } else if let Some((head, tail)) = len
+            .checked_sub(3)
+            .and_then(|split| basename.split_at_checked(split))
+            && (tail.eq_ignore_ascii_case(".br") || tail.eq_ignore_ascii_case(".gz"))
+        {
+            basename = head;
+        } else {
             break;
         }
-        basename = &basename[..basename.len() - 3];
     }
     (basename.len() != original_len).then_some(basename)
 }
@@ -468,10 +476,20 @@ where
     )?;
     // (security #266) The symlink policy must hold on the PHP routing path too, not
     // just hj-static's file serving: when this vhost does not follow symlinks, a
-    // chosen script that resolves (through symlinks) outside the docroot is refused
-    // — one canonicalize on the FINAL candidate only, so the hot path pays nothing
-    // for allow_symlink vhosts or non-PHP requests.
-    if !ctx.vhost.allow_symbol_link && !script_path_has_no_symlink(&ctx.vhost.doc_root, &resolved.0)
+    // chosen script that resolves (through symlinks) outside the docroot is refused.
+    // Memoized in `StatCache` for 1 TTL using `hj-static`'s cached `RootDir` +
+    // `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (with `O_NOFOLLOW` walk fallback)
+    // so hot PHP requests pay 0 syscalls instead of 5+ openat/fstat/close syscalls/req.
+    if !ctx.vhost.allow_symbol_link
+        && !state.stat_cache.no_symlink_under_root(
+            &ctx.vhost.doc_root,
+            &resolved.0,
+            |root, cand| {
+                state
+                    .static_handler
+                    .verify_regular_file_no_symlinks(root, cand)
+            },
+        )
     {
         tracing::debug!(
             script = %resolved.0.display(),
@@ -484,7 +502,10 @@ where
 
 /// Verify that `candidate` lies under `doc_root` and traverses no symlink
 /// components (matching `hj-static`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
-/// policy when `allow_symbol_link = false`).
+/// policy when `allow_symbol_link = false`). Retained as a standalone helper
+/// for unit tests; production calls [`hj_static::StaticFiles::verify_regular_file_no_symlinks`]
+/// behind [`crate::statcache::StatCache::no_symlink_under_root`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn script_path_has_no_symlink(doc_root: &Path, candidate: &Path) -> bool {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

@@ -93,7 +93,7 @@ impl Spare {
             .flatten()
             .unwrap_or_else(|| {
                 let mut new = Self::default();
-                let entries = entries.min(Self::ENTRIES as u64) as usize;
+                let entries = entries.min(32) as usize;
                 new.send.reserve(entries);
                 new.recv.reserve(entries);
                 new
@@ -120,6 +120,10 @@ pub struct StreamsState {
     /// Maximum number of remotely-initiated streams that may be opened over the lifetime of the
     /// connection so far, per direction
     pub(super) max_remote: [u64; 2],
+    /// Exclusive upper bound of remotely-initiated stream indices materialized into `send`/`recv`
+    /// so far, per direction. Indices in `materialized_remote[dir]..max_remote[dir]` are
+    /// openable on demand without pre-inserting hundreds of empty map slots at handshake.
+    pub(super) materialized_remote: [u64; 2],
     /// Value of `max_remote` most recently transmitted to the peer in a `MAX_STREAMS` frame
     sent_max_remote: [u64; 2],
     /// Number of streams that we've given the peer permission to open and which aren't fully closed
@@ -233,7 +237,7 @@ impl StreamsState {
         stream_receive_window: VarInt,
     ) -> Self {
         let spare = Spare::take(max_remote_uni.into_inner() + max_remote_bi.into_inner());
-        let mut this = Self {
+        let this = Self {
             side,
             send: spare.send,
             free_send: spare.free_send,
@@ -242,6 +246,7 @@ impl StreamsState {
             next: [0, 0],
             max: [0, 0],
             max_remote: [max_remote_bi.into(), max_remote_uni.into()],
+            materialized_remote: [0, 0],
             sent_max_remote: [max_remote_bi.into(), max_remote_uni.into()],
             allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
@@ -269,13 +274,37 @@ impl StreamsState {
             data_blocked_limit: None,
         };
 
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
-        }
-
         this
+    }
+
+    /// Materialize remotely-initiated stream slots up through `id` lazily on first access,
+    /// preserving the invariant that bidirectional streams always insert both `send` and `recv`
+    /// halves together before either half can be freed.
+    #[inline]
+    pub(super) fn ensure_remote_materialized(&mut self, id: StreamId) {
+        if id.initiator() == self.side {
+            return;
+        }
+        let dir = id.dir();
+        let d = dir as usize;
+        let target = id.index().saturating_add(1).min(self.max_remote[d]);
+        while self.materialized_remote[d] < target {
+            let i = self.materialized_remote[d];
+            self.materialized_remote[d] = i + 1;
+            self.insert(true, StreamId::new(!self.side, dir, i));
+        }
+    }
+
+    /// Whether `id` is a remotely-initiated stream within the advertised `max_remote` limit
+    /// that has not yet been materialized into `send`/`recv`.
+    #[inline]
+    pub(super) fn is_unmaterialized_openable_remote(&self, id: StreamId) -> bool {
+        if id.initiator() == self.side {
+            return false;
+        }
+        let d = id.dir() as usize;
+        let idx = id.index();
+        idx >= self.materialized_remote[d] && idx < self.max_remote[d]
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -285,7 +314,7 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
+        for i in 0..self.materialized_remote[Dir::Bi as usize] {
             let id = StreamId::new(!self.side, Dir::Bi, i);
             if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
@@ -298,10 +327,6 @@ impl StreamsState {
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
             .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -456,6 +481,12 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        if id.initiator() != self.side
+            && id.dir() == Dir::Bi
+            && id.index() < self.max_remote[Dir::Bi as usize]
+        {
+            self.ensure_remote_materialized(id);
+        }
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -631,7 +662,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let (max, _) = rs.max_stream_data();
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -1011,6 +1042,7 @@ impl StreamsState {
             if id.index() >= limit {
                 return Err(TransportError::STREAM_LIMIT_ERROR(""));
             }
+            self.ensure_remote_materialized(id);
         }
         Ok(())
     }
@@ -1040,10 +1072,19 @@ impl StreamsState {
         let receive_window = receive_window.into();
         let mut expanded = false;
         if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
+            // Growth first pays off any debt from an earlier shrink, which
+            // could not take back credit that had already been granted.
+            // Only growth beyond the debt grants new credit.
+            let growth = receive_window - self.receive_window;
+            if growth > self.receive_window_shrink_debt {
+                self.local_max_data = self
+                    .local_max_data
+                    .saturating_add(growth - self.receive_window_shrink_debt);
+                self.receive_window_shrink_debt = 0;
+                expanded = true;
+            } else {
+                self.receive_window_shrink_debt -= growth;
+            }
         } else {
             let diff = self.receive_window - receive_window;
             self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
@@ -1220,10 +1261,12 @@ mod tests {
         let mut second = make(Side::Server);
         assert_eq!(SPARES.with_borrow(Vec::len), 0);
         assert_eq!(second.recv.capacity(), room);
-        assert_eq!((second.send.len(), second.recv.len()), (128, 256));
+        assert_eq!((second.send.len(), second.recv.len()), (0, 0));
+        assert_eq!(second.allocated_remote_count, [128, 128]);
         assert!(!second.recv.contains_key(&stray));
         assert_eq!((second.free_recv.len(), second.data_recvd), (1, 0));
         let _ = second.received(frame(request, b"new"), 3).unwrap();
+        assert_eq!((second.send.len(), second.recv.len()), (1, 1));
         assert!(second.free_recv.is_empty());
         let mut pending = Retransmits::default();
         let mut stream = RecvStream {
@@ -1582,6 +1625,57 @@ mod tests {
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
+    }
+
+    #[test]
+    fn duplicate_reset_with_used_receive_window() {
+        let mut client = StreamsState::new(
+            Side::Client,
+            128u32.into(),
+            128u32.into(),
+            1024 * 1024,
+            100u32.into(),
+            (1024 * 1024u32).into(),
+        );
+        let reset = |final_offset: u32| frame::ResetStream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            error_code: 0u32.into(),
+            final_offset: final_offset.into(),
+        };
+        // The stream is reset before any of its data arrives. Its final size counts against the
+        // receive window, and is credited back at once, as none of it will be read.
+        let _ = client.received_reset(reset(60)).unwrap();
+        assert_eq!(client.data_recvd, 60);
+        assert_eq!(client.local_max_data, 160);
+
+        // Another stream uses most of the window
+        let _ = client
+            .received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 1),
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 80]),
+                },
+                80,
+            )
+            .unwrap();
+        assert_eq!(client.data_recvd, 140);
+
+        // The same reset again, as loss recovery sends it, consumes nothing: the window doesn't
+        // need room for its final size a second time
+        assert_eq!(
+            client.received_reset(reset(60)).unwrap(),
+            ShouldTransmit(false)
+        );
+        assert_eq!(client.data_recvd, 140);
+        assert_eq!(client.local_max_data, 160);
+
+        // A reset with another final size is still an error
+        assert_eq!(
+            client.received_reset(reset(61)).unwrap_err().code,
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
     }
 
     #[test]
@@ -2106,6 +2200,82 @@ mod tests {
     }
 
     #[test]
+    fn stop_after_reset_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 48u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 48);
+
+        let mut pending = Retransmits::default();
+        RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        }
+        .stop(0u32.into())
+        .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 48);
+    }
+
+    #[test]
+    fn final_size_below_received_data() {
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let stream_frame = |offset, len, fin| frame::Stream {
+            id,
+            offset,
+            fin,
+            data: Bytes::from_static(&[0; 16][..len]),
+        };
+        for stopped in [false, true] {
+            let mut client = make(Side::Client);
+            let _ = client.received(stream_frame(0, 10, false), 10).unwrap();
+            if stopped {
+                let mut pending = Retransmits::default();
+                RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                }
+                .stop(0u32.into())
+                .unwrap();
+            }
+            // The stream can't end before data that was already received
+            for (offset, len) in [(0, 0), (0, 5), (9, 0)] {
+                assert_eq!(
+                    client
+                        .received(stream_frame(offset, len, true), len)
+                        .unwrap_err()
+                        .code,
+                    TransportErrorCode::FINAL_SIZE_ERROR,
+                    "final size {} with 10 bytes received, stopped: {stopped}",
+                    offset + len as u64
+                );
+            }
+            // It can end where that data ends
+            let _ = client.received(stream_frame(10, 0, true), 0).unwrap();
+            assert_eq!(client.data_recvd, 10);
+        }
+    }
+
+    #[test]
     fn stream_limit_fixed() {
         let mut client = make(Side::Client);
         // Open streams 0-127
@@ -2297,10 +2467,41 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            assert_eq!(client.recv.len(), 0);
+            assert_eq!(client.allocated_remote_count[Dir::Uni as usize], 200);
+            assert_eq!(client.allocated_remote_count[Dir::Bi as usize], 201);
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
         }
+        // Streams up to the limit materialize lazily on demand; past the limit fails.
+        for (dir, last_valid, first_invalid) in [(Dir::Uni, 199, 200), (Dir::Bi, 200, 201)] {
+            assert_eq!(
+                client.received(
+                    frame::Stream {
+                        id: StreamId::new(Side::Server, dir, last_valid),
+                        offset: 0,
+                        fin: false,
+                        data: Bytes::new(),
+                    },
+                    0,
+                ),
+                Ok(ShouldTransmit(false))
+            );
+            assert!(
+                client
+                    .received(
+                        frame::Stream {
+                            id: StreamId::new(Side::Server, dir, first_invalid),
+                            offset: 0,
+                            fin: false,
+                            data: Bytes::new(),
+                        },
+                        0,
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(client.recv.len(), 200 + 201);
     }
 
     #[test]
@@ -2367,6 +2568,29 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, expected_local_max_data);
         assert!(should_transmit.should_transmit());
+    }
+
+    #[test]
+    fn shrink_then_expand_receive_window() {
+        let mut server = make(Side::Server);
+        let initial_window = server.receive_window;
+        let initial_max_data = server.local_max_data;
+
+        // Shrinking and then growing back to the original window, with nothing
+        // read in between, must not grant any extra credit.
+        for _ in 0..3 {
+            assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+            assert!(!server.set_receive_window(initial_window.try_into().unwrap()));
+            assert_eq!(server.receive_window, initial_window);
+            assert_eq!(server.local_max_data, initial_max_data);
+            assert_eq!(server.receive_window_shrink_debt, 0);
+        }
+
+        // Growing past the original window only grants the amount beyond it.
+        assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+        assert!(server.set_receive_window((initial_window * 2).try_into().unwrap()));
+        assert_eq!(server.local_max_data, initial_max_data + initial_window);
+        assert_eq!(server.receive_window_shrink_debt, 0);
     }
 
     #[test]

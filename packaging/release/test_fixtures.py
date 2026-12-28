@@ -66,6 +66,7 @@ class RealNativeFixture(unittest.TestCase):
         shutil.copytree(root/'packaging/debian/welcome',package/'usr/share/httpjet/welcome')
         assets={'debian/httpjet.service':'usr/lib/systemd/system/httpjet.service',
             'packaging/rpm/package-helper.sh':'usr/libexec/httpjet/package-helper',
+            'packaging/services/setup-tls':'usr/libexec/httpjet/setup-tls',
             'packaging/rpm/README.md':'usr/share/doc/httpjet/README.md',
             'THIRD_PARTY_NOTICES.md':'usr/share/doc/httpjet/THIRD_PARTY_NOTICES.md','LICENSE':'usr/share/licenses/httpjet/LICENSE'}
         for source,target in assets.items():

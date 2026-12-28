@@ -12,7 +12,7 @@ use windows_sys::Win32::{
         WSAGetLastError, WSAIoctl, SIO_BASE_HANDLE, SIO_BSP_HANDLE, SIO_BSP_HANDLE_POLL,
         SIO_BSP_HANDLE_SELECT, SOCKET_ERROR,
     },
-    System::WindowsProgramming::IO_STATUS_BLOCK,
+    System::IO::IO_STATUS_BLOCK,
 };
 
 use super::{afd, from_overlapped, into_overlapped, Afd, AfdPollInfo, Event};

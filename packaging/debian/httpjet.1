@@ -1,4 +1,4 @@
-.TH HTTPJET 1 "October 2026" "httpjet" "User Commands"
+.TH HTTPJET 1 "December 2026" "httpjet" "User Commands"
 .SH NAME
 httpjet \- HTTP server with LiteSpeed-compatible XML configuration
 .SH SYNOPSIS
@@ -7,9 +7,10 @@ httpjet \- HTTP server with LiteSpeed-compatible XML configuration
 .RI [ command " [options]" ]
 .SH DESCRIPTION
 httpjet is a Linux web server using io_uring. The packaged service serves
-static files over HTTP on port 80 as the dedicated httpjet system account.
-TLS, PHP, page caching, metrics and management listeners are disabled in the
-default service configuration.
+static files as the dedicated httpjet system account. Fresh installations
+serve HTTP on port 80 and HTTPS on port 443 with a local self-signed
+certificate. PHP, page caching, metrics and management listeners are
+disabled in the default service configuration.
 .SH COMMANDS
 .TP
 .B check --strict
@@ -19,8 +20,19 @@ command when no command is supplied.
 .B serve
 Run the server using the supplied configuration and listener options.
 .TP
-.B doctor
-Report installation and runtime prerequisites without changing system settings.
+.B doctor [--offline | --metrics-only] [--seconds N] [--format text|json]
+Inspect configuration and runtime metrics without changing server state.
+Use --offline --packaged-listeners when metrics are disabled.
+Use --metrics-addr with a numeric loopback address to override
+127.0.0.1:9090. The default sampling interval is five seconds.
+Zero reports totals since startup. Runtime suggestions are advisory.
+HTTP/2 and HTTP/3 completion times are sampled histogram bucket ceilings.
+PHP first-byte timing includes the overall mean and separate counts,
+means and bucket ceilings per protocol when available.
+The change in open connections
+requires a sampling interval. Fault counts and rates cover the web process.
+Configuration errors, counter resets and failed metrics reads cause a
+nonzero exit. Unavailable individual metrics appear as n/a or JSON null.
 .TP
 .B --help
 Show the complete command and option reference. Individual commands also
@@ -28,6 +40,50 @@ accept this option.
 .TP
 .B --version
 Show the server version.
+.SH ENVIRONMENT
+.TP
+.B HJ_RESUME_RENDERED_PAGE=0
+Disable passing the approved request context to a pipeline worker
+when a large HTTP/2 or HTTP/3 PHP response needs compression.
+PHP still runs once.
+.TP
+.B HJ_H2_PAGE_FIFO=0
+Prefer direct assignment to a parked worker when handing off a completed
+HTTP/2 PHP page. By default a running worker takes the oldest ready page.
+HTTP/3 scheduling is independent of this setting.
+.TP
+.B HJ_LSAPI_TURN_INTERVAL
+Minimum number of PHP slot releases between transfers from a backlogged
+serving thread to another worker with no active slot in that pool.
+The default is 8. Values from 2 through 255 select a different interval.
+Zero disables the transfer. The pool size is unchanged.
+.TP
+.B HJ_PHP_ZSTD_OVERLAP=0
+Disable sharing a zstd frame with an identical PHP page while the
+original response is still in flight. Each request runs the script,
+negotiates compression and applies its own response headers.
+.TP
+.B HJ_H3_ZSTD_PEERS=0
+Limit HTTP/3 frame sharing to a single worker. By default a QUIC
+worker can check one other in-flight frame after a local miss.
+HTTP/2 always checks only the local worker.
+.TP
+.B HJ_FAST_HTML_ZSTD=h3
+Limit the speed preset to eligible buffered HTTP/3 PHP pages on QUIC
+workers with overlapping requests and consecutive pages.
+Use with HJ_H3_PAGE_POLICY=adaptive.
+Shared cache frames and HTTP/2 compression settings are unchanged.
+.TP
+.B HJ_FAST_HTML_ZSTD=1
+Opt in across protocols to faster compression of eligible HTML responses negotiated as
+zstd at levels 1 through 3. The preset can increase transfer size.
+Check CPU time, response bytes and latency on representative pages.
+Use doctor with a running metrics listener to check the setting.
+.TP
+.B HJ_H3_PAGE_POLICY=observe|adaptive
+Record HTTP/3 connection and page placement counters per worker.
+Adaptive mode can keep more large PHP page transforms on workers
+serving only pages. Both modes are off by default.
 .SH FILES
 .TP
 .B /etc/httpjet/conf/httpd_config.xml
@@ -46,7 +102,7 @@ Canonical welcome template, copied only when the package creates a new document 
 Packaged service access and error logs. Service diagnostics are also in the journal.
 .SH SERVICE MANAGEMENT
 Use systemctl start, stop, restart or status with httpjet.service. An upgrade
-restarts a running service after strict configuration validation; a stopped
+restarts a running service after strict configuration validation. A stopped
 service remains stopped. Configuration changes take effect on service restart.
 .SH SEE ALSO
 .BR systemctl (1),

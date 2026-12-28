@@ -56,7 +56,9 @@ mod scoped_auth;
 pub(crate) use scoped_auth::{AuthLimiter, set_auth_user_file_roots};
 mod suffix_routing;
 
-pub(crate) use rewrite_glue::{DEFAULT_REWRITE_OUTCOME_TTL, RewriteOutcomeCache, UaClassifyCache};
+pub(crate) use rewrite_glue::{
+    DEFAULT_REWRITE_OUTCOME_TTL, DecodedPath, RewriteOutcomeCache, UaClassifyCache,
+};
 #[cfg(test)]
 pub(crate) use rewrite_glue::{page_cache_header_vary, page_cache_ua_class};
 
@@ -69,9 +71,10 @@ pub(crate) use proxy_glue::UPGRADE_HALF_CLOSE_DRAIN;
 use proxy_glue::{ProxyHandler, matching_proxy_context, proxy_websocket, resolve_proxy_target};
 use response_util::{
     apply_error_document, apply_static_context_headers, apply_static_context_request,
-    cache_identity_for, context_refusal, context_slash_redirect, error_doc_or_page,
-    matching_static_context, matching_static_context_vhost, redirect, static_context_charset,
-    static_context_extra_headers, static_location_override, status_response,
+    cache_identity_buf, cache_identity_for, context_refusal, context_slash_redirect,
+    error_doc_or_page, matching_static_context, matching_static_context_vhost, redirect,
+    static_context_charset, static_context_extra_headers, static_location_override,
+    status_response,
 };
 use rewrite_glue::{
     RewriteTrace, RwResult, build_uri, decode_request_path, normalized_request_path,
@@ -435,8 +438,9 @@ fn borrowed_h2_header_census_preserves_ae_presence_and_first_raw_value() {
 }
 
 /// Pre-render the invariant CLF access-log prefix (everything up to and
-/// including `" reqid="`) for a repeated memoized request within a single
-/// `date_sec`, so subsequent hits only append 16 hex digits + `'\n'`.
+/// including `" reqid="`) together with the byte offset of the 26-byte CLF
+/// timestamp inside `[...]`, so 1-second ticks update the timestamp in place
+/// without evicting fast-memo hints and each hit only appends 16 hex digits + `'\n'`.
 #[allow(clippy::too_many_arguments)]
 fn build_memo_log_prefix(
     log: &hj_log::AccessLogger,
@@ -449,7 +453,7 @@ fn build_memo_log_prefix(
     date_sec: u64,
     status: u16,
     body_bytes: u64,
-) -> Option<Box<[u8]>> {
+) -> Option<(Box<[u8]>, u16)> {
     let format = log.format();
     if format == hj_log::LogFormat::Json {
         return None;
@@ -471,6 +475,7 @@ fn build_memo_log_prefix(
     } else {
         None
     };
+    let clf_ts = hj_log::clf_time_bytes(date_sec)?;
     let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(date_sec);
     let mut rendered = Vec::with_capacity(256);
     hj_log::render_access_line_with_host_reqid_u64_into(
@@ -492,12 +497,34 @@ fn build_memo_log_prefix(
         peer_unix,
     );
     const SENTINEL: &[u8] = b" reqid=0000000000000000\n";
-    if rendered.ends_with(SENTINEL) {
-        rendered.truncate(rendered.len() - 17);
-        Some(rendered.into_boxed_slice())
-    } else {
-        None
+    if !rendered.ends_with(SENTINEL) {
+        return None;
     }
+    rendered.truncate(rendered.len() - 17);
+    let ts_off = rendered
+        .windows(6)
+        .position(|w| w == b" - - [")
+        .map(|p| p + 6)?;
+    if rendered.get(ts_off..ts_off + 26) != Some(&clf_ts[..])
+        || rendered.get(ts_off + 26..ts_off + 29) != Some(b"] \"")
+    {
+        return None;
+    }
+    let ts_off_u16 = u16::try_from(ts_off).ok()?;
+    Some((rendered.into_boxed_slice(), ts_off_u16))
+}
+
+#[inline]
+fn update_clf_timestamp_in_place(buf: &mut [u8], clf_ts_offset: u16, date_sec: u64) -> bool {
+    let Some(clf_ts) = hj_log::clf_time_bytes(date_sec) else {
+        return false;
+    };
+    let off = usize::from(clf_ts_offset);
+    let Some(slot) = buf.get_mut(off..off + 26) else {
+        return false;
+    };
+    slot.copy_from_slice(&clf_ts);
+    true
 }
 
 #[inline]
@@ -655,15 +682,13 @@ pub(crate) use fast_serve::fast_serve_uring;
 use fast_serve::{early_cache_decline, fast_serve_inner};
 mod page_core;
 pub(crate) use page_core::OpenPhp;
+pub(crate) use page_core::h3 as h3_pages;
 mod oncore_lsapi;
 use oncore_lsapi::*;
-pub(crate) use oncore_lsapi::{fast_serve_uring_local, render_handbacks};
+pub(crate) use oncore_lsapi::{RenderedPage, fast_serve_uring_local, render_handbacks};
 
-/// Fast synchronous pre-check for `H3RequestEngine::execute`: H3 never runs
-/// `monoio_lsapi` on-core (`lsapi_out` is always `None`), so an uncached `.php`
-/// script or `POST` would otherwise run `probe_borrowed_h3_memo` + `fast_serve_uring`
-/// on the single-threaded QUIC core only to decline and re-run the entire
-/// `.htaccess` + rewrite pipeline on Tokio.
+/// When on-core PHP is disabled, avoid doing a memo probe and a full
+/// rewrite walk on the QUIC core for a script the pipeline must run.
 pub(crate) fn h3_should_early_bridge_script(
     state: &ServerState,
     listener: &str,
@@ -1189,7 +1214,7 @@ fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
     let Some(lscache::PageHitSharedKey {
         entry: Some(entry),
         age_sec,
-    }) = resp.extensions_mut().remove::<lscache::PageHitSharedKey>()
+    }) = lscache::take_page_hit_shared_key(resp)
     else {
         return;
     };
@@ -1844,11 +1869,21 @@ async fn apply_response_transforms(
             publish = Some((source.encodings, coding));
         }
     }
+    let page = if ctx.protocol == Proto::Http3 && size > 48 * 1024 {
+        resp.extensions_mut()
+            .remove::<h3_pages::Worker>()
+            .map(|w| (w, std::time::Instant::now()))
+    } else {
+        None
+    };
     if sliced && !reused && state.compress.response_encoding(ctx, resp).is_some() {
         state.buffered_work.record_encode(size);
         state.compress.transform_in_slices(ctx, resp).await;
     } else {
         state.compress.transform_sync(ctx, resp);
+    }
+    if let Some((worker, start)) = page {
+        worker.remote(start);
     }
     if reused {
         // Shared variant bytes are charged to the static entry.
@@ -1897,11 +1932,8 @@ async fn apply_response_transforms(
     }
 }
 
-/// Default-build entry point: return the pipeline future directly so every
-/// request does not pay for a redundant outer async state machine. The OTel
-/// build keeps its wrapper below because it may need to establish trace context
-/// around that future.
-#[cfg(not(feature = "otel"))]
+/// Exercise the same pipeline as a request with no prepared prefix.
+#[cfg(all(test, not(feature = "otel")))]
 #[allow(clippy::too_many_arguments)]
 pub fn handle<'a>(
     state: Arc<ServerState>,
@@ -1968,7 +2000,7 @@ pub(crate) fn handle_with_prefix<'a>(
     )
 }
 
-#[cfg(feature = "otel")]
+#[cfg(all(test, feature = "otel"))]
 #[allow(clippy::too_many_arguments)]
 pub async fn handle(
     state: Arc<ServerState>,
@@ -2122,13 +2154,18 @@ async fn handle_inner(
     proto: Proto,
     sni: Option<&str>,
     mut req: Request,
-    prepared_prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
+    mut prepared_prefix: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
 ) -> Response {
     let proto = effective_proto(proto, &req);
     // (OPS2) Count this request as in-flight for the duration of handle().
     let _req_guard = RequestGuard::new(&state.metrics.active_requests);
     // (telemetry) Total wall time, recorded at the single response funnel below.
     let req_start = std::time::Instant::now();
+
+    use crate::uring::bridge::PreparedPrefix;
+    if let Some(PreparedPrefix::Rendered(page)) = prepared_prefix.as_deref_mut() {
+        return page.finish(&state, proto, &req, None);
+    }
 
     if let Some(health_resp) = native_mw::check_health_endpoint(&state, &req) {
         return record_unrouted(
@@ -2223,10 +2260,13 @@ async fn handle_inner(
         return resp;
     }
 
-    use crate::uring::bridge::PreparedPrefix;
     let (checked, early_route) = match prepared_prefix.map(Recycled::into_inner) {
         Some(PreparedPrefix::Checked(p)) if p.generation == state.generation => (Some(p), None),
         Some(PreparedPrefix::Route(r)) => (None, Some(r)),
+        Some(PreparedPrefix::Decoded(path)) => {
+            req.extensions_mut().insert(path);
+            (None, None)
+        }
         _ => (None, None),
     };
     let (
@@ -2334,29 +2374,28 @@ async fn handle_inner(
 
     // Capture log fields before the request body is consumed downstream, gated on
     // whether an access logger is active and which headers its LogFormat renders.
+    // Clones are `Bytes`-backed refcount bumps (zero heap allocations on bridged
+    // requests; owned String/Vec<u8> only materialize on the rare streaming-log path).
     let access_log = state.access_logger_for(&resolved_name);
     let log_mask = access_log.map_or(0, |l| l.format().header_mask());
     let log_method = method_static(req.method());
-    let log_uri = if access_log.is_some() || state.vhost_error_logger(&resolved_name).is_some() {
-        req.uri()
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str)
-            .to_owned()
+    let log_pq = if access_log.is_some() || state.vhost_error_logger(&resolved_name).is_some() {
+        req.uri().path_and_query().cloned()
     } else {
-        String::new()
+        None
     };
     let referer = if log_mask & 1 != 0 {
-        header_bytes(&req, http::header::REFERER)
+        req.headers().get(http::header::REFERER).cloned()
     } else {
         None
     };
     let user_agent = if log_mask & 2 != 0 {
-        header_bytes(&req, http::header::USER_AGENT)
+        req.headers().get(http::header::USER_AGENT).cloned()
     } else {
         None
     };
     let host_hdr = if log_mask & 4 != 0 {
-        header_bytes(&req, http::header::HOST)
+        req.headers().get(http::header::HOST).cloned()
     } else {
         None
     };
@@ -2695,6 +2734,7 @@ async fn handle_inner(
     // declares one — even if access logging is disabled (--no-access-log).
     if resp.status().is_server_error() {
         if let Some(errlog) = state.vhost_error_logger(&ctx.vhost_name) {
+            let log_uri = log_pq.as_ref().map_or("/", http::uri::PathAndQuery::as_str);
             errlog.log_line(format!(
                 "[{}] error status={} uri={} request_id={}",
                 hj_log::clf_time(ctx.request_time),
@@ -2716,31 +2756,58 @@ async fn handle_inner(
                 .content_length()
                 .filter(|len| !logs_at_completion(*len))
         {
-            let (path, query) = match log_uri.split_once('?') {
-                Some((p, q)) => (p, Some(q)),
-                None => (log_uri.as_str(), None),
+            let (path, query) = match log_pq.as_ref() {
+                Some(pq) => (pq.path(), pq.query()),
+                None => ("/", None),
             };
-            let mut buf = log.take_line_buf();
-            hj_log::render_access_line_with_host_reqid_u64_into(
-                &mut buf,
-                log.format(),
-                client_ip,
-                ctx.request_time,
-                &log_method,
-                path,
-                query,
-                proto.as_str(),
-                resp.status().as_u16(),
-                body_bytes,
-                referer.as_deref(),
-                user_agent.as_deref(),
-                host_hdr.as_deref(),
-                ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
-                ctx.request_id.as_u64(),
-                ctx.peer_unix,
-            );
-            log.log_chunk(buf, 1);
+            if PIPELINE_WORKER_CHUNKING.with(std::cell::Cell::get) {
+                chunk_access_line_at(log, req_start, |buf, format| {
+                    hj_log::render_access_line_with_host_reqid_u64_into(
+                        buf,
+                        format,
+                        client_ip,
+                        ctx.request_time,
+                        &log_method,
+                        path,
+                        query,
+                        proto.as_str(),
+                        resp.status().as_u16(),
+                        body_bytes,
+                        referer.as_ref().map(http::HeaderValue::as_bytes),
+                        user_agent.as_ref().map(http::HeaderValue::as_bytes),
+                        host_hdr.as_ref().map(http::HeaderValue::as_bytes),
+                        ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
+                        ctx.request_id.as_u64(),
+                        ctx.peer_unix,
+                    );
+                });
+            } else {
+                let mut buf = log.take_line_buf();
+                hj_log::render_access_line_with_host_reqid_u64_into(
+                    &mut buf,
+                    log.format(),
+                    client_ip,
+                    ctx.request_time,
+                    &log_method,
+                    path,
+                    query,
+                    proto.as_str(),
+                    resp.status().as_u16(),
+                    body_bytes,
+                    referer.as_ref().map(http::HeaderValue::as_bytes),
+                    user_agent.as_ref().map(http::HeaderValue::as_bytes),
+                    host_hdr.as_ref().map(http::HeaderValue::as_bytes),
+                    ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
+                    ctx.request_id.as_u64(),
+                    ctx.peer_unix,
+                );
+                log.log_chunk(buf, 1);
+            }
         } else {
+            let log_uri = log_pq
+                .as_ref()
+                .map_or("/", http::uri::PathAndQuery::as_str)
+                .to_owned();
             let record = hj_log::AccessRecord {
                 client_ip,
                 // CLF `%t` is the time the request was RECEIVED — reuse the arrival stamp
@@ -2751,9 +2818,9 @@ async fn handle_inner(
                 protocol: proto.as_str(),
                 status: resp.status().as_u16(),
                 bytes: 0, // filled with the REAL bytes by log_access (see below)
-                referer,
-                user_agent,
-                host: host_hdr,
+                referer: referer.as_ref().map(|v| v.as_bytes().to_vec()),
+                user_agent: user_agent.as_ref().map(|v| v.as_bytes().to_vec()),
+                host: host_hdr.as_ref().map(|v| v.as_bytes().to_vec()),
                 remote_user: log_remote_user(&ctx),
                 request_id: Some(ctx.request_id.to_string()),
                 peer_unix: ctx.peer_unix,
@@ -3012,6 +3079,37 @@ fn chunk_access_line_slotted(
     });
 }
 
+thread_local! {
+    /// Enabled on dedicated `pipeline_runtime` worker threads (which flush
+    /// `ACCESS_CHUNKS` on bridge idle, `on_thread_park`, and `on_thread_stop`).
+    /// Stays `false` on standalone `#[tokio::test]` threads so unit tests
+    /// observe synchronous log delivery without explicit flush calls.
+    static PIPELINE_WORKER_CHUNKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn enable_pipeline_worker_access_chunks() {
+    PIPELINE_WORKER_CHUNKING.with(|c| c.set(true));
+}
+
+/// Fast-finish a `PreparedPrefix::Rendered` page directly from the `BridgeCtx`
+/// `lsapi_resume` sideband without allocating `req.extensions_mut()`.
+pub(crate) fn try_finish_rendered_prefix(
+    state: &Arc<ServerState>,
+    proto: Proto,
+    req: &Request,
+    prepared_prefix: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
+    lsapi_resume: &mut Option<hj_lsapi::LsapiResume>,
+) -> Option<Response> {
+    if let Some(crate::uring::bridge::PreparedPrefix::Rendered(page)) =
+        prepared_prefix.as_deref_mut()
+    {
+        let proto = effective_proto(proto, req);
+        let _req_guard = RequestGuard::new(&state.metrics.active_requests);
+        return Some(page.finish(state, proto, req, lsapi_resume.take()));
+    }
+    None
+}
+
 /// (#349) Flush this thread's pending access-line chunks (per-worker ticker +
 /// worker drain call this; size/age flushes happen inline on append).
 pub(crate) fn flush_access_chunks() {
@@ -3240,9 +3338,8 @@ impl hj_core::ResponseTransform for SubFilterTransform {
                 let mut trailers = Vec::new();
                 loop {
                     match s.frame().await {
-                        Some(Ok(frame)) => {
-                            if frame.is_data() {
-                                let data = frame.into_data().expect("data frame");
+                        Some(Ok(frame)) => match frame.into_data() {
+                            Ok(data) => {
                                 if (buf.len() as u64).saturating_add(data.len() as u64)
                                     > plan.max_body
                                 {
@@ -3252,11 +3349,13 @@ impl hj_core::ResponseTransform for SubFilterTransform {
                                     break;
                                 }
                                 buf.extend_from_slice(&data);
-                            } else {
-                                let trailer = frame.into_trailers().expect("trailers frame");
-                                trailers.push(trailer);
                             }
-                        }
+                            Err(frame) => {
+                                if let Ok(trailer) = frame.into_trailers() {
+                                    trailers.push(trailer);
+                                }
+                            }
+                        },
                         Some(Err(err)) => {
                             // The prefix has already left the source body. Replay it
                             // unchanged, followed by the exact error, so a truncated
@@ -4557,9 +4656,11 @@ async fn dispatch(
     // the filesystem handlers — sees the exact same canonical path. A path that
     // cannot be decoded (bad escape), contains a NUL, or is not valid UTF-8 is
     // rejected outright (400), matching `clean_request_path`'s fail-closed stance.
-    // `req.uri().path()` is already `&str` and `decode_request_path` returns an owned String, so
-    // pass it directly — no intermediate `raw_path` allocation (the borrow ends at the call).
-    let decoded_path = match decode_request_path(req.uri().path()) {
+    // Retain just the shared path/query storage when the request is moved
+    // into a backend or its URI is rewritten. Keep the raw query intact.
+    let target = req.uri().path_and_query().cloned();
+    let raw_path = target.as_ref().map_or("", http::uri::PathAndQuery::path);
+    let decoded_path = match DecodedPath::for_dispatch(raw_path, req.extensions_mut()) {
         Some(p) => p,
         None => return error_page(StatusCode::BAD_REQUEST),
     };
@@ -4591,8 +4692,11 @@ async fn dispatch(
     // canonical path the rewrite engine + dir-index routing see still ends in `/`
     // exactly as `req.uri()` does, while the access/header scoping helpers
     // continue to call `resolved_rel_path` (slash irrelevant there).
-    let orig_path = normalized_request_path(&decoded_path);
-    let orig_query = req.uri().query().unwrap_or("").to_string();
+    let orig_path = rewrite_glue::normalized_request_path_cow(&decoded_path);
+    let orig_query = target
+        .as_ref()
+        .and_then(http::uri::PathAndQuery::query)
+        .unwrap_or("");
     let extended_websocket = req.method() == http::Method::CONNECT
         && req
             .extensions()
@@ -4650,7 +4754,7 @@ async fn dispatch(
     // Borrow the original path/query; only the `Rewritten` arm below promotes them to Owned, so
     // the common unchanged case (e.g. a static `.bin` whose rewrite is a no-op) clones neither.
     let mut cur_path: Cow<str> = Cow::Borrowed(&orig_path);
-    let mut cur_query: Cow<str> = Cow::Borrowed(&orig_query);
+    let mut cur_query: Cow<str> = Cow::Borrowed(orig_query);
     let mut rewritten = false;
 
     // ---- 1. .htaccess chain (gated by allowOverride / autoLoadHtaccess) ----
@@ -4694,7 +4798,7 @@ async fn dispatch(
         &chain,
         &req,
         &orig_path,
-        &orig_query,
+        orig_query,
         set_env_basename.as_deref(),
     ) {
         tracing::error!(request_id = %ctx.request_id, reason, "SetEnvIf evaluation failed closed");
@@ -4767,7 +4871,7 @@ async fn dispatch(
     if let Err(resp) = scoped_auth::enforce_mapped_resources(
         state,
         ctx,
-        ResourceRequest::after_route_rules(&req, &orig_query),
+        ResourceRequest::after_route_rules(&req, orig_query),
         &orig_path,
         &orig_path,
         &chain,
@@ -5607,7 +5711,7 @@ async fn dispatch(
         cookie: cache_cookie.as_deref(),
         identity: &cache_identity,
         req_path: &orig_path,
-        req_query: &orig_query,
+        req_query: orig_query,
         chain: &chain,
         render_epoch: cache_render_epoch,
         has_range: cache_has_range,
@@ -5730,7 +5834,7 @@ async fn dispatch(
                     early_delivery: proxy_glue::early_delivery(state, ctx, cur_path.as_ref(), &req),
                     proxy: state.proxy.clone(),
                     telemetry: state.telemetry.clone(),
-                    target,
+                    target: Arc::new(target),
                     response_timeout_override: effective_response_timeout(ctx, cur_path.as_ref()),
                 };
                 state
@@ -5979,12 +6083,7 @@ async fn dispatch(
         {
             let target = ProxyTarget::from_websocket_map(ws).in_scope(&ctx.vhost_name);
             if let Err(status) = forward_rewritten_uri(
-                &mut req,
-                rewritten,
-                &orig_path,
-                &orig_query,
-                &cur_path,
-                &cur_query,
+                &mut req, rewritten, &orig_path, orig_query, &cur_path, &cur_query,
             ) {
                 return error_page(status);
             }
@@ -6036,12 +6135,7 @@ async fn dispatch(
                 return error_page(StatusCode::BAD_GATEWAY);
             }
             if let Err(status) = forward_rewritten_uri(
-                &mut req,
-                rewritten,
-                &orig_path,
-                &orig_query,
-                &cur_path,
-                &cur_query,
+                &mut req, rewritten, &orig_path, orig_query, &cur_path, &cur_query,
             ) {
                 return error_page(status);
             }
@@ -6154,9 +6248,13 @@ async fn dispatch(
                 )
                 .await;
             };
-            let target = pinned_script_target.clone().unwrap_or_else(|| {
-                panic!("script split reached FastCGI without a pinned filesystem target")
-            });
+            let Some(target) = pinned_script_target.clone() else {
+                tracing::error!(
+                    request_id = %ctx.request_id,
+                    "script split reached FastCGI without a pinned filesystem target"
+                );
+                return error_page(StatusCode::SERVICE_UNAVAILABLE);
+            };
             let mut fcgi_script = match FastCgiScript::new(target) {
                 Ok(script) => script.script_name(script_name.clone()),
                 Err(error) => {
@@ -6187,7 +6285,7 @@ async fn dispatch(
             );
             return lscache::cache_store_leading(state, ctx, &cc, resp, &mut _sf_leader).await;
         }
-        if let Some(registry) = state.lsapi.clone() {
+        if let Some(registry) = state.lsapi.as_ref() {
             // Resolve this vhost's jail (config-gated + root-gated inside
             // JailConfig::resolve). With suEXEC off / non-root / no per-vhost
             // isolation this is the all-None jail -> the default "php" pool, so
@@ -6210,7 +6308,7 @@ async fn dispatch(
                     .await;
                 }
             };
-            let lsapi = match registry.handler_for(&ctx.vhost_name, &jail).await {
+            let lsapi = match registry.request_handler(&ctx.vhost_name, &jail).await {
                 Ok(h) => h,
                 Err(e) => {
                     tracing::error!(request_id = %ctx.request_id, vhost = %ctx.vhost_name, error = %e, "lsphp pool unavailable for vhost");
@@ -6235,10 +6333,9 @@ async fn dispatch(
             let script_basename = script_abs
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
+                .unwrap_or("");
             let special_env: Vec<(SpecialEnvType, String, String)> =
-                hj_rewrite::php_directives(&target_chain, &script_name, &script_basename)
+                hj_rewrite::php_directives(&target_chain, &script_name, script_basename)
                     .into_iter()
                     .map(|d| {
                         let ty = if d.admin {
@@ -6249,42 +6346,29 @@ async fn dispatch(
                         (ty, d.name, d.value)
                     })
                     .collect();
-            let lsapi_script = LsapiScript {
-                script: pinned_script_target.unwrap_or_else(|| {
-                    panic!("script split reached LSAPI without a pinned filesystem target")
-                }),
-                script_name: Some(script_name.clone()),
+            if rewritten {
+                // Preserve REQUEST_URI and give CGI the rewritten script and query.
+                ctx.set_env("SCRIPT_NAME", script_name.clone());
+                ctx.set_env("QUERY_STRING", cur_query.clone());
+                ctx.set_env("REDIRECT_URL", orig_path.clone());
+            }
+            let Some(script) = pinned_script_target else {
+                tracing::error!(
+                    request_id = %ctx.request_id,
+                    "script split reached LSAPI without a pinned filesystem target"
+                );
+                return error_page(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            req.extensions_mut().insert(LsapiScript {
+                script,
+                script_name: Some(script_name),
                 path_info: if path_info.is_empty() {
                     None
                 } else {
                     Some(path_info)
                 },
                 special_env,
-            };
-            // Never SERVE a self-redirect loop. A backend 3xx whose Location is the request's
-            // own URL is a guaranteed loop; it is a transient mis-render (the normal render is
-            // the page), so for an idempotent GET/HEAD retain the cheap request identity needed
-            // to decide whether to re-render ONCE. The full header map is cloned only after a
-            // raw self-redirect is confirmed. Pairs with the store-side guard (a self-redirect
-            // is never cached either).
-            let sr_retry =
-                matches!(*req.method(), http::Method::GET | http::Method::HEAD).then(|| {
-                    let host = if cache_host.is_empty() {
-                        lscache::request_host(&req, ctx)
-                    } else {
-                        cache_host.clone()
-                    };
-                    (req.method().clone(), req.uri().clone(), host)
-                });
-            req.extensions_mut().insert(lsapi_script);
-            if rewritten {
-                // Keep the original REQUEST_URI (req.uri untouched); override the
-                // script-relative env that the rewrite changed, and expose the
-                // pre-rewrite request path as REDIRECT_URL (Apache/LiteSpeed).
-                ctx.set_env("SCRIPT_NAME", script_name);
-                ctx.set_env("QUERY_STRING", cur_query.clone());
-                ctx.set_env("REDIRECT_URL", orig_path.clone());
-            }
+            });
             // LSAPI returns the original request head. Only the copyable id must
             // be captured before dispatch; identity strings wait for log selection.
             let slow_log = state.php_slow.as_ref().map(|sl| (sl, ctx.request_id));
@@ -6322,29 +6406,40 @@ async fn dispatch(
             hj_core::timing::Trace::with_current(|t| t.upstream_stream(&mut resp));
             // Split: pool-acquire (httpjet contention) vs TTFB (lsphp worker pickup
             // + render start) — distinguishes "needs more workers" from "slow PHP".
-            let lsapi_timing = resp
-                .extensions()
-                .get::<hj_lsapi::LsapiTiming>()
-                .map(|t| (t.acquire, t.ttfb));
+            let timing = resp.extensions().get::<hj_lsapi::LsapiTiming>();
+            let lsapi_timing = timing.map(|t| (t.acquire, t.ttfb));
             // A request the on-core path had already sent counts from when it reached lsphp.
-            let lsapi_elapsed = resp
-                .extensions()
-                .get::<hj_lsapi::LsapiTiming>()
+            let lsapi_elapsed = timing
                 .and_then(|t| t.resumed)
                 .unwrap_or_else(|| lsapi_start.elapsed());
-            state.telemetry.shard().lsapi_dispatch.record(lsapi_elapsed);
-            if let Some((acquire, ttfb)) = lsapi_timing {
-                state.telemetry.shard().lsapi_acquire.record(acquire);
-                state.telemetry.shard().lsapi_ttfb.record(ttfb);
-            }
-            // Retry attribution for the php-slow log (#133): the handler stamps this
-            // only when the dispatch succeeded after a retry.
-            let retry_kind = resp
-                .extensions()
-                .get::<hj_lsapi::LsapiRetryInfo>()
-                .map(|r| r.kind)
-                .unwrap_or("-");
-            if let Some((method, uri, host)) = sr_retry {
+            state
+                .telemetry
+                .shard()
+                .record_lsapi(ctx.protocol, lsapi_elapsed, lsapi_timing);
+            // A re-render can replace the response. Preserve first-attempt
+            // retry attribution (#133) only when that actually happens.
+            let retry_kind = |r: &Response| {
+                r.extensions()
+                    .get::<hj_lsapi::LsapiRetryInfo>()
+                    .map(|r| r.kind)
+                    .unwrap_or("-")
+            };
+            let mut replaced_retry = None;
+            // The retained head still owns the raw request. Resolve a host
+            // only for a possible redirect and clone only on a confirmed retry.
+            if resp.status().is_redirection()
+                && matches!(req_head.method, http::Method::GET | http::Method::HEAD)
+                && resp.headers().contains_key(http::header::LOCATION)
+            {
+                let host = if cache_host.is_empty() {
+                    Cow::Owned(lscache::request_host_from_head(
+                        &req_head.headers,
+                        &req_head.uri,
+                        &ctx.vhost_name,
+                    ))
+                } else {
+                    Cow::Borrowed(cache_host.as_str())
+                };
                 let is_tls = ctx.is_tls;
                 let is_self = |r: &Response| {
                     lscache::is_self_redirect(
@@ -6353,7 +6448,7 @@ async fn dispatch(
                         is_tls,
                         &host,
                         &orig_path,
-                        &orig_query,
+                        orig_query,
                     )
                 };
                 if is_self(&resp) {
@@ -6367,75 +6462,60 @@ async fn dispatch(
                         resp.headers(),
                         is_tls,
                         &host,
-                        uri.path(),
-                        uri.query().unwrap_or(""),
+                        req_head.uri.path(),
+                        req_head.uri.query().unwrap_or(""),
                     );
                     if !raw_self {
                         tracing::debug!(request_id = %ctx.request_id, path = %orig_path, "self-redirect by percent-normalization only; serving uncached without re-render");
                     } else {
-                        let mut req2: Request = Request::new(hj_core::empty_incoming());
-                        *req2.method_mut() = method;
-                        *req2.uri_mut() = uri;
-                        // The retaining LSAPI path returned the original request head.
-                        // Pay for a full clone only on this confirmed retry.
-                        *req2.headers_mut() = req_head.headers.clone();
-                        let script = req_head
-                            .extensions
-                            .get::<LsapiScript>()
-                            .cloned()
-                            .expect("LSAPI request lost its script target after dispatch");
-                        req2.extensions_mut().insert(script);
-                        let resp2 = run_handler(lsapi.as_ref(), ctx, req2).await;
-                        if is_self(&resp2) {
-                            tracing::warn!(request_id = %ctx.request_id, path = %orig_path, "backend self-redirect persisted on re-render; serving (not cached)");
+                        if let Some(script) = req_head.extensions.get::<LsapiScript>().cloned() {
+                            let mut req2: Request = Request::new(hj_core::empty_incoming());
+                            *req2.method_mut() = req_head.method.clone();
+                            *req2.uri_mut() = req_head.uri.clone();
+                            // The retaining LSAPI path returned the original request head.
+                            // Pay for a full clone only on this confirmed retry.
+                            *req2.headers_mut() = req_head.headers.clone();
+                            req2.extensions_mut().insert(script);
+                            let resp2 = run_handler(lsapi.as_ref(), ctx, req2).await;
+                            if is_self(&resp2) {
+                                tracing::warn!(request_id = %ctx.request_id, path = %orig_path, "backend self-redirect persisted on re-render; serving (not cached)");
+                            } else {
+                                tracing::warn!(request_id = %ctx.request_id, path = %orig_path, "backend self-redirect re-rendered cleanly on retry");
+                                replaced_retry = Some(retry_kind(&resp));
+                                resp = resp2;
+                            }
                         } else {
-                            tracing::warn!(request_id = %ctx.request_id, path = %orig_path, "backend self-redirect re-rendered cleanly on retry");
-                            resp = resp2;
+                            tracing::warn!(request_id = %ctx.request_id, path = %orig_path, "LSAPI request lost its script target after dispatch; skipping self-redirect retry");
                         }
                     }
                 }
             }
             // (attribution) Emit the slow/sample line now that the final status is
             // known. First-attempt timing — same numbers the histograms recorded.
-            if let Some((sl, request_id)) = slow_log {
+            if let Some((sl, request_id)) = slow_log
+                && let Some(record) = sl.select(lsapi_timing, lsapi_elapsed)
+            {
                 let bytes = resp
                     .headers()
                     .get(http::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
-                // Which origin layer answered: XF sets X-XF-Cache-Status on the two
-                // DB1 paths (pre-bootstrap PREBHIT / post-bootstrap HIT); a full
-                // render carries none. httpjet strips X-LiteSpeed-* downstream but
-                // passes this header through, so it is also what the edge sees.
-                let xf_cache = resp
-                    .headers()
-                    .get("x-xf-cache-status")
-                    .and_then(|v| v.to_str().ok());
-                sl.record(
-                    || {
-                        let host = if cache_host.is_empty() {
-                            lscache::request_host_from_head(
-                                &req_head.headers,
-                                &req_head.uri,
-                                &ctx.vhost_name,
-                            )
-                        } else {
-                            cache_host.clone()
-                        };
-                        crate::phpslow::PreCapture::from_parts(
-                            &req_head,
-                            host,
-                            request_id.to_string(),
-                        )
-                    },
-                    lsapi_timing,
-                    lsapi_elapsed,
-                    resp.status().as_u16(),
+                let host = if cache_host.is_empty() {
+                    lscache::request_host_from_head(
+                        &req_head.headers,
+                        &req_head.uri,
+                        &ctx.vhost_name,
+                    )
+                } else {
+                    cache_host.clone()
+                };
+                record.record(
+                    crate::phpslow::PreCapture::from_parts(&req_head, host, request_id.to_string()),
+                    &resp,
                     bytes,
                     ctx.peer_ip.is_loopback(),
-                    retry_kind,
-                    xf_cache,
+                    replaced_retry.unwrap_or_else(|| retry_kind(&resp)),
                 );
             }
             mark_php_backend_failure(&mut resp);
@@ -6445,7 +6525,7 @@ async fn dispatch(
                 &req_head.headers,
                 &chain,
                 &rel_path,
-                Some(script_basename.as_str()),
+                Some(script_basename),
                 &orig_path,
                 &cur_path,
                 &mut resp,
@@ -6489,7 +6569,7 @@ async fn dispatch(
     // canonical (decoded once and normalized by `run_rewrite`) and the terminal
     // handlers percent-DECODE `req.uri()`, so it is always re-encoded: one handler
     // decode then recovers exactly the path every access check above judged.
-    if rewritten && cur_path.as_ref() != orig_path.as_str() {
+    if rewritten && cur_path.as_ref() != orig_path.as_ref() {
         match build_rewritten_static_uri(&cur_path, &cur_query) {
             Some(uri) => *req.uri_mut() = uri,
             // Fail closed: an unparsable rewritten target must not silently
@@ -7062,7 +7142,8 @@ fn served_index_basename(request_path: &str, resp: &Response) -> Option<String> 
     };
     let name = target.file_name()?.to_str()?;
     let name = if resp.headers().contains_key(CONTENT_ENCODING) {
-        name.strip_suffix(".br")
+        name.strip_suffix(".zst")
+            .or_else(|| name.strip_suffix(".br"))
             .or_else(|| name.strip_suffix(".gz"))
             .unwrap_or(name)
     } else {
@@ -7483,15 +7564,11 @@ pub(crate) async fn instrumented_lsapi_retaining_head(
     Result<Response, hj_core::HandlerError>,
     http::request::Parts,
 ) {
-    let mut retained_parts = None;
-    let result = crate::otel::backend(crate::otel::BackendKind::Lsapi, async {
+    let (result, mut parts) = crate::otel::backend_with(crate::otel::BackendKind::Lsapi, async {
         crate::otel::inject(req.headers_mut());
-        let (result, parts) = h.handle_retaining_head(ctx, req).await;
-        retained_parts = Some(parts);
-        result
+        h.handle_retaining_head(ctx, req).await
     })
     .await;
-    let mut parts = retained_parts.expect("LSAPI dispatch did not retain its request head");
     parts.headers.remove("traceparent");
     (result, parts)
 }
@@ -7502,8 +7579,9 @@ pub(super) async fn run_handler<H: TelemetryHandler>(
     req: Request,
 ) -> Response {
     // Capture before `handle` consumes `req`, for the 5xx-with-cause log below.
+    // `Uri::clone` is a `Bytes` refcount bump (zero heap allocation on 200 OK).
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let uri = req.uri().clone();
     let result = {
         #[cfg(feature = "otel")]
         {
@@ -7518,7 +7596,7 @@ pub(super) async fn run_handler<H: TelemetryHandler>(
             h.handle(ctx, req).await
         }
     };
-    finish_handler_result(ctx, &method, &path, result)
+    finish_handler_result(ctx, &method, uri.path(), result)
 }
 
 fn build_rewritten_static_uri(path: &str, query: &str) -> Option<http::Uri> {
@@ -7564,7 +7642,7 @@ pub(crate) async fn run_borrowed_handler<H: BorrowedTelemetryHandler>(
     req: &mut Request,
 ) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let uri = req.uri().clone();
     let result = {
         #[cfg(feature = "otel")]
         {
@@ -7579,7 +7657,7 @@ pub(crate) async fn run_borrowed_handler<H: BorrowedTelemetryHandler>(
             h.handle_borrowed(ctx, req).await
         }
     };
-    finish_handler_result(ctx, &method, &path, result)
+    finish_handler_result(ctx, &method, uri.path(), result)
 }
 
 /// LSAPI counterpart that consumes the request body while returning its owned
@@ -7591,8 +7669,6 @@ pub(crate) async fn run_lsapi_retaining_head(
     ctx: &mut ReqCtx,
     req: Request,
 ) -> (Response, http::request::Parts) {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
     let (result, parts) = {
         #[cfg(feature = "otel")]
         {
@@ -7607,7 +7683,8 @@ pub(crate) async fn run_lsapi_retaining_head(
             h.handle_retaining_head(ctx, req).await
         }
     };
-    (finish_handler_result(ctx, &method, &path, result), parts)
+    let response = finish_handler_result(ctx, &parts.method, parts.uri.path(), result);
+    (response, parts)
 }
 
 fn finish_handler_result(
@@ -8575,9 +8652,25 @@ fn static_cached_bytes(
     }
     let read = || {
         let size = usize::try_from(len).ok()?;
-        let mut bytes = vec![0; size];
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(&mut bytes, 0).ok()?;
+        let mut bytes = Vec::with_capacity(size);
+        let mut offset = 0usize;
+        while offset < size {
+            let want = size - offset;
+            let spare = bytes.spare_capacity_mut().get_mut(..want)?;
+            match rustix::io::pread(file, spare, offset as u64) {
+                Ok((init, _)) => {
+                    if init.is_empty() {
+                        return None;
+                    }
+                    offset += init.len();
+                    // SAFETY: `rustix::io::pread` initialized `init.len()` bytes
+                    // starting at `bytes.len()`; `offset <= size <= bytes.capacity()`.
+                    unsafe { bytes.set_len(offset) };
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+        }
         Some(bytes)
     };
     let bytes = match read_mode {

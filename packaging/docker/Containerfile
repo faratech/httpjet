@@ -11,6 +11,8 @@ RUN sed -i 's|/etc/httpjet/tls/|/var/lib/httpjet/tls/|g' /etc/httpjet/conf/httpd
 LABEL org.opencontainers.image.source="https://github.com/faratech/httpjet" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
       org.opencontainers.image.title="httpjet"
+# Return freed memory as soon as earlier mimalloc releases did.
+ENV MIMALLOC_ALLOW_THP=1 MIMALLOC_ARENA_PURGE_MULT=1
 USER 10001:10001
 WORKDIR /var/lib/httpjet
 VOLUME ["/var/lib/httpjet"]

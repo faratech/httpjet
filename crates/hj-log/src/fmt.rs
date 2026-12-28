@@ -61,14 +61,13 @@ fn to_civil(ts: SystemTime) -> Civil {
 
 /// Format the CLF timestamp for an already-broken-down civil time.
 fn clf_fmt(c: &Civil) -> String {
+    let month = MONTHS
+        .get(c.month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
     format!(
         "{:02}/{}/{:04}:{:02}:{:02}:{:02} +0000",
-        c.day,
-        MONTHS[(c.month - 1) as usize],
-        c.year,
-        c.hour,
-        c.min,
-        c.sec,
+        c.day, month, c.year, c.hour, c.min, c.sec,
     )
 }
 
@@ -118,6 +117,26 @@ pub fn clf_time_into(ts: SystemTime, out: &mut Vec<u8>) {
     })
 }
 
+/// Fixed-width 26-byte ASCII CLF timestamp (`DD/Mon/YYYY:HH:MM:SS +0000`) for
+/// `secs` since the Unix epoch, cached per-thread at 1-second granularity.
+/// Returns `None` only if the year exceeds 4 digits.
+pub fn clf_time_bytes(secs: u64) -> Option<[u8; 26]> {
+    thread_local! {
+        static CACHE_BYTES: RefCell<(u64, Option<[u8; 26]>)> =
+            const { RefCell::new((u64::MAX, None)) };
+    }
+    CACHE_BYTES.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.0 != secs {
+            let ts = UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            let rendered = clf_fmt(&to_civil(ts));
+            cell.1 = <[u8; 26]>::try_from(rendered.as_bytes()).ok();
+            cell.0 = secs;
+        }
+        cell.1
+    })
+}
+
 /// LiteSpeed-style error-log prefix timestamp with microseconds, e.g.
 /// `2026-05-31 13:55:36.000000`.
 pub fn error_time(ts: SystemTime) -> String {
@@ -160,13 +179,13 @@ pub fn syslog_time(ts: SystemTime) -> String {
 /// legacy receivers assume the current year).
 pub fn bsd_time(ts: SystemTime) -> String {
     let c = to_civil(ts);
+    let month = MONTHS
+        .get(c.month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan");
     format!(
         "{} {:2} {:02}:{:02}:{:02}",
-        MONTHS[(c.month - 1) as usize],
-        c.day,
-        c.hour,
-        c.min,
-        c.sec,
+        month, c.day, c.hour, c.min, c.sec,
     )
 }
 

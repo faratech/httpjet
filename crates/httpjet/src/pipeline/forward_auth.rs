@@ -463,16 +463,19 @@ fn parse_http_base(raw: &str) -> Result<ParsedUpstream, String> {
     })
 }
 
-fn jwks_tls_connector() -> &'static tokio_rustls::TlsConnector {
-    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = hj_proxy::client_config_builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        tokio_rustls::TlsConnector::from(Arc::new(cfg))
-    })
+fn jwks_tls_connector() -> Result<&'static tokio_rustls::TlsConnector, String> {
+    static CONNECTOR: OnceLock<Result<tokio_rustls::TlsConnector, String>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = hj_proxy::client_config_builder()?
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -537,7 +540,7 @@ async fn dial_http1_sender(target: &ParsedUpstream) -> Result<SendRequest<Empty<
     if target.is_https {
         let server_name = rustls::pki_types::ServerName::try_from(target.host.clone())
             .map_err(|e| format!("invalid TLS server name {:?}: {e}", target.host))?;
-        let tls_stream = jwks_tls_connector()
+        let tls_stream = jwks_tls_connector()?
             .connect(server_name, tcp)
             .await
             .map_err(|e| format!("TLS handshake {}: {e}", target.host))?;

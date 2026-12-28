@@ -65,6 +65,8 @@ struct PageCounters {
     loopback: bool,
 }
 
+pub(super) type SharedLogPrefix = Rc<RefCell<Box<[u8]>>>;
+
 pub(super) struct ReplayBatch {
     proto: Proto,
     limit: u8,
@@ -72,7 +74,7 @@ pub(super) struct ReplayBatch {
     metrics: Arc<crate::state::Metrics>,
     telemetry: Arc<crate::telemetry::Telemetry>,
     page: Option<PageCounters>,
-    line: Option<(Arc<hj_log::AccessLogger>, usize, Rc<[u8]>)>,
+    line: Option<(Arc<hj_log::AccessLogger>, usize, SharedLogPrefix)>,
     count: Cell<u64>,
     registered: Cell<bool>,
     started: Cell<Instant>,
@@ -106,7 +108,7 @@ impl ReplayBatch {
         hit: Option<&fast_memo::PageMemoServe>,
         logger: Option<&Arc<hj_log::AccessLogger>>,
         slot: usize,
-        prefix: Option<&Rc<[u8]>>,
+        prefix: Option<&SharedLogPrefix>,
         now: Instant,
     ) -> Rc<Self> {
         let page = state
@@ -193,7 +195,8 @@ impl ReplayBatch {
             );
         }
         if let Some((log, slot, prefix)) = &self.line {
-            record_prefixed_access_lines_batch(log, *slot, self.last.get(), prefix, count);
+            let prefix = prefix.borrow();
+            record_prefixed_access_lines_batch(log, *slot, self.last.get(), &prefix, count);
         }
     }
 }

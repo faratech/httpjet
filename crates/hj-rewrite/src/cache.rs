@@ -313,6 +313,7 @@ pub struct HtaccessCache {
     /// (`(docroot, first_seg) -> expires_ns`), accelerating virtual front-controller
     /// routes across both `fast_serve` and bridged `dispatch()`.
     absent_first_seg: DashMap<(PathBuf, Box<str>), u64, rustc_hash::FxBuildHasher>,
+    absent_first_seg_len: AtomicUsize,
 }
 
 /// Stripes of [`HtaccessCache::parse_locks`].
@@ -432,6 +433,7 @@ impl HtaccessCache {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
             absent_first_seg: DashMap::with_hasher(rustc_hash::FxBuildHasher),
+            absent_first_seg_len: AtomicUsize::new(0),
         }
     }
 
@@ -677,15 +679,34 @@ impl HtaccessCache {
                         && let Some(seg) = seg
                         && seg.len() <= 256
                     {
-                        if self.absent_first_seg.len() >= 4096 {
-                            self.absent_first_seg.retain(|_, exp| now_ns < *exp);
-                            if self.absent_first_seg.len() >= 4096 {
-                                self.absent_first_seg.clear();
+                        if self.absent_first_seg_len.load(Ordering::Relaxed) >= 4096 {
+                            let mut kept = 0usize;
+                            self.absent_first_seg.retain(|_, exp| {
+                                let live = now_ns < *exp;
+                                kept += usize::from(live);
+                                live
+                            });
+                            if kept >= 4096 {
+                                let mut seen = 0usize;
+                                let mut half_kept = 0usize;
+                                self.absent_first_seg.retain(|_, _| {
+                                    let keep = (seen & 1) == 1;
+                                    seen = seen.wrapping_add(1);
+                                    half_kept += usize::from(keep);
+                                    keep
+                                });
+                                kept = half_kept;
                             }
+                            self.absent_first_seg_len.store(kept, Ordering::Relaxed);
                         }
                         let exp_ns = instant_to_ns(checked_until);
-                        self.absent_first_seg
-                            .insert((docroot.to_path_buf(), Box::<str>::from(seg)), exp_ns);
+                        if self
+                            .absent_first_seg
+                            .insert((docroot.to_path_buf(), Box::<str>::from(seg)), exp_ns)
+                            .is_none()
+                        {
+                            self.absent_first_seg_len.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     break;
                 }
@@ -1024,6 +1045,7 @@ impl HtaccessCache {
     pub fn clear(&self) {
         self.inner.clear();
         self.absent_first_seg.clear();
+        self.absent_first_seg_len.store(0, Ordering::Relaxed);
         self.count.store(0, Ordering::Relaxed);
         self.negative_count.store(0, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);

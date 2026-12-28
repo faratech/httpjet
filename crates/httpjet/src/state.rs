@@ -255,6 +255,10 @@ pub struct ServerState {
     pub inline_rules: HashMap<String, Arc<RuleSet>>,
     /// Ext processors by name (proxy targets for vhost proxy contexts).
     pub ext_by_name: HashMap<String, ExtProcessor>,
+    /// Pre-materialized global proxy targets keyed by processor name.
+    pub proxy_targets: HashMap<String, Arc<hj_proxy::ProxyTarget>>,
+    /// Pre-materialized vhost-local proxy targets keyed by `(vhost_name, processor_name)`.
+    pub vhost_proxy_targets: HashMap<(String, String), Arc<hj_proxy::ProxyTarget>>,
     /// File suffixes routed to PHP (lowercased), from `phpConfig` (php, html).
     pub php_suffixes: HashSet<String>,
     /// IP allow/deny + trusted-proxy XFF resolution.
@@ -890,6 +894,8 @@ struct ConfigDerived {
     static_handler: StaticFiles,
     inline_rules: HashMap<String, Arc<RuleSet>>,
     ext_by_name: HashMap<String, ExtProcessor>,
+    proxy_targets: HashMap<String, Arc<hj_proxy::ProxyTarget>>,
+    vhost_proxy_targets: HashMap<(String, String), Arc<hj_proxy::ProxyTarget>>,
     php_suffixes: HashSet<String>,
     has_cgi_script_routes: bool,
     acl: Arc<AccessControl>,
@@ -1005,11 +1011,39 @@ fn build_config_derived(
         }
     }
 
-    let ext_by_name = server
+    let ext_by_name: HashMap<String, ExtProcessor> = server
         .ext_processors
         .iter()
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
+    let proxy_targets: HashMap<String, Arc<hj_proxy::ProxyTarget>> = ext_by_name
+        .iter()
+        .filter(|(_, ep)| ep.kind == hj_core::config::ExtKind::Proxy)
+        .map(|(name, ep)| {
+            (
+                name.clone(),
+                Arc::new(hj_proxy::ProxyTarget::from_ext_processor(ep)),
+            )
+        })
+        .collect();
+    let mut vhost_proxy_targets: HashMap<(String, String), Arc<hj_proxy::ProxyTarget>> =
+        HashMap::new();
+    for (vhost_name, decl) in &server.vhosts {
+        let Some(vh) = decl.config.as_deref() else {
+            continue;
+        };
+        for ep in &vh.extra_ext_processors {
+            if ep.kind == hj_core::config::ExtKind::Proxy {
+                let target = Arc::new(
+                    hj_proxy::ProxyTarget::from_ext_processor(ep)
+                        .in_scope(format!("vhost:{vhost_name}")),
+                );
+                vhost_proxy_targets
+                    .entry((vhost_name.clone(), ep.name.clone()))
+                    .or_insert(target);
+            }
+        }
+    }
 
     // (#2) Collect the set of vhosts whose trust model REQUIRES mTLS, i.e. they are mapped on a
     // secure listener with `clientVerify == 2` (require). ONLY mode 2 mandates a client cert; modes
@@ -1070,9 +1104,11 @@ fn build_config_derived(
     Ok(ConfigDerived {
         router,
         serve_config,
-        static_handler: StaticFiles::with_egress_conditions(),
+        static_handler: StaticFiles::with_egress_conditions().with_cf_send_zstd(cf_send_zstd),
         inline_rules,
         ext_by_name,
+        proxy_targets,
+        vhost_proxy_targets,
         php_suffixes,
         has_cgi_script_routes,
         acl,
@@ -1492,6 +1528,8 @@ impl ServerState {
             rewrite_cache: Arc::new(HtaccessCache::new()),
             inline_rules: cd.inline_rules,
             ext_by_name: cd.ext_by_name,
+            proxy_targets: cd.proxy_targets,
+            vhost_proxy_targets: cd.vhost_proxy_targets,
             php_suffixes: cd.php_suffixes,
             acl: cd.acl,
             client_throttle: Arc::new(cd.client_throttle),
@@ -1666,6 +1704,8 @@ impl ServerState {
             static_handler: cd.static_handler,
             inline_rules: cd.inline_rules,
             ext_by_name: cd.ext_by_name,
+            proxy_targets: cd.proxy_targets,
+            vhost_proxy_targets: cd.vhost_proxy_targets,
             php_suffixes: cd.php_suffixes,
             acl: cd.acl,
             auth_limiter: old.auth_limiter.clone(),

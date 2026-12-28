@@ -44,10 +44,13 @@ const SAMPLE_EVERY: u64 = 128;
 /// what a crafted query string can force into the log.
 const MAX_URI_BYTES: usize = 200;
 
+#[repr(align(128))]
+struct PaddedTick(AtomicU64);
+
 pub struct PhpSlowLog {
     logger: hj_log::AccessLogger,
-    threshold_us: u64,
-    tick: AtomicU64,
+    threshold: Duration,
+    ticks: [PaddedTick; crate::telemetry::SHARDS],
 }
 
 /// Owned identity for a selected log line. The pipeline retains the original
@@ -82,15 +85,13 @@ impl PreCapture {
     ) -> Self {
         let uri = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
         let uri = bounded_uri(uri).to_owned();
-        // Presence-only scan: a logged-in visitor carries xf_user (remember-me)
-        // and/or xf_session. Values are never extracted.
-        let auth = headers
-            .get(http::header::COOKIE)
-            .map(|v| {
-                let b = v.as_bytes();
-                contains(b, b"xf_user=") || contains(b, b"xf_session=")
-            })
-            .unwrap_or(false);
+        // Presence-only scan across every Cookie header line (HTTP/2 and HTTP/3
+        // may carry multiple Cookie fields): a logged-in visitor carries xf_user
+        // (remember-me) and/or xf_session. Values are never extracted.
+        let auth = headers.get_all(http::header::COOKIE).iter().any(|v| {
+            let b = v.as_bytes();
+            contains(b, b"xf_user=") || contains(b, b"xf_session=")
+        });
         PreCapture {
             method: method.clone(),
             host,
@@ -112,50 +113,87 @@ impl PhpSlowLog {
             hj_log::AccessLogger::spawn(path, hj_log::LogFormat::Common, 64 * 1024 * 1024, 7, true);
         Arc::new(PhpSlowLog {
             logger,
-            threshold_us: threshold_ms.saturating_mul(1000),
-            tick: AtomicU64::new(0),
+            threshold: Duration::from_micros(threshold_ms.saturating_mul(1000)),
+            ticks: std::array::from_fn(|_| PaddedTick(AtomicU64::new(0))),
         })
     }
 
-    /// Decide and (maybe) emit the line for one completed PHP dispatch.
-    /// `timing` is the FIRST attempt's `(acquire, ttfb)` — matching what the
-    /// `lsapi_acquire`/`lsapi_ttfb` histograms record — and is `None` only when
-    /// the backend produced no response byte at all.
-    /// `retry_kind` indicates if this was a retried request (e.g., "preflush", "idempotent_reset")
-    /// or `"-"` for a non-retried first attempt.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
+    /// Select before inspecting the response headers or materializing identity.
+    /// Use first-attempt TTFB, falling back to dispatch only on a pre-byte error.
+    #[inline]
+    pub fn select(
         &self,
-        pre: impl FnOnce() -> PreCapture,
         timing: Option<(Duration, Duration)>,
         dispatch: Duration,
-        status: u16,
+    ) -> Option<Selected<'_>> {
+        let sampled = self
+            .ticks
+            .get(crate::telemetry::shard_index() & (crate::telemetry::SHARDS - 1))
+            .map_or(false, |shard| {
+                shard
+                    .0
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(SAMPLE_EVERY)
+            });
+        let (acquire, ttfb) = timing.unwrap_or((Duration::ZERO, dispatch));
+        let slow = ttfb >= self.threshold;
+        (slow || sampled).then_some(Selected {
+            log: self,
+            slow,
+            acquire,
+            ttfb,
+            dispatch,
+        })
+    }
+
+    /// The writer behind this log, drained at shutdown with the others.
+    pub fn writer(&self) -> &hj_log::AccessLogger {
+        &self.logger
+    }
+
+    /// Re-open the underlying file (SIGUSR1 / logrotate), like the access log.
+    pub fn reopen(&self) {
+        self.logger.reopen();
+    }
+}
+
+/// Only selected dispatches need response metadata and TSV formatting.
+#[must_use]
+pub struct Selected<'a> {
+    log: &'a PhpSlowLog,
+    slow: bool,
+    acquire: Duration,
+    ttfb: Duration,
+    dispatch: Duration,
+}
+
+impl Selected<'_> {
+    #[cold]
+    pub fn record(
+        self,
+        pre: PreCapture,
+        response: &hj_core::Response,
         bytes: u64,
         loopback: bool,
         retry_kind: &str,
-        xf_cache: Option<&str>,
     ) {
-        let sampled = self
-            .tick
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(SAMPLE_EVERY);
-        let dispatch_us = dispatch.as_micros() as u64;
-        let (acquire_us, ttfb_us) = match timing {
-            Some((a, t)) => (a.as_micros() as u64, t.as_micros() as u64),
-            None => (0, dispatch_us),
-        };
-        let slow = ttfb_us >= self.threshold_us;
-        if !(slow || sampled) {
-            return;
-        }
+        let status = response.status().as_u16();
+        // XenForo distinguishes the pre-bootstrap, member and later cache paths.
+        const XF_CACHE: http::HeaderName = http::HeaderName::from_static("x-xf-cache-status");
+        let xf_cache = response
+            .headers()
+            .get(&XF_CACHE)
+            .and_then(|v| v.to_str().ok());
+        let dispatch_us = self.dispatch.as_micros() as u64;
+        let acquire_us = self.acquire.as_micros() as u64;
+        let ttfb_us = self.ttfb.as_micros() as u64;
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let pre = pre();
         let line = format!(
             "{ts_ms}\t{kind}\t{lb}\t{user}\t{method}\t{status}\t{ttfb_us}\t{acquire_us}\t{dispatch_us}\t{bytes}\t{retry}\t{host}\t{uri}\t{reqid}\t{xfcache}",
-            kind = if slow { "slow" } else { "samp" },
+            kind = if self.slow { "slow" } else { "samp" },
             lb = loopback as u8,
             user = if pre.auth { "auth" } else { "guest" },
             method = pre.method.as_str(),
@@ -165,12 +203,7 @@ impl PhpSlowLog {
             reqid = clean(&pre.request_id),
             xfcache = clean(xf_cache.unwrap_or("-")),
         );
-        self.logger.log_line(line);
-    }
-
-    /// Re-open the underlying file (SIGUSR1 / logrotate), like the access log.
-    pub fn reopen(&self) {
-        self.logger.reopen();
+        self.log.logger.log_line(line);
     }
 }
 
@@ -269,17 +302,22 @@ mod tests {
             identities.set(identities.get() + 1);
             PreCapture::from_parts(&parts, "example.test".into(), "0123456789abcdef".into())
         };
+        let cached = http::Response::builder()
+            .status(200)
+            .header("x-xf-cache-status", "PREBHIT")
+            .body(hj_core::Body::Empty)
+            .unwrap();
+        let error = http::Response::builder()
+            .status(502)
+            .body(hj_core::Body::Empty)
+            .unwrap();
         for _ in 0..256 {
-            log.record(
-                identity,
+            if let Some(record) = log.select(
                 Some((Duration::from_micros(2), Duration::from_micros(200))),
                 Duration::from_micros(300),
-                200,
-                64,
-                true,
-                "-",
-                Some("PREBHIT"),
-            );
+            ) {
+                record.record(identity(), &cached, 64, true, "-");
+            }
         }
         assert_eq!(identities.get(), 2);
         for (timing, dispatch) in [
@@ -293,15 +331,12 @@ mod tests {
                 Duration::from_millis(300),
             ),
         ] {
-            log.record(
-                identity,
-                timing,
-                dispatch,
-                502,
+            log.select(timing, dispatch).expect("slow dispatch").record(
+                identity(),
+                &error,
                 0,
                 false,
                 "idempotent_reset",
-                None,
             );
         }
         assert_eq!(identities.get(), 5);
@@ -351,6 +386,9 @@ mod tests {
                 "PREBHIT"
             ]
         );
+        assert_eq!(lines[2][5], "502");
+        assert_eq!(lines[2][10], "idempotent_reset");
+        assert_eq!(lines[2][14], "-");
         assert_eq!(lines[3][6], "300000");
         assert_eq!(lines[3][7], "0");
         println!(

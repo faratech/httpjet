@@ -81,7 +81,7 @@ fn get_regs_from_context(ucontext: *mut c_void) -> Option<(UnwindRegsNative, u64
 }
 
 struct FramehopUnwinder {
-    unwinder: UnwinderNative<Vec<u8>, MustNotAllocateDuringUnwind>,
+    unwinder: UnwinderNative<Vec<u8>>,
     cache: CacheNative<MustNotAllocateDuringUnwind>,
 }
 

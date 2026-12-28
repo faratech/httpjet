@@ -225,6 +225,7 @@ pub(crate) fn allows_for(
 
 /// True when `path` was learned as never opting in (guest cohort), is not pinned off,
 /// and the feature is on.
+#[cfg(test)]
 pub(crate) fn allows(generation: u64, vhost: &str, path: &str, query: &str) -> bool {
     allows_for(generation, vhost, path, query, false)
 }
@@ -282,6 +283,7 @@ pub(crate) fn learn_for(generation: u64, vhost: &str, path: &str, query: &str, m
 }
 
 /// Remember `path` (guest cohort) for [`TTL_SECS`] unless it is pinned off.
+#[cfg(test)]
 pub(crate) fn learn(generation: u64, vhost: &str, path: &str, query: &str) {
     learn_for(generation, vhost, path, query, false);
 }

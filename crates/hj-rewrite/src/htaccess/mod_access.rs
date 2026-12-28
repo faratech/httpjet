@@ -123,19 +123,25 @@ impl HostEntry {
         }
         // Partial dotted-quad (`10`, `10.1`, `10.1.2`): the leading 1-3 octets.
         // Apache also accepts the documented trailing-dot spelling (`10.1.`).
-        let octets: Vec<&str> = token
-            .strip_suffix('.')
-            .unwrap_or(token)
-            .split('.')
-            .collect();
-        if (1..=3).contains(&octets.len()) && octets.iter().all(|o| o.parse::<u8>().is_ok()) {
-            let mut b = [0u8; 4];
-            for (i, o) in octets.iter().enumerate() {
-                b[i] = o.parse().unwrap();
+        let mut b = [0u8; 4];
+        let mut count = 0usize;
+        let mut valid_prefix = true;
+        for part in token.strip_suffix('.').unwrap_or(token).split('.') {
+            if count >= 3 {
+                valid_prefix = false;
+                break;
             }
+            let Ok(octet) = part.parse::<u8>() else {
+                valid_prefix = false;
+                break;
+            };
+            b[count] = octet;
+            count += 1;
+        }
+        if valid_prefix && count > 0 {
             return HostEntry::Net {
                 addr: IpAddr::V4(Ipv4Addr::from(b)),
-                prefix: (octets.len() * 8) as u8,
+                prefix: (count * 8) as u8,
             };
         }
         HostEntry::Unevaluable(token.to_string())

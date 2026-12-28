@@ -1,5 +1,8 @@
 %{!?httpjet_version:%global httpjet_version 0.1.10}
 %{!?httpjet_revision:%global httpjet_revision 11}
+# Keep the carrier readable by RPM 4 clients and the libarchive fixture
+# extractor when a builder defaults to RPM 6 packages.
+%global _rpmformat 4
 Name: httpjet
 Version: %{httpjet_version}
 Release: %{httpjet_revision}

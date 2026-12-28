@@ -147,6 +147,48 @@ impl BufferProgress {
     }
 }
 
+#[cfg(feature = "std")]
+mod deframer_pool {
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    const MIN_CAP: usize = 16 * 1024;
+    const MAX_CAP: usize = 32 * 1024;
+    const POOL_LIMIT: usize = 64;
+
+    std::thread_local! {
+        static POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[inline]
+    pub(super) fn take(min_cap: usize) -> Option<Vec<u8>> {
+        if min_cap > MAX_CAP {
+            return None;
+        }
+        POOL.with(|cell| {
+            let mut p = cell.borrow_mut();
+            let pos = p.iter().rposition(|v| v.capacity() >= min_cap)?;
+            let mut v = p.swap_remove(pos);
+            v.clear();
+            Some(v)
+        })
+    }
+
+    #[inline]
+    pub(super) fn recycle(mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if (MIN_CAP..=MAX_CAP).contains(&cap) {
+            buf.clear();
+            let _ = POOL.try_with(|cell| {
+                let mut p = cell.borrow_mut();
+                if p.len() < POOL_LIMIT {
+                    p.push(buf);
+                }
+            });
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct DeframerVecBuffer {
     /// Buffer of data read from the socket, in the process of being parsed into messages.
@@ -156,6 +198,18 @@ pub(crate) struct DeframerVecBuffer {
 
     /// What size prefix of `buf` is used.
     used: usize,
+}
+
+impl Drop for DeframerVecBuffer {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            let buf = mem::take(&mut self.buf);
+            if buf.capacity() > 0 {
+                deframer_pool::recycle(buf);
+            }
+        }
+    }
 }
 
 impl DeframerVecBuffer {
@@ -237,6 +291,11 @@ impl DeframerVecBuffer {
         }
 
         let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
+        if self.used == 0 && self.buf.capacity() == 0 {
+            if let Some(pooled) = deframer_pool::take(need_capacity) {
+                self.buf = pooled;
+            }
+        }
         if self.buf.capacity() > 32 * 1024 && self.used == 0 {
             self.buf.truncate(0);
             self.buf.shrink_to(need_capacity);
@@ -293,6 +352,11 @@ impl DeframerVecBuffer {
         // Also, reduce the buffer size if there are neither full nor partial messages in it,
         // which usually means that the other side suspended sending data.
         let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
+        if self.used == 0 && self.buf.capacity() == 0 {
+            if let Some(pooled) = deframer_pool::take(need_capacity) {
+                self.buf = pooled;
+            }
+        }
         if need_capacity > self.buf.len() {
             self.buf.resize(need_capacity, 0);
         } else if self.buf.len() > allow_max || (self.used == 0 && self.buf.capacity() > 32 * 1024) {

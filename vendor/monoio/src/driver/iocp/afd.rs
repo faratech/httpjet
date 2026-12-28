@@ -5,18 +5,24 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use windows_sys::Win32::{
-    Foundation::{
-        RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_NOT_FOUND,
-        STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{NtCreateFile, FILE_OPEN},
+        System::IO::NtDeviceIoControlFile,
     },
-    Storage::FileSystem::{
-        NtCreateFile, SetFileCompletionNotificationModes, FILE_OPEN, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, SYNCHRONIZE,
-    },
-    System::WindowsProgramming::{
-        NtDeviceIoControlFile, FILE_SKIP_SET_EVENT_ON_HANDLE, IO_STATUS_BLOCK, IO_STATUS_BLOCK_0,
-        OBJECT_ATTRIBUTES,
+    Win32::{
+        Foundation::{
+            RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_NOT_FOUND,
+            STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            SetFileCompletionNotificationModes, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+        },
+        System::{
+            WindowsProgramming::FILE_SKIP_SET_EVENT_ON_HANDLE,
+            IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0},
+        },
     },
 };
 
@@ -98,7 +104,7 @@ impl Afd {
         };
         let mut device_attributes = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: 0,
+            RootDirectory: std::ptr::null_mut(),
             ObjectName: &mut device_name,
             Attributes: 0,
             SecurityDescriptor: std::ptr::null_mut(),
@@ -159,8 +165,8 @@ impl Afd {
         (*iosb).Anonymous.Status = STATUS_PENDING;
 
         let result = NtDeviceIoControlFile(
-            self.file.as_raw_handle() as HANDLE,
-            0,
+            self.file.as_raw_handle(),
+            std::ptr::null_mut(),
             None,
             overlapped,
             iosb,

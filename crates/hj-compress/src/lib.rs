@@ -157,11 +157,10 @@ impl PreEncoded {
         }
     }
 
-    fn for_body(&self, enc: Encoding, body: &[u8]) -> Option<Bytes> {
-        (self.enc == enc
+    fn matches(&self, enc: Encoding, body: &[u8]) -> bool {
+        self.enc == enc
             && self.identity.as_ptr() == body.as_ptr()
-            && self.identity.len() == body.len())
-        .then(|| self.encoded.clone())
+            && self.identity.len() == body.len()
     }
 }
 
@@ -178,6 +177,8 @@ pub struct Compress {
     level: u32,
     /// zstd level 1-22.
     zstd_level: i32,
+    fast_html_zstd: bool,
+    fast_h3_pages: bool,
     /// brotli quality 0-11.
     brotli_q: u32,
     /// brotli window log.
@@ -212,6 +213,8 @@ impl Default for Compress {
             min_size: DEFAULT_MIN_SIZE,
             level: DEFAULT_LEVEL,
             zstd_level: lv.zstd,
+            fast_html_zstd: false,
+            fast_h3_pages: false,
             brotli_q: lv.brotli_q,
             brotli_lgwin: lv.brotli_lgwin,
             enabled: true,
@@ -236,6 +239,7 @@ impl Compress {
     /// `gzip_level` / `zstd_level` / `brotli_quality` set the levels and
     /// `compressible_types` the eligible content types.
     pub fn from_tuning(tuning: &Tuning) -> Self {
+        let preset = std::env::var("HJ_FAST_HTML_ZSTD").ok();
         let priority: Vec<Encoding> = DEFAULT_PRIORITY
             .iter()
             .copied()
@@ -253,6 +257,8 @@ impl Compress {
             enable_dyn_zstd: tuning.enable_dyn_zstd,
             enable_dyn_brotli: tuning.enable_dyn_brotli,
             zstd_level: tuning.zstd_level as i32,
+            fast_html_zstd: preset.as_deref() == Some("1"),
+            fast_h3_pages: preset.as_deref() == Some("h3"),
             brotli_q: tuning.brotli_quality,
             priority,
             ..Self::default()
@@ -269,7 +275,21 @@ impl Compress {
         }
     }
 
-    /// Encode `input` as `enc` exactly as this transform would encode a buffered body.
+    /// Whether the current settings allow the HTML speed preset. Each
+    /// response still goes through the usual negotiation and eligibility gates.
+    pub fn fast_html_enabled(&self) -> bool {
+        (self.fast_html_zstd || self.fast_h3_pages)
+            && self.enabled
+            && (1..=3).contains(&self.zstd_level)
+            && self.priority.contains(&Encoding::Zstd)
+    }
+
+    /// The protocol-specific setting cannot change shared encodings.
+    pub fn fast_html_h3_only(&self) -> bool {
+        self.fast_h3_pages && self.fast_html_enabled()
+    }
+
+    /// Encode at the configured levels, without a response-specific override.
     pub fn encode_full(&self, enc: Encoding, input: &[u8]) -> Option<Bytes> {
         encode_bytes_transient(enc, input, &self.levels())
     }
@@ -545,12 +565,67 @@ impl Compress {
         }
     }
 
+    fn fast_html(&self, headers: &http::HeaderMap, extensions: &http::Extensions) -> bool {
+        (1..=3).contains(&self.zstd_level)
+            && extensions.get::<hj_core::ProxiedBody>().is_none()
+            // A strong validator names the exact encoded representation.
+            && headers.get_all(ETAG).iter().all(|v| v.as_bytes().starts_with(b"W/"))
+            && headers.get(CONTENT_TYPE).is_some_and(|v| {
+                v.to_str().is_ok_and(|ct| ct_base(ct).eq_ignore_ascii_case("text/html"))
+            })
+    }
+
+    const FAST_HTML_SIZE: std::ops::RangeInclusive<usize> = 16 * 1024..=512 * 1024;
+
+    // Called after negotiation and the normal response gates.
+    fn fast_page(&self, resp: &Response, enc: Encoding) -> bool {
+        self.fast_html_zstd && self.eligible_page(resp, enc)
+    }
+
+    fn eligible_page(&self, resp: &Response, enc: Encoding) -> bool {
+        enc == Encoding::Zstd
+            && match resp.body() {
+                Body::Full(b) => Self::FAST_HTML_SIZE.contains(&b.len()),
+                Body::Stream(_) => resp.extensions().get::<ProgressiveBody>().is_some(),
+                _ => false,
+            }
+            && self.fast_html(resp.headers(), resp.extensions())
+    }
+
+    /// A cache fill that shares one zstd encode between storage and egress.
+    /// The response transform still decides whether the client gets that frame.
+    pub fn encode_zstd_fill(&self, parts: &http::response::Parts, input: &[u8]) -> Option<Bytes> {
+        if self.fast_html_zstd
+            && Self::FAST_HTML_SIZE.contains(&input.len())
+            && self.fast_html(&parts.headers, &parts.extensions)
+            && !parts.headers.contains_key(CONTENT_ENCODING)
+            && !parts.headers.contains_key(http::header::CONTENT_RANGE)
+            && !parts
+                .headers
+                .get_all(CACHE_CONTROL)
+                .iter()
+                .any(has_no_transform)
+            && let Some(encoded) = encoding::encode_fast_html(input)
+        {
+            return Some(encoded);
+        }
+        self.encode_full(Encoding::Zstd, input)
+    }
+
     /// Apply compression to `resp` in place with the chosen `enc`. Assumes
     /// [`Self::should_compress`] already approved it. Sets headers and rewrites
     /// the body. If a codec genuinely fails (zstd allocation only, in practice),
     /// the body is restored and no headers are changed.
     fn apply(&self, resp: &mut Response, enc: Encoding) {
-        let levels = self.levels();
+        self.apply_with_scope(resp, enc, false);
+    }
+
+    fn apply_with_scope(&self, resp: &mut Response, enc: Encoding, h3_page: bool) {
+        let fast = (self.fast_html_zstd || h3_page) && self.eligible_page(resp, enc);
+        let mut levels = self.levels();
+        if fast {
+            levels.zstd = 1;
+        }
 
         let progressive = resp.extensions().get::<ProgressiveBody>().is_some()
             || resp.extensions().get::<SizedProxyStream>().is_some();
@@ -562,12 +637,18 @@ impl Compress {
             .extensions_mut()
             .remove::<PreEncoded>()
             .and_then(|p| match &body {
-                Body::Full(b) => p.for_body(enc, b),
+                Body::Full(b) if p.matches(enc, b) => Some(p.encoded),
                 _ => None,
             });
         let new_body = match body {
-            Body::Full(b) => match pre_encoded.or_else(|| encode_bytes_transient(enc, &b, &levels))
-            {
+            Body::Full(b) => match pre_encoded.or_else(|| {
+                if fast {
+                    encoding::encode_fast_html(&b)
+                        .or_else(|| encode_bytes_transient(enc, &b, &levels))
+                } else {
+                    encode_bytes_transient(enc, &b, &levels)
+                }
+            }) {
                 Some(c) => {
                     resp.extensions_mut().insert(hj_core::FreshBody::of(&c));
                     Body::Full(c)
@@ -578,12 +659,20 @@ impl Compress {
                 }
             },
             Body::Stream(s) => {
+                let stream = match CompressStream::try_new(s, enc, &levels) {
+                    Ok(stream) => stream,
+                    Err(s) => {
+                        *resp.body_mut() = Body::Stream(s);
+                        return;
+                    }
+                };
                 let declared = resp.headers_mut().remove(CONTENT_LENGTH);
-                let stream = CompressStream::new(s, enc, &levels);
                 let stream = if proxied {
                     // #866 streams this body unbuffered; batching here would hold a
                     // sub-32 KiB burst until EOF (#889).
                     stream.flush_when_idle()
+                } else if fast {
+                    stream.flush_fast_html()
                 } else if progressive {
                     stream.flush_first_when_idle()
                 } else {
@@ -683,8 +772,14 @@ impl Compress {
             && resp
                 .extensions()
                 .get::<PreEncoded>()
-                .is_none_or(|pre| pre.for_body(enc, &identity).is_none())
-            && let Some(encoded) = stream::encode_in_slices(enc, &identity, &self.levels()).await
+                .is_none_or(|pre| !pre.matches(enc, &identity))
+            && let Some(encoded) = {
+                let mut levels = self.levels();
+                if self.fast_page(resp, enc) {
+                    levels.zstd = 1;
+                }
+                stream::encode_in_slices(enc, &identity, &levels).await
+            }
         {
             *resp.body_mut() = Body::Full(identity.clone());
             resp.extensions_mut()
@@ -725,6 +820,19 @@ impl Compress {
     /// Synchronous response compression entry point used directly by the
     /// response-transform pipeline to avoid `#[async_trait]` `Box::pin` overhead.
     pub fn transform_sync(&self, ctx: &ReqCtx, resp: &mut Response) {
+        self.transform_scoped(ctx, resp, false);
+    }
+
+    /// Final PHP egress, after the cache has made its own encoding decisions.
+    /// Never use the H3-only preset for static variants or shared cache fills.
+    pub fn transform_php_page(&self, ctx: &ReqCtx, resp: &mut Response) {
+        let h3 = self.fast_h3_pages
+            && ctx.protocol == hj_core::Proto::Http3
+            && matches!(resp.body(), Body::Full(_));
+        self.transform_scoped(ctx, resp, h3);
+    }
+
+    fn transform_scoped(&self, ctx: &ReqCtx, resp: &mut Response, h3_page: bool) {
         // (CF_SEND_ZSTD) For a trusted-proxy peer, ignore the forwarded Accept-Encoding and
         // negotiate as if the client sent `zstd` — CF decodes our zstd and re-encodes per
         // browser at its edge, and zstd is the cheapest form for us to produce. Untrusted
@@ -748,7 +856,7 @@ impl Compress {
             if matches!(resp.body(), Body::Empty) {
                 self.apply_bodyless(resp, enc);
             } else {
-                self.apply(resp, enc);
+                self.apply_with_scope(resp, enc, h3_page);
             }
             tracing::trace!(vhost = %ctx.vhost_name, codec = enc.token(), "compressed response");
         }
@@ -1140,6 +1248,186 @@ mod tests {
         r.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
         r
+    }
+
+    #[tokio::test]
+    async fn fast_html_keeps_negotiation_and_content_intact() {
+        let speed = Compress {
+            fast_html_zstd: true,
+            ..Compress::new()
+        };
+        let input = b"<html><p>a page for visitors</p></html>".repeat(2000);
+        let mut response = resp_with("Text/HTML; charset=utf-8", input.clone());
+        assert!(speed.fast_page(&response, Encoding::Zstd));
+        assert!(!speed.fast_page(&response, Encoding::Brotli));
+        assert!(!Compress::new().fast_page(&response, Encoding::Zstd));
+        assert!(!speed.fast_page(&resp_with("text/html", vec![0; 16383]), Encoding::Zstd));
+        assert!(!speed.fast_page(&resp_with("text/html", vec![0; 524289]), Encoding::Zstd));
+        assert!(!speed.fast_page(&resp_with("text/css", input.clone()), Encoding::Zstd));
+        let strong = Compress {
+            zstd_level: 8,
+            fast_html_zstd: true,
+            ..Compress::new()
+        };
+        assert!(!strong.fast_page(&response, Encoding::Zstd));
+        assert!(speed.fast_html_enabled());
+        assert!(!strong.fast_html_enabled());
+        assert!(!Compress::new().fast_html_enabled());
+        response.extensions_mut().insert(hj_core::ProxiedBody);
+        assert!(!speed.fast_page(&response, Encoding::Zstd));
+        response.extensions_mut().remove::<hj_core::ProxiedBody>();
+        response
+            .headers_mut()
+            .insert(ETAG, HeaderValue::from_static("\"file;;;\""));
+        assert!(!speed.fast_page(&response, Encoding::Zstd));
+        response
+            .headers_mut()
+            .insert(ETAG, HeaderValue::from_static("W/\"page\""));
+        assert!(speed.fast_page(&response, Encoding::Zstd));
+        assert_eq!(speed.should_compress(&response, "identity"), None);
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-transform"));
+        assert_eq!(speed.should_compress(&response, "zstd"), None);
+        response.headers_mut().remove(CACHE_CONTROL);
+        speed.transform_sync(&make_ctx("zstd"), &mut response);
+        let wire = body_collect(response.into_body()).await;
+        assert_eq!(wire, crate::encoding::encode_fast_html(&input).unwrap());
+        assert_eq!(unzstd(&wire), input);
+        let mut standard = resp_with("text/html", input.clone());
+        Compress::new().transform_sync(&make_ctx("zstd"), &mut standard);
+        assert_eq!(
+            body_collect(standard.into_body()).await,
+            crate::encoding::zstd_bytes_level(&input, 3).unwrap()
+        );
+        let mut sliced = resp_with("text/html", input.clone());
+        speed
+            .transform_in_slices(&make_ctx("zstd"), &mut sliced)
+            .await;
+        assert_eq!(unzstd(&body_collect(sliced.into_body()).await), input);
+    }
+
+    #[test]
+    fn h3_page_preset_leaves_tcp_and_shared_cache_frames_unchanged() {
+        let fast = Compress {
+            fast_h3_pages: true,
+            ..Compress::new()
+        };
+        let input: Vec<u8> = (0..2500)
+            .flat_map(|i| {
+                format!("<div class=\"row\">item {i} value {}</div>\n", i % 71).into_bytes()
+            })
+            .collect();
+        let ordinary = Compress::new().encode_full(Encoding::Zstd, &input).unwrap();
+        let tuned = encoding::encode_fast_html(&input).unwrap();
+        assert_ne!(ordinary, tuned);
+        let mut ctx = make_ctx("zstd");
+        use hj_core::Proto::{Http1, Http2, Http3};
+        for proto in [Http2, Http3, Http1, Http2] {
+            ctx.protocol = proto;
+            let mut resp = resp_with("text/html", input.clone());
+            fast.transform_php_page(&ctx, &mut resp);
+            let Body::Full(sent) = resp.body() else {
+                panic!()
+            };
+            assert_eq!(sent, if proto == Http3 { &tuned } else { &ordinary });
+        }
+        ctx.protocol = Http3;
+        let mut shared = resp_with("text/html", input.clone());
+        fast.transform_sync(&ctx, &mut shared);
+        let Body::Full(bytes) = shared.body() else {
+            panic!()
+        };
+        assert_eq!(bytes, &ordinary);
+        let (parts, _) = resp_with("text/html", input.clone()).into_parts();
+        assert_eq!(fast.encode_zstd_fill(&parts, &input).unwrap(), ordinary);
+        assert!(fast.fast_html_h3_only());
+    }
+
+    #[test]
+    fn inline_fill_and_egress_share_the_fast_frame_only_for_eligible_pages() {
+        let speed = Compress {
+            fast_html_zstd: true,
+            ..Compress::new()
+        };
+        let input: Vec<u8> = (0..3100)
+            .flat_map(|i| {
+                format!("<p id=\"{i}\">inline cache variant {}</p>\n", i % 83).into_bytes()
+            })
+            .collect();
+        let resp = resp_with("text/html; charset=utf-8", input.clone());
+        let (mut parts, body) = resp.into_parts();
+        let regular = speed.encode_full(Encoding::Zstd, &input).unwrap();
+        let fast = speed.encode_zstd_fill(&parts, &input).unwrap();
+        assert_eq!(fast, encoding::encode_fast_html(&input).unwrap());
+        assert_eq!(unzstd(&fast), input);
+        assert_ne!(fast, regular);
+        for (header, value) in [
+            (ETAG, "\"strong\""),
+            (CACHE_CONTROL, "public, no-transform"),
+            (CONTENT_ENCODING, "gzip"),
+            (http::header::CONTENT_RANGE, "bytes 0-1/55"),
+        ] {
+            parts
+                .headers
+                .insert(header.clone(), HeaderValue::from_static(value));
+            assert_eq!(speed.encode_zstd_fill(&parts, &input).unwrap(), regular);
+            parts.headers.remove(header);
+        }
+        let mut response = Response::from_parts(parts, body);
+        let Body::Full(identity) = response.body() else {
+            panic!()
+        };
+        let shared = PreEncoded::new(Encoding::Zstd, identity.clone(), fast.clone());
+        response.extensions_mut().insert(shared);
+        speed.transform_sync(&make_ctx("zstd"), &mut response);
+        let Body::Full(sent) = response.body() else {
+            panic!()
+        };
+        assert_eq!(
+            sent.as_ptr(),
+            fast.as_ptr(),
+            "the fill must not be encoded twice"
+        );
+        assert_eq!(sent, &fast);
+    }
+
+    #[tokio::test]
+    async fn progressive_fast_html_clears_the_hint_before_encoder_reuse() {
+        use http_body_util::{BodyExt, Full};
+        let plain = Compress {
+            zstd_level: 1,
+            ..Compress::new()
+        };
+        let speed = Compress {
+            fast_html_zstd: true,
+            ..Compress::new()
+        };
+        let payload: Vec<_> = (0..10000)
+            .flat_map(|i| format!("<p>line {i}</p>\n").into_bytes())
+            .collect();
+        let page = || {
+            let stream = Full::new(Bytes::copy_from_slice(&payload))
+                .map_err(|e| -> hj_core::BoxError { match e {} })
+                .boxed();
+            let mut response = http::Response::new(Body::Stream(stream));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            response.extensions_mut().insert(ProgressiveBody);
+            response
+        };
+        let mut control = None;
+        for c in [&plain, &speed, &plain] {
+            let mut response = page();
+            c.transform_sync(&make_ctx("zstd"), &mut response);
+            assert_eq!(response.headers()[CONTENT_ENCODING], "zstd");
+            let wire = body_collect(response.into_body()).await;
+            assert_eq!(unzstd(&wire), payload);
+            if !c.fast_html_zstd {
+                assert_eq!(control.get_or_insert_with(|| wire.clone()), &wire);
+            }
+        }
     }
 
     #[test]

@@ -94,6 +94,12 @@ const READY_EMPTY_YIELD_INTERVAL: usize = 64;
 /// returns the final trailer/epilogue bytes (mandatory — skipping it truncates
 /// the stream).
 pub(crate) trait BlockEncoder: Send + Sync {
+    /// An encoder with its own input buffer can absorb the first small
+    /// progressive frames without emitting a block or retaining their leases.
+    fn stage_prefix(&mut self, _input: &[u8]) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Compress `buf`, flush, and return any bytes the encoder produced.
     fn write_block(&mut self, buf: &[u8]) -> io::Result<Vec<u8>>;
     /// Compress `buf` without closing a block; returns what the encoder chose to emit.
@@ -106,7 +112,7 @@ pub(crate) trait BlockEncoder: Send + Sync {
         self.write(buf)
     }
     /// Advisory only, before the first write. No promised frame length.
-    fn expect_size(&mut self, _bytes: u32) {}
+    fn expect_size(&mut self, _bytes: u32, _fast_html: bool) {}
     /// Finalize the stream, returning the trailing bytes.
     fn finish(self: Box<Self>) -> io::Result<Vec<u8>>;
 }
@@ -219,6 +225,10 @@ impl Drop for GzipEnc {
         if let Some(comp) = self.compress.take() {
             return_gzip_compress(self.level, comp);
         }
+        let sink = std::mem::take(&mut self.sink);
+        if sink.capacity() > 0 {
+            STREAM_OUT.give_buf(sink, STREAM_OUT_KEEP);
+        }
     }
 }
 
@@ -276,11 +286,20 @@ fn take_zstd_stream_encoder(level: i32) -> io::Result<RawZstdEncoder<'static>> {
 
 /// Return a context whose frame finished cleanly; `reinit` resets the session and keeps the
 /// level. One dropped mid-stream (client gone) is simply freed.
-fn return_zstd_stream_encoder(level: i32, mut enc: RawZstdEncoder<'static>, hinted: bool) {
+fn return_zstd_stream_encoder(
+    level: i32,
+    mut enc: RawZstdEncoder<'static>,
+    hinted: bool,
+    long_matches: bool,
+) {
     if enc.reinit().is_err()
         || (hinted
             && enc
                 .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(0))
+                .is_err())
+        || (long_matches
+            && enc
+                .set_parameter(zstd::zstd_safe::CParameter::MinMatch(0))
                 .is_err())
     {
         return;
@@ -296,12 +315,27 @@ fn return_zstd_stream_encoder(level: i32, mut enc: RawZstdEncoder<'static>, hint
 /// A pooled raw encoder that writes into its sink directly. `zstd::stream::write::Encoder`
 /// makes the same frames, but through a 32 KiB buffer that every stream allocates anew.
 struct ZstdEnc {
-    enc: RawZstdEncoder<'static>,
+    enc: Option<RawZstdEncoder<'static>>,
     sink: Vec<u8>,
     level: i32,
-    /// The context carries [`PROGRESSIVE_SIZE_HINT`], to be cleared before it is pooled.
+    /// Both parameters survive a session reset. Undo only those set
+    /// on this stream before making the encoder available for reuse.
     hinted: bool,
+    long_matches: bool,
 }
+
+impl Drop for ZstdEnc {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            return_zstd_stream_encoder(self.level, enc, self.hinted, self.long_matches);
+        }
+        let sink = std::mem::take(&mut self.sink);
+        if sink.capacity() > 0 {
+            STREAM_OUT.give_buf(sink, STREAM_OUT_KEEP);
+        }
+    }
+}
+
 impl ZstdEnc {
     /// One call of the codec, with room for output behind what the sink holds.
     fn step(
@@ -311,14 +345,14 @@ impl ZstdEnc {
             &mut OutBuffer<'_, Vec<u8>>,
         ) -> io::Result<usize>,
     ) -> io::Result<usize> {
+        let Some(enc) = self.enc.as_mut() else {
+            return Err(io::Error::other("zstd encoder missing"));
+        };
         if self.sink.capacity() - self.sink.len() < 1024 {
             self.sink.reserve(SINK_ROOM);
         }
         let at = self.sink.len();
-        call(
-            &mut self.enc,
-            &mut OutBuffer::around_pos(&mut self.sink, at),
-        )
+        call(enc, &mut OutBuffer::around_pos(&mut self.sink, at))
     }
 
     fn feed(&mut self, buf: &[u8]) -> io::Result<()> {
@@ -331,6 +365,11 @@ impl ZstdEnc {
 }
 
 impl BlockEncoder for ZstdEnc {
+    fn stage_prefix(&mut self, input: &[u8]) -> io::Result<bool> {
+        self.feed(input)?;
+        Ok(true)
+    }
+
     fn write_block(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
         self.feed(buf)?;
         while self.step(|enc, out| enc.flush(out))? != 0 {}
@@ -343,64 +382,115 @@ impl BlockEncoder for ZstdEnc {
         }
         Ok(std::mem::replace(&mut self.sink, next_sink(buf.len())))
     }
-    fn expect_size(&mut self, bytes: u32) {
-        self.hinted |= self
-            .enc
+    fn expect_size(&mut self, bytes: u32, fast_html: bool) {
+        let Some(enc) = self.enc.as_mut() else {
+            return;
+        };
+        self.hinted |= enc
             .set_parameter(zstd::zstd_safe::CParameter::SrcSizeHint(bytes))
             .is_ok();
+        if fast_html {
+            self.long_matches |= enc
+                .set_parameter(zstd::zstd_safe::CParameter::MinMatch(7))
+                .is_ok();
+        }
     }
     fn finish(mut self: Box<Self>) -> io::Result<Vec<u8>> {
         while self.step(|enc, out| enc.finish(out, false))? != 0 {}
-        let ZstdEnc {
-            enc,
-            sink,
-            level,
-            hinted,
-        } = *self;
-        return_zstd_stream_encoder(level, enc, hinted);
-        Ok(sink)
+        if let Some(enc) = self.enc.take() {
+            return_zstd_stream_encoder(self.level, enc, self.hinted, self.long_matches);
+        }
+        Ok(std::mem::take(&mut self.sink))
     }
 }
 
-struct BrotliEnc(BrotliWriter<Vec<u8>>);
+/// Sink for [`BrotliEnc`] that returns its pooled `Vec<u8>` to [`STREAM_OUT`]
+/// on drop and suppresses writes from `BrotliWriter::drop`'s abandoned FINISH
+/// flush when a streaming response is cancelled mid-body.
+struct BrotliSink {
+    buf: Vec<u8>,
+    active: bool,
+}
+
+impl io::Write for BrotliSink {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.active {
+            self.buf.extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BrotliSink {
+    fn drop(&mut self) {
+        let sink = std::mem::take(&mut self.buf);
+        if sink.capacity() > 0 {
+            STREAM_OUT.give_buf(sink, STREAM_OUT_KEEP);
+        }
+    }
+}
+
+struct BrotliEnc(BrotliWriter<BrotliSink>);
 impl BlockEncoder for BrotliEnc {
     fn write_block(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
-        self.0.write_all(buf)?;
-        self.0.flush()?;
-        Ok(std::mem::replace(self.0.get_mut(), next_sink(buf.len())))
+        self.0.get_mut().active = true;
+        let res = self.0.write_all(buf).and_then(|()| self.0.flush());
+        self.0.get_mut().active = false;
+        res?;
+        Ok(std::mem::replace(
+            &mut self.0.get_mut().buf,
+            next_sink(buf.len()),
+        ))
     }
     fn write_unflushed(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
-        self.0.write_all(buf)?;
-        if self.0.get_ref().is_empty() {
+        self.0.get_mut().active = true;
+        let res = self.0.write_all(buf);
+        self.0.get_mut().active = false;
+        res?;
+        if self.0.get_ref().buf.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(std::mem::replace(self.0.get_mut(), next_sink(buf.len())))
+        Ok(std::mem::replace(
+            &mut self.0.get_mut().buf,
+            next_sink(buf.len()),
+        ))
     }
-    fn finish(self: Box<Self>) -> io::Result<Vec<u8>> {
+    fn finish(mut self: Box<Self>) -> io::Result<Vec<u8>> {
         // `into_inner` performs the brotli FINISH operation before returning.
+        self.0.get_mut().active = true;
         let BrotliEnc(w) = *self;
-        Ok(w.into_inner())
+        let mut sink = w.into_inner();
+        Ok(std::mem::take(&mut sink.buf))
     }
 }
 
 /// Input given to the codec between two yields of [`encode_in_slices`].
 const ENCODE_SLICE: usize = 64 * 1024;
 
-fn block_encoder(enc: Encoding, levels: &Levels) -> Box<dyn BlockEncoder> {
+fn block_encoder(enc: Encoding, levels: &Levels) -> Option<Box<dyn BlockEncoder>> {
     match enc {
-        Encoding::Gzip => Box::new(GzipEnc::new(levels.gzip)),
-        Encoding::Zstd => Box::new(ZstdEnc {
-            enc: take_zstd_stream_encoder(levels.zstd)
-                .expect("zstd encoder init is infallible for a valid level"),
+        Encoding::Gzip => Some(Box::new(GzipEnc::new(levels.gzip))),
+        Encoding::Zstd => Some(Box::new(ZstdEnc {
+            enc: Some(take_zstd_stream_encoder(levels.zstd).ok()?),
             sink: next_sink(SINK_ROOM),
             level: levels.zstd,
             hinted: false,
-        }),
-        Encoding::Brotli => Box::new(BrotliEnc(brotli_writer(
-            next_sink(SINK_ROOM),
+            long_matches: false,
+        })),
+        Encoding::Brotli => Some(Box::new(BrotliEnc(brotli_writer(
+            BrotliSink {
+                buf: next_sink(SINK_ROOM),
+                active: false,
+            },
             levels.brotli_q,
             levels.brotli_lgwin,
-        ))),
+        )))),
     }
 }
 
@@ -413,7 +503,7 @@ pub(crate) async fn encode_in_slices(
     input: &[u8],
     levels: &Levels,
 ) -> Option<Vec<u8>> {
-    let mut encoder = block_encoder(enc, levels);
+    let mut encoder = block_encoder(enc, levels)?;
     let mut out = Vec::with_capacity(input.len() / 4 + 64);
     let mut slices = input.chunks(ENCODE_SLICE).peekable();
     while let Some(slice) = slices.next() {
@@ -454,6 +544,8 @@ pub struct CompressStream {
     /// (#326) Upstream bytes accumulated but not yet written to the encoder;
     /// flushed as one block once it reaches [`FLUSH_THRESHOLD`] or at EOF.
     pending_in: Vec<u8>,
+    /// Initial bytes already copied into the codec, still awaiting a flush.
+    staged_prefix_len: usize,
     /// Emit the first block as soon as the upstream stalls instead of waiting for a
     /// full batch (see [`CompressStream::flush_first_when_idle`]).
     flush_first_when_idle: bool,
@@ -468,18 +560,29 @@ pub struct CompressStream {
 }
 
 impl CompressStream {
-    /// Wrap `inner` with an incremental encoder for `enc` at the given `levels`.
-    pub fn new(inner: StreamBody, enc: Encoding, levels: &Levels) -> Self {
-        let encoder = block_encoder(enc, levels);
-        CompressStream {
+    /// Wrap `inner` with an incremental encoder for `enc` at the given `levels`,
+    /// returning the unmodified `inner` stream if encoder creation fails (e.g. OOM).
+    pub fn try_new(inner: StreamBody, enc: Encoding, levels: &Levels) -> Result<Self, StreamBody> {
+        let Some(encoder) = block_encoder(enc, levels) else {
+            return Err(inner);
+        };
+        Ok(CompressStream {
             inner,
             state: EncState::Active(encoder),
             pending_in: Vec::new(),
+            staged_prefix_len: 0,
             flush_first_when_idle: false,
             flush_when_idle: false,
             unbatched_rest: false,
             skipped_empty_frames: 0,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new(inner: StreamBody, enc: Encoding, levels: &Levels) -> Self {
+        Self::try_new(inner, enc, levels)
+            .ok()
+            .expect("test block_encoder init")
     }
 
     /// For a body the backend is still producing (`crate::ProgressiveBody`): its first
@@ -489,9 +592,17 @@ impl CompressStream {
     /// progressive template pages (115 KiB, aarch64) batching it here in 32 KiB blocks cost a
     /// fifth more CPU than the buffered miss, in cache misses on a second copy of the
     /// body. The encoder takes each frame as it arrives and closes its own blocks.
-    pub fn flush_first_when_idle(mut self) -> Self {
+    pub fn flush_first_when_idle(self) -> Self {
+        self.progressive(PROGRESSIVE_SIZE_HINT, false)
+    }
+
+    pub(super) fn flush_fast_html(self) -> Self {
+        self.progressive(256 * 1024, true)
+    }
+
+    fn progressive(mut self, size_hint: u32, fast_html: bool) -> Self {
         if let EncState::Active(enc) = &mut self.state {
-            enc.expect_size(PROGRESSIVE_SIZE_HINT);
+            enc.expect_size(size_hint, fast_html);
         }
         self.flush_first_when_idle = true;
         self.unbatched_rest = true;
@@ -502,7 +613,7 @@ impl CompressStream {
         if (1..=8 * 1024 * 1024).contains(&bytes)
             && let EncState::Active(encoder) = &mut self.state
         {
-            encoder.expect_size(bytes as u32);
+            encoder.expect_size(bytes as u32, false);
         }
         self
     }
@@ -542,12 +653,13 @@ impl Body for CompressStream {
                     match Pin::new(&mut self.inner).poll_frame(cx) {
                         Poll::Pending => {
                             if !(self.flush_first_when_idle || self.flush_when_idle)
-                                || self.pending_in.is_empty()
+                                || (self.pending_in.is_empty() && self.staged_prefix_len == 0)
                             {
                                 return Poll::Pending;
                             }
                             let this = &mut *self;
                             this.flush_first_when_idle = false;
+                            this.staged_prefix_len = 0;
                             let EncState::Active(enc) = &mut this.state else {
                                 unreachable!("state is Active in this arm");
                             };
@@ -580,11 +692,12 @@ impl Body for CompressStream {
                                     // finish; concatenate both outputs into the single terminal
                                     // chunk ([final block][epilogue]) before the trailers.
                                     let pending = std::mem::take(&mut self.pending_in);
-                                    let written = if pending.is_empty() {
-                                        Ok(Vec::new())
-                                    } else {
-                                        enc.write_block(&pending)
-                                    };
+                                    let written =
+                                        if pending.is_empty() && self.staged_prefix_len == 0 {
+                                            Ok(Vec::new())
+                                        } else {
+                                            enc.write_block(&pending)
+                                        };
                                     STREAM_OUT.give_buf(pending, STREAM_OUT_KEEP);
                                     let block = match written {
                                         Ok(b) => b,
@@ -639,8 +752,26 @@ impl Body for CompressStream {
                                     }
                                 }
                             }
-                            let direct =
-                                self.pending_in.is_empty() && data.len() >= FLUSH_THRESHOLD;
+                            // Preserve the original flush boundary (including the
+                            // entire frame which crosses it). Zstd can consume a
+                            // short prefix now, freeing the upstream slab immediately.
+                            let reaches_block =
+                                data.len() >= FLUSH_THRESHOLD - self.staged_prefix_len;
+                            let direct = self.pending_in.is_empty() && reaches_block;
+                            if self.flush_first_when_idle
+                                && !direct
+                                && self.pending_in.is_empty()
+                                && let EncState::Active(enc) = &mut self.state
+                            {
+                                match enc.stage_prefix(&data) {
+                                    Ok(true) => {
+                                        self.staged_prefix_len += data.len();
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
+                                }
+                            }
                             if !direct {
                                 if self.pending_in.capacity() == 0 {
                                     self.pending_in =
@@ -653,6 +784,7 @@ impl Body for CompressStream {
                             }
                             let this = &mut *self;
                             this.flush_first_when_idle = false;
+                            this.staged_prefix_len = 0;
                             let EncState::Active(enc) = &mut this.state else {
                                 unreachable!("state is Active in this arm");
                             };
@@ -680,7 +812,7 @@ impl Body for CompressStream {
                                 std::mem::replace(&mut self.state, EncState::Done)
                             {
                                 let pending = std::mem::take(&mut self.pending_in);
-                                let written = if pending.is_empty() {
+                                let written = if pending.is_empty() && self.staged_prefix_len == 0 {
                                     Ok(Vec::new())
                                 } else {
                                     enc.write_block(&pending)
@@ -1040,10 +1172,11 @@ mod tests {
                     let mut reference =
                         zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
                     let mut ours = ZstdEnc {
-                        enc: RawZstdEncoder::new(level).unwrap(),
+                        enc: Some(RawZstdEncoder::new(level).unwrap()),
                         sink: Vec::new(),
                         level,
                         hinted: false,
+                        long_matches: false,
                     };
                     let mut got = Vec::new();
                     for (i, chunk) in body.chunks(piece).enumerate() {
@@ -1131,12 +1264,20 @@ mod tests {
             let mut per_frame: Box<dyn BlockEncoder> = match enc {
                 Encoding::Gzip => Box::new(GzipEnc::new(6)),
                 Encoding::Zstd => Box::new(ZstdEnc {
-                    enc: RawZstdEncoder::new(3).unwrap(),
+                    enc: Some(RawZstdEncoder::new(3).unwrap()),
                     sink: Vec::new(),
                     level: 3,
                     hinted: false,
+                    long_matches: false,
                 }),
-                Encoding::Brotli => Box::new(BrotliEnc(brotli_writer(Vec::new(), 5, 19))),
+                Encoding::Brotli => Box::new(BrotliEnc(brotli_writer(
+                    BrotliSink {
+                        buf: Vec::new(),
+                        active: false,
+                    },
+                    5,
+                    19,
+                ))),
             };
             let mut ref_len = 0usize;
             for c in &chunks {
@@ -1202,6 +1343,96 @@ mod tests {
                 return Poll::Ready(Some(Ok(Frame::trailers(t))));
             }
             Poll::Ready(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_zstd_prefix_releases_the_slab_and_survives_yield_or_cancellation() {
+        let prefix = Bytes::from(vec![0x5a; 1024]);
+        for cancel in [true, false] {
+            let mut frames = vec![prefix.clone()];
+            frames.extend(std::iter::repeat_n(
+                Bytes::new(),
+                READY_EMPTY_YIELD_INTERVAL,
+            ));
+            frames.push(Bytes::from_static(b"tail"));
+            let inner = into_stream_body(futures_like::iter_body(frames));
+            let mut stream = CompressStream::new(inner, Encoding::Zstd, &Levels::default())
+                .flush_first_when_idle();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(Pin::new(&mut stream).poll_frame(&mut cx).is_pending());
+            assert!(prefix.is_unique(), "the producer can reuse its slab");
+            assert_eq!(stream.staged_prefix_len, prefix.len());
+            assert_eq!(stream.pending_in.capacity(), 0);
+            if cancel {
+                drop(stream);
+            } else {
+                let wire = stream.collect().await.unwrap().to_bytes();
+                assert_eq!(unzstd(&wire), [prefix.as_ref(), b"tail"].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_zstd_short_prefix_keeps_wire_boundaries_without_a_second_buffer() {
+        for chunks in [
+            vec![800, 400, 700],
+            vec![4096, 8192, FLUSH_THRESHOLD - 12288],
+            vec![4096, FLUSH_THRESHOLD * 2, 144],
+        ] {
+            let payload: Vec<u8> = (0..chunks.iter().sum::<usize>())
+                .map(|i| (i % 241) as u8)
+                .collect();
+            for trailers in [false, true] {
+                let mut pos = 0;
+                let source = DataThenTrailers {
+                    chunks: chunks
+                        .iter()
+                        .map(|&len| {
+                            let from = pos;
+                            pos += len;
+                            Bytes::copy_from_slice(&payload[from..pos])
+                        })
+                        .collect(),
+                    trailers: trailers.then(http::HeaderMap::new),
+                };
+                let levels = Levels::default();
+                let mut body =
+                    CompressStream::new(into_stream_body(source), Encoding::Zstd, &levels)
+                        .flush_first_when_idle();
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let mut wire = Vec::new();
+                let mut seen_trailers = false;
+                while let Poll::Ready(Some(frame)) = Pin::new(&mut body).poll_frame(&mut cx) {
+                    assert_eq!(body.pending_in.capacity(), 0);
+                    assert!(!seen_trailers);
+                    let f = frame.unwrap();
+                    if let Some(bytes) = f.data_ref() {
+                        wire.extend_from_slice(bytes);
+                    } else {
+                        seen_trailers = f.is_trailers();
+                    }
+                }
+                assert_eq!(seen_trailers, trailers);
+                assert_eq!(unzstd(&wire), payload);
+                // Reference the prior path: a single contiguous first batch.
+                let mut encoder = block_encoder(Encoding::Zstd, &levels).unwrap();
+                encoder.expect_size(PROGRESSIVE_SIZE_HINT, false);
+                let mut boundary = 0;
+                for &n in &chunks {
+                    boundary += n;
+                    if boundary >= FLUSH_THRESHOLD {
+                        break;
+                    }
+                }
+                let (head, tail) = payload.split_at(boundary);
+                let mut expected = encoder.write_block(head).unwrap();
+                if !tail.is_empty() {
+                    expected.extend(encoder.write(tail).unwrap());
+                }
+                expected.extend(encoder.finish().unwrap());
+                assert_eq!(wire, expected);
+            }
         }
     }
 
@@ -1294,14 +1525,24 @@ mod tests {
         use std::task::Waker;
         let first = Bytes::from(b"<head>early</head>".repeat(100));
         let rest = Bytes::from(b"<p>late body</p>".repeat(3000));
-        for (idle_flush, expect_early) in [(true, true), (false, false)] {
+        for (idle_flush, fast) in [(true, true), (true, false), (false, false)] {
             let inner = into_stream_body(StallAfterFirst {
                 step: 0,
                 first: first.clone(),
                 rest: rest.clone(),
             });
-            let stream = CompressStream::new(inner, Encoding::Zstd, &Levels::default());
-            let mut body = if idle_flush {
+            let levels = if fast {
+                Levels {
+                    zstd: 1,
+                    ..Levels::default()
+                }
+            } else {
+                Levels::default()
+            };
+            let stream = CompressStream::new(inner, Encoding::Zstd, &levels);
+            let mut body = if fast {
+                stream.flush_fast_html()
+            } else if idle_flush {
                 stream.flush_first_when_idle()
             } else {
                 stream
@@ -1311,8 +1552,8 @@ mod tests {
             let first_poll = Pin::new(&mut body).poll_frame(&mut cx);
             assert_eq!(
                 matches!(first_poll, Poll::Ready(Some(Ok(_)))),
-                expect_early,
-                "idle_flush={idle_flush}: first block before the stall ends"
+                idle_flush,
+                "idle_flush={idle_flush} fast={fast}: first block before the stall ends"
             );
             let mut out = match first_poll {
                 Poll::Ready(Some(Ok(f))) => f.into_data().unwrap().to_vec(),
@@ -1392,6 +1633,84 @@ mod tests {
             .read_to_end(&mut plain)
             .unwrap();
         assert_eq!(plain, lines.concat());
+    }
+
+    #[test]
+    fn dropped_mid_stream_zstd_and_gzip_encoders_return_to_pool_and_reinit_cleanly() {
+        let level_zstd = 3;
+        let level_gzip = 6;
+        // Drop a mid-stream ZstdEnc after setting size hints and feeding partial data.
+        {
+            let mut enc = block_encoder(
+                Encoding::Zstd,
+                &Levels {
+                    zstd: level_zstd,
+                    ..Levels::default()
+                },
+            )
+            .unwrap();
+            enc.expect_size(64 * 1024, true);
+            let _ = enc.write(b"partial aborted stream payload").unwrap();
+            drop(enc);
+        }
+        assert!(
+            ZSTD_STREAM_POOL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|(l, _)| *l == level_zstd),
+            "mid-stream dropped ZstdEnc must return its encoder to ZSTD_STREAM_POOL"
+        );
+        // Subsequent stream reusing that encoder must produce a valid independent frame.
+        let mut enc2 = block_encoder(
+            Encoding::Zstd,
+            &Levels {
+                zstd: level_zstd,
+                ..Levels::default()
+            },
+        )
+        .unwrap();
+        let mut out = enc2.write_block(b"fresh zstd frame after abort").unwrap();
+        out.extend_from_slice(&enc2.finish().unwrap());
+        let decoded = zstd::stream::decode_all(out.as_slice()).unwrap();
+        assert_eq!(decoded, b"fresh zstd frame after abort");
+
+        // Same for GzipEnc: mid-stream drop returns both compressor and sink cleanly.
+        {
+            let mut gz = block_encoder(
+                Encoding::Gzip,
+                &Levels {
+                    gzip: level_gzip,
+                    ..Levels::default()
+                },
+            )
+            .unwrap();
+            let _ = gz.write_unflushed(b"aborted gzip payload").unwrap();
+            drop(gz);
+        }
+        assert!(
+            GZIP_STREAM_POOL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|(l, _)| *l == level_gzip),
+            "mid-stream dropped GzipEnc must return its compressor to GZIP_STREAM_POOL"
+        );
+        let mut gz2 = block_encoder(
+            Encoding::Gzip,
+            &Levels {
+                gzip: level_gzip,
+                ..Levels::default()
+            },
+        )
+        .unwrap();
+        let mut gout = gz2.write_block(b"fresh gzip frame after abort").unwrap();
+        gout.extend_from_slice(&gz2.finish().unwrap());
+        let mut gplain = Vec::new();
+        flate2::read::GzDecoder::new(gout.as_slice())
+            .read_to_end(&mut gplain)
+            .unwrap();
+        assert_eq!(gplain, b"fresh gzip frame after abort");
     }
 
     /// Minimal frame-stream helper to avoid pulling in `futures` as a dep.

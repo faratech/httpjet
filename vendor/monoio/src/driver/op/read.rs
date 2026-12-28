@@ -348,8 +348,6 @@ pub(crate) mod impls {
 
 #[cfg(all(any(feature = "legacy", feature = "poll-io"), windows))]
 pub(crate) mod impls {
-    use std::ffi::c_void;
-
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_HANDLE_EOF, TRUE},
         Storage::FileSystem::ReadFile,
@@ -363,8 +361,8 @@ pub(crate) mod impls {
         let mut bytes_read = 0;
         let ret = unsafe {
             ReadFile(
-                handle,
-                buf.cast::<c_void>(),
+                handle as _,
+                buf,
                 len as u32,
                 &mut bytes_read,
                 std::ptr::null_mut(),
@@ -397,8 +395,8 @@ pub(crate) mod impls {
             overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32; // Higher 32 bits of the offset
 
             ReadFile(
-                handle,
-                buf.cast(),
+                handle as _,
+                buf,
                 len as _,
                 &mut bytes_read,
                 &overlapped as *const _ as *mut _,

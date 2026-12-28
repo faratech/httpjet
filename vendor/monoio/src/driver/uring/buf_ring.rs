@@ -765,6 +765,99 @@ pub async fn write_fixed<T: crate::buf::IoBuf>(
     }
 }
 
+struct WritevFixed<T> {
+    fixed: FixedFd,
+    buf: T,
+    // Heap-pinned msghdr so that even if `Op` is dropped mid-flight and moved
+    // into `Lifecycle::Ignored`, the kernel's pointer to `msghdr` remains valid.
+    msg: Box<libc::msghdr>,
+}
+
+impl<T: crate::buf::IoVecBuf> OpAble for WritevFixed<T> {
+    fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        let count = self.buf.read_iovec_len().min(64);
+        self.msg.msg_iov = self.buf.read_iovec_ptr().cast_mut();
+        self.msg.msg_iovlen = count as _;
+        opcode::SendMsg::new(
+            types::Fixed(self.fixed.slot()),
+            (&*self.msg) as *const libc::msghdr,
+        )
+        .flags(libc::MSG_NOSIGNAL as u32)
+        .build()
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_interest(&self) -> Option<(crate::driver::ready::Direction, usize)> {
+        None
+    }
+
+    #[cfg(all(any(feature = "legacy", feature = "poll-io"), unix))]
+    fn legacy_call(&mut self) -> io::Result<crate::driver::op::MaybeFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fixed-file writev requires the io_uring driver",
+        ))
+    }
+}
+
+/// Submit an `IORING_OP_SENDMSG` targeting a registered fixed-file table `slot`
+/// (`IOSQE_FIXED_FILE`) with `MSG_NOSIGNAL`. Cancellation-safe: both `buf` and
+/// the boxed `msghdr` stay owned by the driver slab until the kernel CQE completes.
+pub async fn writev_fixed<T: crate::buf::IoVecBuf>(
+    fixed: &FixedFd,
+    buf: T,
+) -> crate::BufResult<usize, T> {
+    // SAFETY: an all-zero `libc::msghdr` is a valid empty C message header.
+    let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
+    match Op::submit_with(WritevFixed {
+        fixed: fixed.share(),
+        buf,
+        msg,
+    }) {
+        Ok(op) => {
+            let complete = op.await;
+            (
+                complete.meta.result.map(|v| v.into_inner() as usize),
+                complete.data.buf,
+            )
+        }
+        Err(err) => {
+            unreachable!("writev_fixed requires io_uring driver: {err}");
+        }
+    }
+}
+
+struct PollFdWrite {
+    fd: RawFd,
+}
+
+impl OpAble for PollFdWrite {
+    fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        opcode::PollAdd::new(types::Fd(self.fd), libc::POLLOUT as _).build()
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_interest(&self) -> Option<(crate::driver::ready::Direction, usize)> {
+        None
+    }
+
+    #[cfg(all(any(feature = "legacy", feature = "poll-io"), unix))]
+    fn legacy_call(&mut self) -> io::Result<crate::driver::op::MaybeFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "poll_writable_fd requires the io_uring driver",
+        ))
+    }
+}
+
+/// Wait for `POLLOUT` readiness on a raw socket descriptor via `IORING_OP_POLL_ADD`.
+/// Caller must ensure `fd` remains open while the returned future is awaited.
+pub async fn poll_writable_fd(fd: RawFd) -> io::Result<()> {
+    let op = Op::submit_with(PollFdWrite { fd })?;
+    let complete = op.await;
+    complete.meta.result.map(|_| ())
+}
+
 /// High-resolution `IORING_OP_TIMEOUT` sleep that bypasses monoio's 1 ms
 /// hashed timer wheel. Intended for sub-millisecond QUIC pacing and ACK
 /// timers where 1 ms ceiling rounding stretches 100–500 µs waits to 1–2 ms.

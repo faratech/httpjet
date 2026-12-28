@@ -16,7 +16,9 @@ use std::sync::{Arc, Weak};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
-use super::{QpackStaticMatch, qpack_field, qpack_int, qpack_static_lookup, write_varint};
+use super::{
+    QpackStaticMatch, qpack_field, qpack_int, qpack_static_lookup, write_varint, write_varint_fixed,
+};
 
 pub(super) const QPACK_DECODER_STREAM_ERROR: u32 = 0x0202;
 const MAX_SERVER_DYNAMIC_CAP: usize = 16 * 1024;
@@ -51,7 +53,67 @@ struct SharedDynamicBlock {
     ric: u64,
     min_ref: u64,
     body_len: usize,
+    template: Box<[u8]>,
+    date_offset: Option<u16>,
+    original_date: [u8; 29],
+    applied_date: [u8; 29],
     framed_headers: Bytes,
+}
+
+/// Per-stream FIFO of unacknowledged dynamic field sections `(ric, min_ref)`.
+/// The common single-section case stays inline without allocating `rest`.
+#[derive(Debug, PartialEq, Eq)]
+struct StreamRics {
+    first: (u64, u64),
+    rest: VecDeque<(u64, u64)>,
+}
+
+impl StreamRics {
+    #[inline]
+    fn new(entry: (u64, u64)) -> Self {
+        Self {
+            first: entry,
+            rest: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: (u64, u64)) {
+        self.rest.push_back(entry);
+    }
+
+    /// Pop the oldest unacknowledged section (RFC 9204 §4.4.1 Section Ack).
+    /// Returns `(popped, is_now_empty)`.
+    #[inline]
+    fn pop_front(&mut self) -> ((u64, u64), bool) {
+        let out = self.first;
+        if let Some(next) = self.rest.pop_front() {
+            self.first = next;
+            (out, false)
+        } else {
+            (out, true)
+        }
+    }
+
+    /// Pop the most recently pushed unsent section on rollback.
+    /// Returns `true` when the stream has no remaining reservations.
+    #[inline]
+    fn pop_back_is_empty(&mut self) -> bool {
+        if self.rest.pop_back().is_some() {
+            false
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    fn min_ref(&self) -> u64 {
+        let mut floor = self.first.1;
+        for &(_, min_ref) in &self.rest {
+            floor = floor.min(min_ref);
+        }
+        floor
+    }
 }
 
 #[derive(Default)]
@@ -67,8 +129,8 @@ pub(super) struct QpackDynamicEncoder {
     entries: VecDeque<DynEntry>,
     /// `entry_hash(name, value) -> abs_index` for zero-allocation O(1) lookup.
     lookup: FxHashMap<u64, u64>,
-    /// Unacknowledged dynamic sections per stream ID: `(ric, min_referenced_abs_idx)`.
-    stream_rics: FxHashMap<u64, (u64, u64)>,
+    /// Unacknowledged dynamic sections per stream ID in FIFO send order.
+    stream_rics: FxHashMap<u64, StreamRics>,
     /// Pending QPACK encoder instructions waiting to be flushed onto uni stream `0x02`.
     encoder_out: Vec<u8>,
     encoder_off: usize,
@@ -92,11 +154,25 @@ impl QpackDynamicEncoder {
         self.max_capacity = (peer_cap as usize).min(MAX_SERVER_DYNAMIC_CAP);
     }
 
-    /// Roll back a stream's `stream_rics` reservation when 0 bytes of its HEADERS
-    /// frame were written to QUIC (e.g. `WriteError::Blocked` + egress-budget reject).
+    #[inline]
+    fn record_stream_ric(&mut self, stream_id: u64, ric: u64, min_ref: u64) {
+        self.stream_rics
+            .entry(stream_id)
+            .and_modify(|entry| entry.push((ric, min_ref)))
+            .or_insert_with(|| StreamRics::new((ric, min_ref)));
+    }
+
+    /// Roll back a stream's most recently queued `stream_rics` reservation when 0 bytes
+    /// of its HEADERS frame were written to QUIC (e.g. `WriteError::Stopped` / `Blocked`).
     #[inline]
     pub(super) fn rollback_stream_ric(&mut self, stream_id: u64) {
-        self.stream_rics.remove(&stream_id);
+        let remove = self
+            .stream_rics
+            .get_mut(&stream_id)
+            .is_some_and(StreamRics::pop_back_is_empty);
+        if remove {
+            self.stream_rics.remove(&stream_id);
+        }
     }
 
     #[inline]
@@ -132,6 +208,18 @@ impl QpackDynamicEncoder {
     #[inline]
     pub(super) fn insert_count(&self) -> u64 {
         self.insert_count
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn stream_rics_len(&self) -> usize {
+        self.stream_rics.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn dropped_count(&self) -> u64 {
+        self.dropped_count
     }
 
     #[inline]
@@ -183,7 +271,17 @@ impl QpackDynamicEncoder {
                     pos = start;
                     break;
                 };
-                if let Some((ric, _min_ref)) = self.stream_rics.remove(&stream_id) {
+                let acked = match self.stream_rics.get_mut(&stream_id) {
+                    Some(entry) => {
+                        let ((ric, _min_ref), empty) = entry.pop_front();
+                        if empty {
+                            self.stream_rics.remove(&stream_id);
+                        }
+                        Some(ric)
+                    }
+                    None => None,
+                };
+                if let Some(ric) = acked {
                     if ric > self.known_received_count {
                         self.known_received_count = ric;
                     }
@@ -317,23 +415,49 @@ impl QpackDynamicEncoder {
         shared_headers: &Arc<http::HeaderMap>,
         body_len: usize,
     ) -> Bytes {
+        self.encode_shared_200_with_body_len_and_date(stream_id, shared_headers, body_len, None)
+    }
+
+    pub(super) fn encode_shared_200_with_body_len_and_date(
+        &mut self,
+        stream_id: u64,
+        shared_headers: &Arc<http::HeaderMap>,
+        body_len: usize,
+        date_override: Option<&[u8; 29]>,
+    ) -> Bytes {
         let can_ref_dynamic = self.stream_rics.len() < MAX_UNACKED_STREAMS;
         let ptr = Arc::as_ptr(shared_headers);
         let krc = self.known_received_count;
         let tgen = self.table_gen;
         if can_ref_dynamic {
-            for slot in &self.shared {
-                if let Some(cached) = slot.as_ref()
+            for slot in &mut self.shared {
+                if let Some(cached) = slot.as_mut()
                     && cached.krc_snapshot == krc
                     && cached.table_gen == tgen
                     && cached.body_len == body_len
                     && std::ptr::eq(cached.headers.as_ptr(), ptr)
                 {
-                    if cached.ric > 0 {
-                        self.stream_rics
-                            .insert(stream_id, (cached.ric, cached.min_ref));
+                    if let Some(off) = cached.date_offset {
+                        let desired = date_override.unwrap_or(&cached.original_date);
+                        if *desired != cached.applied_date {
+                            let start = usize::from(off);
+                            if let Some(dst) = cached.template.get_mut(start..start + 29) {
+                                dst.copy_from_slice(desired);
+                                cached.applied_date = *desired;
+                                cached.framed_headers = Bytes::copy_from_slice(&cached.template);
+                            } else {
+                                continue;
+                            }
+                        }
+                    } else if date_override.is_some() {
+                        continue;
                     }
-                    return cached.framed_headers.clone();
+                    let (ric, min_ref, out) =
+                        (cached.ric, cached.min_ref, cached.framed_headers.clone());
+                    if ric > 0 {
+                        self.record_stream_ric(stream_id, ric, min_ref);
+                    }
+                    return out;
                 }
             }
         }
@@ -362,8 +486,8 @@ impl QpackDynamicEncoder {
         // this block, any in-flight unacknowledged stream, or unacknowledged inserts.
         if self.pending_encoder_bytes().len() < MAX_PENDING_ENCODER_BYTES {
             let mut protected_floor = self.known_received_count.min(min_block_ref);
-            for &(_, min_ref) in self.stream_rics.values() {
-                protected_floor = protected_floor.min(min_ref);
+            for refs in self.stream_rics.values() {
+                protected_floor = protected_floor.min(refs.min_ref());
             }
             for (name, value) in shared_headers.iter() {
                 let n = name.as_str();
@@ -379,27 +503,56 @@ impl QpackDynamicEncoder {
             }
         }
 
-        // Pass 2: encode QPACK field section with Encoded RIC + Delta Base = 0.
-        let mut field = Vec::with_capacity(shared_headers.len() * 12 + 32);
+        // Pass 2: encode QPACK field section with Encoded RIC + Delta Base = 0
+        // directly into one framed buffer (reserving a 9-byte prefix slot so
+        // HEADERS type + QUIC varint length are patched in place without a
+        // second Vec allocation or copy).
+        const PREFIX_RESERVE: usize = 9;
+        let mut buf = Vec::with_capacity(shared_headers.len() * 12 + 48 + PREFIX_RESERVE);
+        buf.resize(PREFIX_RESERVE, 0);
         if ric == 0 {
-            field.push(0x00);
-            field.push(0x00);
+            buf.push(0x00);
+            buf.push(0x00);
         } else {
             // RFC 9204 §3.2.1 & §4.5.1.1: MaxEntries uses the PEER's advertised
             // SETTINGS_QPACK_MAX_TABLE_CAPACITY, NOT the encoder's clamped cap.
             let max_entries = (self.peer_max_capacity / 32).max(1);
             let encoded_ric = (ric % (2 * max_entries)) + 1;
-            qpack_int(&mut field, 0x00, 8, encoded_ric);
+            qpack_int(&mut buf, 0x00, 8, encoded_ric);
             // Delta Base = 0, Sign = 0 => Base = RIC
-            field.push(0x00);
+            buf.push(0x00);
         }
         // `:status: 200` is static index 25 (1 T=1 + 6-bit 25 = 0xd9).
-        field.push(0xc0 | 25);
+        buf.push(0xc0 | 25);
+        let mut date_pos_in_buf: Option<usize> = None;
+        let mut dup_date = false;
+        let mut original_date = [0u8; 29];
+        let mut applied_date = [0u8; 29];
         for (name, value) in shared_headers.iter() {
             let n = name.as_str();
             let v = value.as_bytes();
+            if name == http::header::DATE {
+                let emit_v = if date_pos_in_buf.is_none() && !dup_date {
+                    date_override.map_or(v, <[u8; 29]>::as_slice)
+                } else {
+                    v
+                };
+                qpack_field(&mut buf, n, emit_v);
+                if date_pos_in_buf.is_none() && !dup_date && v.len() == 29 && emit_v.len() == 29 {
+                    let pos = buf.len().saturating_sub(29);
+                    if buf.get(pos..buf.len()) == Some(emit_v) {
+                        date_pos_in_buf = Some(pos);
+                        original_date.copy_from_slice(v);
+                        applied_date.copy_from_slice(emit_v);
+                    }
+                } else {
+                    dup_date = true;
+                    date_pos_in_buf = None;
+                }
+                continue;
+            }
             if matches!(qpack_static_lookup(n, v), QpackStaticMatch::Exact(_)) {
-                qpack_field(&mut field, n, v);
+                qpack_field(&mut buf, n, v);
                 continue;
             }
             if ric > 0
@@ -408,28 +561,47 @@ impl QpackDynamicEncoder {
             {
                 // RFC 9204 §4.5.2: Indexed Field Line, dynamic (1 T=0 + 6-bit rel_idx)
                 let rel_idx = ric - abs_idx - 1;
-                qpack_int(&mut field, 0b1000_0000, 6, rel_idx);
+                qpack_int(&mut buf, 0b1000_0000, 6, rel_idx);
             } else {
-                qpack_field(&mut field, n, v);
+                qpack_field(&mut buf, n, v);
             }
         }
-
-        let mut framed = Vec::with_capacity(field.len() + 26);
-        write_varint(&mut framed, 0x01); // HEADERS frame type
-        write_varint(&mut framed, field.len() as u64);
-        framed.extend_from_slice(&field);
-        if body_len > 0 {
-            write_varint(&mut framed, 0x00); // DATA frame type
-            write_varint(&mut framed, body_len as u64);
+        let field_len = buf.len() - PREFIX_RESERVE;
+        let mut hdr = [0u8; 16];
+        let mut hlen = 0usize;
+        write_varint_fixed(&mut hdr, &mut hlen, 0x01); // HEADERS frame type
+        write_varint_fixed(&mut hdr, &mut hlen, field_len as u64);
+        let start = PREFIX_RESERVE - hlen;
+        if let Some(dst) = buf.get_mut(start..PREFIX_RESERVE)
+            && let Some(src) = hdr.get(..hlen)
+        {
+            dst.copy_from_slice(src);
         }
-        let framed_headers = Bytes::from(framed);
+        if body_len > 0 {
+            write_varint(&mut buf, 0x00); // DATA frame type
+            write_varint(&mut buf, body_len as u64);
+        }
+        let date_offset = date_pos_in_buf
+            .and_then(|p| p.checked_sub(start))
+            .and_then(|rel| u16::try_from(rel).ok());
+        let template_opt: Option<Box<[u8]>> = if ric > 0 {
+            buf.get(start..).map(Box::from)
+        } else {
+            None
+        };
+        let framed_headers = Bytes::from(buf).slice(start..);
 
         if ric > 0 {
-            self.stream_rics.insert(stream_id, (ric, min_block_ref));
+            self.record_stream_ric(stream_id, ric, min_block_ref);
             let post_tgen = self.table_gen;
             let idx = self.shared_next % SHARED_SLOTS;
             self.shared_next = self.shared_next.wrapping_add(1);
-            if let Some(slot) = self.shared.get_mut(idx) {
+            if let Some(slot) = self.shared.get_mut(idx)
+                && let Some(template) = template_opt
+            {
+                let verified_offset = date_offset.filter(|&off| {
+                    template.get(usize::from(off)..usize::from(off) + 29) == Some(&applied_date[..])
+                });
                 *slot = Some(SharedDynamicBlock {
                     headers: Arc::downgrade(shared_headers),
                     krc_snapshot: krc,
@@ -437,6 +609,10 @@ impl QpackDynamicEncoder {
                     ric,
                     min_ref: min_block_ref,
                     body_len,
+                    template,
+                    date_offset: verified_offset,
+                    original_date,
+                    applied_date,
                     framed_headers: framed_headers.clone(),
                 });
             }
@@ -475,8 +651,8 @@ impl QpackDynamicEncoder {
 
         if self.pending_encoder_bytes().len() < MAX_PENDING_ENCODER_BYTES {
             let mut protected_floor = self.known_received_count.min(min_block_ref);
-            for &(_, min_ref) in self.stream_rics.values() {
-                protected_floor = protected_floor.min(min_ref);
+            for refs in self.stream_rics.values() {
+                protected_floor = protected_floor.min(refs.min_ref());
             }
             for (name, value) in headers.iter() {
                 let n = name.as_str();
@@ -490,22 +666,24 @@ impl QpackDynamicEncoder {
             }
         }
 
-        let mut field_section = Vec::with_capacity(headers.len() * 14 + 32);
+        const PREFIX_RESERVE: usize = 9;
+        let mut buf = Vec::with_capacity(headers.len() * 14 + 32 + PREFIX_RESERVE);
+        buf.resize(PREFIX_RESERVE, 0);
         let encoded_ric = if ric == 0 {
             0
         } else {
             let max_entries = (self.peer_max_capacity / 32).max(1);
             (ric % (2 * max_entries)) + 1
         };
-        qpack_int(&mut field_section, 0x00, 8, encoded_ric);
-        qpack_int(&mut field_section, 0x00, 7, 0);
+        qpack_int(&mut buf, 0x00, 8, encoded_ric);
+        qpack_int(&mut buf, 0x00, 7, 0);
 
-        qpack_field(&mut field_section, ":status", status.as_str().as_bytes());
+        qpack_field(&mut buf, ":status", status.as_str().as_bytes());
         for (name, value) in headers.iter() {
             let n = name.as_str();
             let v = value.as_bytes();
             if matches!(qpack_static_lookup(n, v), QpackStaticMatch::Exact(_)) {
-                qpack_field(&mut field_section, n, v);
+                qpack_field(&mut buf, n, v);
                 continue;
             }
             if ric > 0
@@ -513,20 +691,27 @@ impl QpackDynamicEncoder {
                 && abs_idx < ric
             {
                 let rel_idx = ric - 1 - abs_idx;
-                qpack_int(&mut field_section, 0x80, 6, rel_idx);
+                qpack_int(&mut buf, 0x80, 6, rel_idx);
                 continue;
             }
-            qpack_field(&mut field_section, n, v);
+            qpack_field(&mut buf, n, v);
         }
 
-        let mut framed = Vec::with_capacity(field_section.len() + 8);
-        framed.push(0x01);
-        write_varint(&mut framed, field_section.len() as u64);
-        framed.extend_from_slice(&field_section);
-        let framed_headers = Bytes::from(framed);
+        let field_len = buf.len() - PREFIX_RESERVE;
+        let mut hdr = [0u8; 16];
+        let mut hlen = 0usize;
+        write_varint_fixed(&mut hdr, &mut hlen, 0x01);
+        write_varint_fixed(&mut hdr, &mut hlen, field_len as u64);
+        let start = PREFIX_RESERVE - hlen;
+        if let Some(dst) = buf.get_mut(start..PREFIX_RESERVE)
+            && let Some(src) = hdr.get(..hlen)
+        {
+            dst.copy_from_slice(src);
+        }
+        let framed_headers = Bytes::from(buf).slice(start..);
 
         if ric > 0 {
-            self.stream_rics.insert(stream_id, (ric, min_block_ref));
+            self.record_stream_ric(stream_id, ric, min_block_ref);
         }
         framed_headers
     }
@@ -725,7 +910,44 @@ mod tests {
                 .is_some()
         );
         // Stream 4 recorded RIC = 1 and min_ref = 0.
-        assert_eq!(enc.stream_rics.get(&4), Some(&(1, 0)));
+        assert_eq!(enc.stream_rics.get(&4), Some(&StreamRics::new((1, 0))));
         assert!(!frame.is_empty());
+    }
+
+    #[test]
+    fn multiple_dynamic_sections_on_one_stream_ack_in_fifo_and_rollback_lifo() {
+        let mut enc = QpackDynamicEncoder::default();
+        enc.configure_peer_capacity(4096);
+
+        let mut h1 = http::HeaderMap::new();
+        h1.insert("x-first", http::HeaderValue::from_static("alpha-value"));
+        let h1 = Arc::new(h1);
+        let _ = enc.encode_shared_200(0, &h1);
+        enc.advance_encoder_bytes(enc.pending_encoder_bytes().len());
+        enc.consume_decoder_bytes(&[0x01]).unwrap(); // krc = 1
+
+        let mut h2 = http::HeaderMap::new();
+        h2.insert("x-second", http::HeaderValue::from_static("beta-value"));
+        let h2 = Arc::new(h2);
+        let _ = enc.encode_shared_200(4, &h2);
+        enc.advance_encoder_bytes(enc.pending_encoder_bytes().len());
+        enc.consume_decoder_bytes(&[0x01]).unwrap(); // krc = 2
+
+        // Emit two dynamic sections on stream 8 (e.g. interim + final), plus a third unsent one rolled back.
+        let _ = enc.encode_shared_200(8, &h1); // ric = 1
+        let _ = enc.encode_shared_200(8, &h2); // ric = 2
+        let _ = enc.encode_shared_200(8, &h2); // ric = 2 (unsent)
+        enc.rollback_stream_ric(8);
+
+        // Two Section Acknowledgements for stream 8 must both succeed in FIFO order.
+        enc.consume_decoder_bytes(&[0x80 | 8]).unwrap();
+        assert!(enc.stream_rics.contains_key(&8));
+        enc.consume_decoder_bytes(&[0x80 | 8]).unwrap();
+        assert!(!enc.stream_rics.contains_key(&8));
+        // Third ack has no remaining section -> decoder stream error.
+        assert_eq!(
+            enc.consume_decoder_bytes(&[0x80 | 8]),
+            Err(QPACK_DECODER_STREAM_ERROR)
+        );
     }
 }

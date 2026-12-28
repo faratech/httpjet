@@ -9,7 +9,7 @@
 //! still does the AEAD — only the socket write of the already-encrypted bytes switches to a
 //! syscall, matching tokio's write path and closing the userspace-TLS large-body gap.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::future::Future;
 use std::os::fd::{AsRawFd, RawFd};
 use std::rc::Rc;
@@ -26,10 +26,73 @@ const TCP_BUF_RING_BGID: u16 = 1;
 const TCP_BUF_RING_ENTRIES: u16 = 1024;
 const TCP_BUF_RING_BUF_LEN: usize = 8192;
 const TCP_FIXED_FILE_CAPACITY: u32 = 4096;
+const TCP_FIXED_BITMAP_WORDS: usize = (TCP_FIXED_FILE_CAPACITY as usize) / 64;
+
+/// Lowest-first free-slot bitmap (`4,096` slots across 64 `u64` words) so active
+/// fixed-file descriptors pack densely into the lowest table indices and retired
+/// slots coalesce into contiguous runs for `io_uring_register_files_update`.
+struct FixedSlotBitmap {
+    words: [u64; TCP_FIXED_BITMAP_WORDS],
+    capacity: u32,
+}
+
+impl FixedSlotBitmap {
+    const fn empty() -> Self {
+        Self {
+            words: [0; TCP_FIXED_BITMAP_WORDS],
+            capacity: 0,
+        }
+    }
+
+    fn init(&mut self, slots: u32) {
+        self.clear();
+        let capped = slots.min(TCP_FIXED_FILE_CAPACITY);
+        self.capacity = capped;
+        let full_words = (capped / 64) as usize;
+        for w in self.words.iter_mut().take(full_words) {
+            *w = u64::MAX;
+        }
+        let rem = capped % 64;
+        if rem > 0
+            && let Some(word) = self.words.get_mut(full_words)
+        {
+            *word = (1u64 << rem) - 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.words.fill(0);
+        self.capacity = 0;
+    }
+
+    #[inline]
+    fn alloc(&mut self) -> Option<u32> {
+        for (wi, word) in self.words.iter_mut().enumerate() {
+            if *word != 0 {
+                let bit = word.trailing_zeros();
+                *word &= !(1u64 << bit);
+                return Some((wi as u32) * 64 + bit);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn free(&mut self, slot: u32) {
+        if slot >= self.capacity {
+            return;
+        }
+        let wi = (slot / 64) as usize;
+        let bit = slot % 64;
+        if let Some(word) = self.words.get_mut(wi) {
+            *word |= 1u64 << bit;
+        }
+    }
+}
 
 thread_local! {
     static TCP_BUF_RING: RefCell<Option<Rc<ProvidedBufRing>>> = const { RefCell::new(None) };
-    static TCP_FIXED_SLOTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static TCP_FIXED_SLOTS: RefCell<FixedSlotBitmap> = const { RefCell::new(FixedSlotBitmap::empty()) };
 }
 
 fn tcp_recv_multi_enabled() -> bool {
@@ -75,7 +138,7 @@ pub(crate) fn init_tcp_buf_ring() {
     }
     let slots = fixed_file_capacity(open_file_limit());
     if tcp_fixed_fd_enabled() && register_fixed_files(slots).is_ok() {
-        TCP_FIXED_SLOTS.with(|cell| *cell.borrow_mut() = (0..slots).rev().collect());
+        TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().init(slots));
     }
 }
 
@@ -111,16 +174,16 @@ pub(crate) fn clear_tcp_buf_ring() {
 /// a slot handed out again while an operation of its last connection could still
 /// reach the kernel would let that operation act on the next connection's socket.
 fn release_tcp_slot(slot: u32) {
-    let _ = TCP_FIXED_SLOTS.try_with(|cell| cell.borrow_mut().push(slot));
+    let _ = TCP_FIXED_SLOTS.try_with(|cell| cell.borrow_mut().free(slot));
 }
 
 fn alloc_tcp_fixed_fd(fd: RawFd) -> Option<FixedFd> {
-    let slot = TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().pop())?;
+    let slot = TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().alloc())?;
     match FixedFd::register_pooled(slot, fd, release_tcp_slot) {
         Ok(fixed) => Some(fixed),
         Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => None,
         Err(_) => {
-            TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().push(slot));
+            TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().free(slot));
             None
         }
     }
@@ -292,8 +355,14 @@ const H2_RING_WRITE_MAX: usize = 4096;
 /// Reads through a [`StandingRecv`] from the third read on, where that pays, and sends
 /// ciphertext via direct nonblocking `write`/`sendmsg` with `EAGAIN` fallback to `io_uring`.
 pub(crate) struct DirectWriteSocket {
-    // Dropped before `inner` closes `fd`: see [`StandingRecv`].
+    // Dropped before `fixed_fd` and `inner` close `fd`: see [`StandingRecv`].
     recv: StandingRecv,
+    // Lazily registered via `OnceCell` on first standing receive (read #3) or
+    // first io_uring-queued write so short-lived 1-request connections skip
+    // `io_uring_register_files_update`. Safe under `unsafe impl Split`: `OnceCell`
+    // transitions synchronously before `.await` on the single-threaded core and
+    // is immutable thereafter.
+    fixed_fd: OnceCell<Option<FixedFd>>,
     reads: u8,
     inner: TcpStream,
     fd: RawFd,
@@ -316,6 +385,7 @@ impl DirectWriteSocket {
         }
         Self {
             recv: StandingRecv::new(true),
+            fixed_fd: OnceCell::new(),
             reads: 0,
             inner,
             fd,
@@ -326,7 +396,15 @@ impl DirectWriteSocket {
 
 impl DirectWriteSocket {
     async fn queue_write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        let (result, buf) = self.inner.write(buf).await;
+        let fd = self.fd;
+        let (result, buf) = match self
+            .fixed_fd
+            .get_or_init(|| alloc_tcp_fixed_fd(fd))
+            .as_ref()
+        {
+            Some(fixed) => monoio::buf_ring::write_fixed(fixed, buf).await,
+            None => self.inner.write(buf).await,
+        };
         if let Ok(written) = result {
             self.progress.wrote(written);
         }
@@ -334,7 +412,15 @@ impl DirectWriteSocket {
     }
 
     async fn queue_writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
-        let (result, buf_vec) = self.inner.writev(buf_vec).await;
+        let fd = self.fd;
+        let (result, buf_vec) = match self
+            .fixed_fd
+            .get_or_init(|| alloc_tcp_fixed_fd(fd))
+            .as_ref()
+        {
+            Some(fixed) => monoio::buf_ring::writev_fixed(fixed, buf_vec).await,
+            None => self.inner.writev(buf_vec).await,
+        };
         if let Ok(written) = result {
             self.progress.wrote(written);
         }
@@ -347,7 +433,12 @@ impl AsyncReadRent for DirectWriteSocket {
         async move {
             // A connection that asks once is over before a standing receive pays.
             if self.reads >= 2 {
-                match self.recv.read(self.fd, None, buf).await {
+                let fd = self.fd;
+                let fixed = self
+                    .fixed_fd
+                    .get_or_init(|| alloc_tcp_fixed_fd(fd))
+                    .as_ref();
+                match self.recv.read(fd, fixed, buf).await {
                     Ok(done) => return done,
                     Err(unread) => buf = unread,
                 }
@@ -514,6 +605,17 @@ impl H1DirectWriteSocket {
         }
         res
     }
+
+    async fn queue_writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
+        let res = match self.fixed_fd {
+            Some(ref fixed) => monoio::buf_ring::writev_fixed(fixed, buf_vec).await,
+            None => self.inner.writev(buf_vec).await,
+        };
+        if res.0.is_ok() {
+            self.writes_completed = self.writes_completed.saturating_add(1);
+        }
+        res
+    }
 }
 
 impl AsyncReadRent for H1DirectWriteSocket {
@@ -637,12 +739,11 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 }
             }
             // Apply the same batch policy to a vectored TLS flush.
-            if total <= RING_WRITE_MAX && self.fixed_fd_attempted && use_ring(self.direct_tasks) {
-                let res = self.inner.writev(buf_vec).await;
-                if res.0.is_ok() {
-                    self.writes_completed = self.writes_completed.saturating_add(1);
+            if total <= RING_WRITE_MAX {
+                self.maybe_register_fixed_fd();
+                if self.fixed_fd_attempted && use_ring(self.direct_tasks) {
+                    return self.queue_writev(buf_vec).await;
                 }
-                return res;
             }
             // SAFETY: an all-zero msghdr is an empty C message header. Set
             // only the iovecs so both libc layouts retain zeroed padding.
@@ -663,11 +764,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
                 match error.kind() {
                     std::io::ErrorKind::Interrupted => {}
                     std::io::ErrorKind::WouldBlock => {
-                        let res = self.inner.writev(buf_vec).await;
-                        if res.0.is_ok() {
-                            self.writes_completed = self.writes_completed.saturating_add(1);
-                        }
-                        return res;
+                        return self.queue_writev(buf_vec).await;
                     }
                     _ => return (Err(error), buf_vec),
                 }

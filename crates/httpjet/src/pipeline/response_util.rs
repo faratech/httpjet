@@ -437,7 +437,7 @@ async fn run_script_error_document(
         subreq.extensions_mut().insert(script);
         run_handler(handler.as_ref(), ctx, subreq).await
     } else {
-        let registry = state.lsapi.clone()?;
+        let registry = state.lsapi.as_ref()?;
         let jail = match resolve_vhost_jail(state, ctx) {
             Ok(j) => j,
             Err(e) => {
@@ -445,7 +445,7 @@ async fn run_script_error_document(
                 return None;
             }
         };
-        let lsapi = match registry.handler_for(&ctx.vhost_name, &jail).await {
+        let lsapi = match registry.request_handler(&ctx.vhost_name, &jail).await {
             Ok(h) => h,
             Err(e) => {
                 tracing::error!(vhost = %ctx.vhost_name, error = %e, "error-doc lsphp pool unavailable");
@@ -927,6 +927,82 @@ fn merge_vary_tokens(headers: &mut http::HeaderMap, value: &str) {
 /// starts with `/`, so an alias identity never equals a canonical one, and the canonical
 /// form is unchanged. A cached entry is served only when a request reproduces this exact
 /// string, so a key collision degrades to a miss.
+const CACHE_IDENTITY_STACK_CAP: usize = 512;
+
+/// Stack-backed cache identity buffer (spills to a heap `String` only when
+/// `> 512` bytes), eliminating per-probe heap allocations on hot on-core
+/// page-cache lookups.
+pub(super) struct CacheIdentityBuf {
+    stack: [u8; CACHE_IDENTITY_STACK_CAP],
+    len: usize,
+    heap: Option<String>,
+}
+
+impl CacheIdentityBuf {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        if let Some(ref s) = self.heap {
+            s.as_str()
+        } else {
+            self.stack
+                .get(..self.len)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("")
+        }
+    }
+}
+
+pub(super) fn cache_identity_buf(
+    is_tls: bool,
+    vhost_name: &str,
+    alias_host: Option<&str>,
+    orig_path: &str,
+) -> CacheIdentityBuf {
+    let scheme = if is_tls { "https" } else { "http" };
+    let total = match alias_host {
+        None => scheme.len() + 1 + vhost_name.len() + 1 + orig_path.len(),
+        Some(alias) => scheme.len() + 1 + vhost_name.len() + 2 + alias.len() + 1 + orig_path.len(),
+    };
+    if total > CACHE_IDENTITY_STACK_CAP {
+        return CacheIdentityBuf {
+            stack: [0u8; CACHE_IDENTITY_STACK_CAP],
+            len: 0,
+            heap: Some(cache_identity_for(
+                is_tls, vhost_name, alias_host, orig_path,
+            )),
+        };
+    }
+    fn push_slice(stack: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+        if let Some(dst) = stack.get_mut(*pos..*pos + bytes.len()) {
+            dst.copy_from_slice(bytes);
+            *pos += bytes.len();
+        }
+    }
+
+    let mut stack = [0u8; CACHE_IDENTITY_STACK_CAP];
+    let mut pos = 0usize;
+    push_slice(&mut stack, &mut pos, scheme.as_bytes());
+    push_slice(&mut stack, &mut pos, b"\n");
+    push_slice(&mut stack, &mut pos, vhost_name.as_bytes());
+    push_slice(&mut stack, &mut pos, b"\n");
+    if let Some(alias) = alias_host {
+        push_slice(&mut stack, &mut pos, b"@");
+        for &b in alias.as_bytes() {
+            if let Some(dst) = stack.get_mut(pos) {
+                *dst = b.to_ascii_lowercase();
+                pos += 1;
+            }
+        }
+        push_slice(&mut stack, &mut pos, b"\n");
+    }
+    push_slice(&mut stack, &mut pos, orig_path.as_bytes());
+    CacheIdentityBuf {
+        stack,
+        len: pos,
+        heap: None,
+    }
+}
+
 pub(super) fn cache_identity_for(
     is_tls: bool,
     vhost_name: &str,
@@ -1147,6 +1223,29 @@ mod tests {
             cache_identity_for(true, "forum.example", Some("alias.example"), "/")
         );
         assert_ne!(alias, cache_identity_for(true, "forum.example", None, "/"));
+        let stack = cache_identity_buf(
+            true,
+            "forum.example",
+            Some("WWW.Forum.Example"),
+            "/threads/1",
+        );
+        assert!(stack.heap.is_none());
+        assert_eq!(
+            stack.as_str(),
+            cache_identity_for(
+                true,
+                "forum.example",
+                Some("WWW.Forum.Example"),
+                "/threads/1"
+            )
+        );
+        let long_path = format!("/{}", "a".repeat(600));
+        let spilled = cache_identity_buf(false, "forum.example", None, &long_path);
+        assert!(spilled.heap.is_some());
+        assert_eq!(
+            spilled.as_str(),
+            cache_identity_for(false, "forum.example", None, &long_path)
+        );
     }
 
     fn static_context(

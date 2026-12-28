@@ -20,6 +20,7 @@ mod allocount;
 mod buffered_work;
 mod config_root;
 mod config_transaction;
+mod doctor;
 mod extensions;
 mod listener_plan;
 mod lscache;
@@ -123,6 +124,8 @@ enum Command {
         #[arg(long, conflicts_with = "listener_mode")]
         packaged_listeners: bool,
     },
+    /// Inspect configuration and local runtime metrics without changing the server.
+    Doctor(doctor::Options),
     /// Serve the configured vhosts.
     Serve(ServeArgs),
     /// (OPS7) Run a standalone, persistent lsphp pool (the LSAPI "external app"
@@ -1005,6 +1008,13 @@ fn main() -> anyhow::Result<()> {
         }
         // `serve` installs its own layered subscriber (stdout + persistent error
         // log) inside the runtime — see `init_logging`.
+        Command::Doctor(args) => {
+            // As in `check`: a closed pipe ends the command instead of panicking.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            doctor::run(&root, args)
+        }
         Command::Serve(args) => serve(&root, args),
         Command::Lsphp(args) => lsphp(&root, args),
         Command::LsphpReload(args) => lsphp_reload(args),
@@ -1287,12 +1297,19 @@ pub(crate) fn pipeline_runtime(workers: usize) -> std::io::Result<tokio::runtime
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
-        .on_thread_start(move || defaults.restore())
+        .on_thread_start(move || {
+            defaults.restore();
+            pipeline::enable_pipeline_worker_access_chunks();
+        })
         .on_thread_park(|| {
+            pipeline::flush_access_chunks();
             uring::place_pipeline_worker();
             memtrim::collect_if_requested_on_thread();
         })
-        .on_thread_stop(memtrim::force_collect)
+        .on_thread_stop(|| {
+            pipeline::flush_access_chunks();
+            memtrim::force_collect();
+        })
         .enable_all()
         .build()
 }
@@ -1871,6 +1888,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         // Origin full-page cache (LSCache equivalent). Built only when the
         // operator passes --page-cache; otherwise `None` and the pipeline pays a
         // single always-false branch. Limits come from the server `<cache>` block.
+        lscache::init_cache_codec_workers(workers, args.page_cache.enabled);
         let page_cache = if args.page_cache.enabled {
             let cc = &server.cache;
             let store_path = resolve_page_cache_store_path(&args.page_cache.store_path);
@@ -2686,7 +2704,12 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         // Transport workers have joined and shipped their final access chunks.
         // Keep the application runtime alive until the writers drain that queue.
         let mut log_drains = tokio::task::JoinSet::new();
-        for logger in state.access_log_writers() {
+        for logger in state
+            .access_log_writers()
+            .into_iter()
+            .chain(state.error_log_writers())
+            .chain(state.php_slow.as_deref().map(phpslow::PhpSlowLog::writer))
+        {
             log_drains.spawn(logger.clone().shutdown());
         }
         if tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -2695,7 +2718,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         .await
         .is_err()
         {
-            tracing::warn!("access log drain timed out");
+            tracing::warn!("log drain timed out");
         }
         php_drain?;
         Ok::<_, anyhow::Error>(())
@@ -3406,14 +3429,7 @@ fn check(root: &std::path::Path, strict: bool) -> anyhow::Result<()> {
     )
 }
 
-fn run_check(
-    root: &std::path::Path,
-    strict: bool,
-    recursive: bool,
-    additional_roots: &[PathBuf],
-    format: migration::CheckFormat,
-    mode: listener_plan::ListenerMode,
-) -> anyhow::Result<()> {
+fn check_source(root: &std::path::Path) -> (bool, PathBuf) {
     let is_toml = root
         .extension()
         .and_then(|e| e.to_str())
@@ -3436,6 +3452,99 @@ fn run_check(
     } else {
         root.join("conf/httpd_config.xml")
     };
+    (is_toml, config_source)
+}
+
+fn check_diagnostics(
+    root: &std::path::Path,
+    config_source: PathBuf,
+    cfg: &hj_config::ServerConfig,
+    skipped: &[hj_config::SkippedVhost],
+    mode: listener_plan::ListenerMode,
+    diagnostics: &mut Vec<migration::Diagnostic>,
+) -> u64 {
+    let (warnings, errors, fingerprint) = topology_report(cfg, skipped, mode);
+    let source = config_source;
+    for explanation in warnings {
+        let mut finding = migration::Diagnostic::error(&source, "topology_warning", explanation);
+        finding.severity = "warning";
+        diagnostics.push(finding);
+    }
+    for explanation in errors {
+        diagnostics.push(migration::Diagnostic::error(
+            &source,
+            "topology_error",
+            explanation,
+        ));
+    }
+    if let Err(error) = hj_acl::AccessControl::from_security(&cfg.security) {
+        diagnostics.push(migration::Diagnostic::error(
+            &source,
+            "access_control_rejected",
+            error,
+        ));
+    }
+    for explanation in lint_unsupported_features(cfg, root) {
+        let mut finding = migration::Diagnostic::error(&source, "unsupported_setting", explanation);
+        finding.severity = "warning";
+        diagnostics.push(finding);
+    }
+    for nf in lint_native_middleware(cfg) {
+        let mut finding = migration::Diagnostic::error(&source, nf.code, nf.message);
+        finding.severity = nf.severity;
+        diagnostics.push(finding);
+    }
+    if let Err(error) = state::validate_serving_config(&Arc::new(cfg.clone())) {
+        diagnostics.push(migration::Diagnostic::error(
+            &source,
+            "serving_configuration_rejected",
+            error,
+        ));
+    }
+    for (name, declaration) in &cfg.vhosts {
+        if let Some(vhost) = declaration.config.as_ref()
+            && vhost.rewrite.enable
+            && let Err(error) = hj_rewrite::RuleSet::parse_deferred(&vhost.rewrite.rules)
+        {
+            diagnostics.push(migration::Diagnostic::error(
+                &declaration.config_file,
+                "rewrite_configuration_rejected",
+                format!("vhost {name}: {error}"),
+            ));
+        }
+    }
+    for (index, listener) in cfg
+        .listeners
+        .iter()
+        .filter(|listener| listener.secure)
+        .enumerate()
+    {
+        if let Err(error) = hj_tls::install_crypto_provider().and_then(|()| {
+            hj_tls::PreparedListenerTls::prepare(cfg, listener, false, cfg.quic_enable, false)
+        }) {
+            let mut finding = migration::Diagnostic::error(
+                &source,
+                "listener_tls_rejected",
+                format!("listener {}: {error:#}", listener.name),
+            );
+            if mode == listener_plan::ListenerMode::Legacy && index > 0 {
+                finding.severity = "warning";
+            }
+            diagnostics.push(finding);
+        }
+    }
+    fingerprint
+}
+
+fn run_check(
+    root: &std::path::Path,
+    strict: bool,
+    recursive: bool,
+    additional_roots: &[PathBuf],
+    format: migration::CheckFormat,
+    mode: listener_plan::ListenerMode,
+) -> anyhow::Result<()> {
+    let (is_toml, config_source) = check_source(root);
     let (cfg, skipped) = match hj_config::load_report(root) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -3477,78 +3586,8 @@ fn run_check(
         migration::collect(root, &cfg, recursive, additional_roots)
     };
     if matches!(format, migration::CheckFormat::Json) {
-        let (warnings, errors, fingerprint) = topology_report(&cfg, &skipped, mode);
-        let source = config_source;
-        for explanation in warnings {
-            let mut finding =
-                migration::Diagnostic::error(&source, "topology_warning", explanation);
-            finding.severity = "warning";
-            diagnostics.push(finding);
-        }
-        for explanation in errors {
-            diagnostics.push(migration::Diagnostic::error(
-                &source,
-                "topology_error",
-                explanation,
-            ));
-        }
-        if let Err(error) = hj_acl::AccessControl::from_security(&cfg.security) {
-            diagnostics.push(migration::Diagnostic::error(
-                &source,
-                "access_control_rejected",
-                error,
-            ));
-        }
-        for explanation in lint_unsupported_features(&cfg, root) {
-            let mut finding =
-                migration::Diagnostic::error(&source, "unsupported_setting", explanation);
-            finding.severity = "warning";
-            diagnostics.push(finding);
-        }
-        for nf in lint_native_middleware(&cfg) {
-            let mut finding = migration::Diagnostic::error(&source, nf.code, nf.message);
-            finding.severity = nf.severity;
-            diagnostics.push(finding);
-        }
-        if let Err(error) = state::validate_serving_config(&Arc::new(cfg.clone())) {
-            diagnostics.push(migration::Diagnostic::error(
-                &source,
-                "serving_configuration_rejected",
-                error,
-            ));
-        }
-        for (name, declaration) in &cfg.vhosts {
-            if let Some(vhost) = declaration.config.as_ref()
-                && vhost.rewrite.enable
-                && let Err(error) = hj_rewrite::RuleSet::parse_deferred(&vhost.rewrite.rules)
-            {
-                diagnostics.push(migration::Diagnostic::error(
-                    &declaration.config_file,
-                    "rewrite_configuration_rejected",
-                    format!("vhost {name}: {error}"),
-                ));
-            }
-        }
-        for (index, listener) in cfg
-            .listeners
-            .iter()
-            .filter(|listener| listener.secure)
-            .enumerate()
-        {
-            if let Err(error) = hj_tls::install_crypto_provider().and_then(|()| {
-                hj_tls::PreparedListenerTls::prepare(&cfg, listener, false, cfg.quic_enable, false)
-            }) {
-                let mut finding = migration::Diagnostic::error(
-                    &source,
-                    "listener_tls_rejected",
-                    format!("listener {}: {error:#}", listener.name),
-                );
-                if mode == listener_plan::ListenerMode::Legacy && index > 0 {
-                    finding.severity = "warning";
-                }
-                diagnostics.push(finding);
-            }
-        }
+        let fingerprint =
+            check_diagnostics(root, config_source, &cfg, &skipped, mode, &mut diagnostics);
         let ok = diagnostics
             .iter()
             .all(|finding| finding.severity != "error");
@@ -3739,7 +3778,9 @@ fn check_text(
     let loaded = cfg.vhosts.values().filter(|d| d.config.is_some()).count();
     println!("  vhosts ({}, {} files loaded):", cfg.vhosts.len(), loaded);
     for name in &cfg.vhost_order {
-        let decl = &cfg.vhosts[name];
+        let Some(decl) = cfg.vhosts.get(name) else {
+            continue;
+        };
         let docroot = decl
             .config
             .as_ref()
@@ -4369,7 +4410,11 @@ fn mapped_unloaded_vhosts(cfg: &hj_config::ServerConfig) -> Vec<&str> {
         .vhost_order
         .iter()
         .filter(|name| {
-            all_mapped.contains(name.as_str()) && cfg.vhosts[name.as_str()].config.is_none()
+            all_mapped.contains(name.as_str())
+                && cfg
+                    .vhosts
+                    .get(name.as_str())
+                    .is_none_or(|v| v.config.is_none())
         })
         .map(|s| s.as_str())
         .collect();
@@ -4633,7 +4678,7 @@ fn topology_report(
     // cache (static cache, statcache, htaccess cache) relies on — hard error.
     let mut by_docroot: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
     for name in &cfg.vhost_order {
-        if let Some(c) = cfg.vhosts[name].config.as_ref() {
+        if let Some(c) = cfg.vhosts.get(name).and_then(|v| v.config.as_ref()) {
             by_docroot
                 .entry(c.doc_root.display().to_string())
                 .or_default()

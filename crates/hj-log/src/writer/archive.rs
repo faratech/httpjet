@@ -9,6 +9,7 @@ pub(super) struct Scratch {
     codec: Compress,
     input: Vec<u8>,
     output: Vec<u8>,
+    write_buf: Vec<u8>,
 }
 
 impl Default for Scratch {
@@ -17,6 +18,7 @@ impl Default for Scratch {
             codec: Compress::new_gzip(Compression::fast(), 15),
             input: vec![0; GZIP_READ_BUF_CAPACITY],
             output: vec![0; GZIP_READ_BUF_CAPACITY],
+            write_buf: Vec::with_capacity(GZIP_READ_BUF_CAPACITY),
         }
     }
 }
@@ -27,6 +29,7 @@ impl Scratch {
         reader: &mut impl Read,
         writer: &mut impl Write,
     ) -> io::Result<()> {
+        self.write_buf.clear();
         loop {
             let n = match reader.read(&mut self.input) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -43,6 +46,7 @@ impl Scratch {
                 &mut self.codec,
                 data,
                 &mut self.output,
+                &mut self.write_buf,
                 writer,
                 FlushCompress::None,
             )?;
@@ -51,20 +55,45 @@ impl Scratch {
             &mut self.codec,
             &[],
             &mut self.output,
+            &mut self.write_buf,
             writer,
             FlushCompress::Finish,
         )?;
+        let flush_res = if !self.write_buf.is_empty() {
+            writer.write_all(&self.write_buf)
+        } else {
+            Ok(())
+        };
+        self.write_buf.clear();
+        flush_res?;
         self.codec.reset();
-        self.input.fill(0);
-        self.output.fill(0);
         Ok(())
     }
+}
+
+fn write_buffered(data: &[u8], write_buf: &mut Vec<u8>, writer: &mut impl Write) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if write_buf.len() + data.len() > GZIP_READ_BUF_CAPACITY {
+        if !write_buf.is_empty() {
+            let res = writer.write_all(write_buf);
+            write_buf.clear();
+            res?;
+        }
+        if data.len() >= GZIP_READ_BUF_CAPACITY {
+            return writer.write_all(data);
+        }
+    }
+    write_buf.extend_from_slice(data);
+    Ok(())
 }
 
 fn compress(
     codec: &mut Compress,
     mut input: &[u8],
     output: &mut [u8],
+    write_buf: &mut Vec<u8>,
     writer: &mut impl Write,
     flush: FlushCompress,
 ) -> io::Result<()> {
@@ -77,7 +106,7 @@ fn compress(
         let Some(data) = output.get(..written) else {
             return Err(io::Error::other("invalid gzip output length"));
         };
-        writer.write_all(data)?;
+        write_buffered(data, write_buf, writer)?;
         input = input
             .get(consumed..)
             .ok_or_else(|| io::Error::other("invalid gzip input length"))?;

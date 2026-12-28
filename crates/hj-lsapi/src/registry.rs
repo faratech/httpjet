@@ -92,6 +92,11 @@ impl Default for PoolKey {
 }
 
 impl PoolKey {
+    #[inline]
+    fn shared(jail: &JailConfig) -> bool {
+        jail.credentials.is_none() && jail.chroot.is_none() && jail.namespaces.is_empty()
+    }
+
     /// Derive the pool key for a resolved jail + the worker command.
     ///
     /// An all-`None` jail (suEXEC off / non-root / no isolation) yields the
@@ -101,7 +106,7 @@ impl PoolKey {
         // from the default pool. (A jail only carries chroot/namespaces alongside
         // a credential drop per JailConfig::resolve, but be defensive about all
         // three so a namespaces-only jail never collapses into the shared pool.)
-        if jail.credentials.is_none() && jail.chroot.is_none() && jail.namespaces.is_empty() {
+        if Self::shared(jail) {
             return PoolKey::default();
         }
         let Credentials { uid, gid } = jail.credentials.unwrap_or(Credentials { uid: 0, gid: 0 });
@@ -162,6 +167,23 @@ pub struct MonoioPoolTarget {
     pub socket_path: PathBuf,
     pub handler: Arc<Lsapi>,
     pub pool: Arc<LsapiPool>,
+}
+
+/// The default pool lives for the registry's lifetime. A jailed pool
+/// can retire, so its request must hold a strong reference through dispatch.
+pub enum RequestHandler<'a> {
+    Shared(&'a Lsapi),
+    Owned(Arc<Lsapi>),
+}
+
+impl AsRef<Lsapi> for RequestHandler<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Lsapi {
+        match self {
+            Self::Shared(handler) => handler,
+            Self::Owned(handler) => handler.as_ref(),
+        }
+    }
 }
 
 /// A single running pool quartet: supervisor + connection pool + monitor +
@@ -324,8 +346,8 @@ pub struct LsapiRegistry {
     /// adopts the persistent socket instead of binding (and the socket survives
     /// restarts). `None` (the common case) = self-bind as before.
     listen_fd: Mutex<Option<OwnedFd>>,
-    /// Lock-free cache of the started default pool's monoio fast-path target,
-    /// populated once when `PoolKey::default()` finishes starting.
+    /// Shared by monoio and ordinary dispatch. Only the default slot is
+    /// permanent. Its handler and pool observe generation changes in place.
     default_monoio_cache: std::sync::OnceLock<Arc<MonoioPoolTarget>>,
     /// Private directory holding the sockets of jailed pools, made on first use.
     jail_socket_dir: Mutex<Option<PathBuf>>,
@@ -494,8 +516,7 @@ impl LsapiRegistry {
         *self.listen_fd.lock() = Some(fd);
     }
 
-    /// Eagerly start the default (`"php"`) pool so the hot path is a pure map
-    /// lookup. Equivalent to the single global pool `main.rs` started in Phase 3.
+    /// Eagerly start the default (`"php"`) pool for lock-free request lookup.
     pub async fn start_default(self: &Arc<Self>) -> std::io::Result<Arc<Lsapi>> {
         self.handler_for("<default>", &JailConfig::default()).await
     }
@@ -537,14 +558,38 @@ impl LsapiRegistry {
             return cached.handler.is_admitted_fast().then(|| cached.clone());
         }
         let slot = self.entries.read().get(&PoolKey::default()).cloned()?;
-        let entry = slot.cell.get()?;
-        let target = Arc::new(MonoioPoolTarget {
-            socket_path: slot.socket_path.clone(),
-            handler: entry.handler.clone(),
-            pool: entry.pool.clone(),
-        });
-        let cached = self.default_monoio_cache.get_or_init(|| target);
+        let cached = self.cache_default(&slot, slot.cell.get()?);
         cached.handler.is_admitted_fast().then(|| cached.clone())
+    }
+
+    fn cache_default(&self, slot: &EntrySlot, entry: &PoolEntry) -> &Arc<MonoioPoolTarget> {
+        debug_assert!(slot.key.is_default());
+        self.default_monoio_cache.get_or_init(|| {
+            Arc::new(MonoioPoolTarget {
+                socket_path: slot.socket_path.clone(),
+                handler: entry.handler.clone(),
+                pool: entry.pool.clone(),
+            })
+        })
+    }
+
+    /// Borrow the initialized, unjailed handler without taking the registry
+    /// lock or changing a shared reference count. Admission, circuit checks
+    /// and worker generation tracking still run inside the same handler.
+    pub async fn request_handler<'a>(
+        self: &'a Arc<Self>,
+        vhost_name: &str,
+        jail: &JailConfig,
+    ) -> std::io::Result<RequestHandler<'a>> {
+        if PoolKey::shared(jail)
+            && !self.draining.load(Ordering::Acquire)
+            && let Some(target) = self.default_monoio_cache.get()
+        {
+            return Ok(RequestHandler::Shared(&target.handler));
+        }
+        self.handler_for(vhost_name, jail)
+            .await
+            .map(RequestHandler::Owned)
     }
 
     /// `(checked out now, peak since the previous call)` for the started default client
@@ -661,6 +706,9 @@ impl LsapiRegistry {
             .cell
             .get_or_try_init(|| self.build_entry(vhost_name, &slot.key, jail, &slot.socket_path))
             .await?;
+        if key.is_default() {
+            self.cache_default(&slot, entry);
+        }
         Ok(entry.handler.clone())
     }
 
@@ -1620,6 +1668,58 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir.join("lsphp.generation")
+    }
+
+    #[tokio::test]
+    async fn warm_shared_dispatch_borrows_only_the_permanent_handler() {
+        let template = test_registry();
+        let reg = LsapiRegistry::new_external(
+            template.template.clone(),
+            template.params.idle_ttl,
+            template.params.max_process_time,
+            template.params.max_body,
+        );
+        let plain = JailConfig::default();
+        let RequestHandler::Owned(first) = reg.request_handler("first", &plain).await.unwrap()
+        else {
+            panic!("a cold registry must initialize through the regular path");
+        };
+        let owners = Arc::strong_count(&first);
+        let warm = reg.request_handler("second", &plain).await.unwrap();
+        assert!(matches!(warm, RequestHandler::Shared(_)));
+        assert!(std::ptr::eq(warm.as_ref(), first.as_ref()));
+        assert_eq!(Arc::strong_count(&first), owners);
+        let fast = reg.default_monoio_target().unwrap();
+        assert!(Arc::ptr_eq(&first, &fast.handler));
+        for jail in [
+            JailConfig {
+                credentials: Some(Credentials {
+                    uid: 1234,
+                    gid: 1234,
+                }),
+                ..Default::default()
+            },
+            JailConfig {
+                chroot: Some(std::ffi::CString::new("/fixture").unwrap()),
+                ..Default::default()
+            },
+            JailConfig {
+                namespaces: NamespaceFlags {
+                    uts: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let error = reg.request_handler("different", &jail).await.err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        reg.drain_all().await.unwrap();
+        assert!(reg.default_monoio_target().is_none());
+        assert!(!matches!(
+            reg.request_handler("draining", &plain).await,
+            Ok(RequestHandler::Shared(_))
+        ));
     }
 
     #[tokio::test]

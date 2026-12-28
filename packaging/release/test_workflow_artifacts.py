@@ -16,10 +16,16 @@ def artifact_steps(text, action):
 
 
 class WorkflowArtifactContracts(unittest.TestCase):
-    def test_native_release_image_matches_package_toolchain(self):
+    def test_native_and_oci_builders_install_the_package_toolchain(self):
         workflow = (WORKFLOWS/'installer-release.yml').read_text()
-        image_versions = re.findall(
-            r'^\s+rust:(\d+\.\d+\.\d+)-bookworm@sha256:[0-9a-f]{64}\s+\\$', workflow, re.M)
+        container = (Path(__file__).parents[1]/'oci/Containerfile').read_text()
+        # The official Bookworm image can lag behind the Rust release.
+        # Both builders pin the same bootstrap image and explicitly install
+        # and select the compiler checked by both packaging scripts.
+        image = r'rust:\d+\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}'
+        images = re.findall(r'^\s+(' + image + r')\s+\\$', workflow, re.M)
+        self.assertEqual(len(images), 1)
+        self.assertEqual(re.findall(r'^FROM (' + image + r') AS build$', container, re.M), images)
         package_builder = (Path(__file__).parent/'build.sh').read_text()
         payload_builder = (Path(__file__).parent/'build-musl.sh').read_text()
         payload_version = re.search(r'^export RUSTUP_TOOLCHAIN=(\d+\.\d+\.\d+)$',
@@ -29,7 +35,13 @@ class WorkflowArtifactContracts(unittest.TestCase):
         self.assertIsNotNone(payload_version)
         self.assertIsNotNone(package_version)
         self.assertEqual(package_version[1], payload_version[1])
-        self.assertEqual(image_versions, [payload_version[1]])
+        install = 'rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update'
+        for text, build in [(workflow, 'bash packaging/release/build.sh'),
+                            (container, 'cargo build --locked --release -p httpjet')]:
+            self.assertEqual(re.findall(r'\bRUSTUP_TOOLCHAIN=(\S+)', text), [payload_version[1]])
+            self.assertLess(text.index(images[0]), text.index('RUSTUP_TOOLCHAIN='))
+            self.assertLess(text.index('RUSTUP_TOOLCHAIN='), text.index(install))
+            self.assertLess(text.index(install), text.index(build))
 
     def test_prepared_media_are_separate_from_the_signed_candidate(self):
         text = (WORKFLOWS/'installer-release.yml').read_text()

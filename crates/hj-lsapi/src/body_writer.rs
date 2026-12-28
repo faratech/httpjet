@@ -34,12 +34,79 @@ pub(crate) enum BodyWriteError {
     Io(io::Error),
 }
 
+const INLINE_HELD_CAP: usize = 88;
+
+/// Stack-inline buffer for `ScannedBodyWriter::held` (bounded to `<= 86` bytes
+/// for valid Content-Length bodies), avoiding a heap `BytesMut` allocation on
+/// every streamed POST. Falls back to `BytesMut` only on oversized inputs.
+enum HeldBuf {
+    Inline {
+        buf: [u8; INLINE_HELD_CAP],
+        len: usize,
+    },
+    Overflow(BytesMut),
+}
+
+impl HeldBuf {
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0u8; INLINE_HELD_CAP],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => buf.get(..*len).unwrap_or_default(),
+            Self::Overflow(b) => b,
+        }
+    }
+
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                let end = *len + data.len();
+                if let Some(dst) = buf.get_mut(*len..end) {
+                    dst.copy_from_slice(data);
+                    *len = end;
+                } else {
+                    let mut ov = BytesMut::with_capacity(end);
+                    ov.extend_from_slice(buf.get(..*len).unwrap_or_default());
+                    ov.extend_from_slice(data);
+                    *self = Self::Overflow(ov);
+                }
+            }
+            Self::Overflow(b) => b.extend_from_slice(data),
+        }
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        if cnt == 0 {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                if cnt >= *len {
+                    *len = 0;
+                } else {
+                    buf.copy_within(cnt..*len, 0);
+                    *len -= cnt;
+                }
+            }
+            Self::Overflow(b) => b.advance(cnt),
+        }
+    }
+}
+
 pub(crate) struct ScannedBodyWriter {
     body_len: u64,
     received: u64,
     written: u64,
     /// Received but not yet written: body bytes `written..received`.
-    held: BytesMut,
+    held: HeldBuf,
     /// The last bytes received before the next chunk.
     carry: [u8; CARRY],
     carry_len: usize,
@@ -51,7 +118,7 @@ impl ScannedBodyWriter {
             body_len,
             received: 0,
             written: 0,
-            held: BytesMut::new(),
+            held: HeldBuf::new(),
             carry: [0; CARRY],
             carry_len: 0,
         }
@@ -79,7 +146,7 @@ impl ScannedBodyWriter {
             self.held.extend_from_slice(&chunk);
             return Ok(());
         }
-        let (held_now, _) = split(&self.held, len);
+        let (held_now, _) = split(self.held.as_slice(), len);
         let (chunk_now, chunk_later) = split(&chunk, len - held_now.len());
         write_split(out, held_now, chunk_now)
             .await
@@ -124,7 +191,10 @@ impl ScannedBodyWriter {
     /// their own, could open a request.
     fn opens_request(&self, chunk: &[u8], len: usize) -> bool {
         let mut window = [0u8; REQ_HEADER_LEN];
-        let window = gather(&mut window, self.held.iter().chain(chunk).take(len));
+        let window = gather(
+            &mut window,
+            self.held.as_slice().iter().chain(chunk).take(len),
+        );
         classify_begin_request(window) != BeginVerdict::Clean
     }
 }

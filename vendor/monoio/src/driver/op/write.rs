@@ -308,7 +308,15 @@ pub(crate) mod impls {
     pub(crate) fn write(fd: isize, buf: *const u8, len: usize) -> io::Result<MaybeFd> {
         let mut bytes_write = 0;
 
-        let ret = unsafe { WriteFile(fd, buf, len as _, &mut bytes_write, std::ptr::null_mut()) };
+        let ret = unsafe {
+            WriteFile(
+                fd as _,
+                buf,
+                len as _,
+                &mut bytes_write,
+                std::ptr::null_mut(),
+            )
+        };
         if ret == TRUE {
             return Ok(MaybeFd::new_non_fd(bytes_write));
         }
@@ -335,7 +343,7 @@ pub(crate) mod impls {
 
         let ret = unsafe {
             WriteFile(
-                fd,
+                fd as _,
                 buf,
                 len as _,
                 &mut bytes_write,

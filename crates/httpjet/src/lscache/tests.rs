@@ -1630,6 +1630,29 @@ async fn opted_in_404_and_allowlisted_303_are_cached_but_nothing_else() {
     }
 }
 
+#[test]
+fn buffered_fill_keeps_the_first_backend_validator_and_never_hashes_redirects() {
+    let body = Bytes::from_static(b"cacheable response");
+    let before = stored_etag_hashes();
+    let mut h = HeaderMap::new();
+    h.append(ETAG, HeaderValue::from_static("\"first\""));
+    h.append(ETAG, HeaderValue::from_static("\"second\""));
+    h.append(SET_COOKIE, HeaderValue::from_static("session=private"));
+    let (stored, etag) = stored_headers_with_etag(200, &h, &body);
+    assert_eq!(etag.unwrap(), "\"first\"");
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|(name, _)| name == ETAG));
+    assert!(
+        stored_headers_with_etag(301, &HeaderMap::new(), &body)
+            .1
+            .is_none()
+    );
+    assert_eq!(stored_etag_hashes(), before);
+    let (stored, etag) = stored_headers_with_etag(200, &HeaderMap::new(), &body);
+    assert_eq!(etag.as_ref().unwrap(), &stored[0].1);
+    assert_eq!(stored_etag_hashes(), before + 1);
+}
+
 /// #490: the fill response Cloudflare caches must carry the same synthesized validator as
 /// every later hit, and a response that was not stored must carry none.
 #[tokio::test]

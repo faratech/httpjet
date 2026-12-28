@@ -94,6 +94,8 @@ thread_local! {
     static KEY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static TLS_ACCESS_MEMO: std::cell::RefCell<[Option<TlsAccessEntry>; TLS_SLOTS]> =
         const { std::cell::RefCell::new([const { None }; TLS_SLOTS]) };
+    static TLS_HEADER_MEMO: std::cell::RefCell<[Option<TlsAccessEntry>; TLS_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; TLS_SLOTS]) };
 }
 
 impl AccessMatchMemo {
@@ -103,6 +105,52 @@ impl AccessMatchMemo {
     /// not memoizable and the caller should scan directly.
     pub(crate) fn visit_matched(
         &self,
+        rel_path: &str,
+        request_path: &str,
+        method: &str,
+        rule_count: usize,
+        scan: impl FnOnce() -> Vec<usize>,
+        visit: impl FnMut(usize),
+    ) -> bool {
+        self.visit_matched_in(
+            &TLS_ACCESS_MEMO,
+            rel_path,
+            request_path,
+            method,
+            rule_count,
+            scan,
+            visit,
+        )
+    }
+
+    /// Like [`Self::visit_matched`], using a dedicated thread-local slot table so
+    /// response-header probes never evict `access_memo` entries (or vice versa).
+    pub(crate) fn visit_matched_headers(
+        &self,
+        rel_path: &str,
+        request_path: &str,
+        method: &str,
+        rule_count: usize,
+        scan: impl FnOnce() -> Vec<usize>,
+        visit: impl FnMut(usize),
+    ) -> bool {
+        self.visit_matched_in(
+            &TLS_HEADER_MEMO,
+            rel_path,
+            request_path,
+            method,
+            rule_count,
+            scan,
+            visit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_matched_in(
+        &self,
+        tls: &'static std::thread::LocalKey<
+            std::cell::RefCell<[Option<TlsAccessEntry>; TLS_SLOTS]>,
+        >,
         rel_path: &str,
         request_path: &str,
         method: &str,
@@ -129,7 +177,7 @@ impl AccessMatchMemo {
             h.write(key.as_slice());
             let hash = h.finish();
             let tls_idx = (hash as usize ^ (self.id as usize)) & (TLS_SLOTS - 1);
-            let tls_hit = TLS_ACCESS_MEMO.with(|cell| {
+            let tls_hit = tls.with(|cell| {
                 let table = cell.borrow();
                 let entry = table.get(tls_idx)?.as_ref()?;
                 if entry.memo_id == self.id
@@ -158,7 +206,7 @@ impl AccessMatchMemo {
                 }
                 let indices = Arc::clone(hit);
                 drop(guard);
-                TLS_ACCESS_MEMO.with(|cell| {
+                tls.with(|cell| {
                     if let Ok(mut table) = cell.try_borrow_mut()
                         && let Some(dst) = table.get_mut(tls_idx)
                     {
@@ -182,7 +230,7 @@ impl AccessMatchMemo {
             if let Ok(mut map) = shard.write() {
                 map.insert(key.as_slice().into(), Arc::clone(&indices));
             }
-            TLS_ACCESS_MEMO.with(|cell| {
+            tls.with(|cell| {
                 if let Ok(mut table) = cell.try_borrow_mut()
                     && let Some(dst) = table.get_mut(tls_idx)
                 {
@@ -385,7 +433,9 @@ mod tests {
         }
     }
 
-    /// A front controller serves every URL from one script: only an `expr=` needs the URL.
+    /// A front controller serves every URL from one script: non-`expr=` directives
+    /// always share a single memo entry while `expr=` directives are merge-joined
+    /// per request in exact source order without poisoning the memo with URLs.
     #[test]
     fn header_memo_is_shared_across_urls_unless_an_expr_reads_them() {
         for (text, entries, on_b) in [
@@ -399,7 +449,7 @@ mod tests {
                 1,
                 1,
             ),
-            ("Header set X-A b \"expr=%{REQUEST_URI} =~ m#^/a#\"\n", 3, 0),
+            ("Header set X-A b \"expr=%{REQUEST_URI} =~ m#^/a#\"\n", 1, 0),
         ] {
             let h = crate::Htaccess::parse(text).unwrap();
             assert!(h.header_memo_useful, "{text:?}");
@@ -412,6 +462,33 @@ mod tests {
             }
             assert_eq!(h.header_memo[1].len(), entries, "{text:?}");
         }
+        // Mixed file: non-expr and expr directives interleaved in source order preserve
+        // exact relative order while keeping a single shared memo entry across URLs.
+        let mixed = concat!(
+            "Header set X-First 1\n",
+            "Header set X-Mid 2 \"expr=%{REQUEST_URI} =~ m#^/a#\"\n",
+            "<FilesMatch \"\\.php$\">\nHeader set X-Last 3\n</FilesMatch>\n",
+        );
+        let h = crate::Htaccess::parse(mixed).unwrap();
+        let on_a = crate::chain_response_headers([&h], "/index.php", None, "/a", 200, &[]);
+        let names_a: Vec<&str> = on_a
+            .iter()
+            .map(|op| match op {
+                crate::HeaderOp::Set { name, .. } => name.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(names_a, vec!["X-First", "X-Mid", "X-Last"]);
+        let on_b = crate::chain_response_headers([&h], "/index.php", None, "/b", 200, &[]);
+        let names_b: Vec<&str> = on_b
+            .iter()
+            .map(|op| match op {
+                crate::HeaderOp::Set { name, .. } => name.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(names_b, vec!["X-First", "X-Last"]);
+        assert_eq!(h.header_memo[1].len(), 1);
     }
 
     #[test]

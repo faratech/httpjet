@@ -181,9 +181,9 @@ impl SyslogTap {
         let send: SyslogSend = match &cfg.target {
             SyslogTarget::Udp(addr) => {
                 let bind: std::net::SocketAddr = if addr.is_ipv4() {
-                    "0.0.0.0:0".parse().unwrap()
+                    std::net::SocketAddr::from(([0, 0, 0, 0], 0))
                 } else {
-                    "[::]:0".parse().unwrap()
+                    std::net::SocketAddr::from(([0u16; 8], 0))
                 };
                 let sock = std::net::UdpSocket::bind(bind)?;
                 sock.set_nonblocking(true)?;

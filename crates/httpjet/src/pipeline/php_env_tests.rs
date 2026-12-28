@@ -83,24 +83,37 @@ fn packet(kind: hj_lsapi::PacketType, body: &[u8]) -> Vec<u8> {
 }
 
 fn response(body: &[u8]) -> Vec<u8> {
-    let line = b"Content-Type: text/plain";
+    response_with_header(200, b"Content-Type: text/plain", body)
+}
+
+fn response_with_header(status: i32, line: &[u8], body: &[u8]) -> Vec<u8> {
     let mut head = Vec::new();
     head.extend_from_slice(&1i32.to_le_bytes());
-    head.extend_from_slice(&200i32.to_le_bytes());
+    head.extend_from_slice(&status.to_le_bytes());
     head.extend_from_slice(&((line.len() + 1) as u16).to_le_bytes());
     head.extend_from_slice(line);
     head.push(0);
     let mut out = packet(hj_lsapi::PacketType::RespHeader, &head);
-    out.extend(packet(hj_lsapi::PacketType::RespStream, body));
+    if !body.is_empty() {
+        out.extend(packet(hj_lsapi::PacketType::RespStream, body));
+    }
     out.extend(packet(hj_lsapi::PacketType::RespEnd, b""));
     out
 }
 
 async fn echo_peer(listener: tokio::net::UnixListener) {
+    reply_peer(listener, |env| response(echo_body(env).as_bytes())).await;
+}
+
+async fn reply_peer(
+    listener: tokio::net::UnixListener,
+    reply: impl Fn(&BTreeMap<String, String>) -> Vec<u8> + Clone + Send + 'static,
+) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
+        let reply = reply.clone();
         tokio::spawn(async move {
             loop {
                 let mut head = [0u8; 8];
@@ -116,11 +129,7 @@ async fn echo_peer(listener: tokio::net::UnixListener) {
                     continue;
                 }
                 let env = server_vars(&body);
-                if stream
-                    .write_all(&response(echo_body(&env).as_bytes()))
-                    .await
-                    .is_err()
-                {
+                if stream.write_all(&reply(&env)).await.is_err() {
                     return;
                 }
             }
@@ -141,10 +150,17 @@ impl Drop for Peer {
 }
 
 fn php_state(root: PathBuf) -> (Arc<ServerState>, Peer) {
+    php_state_with_peer(root, |listener| tokio::spawn(echo_peer(listener)))
+}
+
+fn php_state_with_peer(
+    root: PathBuf,
+    start: impl FnOnce(tokio::net::UnixListener) -> tokio::task::JoinHandle<()>,
+) -> (Arc<ServerState>, Peer) {
     let dir = temp_root("lsapi-echo");
     let socket = dir.join("php.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let task = tokio::spawn(echo_peer(listener));
+    let task = start(listener);
     let mut template = hj_lsapi::SupervisorConfig::from_php_config(
         &hj_core::config::PhpConfig::default(),
         &socket,
@@ -169,6 +185,65 @@ fn php_state(root: PathBuf) -> (Arc<ServerState>, Peer) {
         },
     );
     (state, Peer { dir, task })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn php_retries_only_a_raw_get_or_head_self_redirect_once() {
+    for (method, path, location, repeat, expected_status, calls) in [
+        ("GET", "/a_b.php?x=1", "/a_b.php?x=1", false, 200, 2),
+        (
+            "HEAD",
+            "/a_b.php",
+            "http://canon.test/a_b.php",
+            false,
+            200,
+            2,
+        ),
+        ("GET", "/a_b.php", "/a_b.php", true, 302, 2),
+        ("GET", "/a%5Fb.php", "/a_b.php", false, 302, 1),
+        ("GET", "/a_b.php?x=1", "/a_b.php?x=2", false, 302, 1),
+        (
+            "GET",
+            "/a_b.php",
+            "https://canon.test/a_b.php",
+            false,
+            302,
+            1,
+        ),
+        ("POST", "/a_b.php", "/a_b.php", false, 302, 1),
+    ] {
+        let root = temp_root("php-redirect");
+        std::fs::write(root.join("a_b.php"), b"<?php\n").unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let (state, _peer) = php_state_with_peer(root, move |listener| {
+            tokio::spawn(reply_peer(listener, move |env| {
+                let mut attempts = captured.lock().unwrap();
+                attempts.push(echo_body(env));
+                if repeat || attempts.len() == 1 {
+                    response_with_header(302, format!("Location: {location}").as_bytes(), b"")
+                } else {
+                    response(b"ok")
+                }
+            }))
+        });
+        let result = run(&state, with_headers(method, path, b"")).await;
+        assert_eq!(
+            result.status().as_u16(),
+            expected_status,
+            "{method} {path} -> {location}"
+        );
+        let attempts = seen.lock().unwrap();
+        assert_eq!(attempts.len(), calls, "{method} {path} -> {location}");
+        if calls == 2 {
+            assert_eq!(
+                attempts[0], attempts[1],
+                "retry changed the original CGI head"
+            );
+            assert!(attempts[1].contains("HTTP_X_CUSTOM=kept\n"));
+            assert!(attempts[1].contains(&format!("REQUEST_URI={path}\n")));
+        }
+    }
 }
 
 async fn echoed(resp: Response) -> (http::StatusCode, BTreeMap<String, String>) {
@@ -1622,4 +1697,282 @@ async fn post_logout_ends_the_sessions_private_pages() {
         !cache_status(&resp).starts_with("hit"),
         "the logged-out session still read its cached private page"
     );
+}
+
+/// A complete PHP GET may change threads to leave a multiplexed connection free.
+/// Its first routing pass, including the directory policy, is still authoritative.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rendered_page_resumes_once_with_the_same_headers_and_encoded_bytes() {
+    use crate::pipeline::oncore_lsapi::{finish_fast_lsapi, settle_inline_dispatch};
+    use crate::uring::bridge::PreparedPrefix;
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    use hj_core::Recycled;
+    let root = temp_root("rendered-page");
+    std::fs::write(root.join("run.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join(".htaccess"), "Header set X-Approved directory\n").unwrap();
+    let (mut state, _peer) = php_state(root);
+    // A full zstd response can still hold up a worker even when all
+    // streaming encoders are disabled.
+    let mutable = Arc::get_mut(&mut state).unwrap();
+    let tuning = &mut Arc::make_mut(&mut mutable.server).tuning;
+    tuning.enable_dyn_gzip = false;
+    tuning.enable_dyn_brotli = false;
+    tuning.enable_dyn_zstd = false;
+    mutable.compress = Arc::new(hj_compress::Compress::from_tuning(tuning).with_cf_send_zstd(true));
+    // The first dispatch creates the registry's on-core target.
+    let (status, _) = echoed(run(&state, get(CANON_HOST, "/run.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let local = SocketAddr::from(([127, 0, 0, 1], 80));
+    let full = bytes::Bytes::from("<p>compress a page</p>".repeat(4000));
+    for proto in [Proto::Http2, Proto::Http3] {
+        let mut req = get(CANON_HOST, "/run.php?a=1", None);
+        if proto == Proto::Http2 {
+            req.headers_mut()
+                .insert(header::ACCEPT_ENCODING, "zstd".parse().unwrap());
+        }
+        let mut prepared = None;
+        assert!(
+            crate::pipeline::fast_serve_inner(
+                &state,
+                LISTENER,
+                peer,
+                local,
+                4040,
+                false,
+                false,
+                false,
+                proto,
+                None,
+                &req,
+                false,
+                false,
+                Some(&mut prepared),
+                None,
+                crate::pipeline::fast_serve::PageFiles::Forward,
+            )
+            .await
+            .is_none()
+        );
+        let mut prep = prepared.expect("valid script prepared");
+        // Simulate the trusted-proxy decision made at the transport boundary.
+        prep.ctx.trusted_proxy = proto == Proto::Http3;
+        let sent = std::time::Instant::now();
+        let page = || {
+            http::Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/html")
+                .header(header::CONTENT_LENGTH, full.len())
+                .body(Body::Full(full.clone()))
+                .unwrap()
+        };
+        let on_core = finish_fast_lsapi(
+            &state,
+            prep.clone().into_inner(),
+            &req,
+            page(),
+            sent,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_or_else(|_| panic!("expected on-core finish"));
+        let defer = |response| {
+            let (mut resume, mut prefix) = (None, None);
+            assert!(
+                settle_inline_dispatch(
+                    &state,
+                    prep.clone(),
+                    &req,
+                    InlineDispatch::Response(response, sent, Duration::ZERO, Duration::ZERO),
+                    2,
+                    &mut resume,
+                    None,
+                    &mut prefix
+                )
+                .is_none()
+            );
+            (resume.unwrap(), prefix)
+        };
+        for (name, value) in [
+            ("x-litespeed-purge", "tag=page"),
+            ("x-litespeed-cache-control", "public, max-age=60"),
+            ("set-cookie", "session=private"),
+        ] {
+            let mut response = page();
+            response.headers_mut().insert(name, value.parse().unwrap());
+            let (replay, prefix) = defer(response);
+            assert!(prefix.is_none(), "{name} must go through full dispatch");
+            assert!(replay.is_whole());
+        }
+        state.buffered_work.set_threshold(1024);
+        assert!(
+            defer(page()).1.is_none(),
+            "sliced compression uses full dispatch"
+        );
+        state.buffered_work.set_threshold(0);
+        let (resume, prefix) = defer(page());
+        let Some(PreparedPrefix::Rendered(prepared)) = prefix.as_deref() else {
+            panic!("a multiplexed {proto:?} response must leave the serving core");
+        };
+        assert!(!prepared.matches(&state, Proto::Http1));
+        assert!(prepared.matches(&state, proto));
+        let duplicate = prepared.clone();
+        req.extensions_mut().insert(resume.clone());
+        let request = || get(CANON_HOST, "/run.php?a=1", None);
+        // A lost handoff must fail before either the H3 fast dispatch or
+        // the ordinary script handler can try another execution.
+        for other in [proto, Proto::Http1] {
+            let missing = crate::pipeline::handle_with_prefix(
+                state.clone(),
+                LISTENER,
+                peer,
+                local,
+                4040,
+                false,
+                false,
+                false,
+                None,
+                other,
+                None,
+                request(),
+                prefix.clone(),
+            )
+            .await;
+            assert_eq!(missing.status(), http::StatusCode::BAD_GATEWAY);
+        }
+        assert!(resume.is_whole());
+        let response = crate::pipeline::handle_with_prefix(
+            state.clone(),
+            LISTENER,
+            peer,
+            local,
+            4040,
+            false,
+            false,
+            false,
+            None,
+            proto,
+            None,
+            req,
+            prefix,
+        )
+        .await;
+        assert!(!resume.is_whole());
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(response.headers()["x-approved"], "directory");
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "zstd");
+        assert_eq!(response.headers(), on_core.headers());
+        let encoded = body_bytes(response.into_body());
+        assert_eq!(encoded, body_bytes(on_core.into_body()));
+        assert_eq!(
+            hj_compress::decode_bytes(hj_compress::Encoding::Zstd, &encoded).unwrap(),
+            full
+        );
+        let mut consumed = request();
+        consumed.extensions_mut().insert(resume);
+        let second = crate::pipeline::handle_with_prefix(
+            state.clone(),
+            LISTENER,
+            peer,
+            local,
+            4040,
+            false,
+            false,
+            false,
+            None,
+            proto,
+            None,
+            consumed,
+            Some(Recycled::new(PreparedPrefix::Rendered(duplicate))),
+        )
+        .await;
+        assert_eq!(second.status(), http::StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[tokio::test]
+async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
+    use crate::pipeline::oncore_lsapi::settle_inline_dispatch;
+    use crate::uring::bridge::PreparedPrefix;
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    let root = temp_root("lazy-script-prefix");
+    std::fs::write(root.join("run.php"), b"<?php\n").unwrap();
+    let (state, _peer) = php_state(root);
+    let (status, _) = echoed(run(&state, get(CANON_HOST, "/run.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+
+    for n in 0..3 {
+        let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 20 + n));
+        let req = get("Canon.Test:443", "/run.php", None);
+        let (mut prep, mut prefix) = (None, None);
+        let result = crate::pipeline::fast_serve_inner(
+            &state,
+            LISTENER,
+            peer,
+            "127.0.0.1:443".parse().unwrap(),
+            40000,
+            true,
+            false,
+            false,
+            Proto::Http2,
+            None,
+            &req,
+            false,
+            false,
+            Some(&mut prep),
+            Some(&mut prefix),
+            crate::pipeline::fast_serve::PageFiles::Forward,
+        )
+        .await;
+        assert!(result.is_none());
+        let prep = prep.expect("script prepared");
+        if n == 0 {
+            continue;
+        }
+        assert!(
+            prefix.is_none(),
+            "the successful probe needs no second context"
+        );
+        assert_eq!(prep.checked_route, Some(hj_core::RouteMatch::Exact));
+        let dispatched = if n == 1 {
+            InlineDispatch::NotSent
+        } else {
+            let response = http::Response::builder()
+                .status(302)
+                .header(header::LOCATION, "/next")
+                .body(Body::Empty)
+                .unwrap();
+            InlineDispatch::Response(
+                response,
+                std::time::Instant::now(),
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+        };
+        let (mut resume, mut out) = (None, None);
+        assert!(
+            settle_inline_dispatch(
+                &state,
+                prep,
+                &req,
+                dispatched,
+                1,
+                &mut resume,
+                prefix,
+                &mut out
+            )
+            .is_none()
+        );
+        assert_eq!(resume.is_some(), n == 2);
+        let Some(PreparedPrefix::Checked(checked)) = out.as_deref() else {
+            panic!("missing fallback context")
+        };
+        assert_eq!(checked.generation, state.generation);
+        assert_eq!(checked.vhost_name, VHOST);
+        assert_eq!(checked.client_ip, peer);
+        assert_eq!(checked.req_host, CANON_HOST);
+        assert_eq!(checked.route_kind, hj_core::RouteMatch::Exact);
+        assert!(checked.effective_https);
+        assert!(!checked.host_foreign);
+    }
 }

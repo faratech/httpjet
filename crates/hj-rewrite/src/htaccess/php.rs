@@ -29,37 +29,47 @@ pub struct ResolvedPhp {
 /// enclosing `<Files*>`/`<DirectoryMatch>`/`<If>` scope, so a `php_value` inside
 /// `<Files "crontab.html">` does not leak onto sibling scripts.
 pub fn php_directives(chain: &[Arc<Htaccess>], rel_path: &str, basename: &str) -> Vec<ResolvedPhp> {
-    // name -> (admin, value, locked-by-admin). BTreeMap for deterministic order.
-    let mut map: BTreeMap<String, (bool, String, bool)> = BTreeMap::new();
-    // Apache merge order across the chain: directory-level, then `<Files*>`,
-    // then `<If>`; chain and source order are kept within a phase.
-    let mut staged: Vec<(u8, &super::PhpDirective)> = chain
+    // Scope filtering precedes the shortcut. One matching directive (often
+    // auto_prepend_file) needs neither a merge table nor a sorting buffer.
+    let mut matches = chain
         .iter()
         .flat_map(|h| &h.php_directives)
-        .filter(|pd| crate::directives::scopes_match(&pd.scopes, rel_path, rel_path, basename))
+        .filter(|pd| crate::directives::scopes_match(&pd.scopes, rel_path, rel_path, basename));
+    let Some(first) = matches.next() else {
+        return Vec::new();
+    };
+    // Per-directory settings retain admin-lock precedence during the merge
+    // but never reach PHP_INI_SYSTEM, including on the single-setting path.
+    let resolve = |pd: &super::PhpDirective| ResolvedPhp {
+        admin: false,
+        name: pd.name.clone(),
+        value: pd.value.clone(),
+    };
+    let Some(second) = matches.next() else {
+        return vec![resolve(first)];
+    };
+    // Apache merge order across the chain: directory-level, then `<Files*>`,
+    // then `<If>`; chain and source order are kept within a phase.
+    let mut staged: Vec<_> = [first, second]
+        .into_iter()
+        .chain(matches)
         .map(|pd| (super::scope_merge_phase(&pd.scopes), pd))
         .collect();
     staged.sort_by_key(|(phase, _)| *phase);
+    // Borrow until the final settings are known, including repeated names.
+    let mut map: BTreeMap<&str, &super::PhpDirective> = BTreeMap::new();
     for (_, pd) in staged {
-        let admin = pd.kind.is_admin();
         // An admin-locked name can only be changed by another admin directive.
-        if let Some((_, _, true)) = map.get(&pd.name) {
-            if !admin {
-                continue;
-            }
+        if !pd.kind.is_admin()
+            && map
+                .get(pd.name.as_str())
+                .is_some_and(|prev| prev.kind.is_admin())
+        {
+            continue;
         }
-        map.insert(pd.name.clone(), (admin, pd.value.clone(), admin));
+        map.insert(&pd.name, pd);
     }
-    // `.htaccess` is per-directory configuration: Apache refuses `php_admin_*`
-    // there, so it keeps its locking precedence but never reaches
-    // `PHP_INI_SYSTEM` (e.g. `allow_url_include`), only `PHP_INI_PERDIR`.
-    map.into_iter()
-        .map(|(name, (_, value, _))| ResolvedPhp {
-            admin: false,
-            name,
-            value,
-        })
-        .collect()
+    map.into_values().map(resolve).collect()
 }
 
 /// Decide whether the file the request maps to is FORCED through PHP by a

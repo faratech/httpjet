@@ -19,6 +19,9 @@ LogsDirectory=httpjet
 LogsDirectoryMode=0750
 Environment=HTTPJET_LOG_DIR=/var/log/httpjet
 Environment=RUST_LOG=httpjet=info
+# Return freed memory as soon as earlier mimalloc releases did.
+Environment=MIMALLOC_ALLOW_THP=1
+Environment=MIMALLOC_ARENA_PURGE_MULT=1
 Environment=HTTPJET_LISTENER_MODE=legacy
 Environment=HTTPJET_HTTPS_ADDR=
 EnvironmentFile=-/etc/httpjet/listeners.env

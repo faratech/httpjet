@@ -263,10 +263,11 @@ pub(super) fn build_hit_response(
         }
     }
     if status == StatusCode::OK && !is_head {
-        resp.extensions_mut().insert(PageHitSharedKey {
-            entry: None,
-            age_sec,
-        });
+        resp.extensions_mut()
+            .insert(super::PageHitMeta::from_shared_key(PageHitSharedKey {
+                entry: None,
+                age_sec,
+            }));
     }
     Some(resp)
 }

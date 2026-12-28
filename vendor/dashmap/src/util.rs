@@ -1,7 +1,8 @@
 use core::{mem, ptr};
-use std::{marker::PhantomData, mem::ManuallyDrop};
+use std::mem::ManuallyDrop;
 
-use lock_api::{RawRwLock, RawRwLockDowngrade, RwLockReadGuard, RwLockWriteGuard};
+use crate::lock::RawRwLock;
+use lock_api::{RawRwLock as _, RawRwLockDowngrade, RwLockReadGuard, RwLockWriteGuard};
 
 pub const fn ptr_size_bits() -> usize {
     mem::size_of::<usize>() * 8
@@ -32,43 +33,43 @@ impl Drop for AbortOnPanic {
     }
 }
 
+// Only this implementation's stateless RawRwLock supports detaching
+// without retaining additional per-acquisition state (lock_api 0.5).
 /// A [`RwLockReadGuard`], without the data
-pub(crate) struct RwLockReadGuardDetached<'a, R: RawRwLock> {
-    lock: &'a R,
-    _marker: PhantomData<R::GuardMarker>,
+pub(crate) struct RwLockReadGuardDetached<'a> {
+    lock: &'a RawRwLock,
 }
 
-impl<R: RawRwLock> Drop for RwLockReadGuardDetached<'_, R> {
+impl Drop for RwLockReadGuardDetached<'_> {
     fn drop(&mut self) {
         // Safety: An RwLockReadGuardDetached always holds a shared lock.
         unsafe {
-            self.lock.unlock_shared();
+            self.lock.unlock_shared(());
         }
     }
 }
 
 /// A [`RwLockWriteGuard`], without the data
-pub(crate) struct RwLockWriteGuardDetached<'a, R: RawRwLock> {
-    lock: &'a R,
-    _marker: PhantomData<R::GuardMarker>,
+pub(crate) struct RwLockWriteGuardDetached<'a> {
+    lock: &'a RawRwLock,
 }
 
-impl<R: RawRwLock> Drop for RwLockWriteGuardDetached<'_, R> {
+impl Drop for RwLockWriteGuardDetached<'_> {
     fn drop(&mut self) {
         // Safety: An RwLockWriteGuardDetached always holds an exclusive lock.
         unsafe {
-            self.lock.unlock_exclusive();
+            self.lock.unlock_exclusive(());
         }
     }
 }
 
-impl<'a, R: RawRwLock> RwLockReadGuardDetached<'a, R> {
+impl<'a> RwLockReadGuardDetached<'a> {
     /// Separates the data from the [`RwLockReadGuard`]
     ///
     /// # Safety
     ///
     /// The data must not outlive the detached guard
-    pub(crate) unsafe fn detach_from<T>(guard: RwLockReadGuard<'a, R, T>) -> (Self, &'a T) {
+    pub(crate) unsafe fn detach_from<T>(guard: RwLockReadGuard<'a, RawRwLock, T>) -> (Self, &'a T) {
         let rwlock = RwLockReadGuard::rwlock(&ManuallyDrop::new(guard));
 
         // Safety: There will be no concurrent writes as we are "forgetting" the existing guard,
@@ -78,19 +79,20 @@ impl<'a, R: RawRwLock> RwLockReadGuardDetached<'a, R> {
             // Safety: We are imitating the original RwLockReadGuard. It's the callers
             // responsibility to not drop the guard early.
             lock: unsafe { rwlock.raw() },
-            _marker: PhantomData,
         };
         (guard, data)
     }
 }
 
-impl<'a, R: RawRwLock> RwLockWriteGuardDetached<'a, R> {
+impl<'a> RwLockWriteGuardDetached<'a> {
     /// Separates the data from the [`RwLockWriteGuard`]
     ///
     /// # Safety
     ///
     /// The data must not outlive the detached guard
-    pub(crate) unsafe fn detach_from<T>(guard: RwLockWriteGuard<'a, R, T>) -> (Self, &'a mut T) {
+    pub(crate) unsafe fn detach_from<T>(
+        guard: RwLockWriteGuard<'a, RawRwLock, T>,
+    ) -> (Self, &'a mut T) {
         let rwlock = RwLockWriteGuard::rwlock(&ManuallyDrop::new(guard));
 
         // Safety: There will be no concurrent reads/writes as we are "forgetting" the existing guard,
@@ -100,26 +102,22 @@ impl<'a, R: RawRwLock> RwLockWriteGuardDetached<'a, R> {
             // Safety: We are imitating the original RwLockWriteGuard. It's the callers
             // responsibility to not drop the guard early.
             lock: unsafe { rwlock.raw() },
-            _marker: PhantomData,
         };
         (guard, data)
     }
 }
 
-impl<'a, R: RawRwLockDowngrade> RwLockWriteGuardDetached<'a, R> {
+impl<'a> RwLockWriteGuardDetached<'a> {
     /// # Safety
     ///
-    /// The associated data must not mut mutated after downgrading
-    pub(crate) unsafe fn downgrade(self) -> RwLockReadGuardDetached<'a, R> {
+    /// The associated data must not be mutated after downgrading
+    pub(crate) unsafe fn downgrade(self) -> RwLockReadGuardDetached<'a> {
         // Do not drop the write guard - otherwise we will trigger a downgrade + unlock_exclusive,
         // which is incorrect
         let this = ManuallyDrop::new(self);
 
         // Safety: An RwLockWriteGuardDetached always holds an exclusive lock.
-        unsafe { this.lock.downgrade() }
-        RwLockReadGuardDetached {
-            lock: this.lock,
-            _marker: this._marker,
-        }
+        unsafe { this.lock.downgrade(()) }
+        RwLockReadGuardDetached { lock: this.lock }
     }
 }

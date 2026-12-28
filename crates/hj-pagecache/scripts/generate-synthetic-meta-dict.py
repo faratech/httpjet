@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 
-PINNED_ZSTD_VERSION = "1.5.7"
+PINNED_ZSTD_VERSION = "1.6.0"
 DICT_SIZE = 16_384
 # Little-endian "HJSM", masked to zstd's positive 31-bit dictionary-ID range.
 DICT_ID = int.from_bytes(b"HJSM", "little") & 0x7FFF_FFFF

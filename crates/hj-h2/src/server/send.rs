@@ -258,7 +258,10 @@ pub(super) fn begin_ready_response(
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let response = match response {
         super::ReadyResponse::SharedFull(shared) if !is_head => {
-            if let Some((hints, wire)) = enc.replay_shared_response_with_hints(&shared.headers) {
+            if let Some((hints, wire)) = enc.replay_shared_response_with_hints_and_date(
+                &shared.headers,
+                shared.date_override.as_ref(),
+            ) {
                 let mf = (peer.max_frame_size as usize).max(1);
                 // The encode path sends a response's preload hints as a 103 first; so
                 // does its replay.
@@ -404,16 +407,21 @@ pub(super) fn begin_ready_response(
         other => other,
     };
 
-    let (mut head, body, shared_override) = match response {
+    let (mut head, body, shared_override, shared_date_override) = match response {
         super::ReadyResponse::Ordinary(response) => {
             let (head, body) = response.into_parts();
-            (head, body, None)
+            (head, body, None, None)
         }
         super::ReadyResponse::SharedFull(response) => {
             // A plain Response creates empty stack parts; no extension map is
             // allocated. All remaining sender logic is the existing path.
             let (head, body) = Response::new(Body::Full(response.body)).into_parts();
-            (head, body, Some(hj_core::SharedHeaders(response.headers)))
+            (
+                head,
+                body,
+                Some(hj_core::SharedHeaders(response.headers)),
+                response.date_override,
+            )
         }
     };
     #[cfg(feature = "monoio")]
@@ -573,7 +581,8 @@ pub(super) fn begin_ready_response(
     // (> peer.max_frame_size) copy out to `block_scratch` and split into CONTINUATIONs.
     let mut emit_headers = |out: &mut OutQueue, lead_flags: u8| {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(shared) = replay_headers
+        if shared_date_override.is_none()
+            && let Some(shared) = replay_headers
             && let Some(wire) = enc.replay_shared_response_for_status(head.status, shared)
         {
             out.frames(|b| write_field_block(b, stream_id, lead_flags, wire, mf));
@@ -584,15 +593,38 @@ pub(super) fn begin_ready_response(
             b.resize(hdr_pos + 9, 0);
             enc.encode_header(b, ":status", head.status.as_str());
             let mut deferred_date: Option<&http::HeaderValue> = None;
+            let mut duplicate_date = false;
             for (name, value) in headers_ref.iter() {
-                if name == http::header::DATE && deferred_date.is_none() {
-                    deferred_date = Some(value);
-                    continue;
+                if name == http::header::DATE {
+                    if deferred_date.is_none() {
+                        deferred_date = Some(value);
+                        continue;
+                    }
+                    duplicate_date = true;
                 }
                 enc.encode_header(b, name.as_str(), value.as_bytes());
             }
+            let mut wire_date_offset: Option<u16> = None;
+            let mut original_date = [0u8; 29];
+            let mut applied_date = [0u8; 29];
             if let Some(date_val) = deferred_date {
-                enc.encode_header(b, "date", date_val.as_bytes());
+                let raw_orig = date_val.as_bytes();
+                let raw_emit: &[u8] = match shared_date_override.as_ref() {
+                    Some(d) => d.as_slice(),
+                    None => raw_orig,
+                };
+                enc.encode_header(b, "date", raw_emit);
+                if !duplicate_date
+                    && raw_orig.len() == 29
+                    && raw_emit.len() == 29
+                    && let Some(off) = (b.len() - (hdr_pos + 9)).checked_sub(29)
+                    && let Ok(off_u16) = u16::try_from(off)
+                    && b.get(hdr_pos + 9 + off..b.len()) == Some(raw_emit)
+                {
+                    wire_date_offset = Some(off_u16);
+                    original_date.copy_from_slice(raw_orig);
+                    applied_date.copy_from_slice(raw_emit);
+                }
             }
             let block_len = b.len() - (hdr_pos + 9);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -603,6 +635,9 @@ pub(super) fn begin_ready_response(
                     replay_before,
                     &hint_copy,
                     &b[hdr_pos + 9..],
+                    wire_date_offset,
+                    original_date,
+                    applied_date,
                 );
             }
             if block_len <= mf {
@@ -786,6 +821,72 @@ async fn run_blocking<T: Send + 'static>(
 /// tokio blocking pool, so a large file never blocks the connection task (or the other
 /// streams multiplexed on it). Honors an optional inclusive byte range. A read error ends
 /// the stream with an error frame, which [`apply_pull`] turns into RST_STREAM.
+fn read_file_chunk(reader: &std::fs::File, off: u64, want: usize) -> std::io::Result<Vec<u8>> {
+    // Reuse a warm buffer from `BODY_BUFS` (avoids 16 minor page faults +
+    // `madvise(MADV_DONTNEED)` per 64 KiB chunk under `MIMALLOC_PURGE_DELAY=0`)
+    // and read into uninitialized spare capacity capped to `want` bytes. EINTR
+    // retries instead of resetting the stream (parity with the bridge read loop).
+    let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, want);
+    let read_len = loop {
+        let Some(spare) = buf.spare_capacity_mut().get_mut(..want) else {
+            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+            return Err(std::io::Error::other("buffer capacity shorter than want"));
+        };
+        match rustix::io::pread(reader, spare, off) {
+            Ok((init, _)) => break init.len(),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+                return Err(std::io::Error::from(e));
+            }
+        }
+    };
+    // SAFETY: `rustix::io::pread` initialized the first `read_len` bytes of
+    // `buf.spare_capacity_mut()[..want]`, and `buf` was empty (`len == 0`) with
+    // `capacity >= want >= read_len`.
+    unsafe { buf.set_len(read_len) };
+    Ok(buf)
+}
+
+/// Non-blocking page-cache fast path (`preadv2(..., RWF_NOWAIT)`) so resident H2
+/// file chunks `#2..#N` avoid Tokio `spawn_blocking` thread-pool hops completely.
+/// Returns `Ok(Some(buf))` on a complete resident read (or EOF), `Ok(None)` when
+/// the kernel reports `EAGAIN`/`EOPNOTSUPP`/`ENOSYS` or a short resident read
+/// (caller falls back to `run_blocking(read_file_chunk)`).
+fn try_read_file_chunk_nowait(
+    reader: &std::fs::File,
+    off: u64,
+    want: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, hj_core::recycle::BODY_BUF_CAP);
+    buf.resize(want, 0);
+    let mut iov = [std::io::IoSliceMut::new(&mut buf[..want])];
+    match rustix::io::preadv2(reader, &mut iov, off, rustix::io::ReadWriteFlags::NOWAIT) {
+        Ok(n) if n == want || n == 0 => {
+            buf.truncate(n);
+            Ok(Some(buf))
+        }
+        Ok(_) => {
+            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+            Ok(None)
+        }
+        Err(
+            rustix::io::Errno::AGAIN
+            | rustix::io::Errno::INTR
+            | rustix::io::Errno::OPNOTSUPP
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::INVAL,
+        ) => {
+            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+            Ok(None)
+        }
+        Err(e) => {
+            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+            Err(std::io::Error::from(e))
+        }
+    }
+}
+
 fn file_stream_body(
     path: std::path::PathBuf,
     file: Option<std::fs::File>,
@@ -829,58 +930,42 @@ fn file_stream_body(
                 return None;
             }
             let read = async {
-                let f = match file {
-                    Some(f) => f,
+                let want = (remaining as usize).min(chunk);
+                let (f, buf) = match file {
+                    Some(f) => {
+                        let buf = match try_read_file_chunk_nowait(&f, off, want)? {
+                            Some(buf) => buf,
+                            None => {
+                                let reader = f.clone();
+                                run_blocking(move || read_file_chunk(&reader, off, want)).await?
+                            }
+                        };
+                        (f, buf)
+                    }
                     None => {
                         let open_path = path_opt.ok_or_else(|| {
                             std::io::Error::new(std::io::ErrorKind::Other, "missing file path")
                         })?;
-                        Arc::new(
-                            run_blocking(move || {
-                                let f = std::fs::File::open(&open_path)?;
-                                if total > LARGE {
-                                    // Kernel readahead for the sequential scan; advisory, errors ignored.
-                                    let _ = rustix::fs::fadvise(
-                                        &f,
-                                        0,
-                                        None,
-                                        rustix::fs::Advice::Sequential,
-                                    );
-                                }
-                                Ok(f)
-                            })
-                            .await?,
-                        )
+                        // Fuse `File::open` (+ optional sequential fadvise) and the
+                        // first chunk `pread` into one blocking-pool hop to cut a
+                        // full Tokio wake/schedule round-trip off uncached TTFB.
+                        run_blocking(move || {
+                            let f = std::fs::File::open(&open_path)?;
+                            if total > LARGE {
+                                // Kernel readahead for the sequential scan; advisory, errors ignored.
+                                let _ = rustix::fs::fadvise(
+                                    &f,
+                                    0,
+                                    None,
+                                    rustix::fs::Advice::Sequential,
+                                );
+                            }
+                            let buf = read_file_chunk(&f, off, want)?;
+                            Ok::<_, std::io::Error>((Arc::new(f), buf))
+                        })
+                        .await?
                     }
                 };
-                let want = (remaining as usize).min(chunk);
-                let reader = f.clone();
-                let buf = run_blocking(move || {
-                    // Reuse a warm buffer from `BODY_BUFS` (avoids 16 minor page
-                    // faults + `madvise(MADV_DONTNEED)` per 64 KiB chunk under
-                    // `MIMALLOC_PURGE_DELAY=0`) and read into uninitialized spare
-                    // capacity capped to `want` bytes. EINTR retries instead of
-                    // resetting the stream (parity with the bridge read loop).
-                    let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, want);
-                    let read_len = loop {
-                        let spare = &mut buf.spare_capacity_mut()[..want];
-                        match rustix::io::pread(&*reader, spare, off) {
-                            Ok((init, _)) => break init.len(),
-                            Err(rustix::io::Errno::INTR) => continue,
-                            Err(e) => {
-                                hj_core::recycle::BODY_BUFS
-                                    .give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
-                                return Err(std::io::Error::from(e));
-                            }
-                        }
-                    };
-                    // SAFETY: `rustix::io::pread` initialized the first `read_len`
-                    // bytes of `buf.spare_capacity_mut()[..want]`, and `buf` was
-                    // empty (`len == 0`) with `capacity >= want >= read_len`.
-                    unsafe { buf.set_len(read_len) };
-                    Ok(buf)
-                })
-                .await?;
                 Ok::<_, std::io::Error>((
                     f,
                     hj_core::recycle::BODY_BUFS.freeze(buf, hj_core::recycle::BODY_BUF_CAP),

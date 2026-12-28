@@ -1,13 +1,13 @@
-# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY . .
-ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.100.1
-RUN rustup toolchain install 1.100.1 --profile minimal \
+ENV CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.101.0
+RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
     && cargo build --locked --release -p httpjet
 
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 LABEL org.opencontainers.image.source="https://github.com/faratech/httpjet" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
       org.opencontainers.image.title="httpjet hardened example"

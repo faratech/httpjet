@@ -428,7 +428,7 @@ where
                 recv.header_count_hint =
                     (st.headers.len() + usize::from(st.authority.is_some())).min(HEADER_COUNT_HINT_MAX);
                 match build_request(st) {
-                    Some(mut req) => {
+                    Ok(mut req) => {
                         if req.method() == http::Method::POST && hj_core::grpc::is_grpc(req.headers()) {
                             let deadline = match hj_core::grpc::timeout(req.headers()) {
                                 Ok(timeout) => timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout)),
@@ -463,7 +463,8 @@ where
                             inflight_sids.insert(sid, abort);
                         }
                     }
-                    None => rst!($sid, error_code::PROTOCOL_ERROR),
+                    Err(BuildRequestError::OverBudget) => rst!($sid, error_code::REFUSED_STREAM),
+                    Err(BuildRequestError::Malformed) => rst!($sid, error_code::PROTOCOL_ERROR),
                 }
             }
         }};
@@ -853,80 +854,138 @@ where
                         let tid = head.template_id;
                         let mut response_len = 0;
                         let started = hj_core::timing::probe_start();
-                        let hit = (probe.0)(&head, &mut |headers, body, batch_eligible| {
-                            response_len = body.len();
-                            if let Some(ctx) = inline_send.as_mut()
-                                && let Some((hints, wire)) =
-                                    enc.replay_shared_response_with_hints(headers)
-                            {
-                                let mf = (peer.max_frame_size as usize).max(1);
-                                let has_hints = !hints.is_empty();
-                                let hint_cap = if has_hints { 9 + hints.len() } else { 0 };
-                                let total = body.len();
-                                #[cfg(feature = "monoio")]
-                                if let Some(timing) = out.timing.as_mut()
-                                    && total <= 2048
+                        let hit = (probe.0)(
+                            &head,
+                            &mut |headers, body, date_override, batch_eligible| {
+                                response_len = body.len();
+                                if let Some(ctx) = inline_send.as_mut()
+                                    && let Some((hints, wire)) = enc
+                                        .replay_shared_response_with_hints_and_date(
+                                            headers,
+                                            date_override,
+                                        )
                                 {
-                                    timing.short_ready();
-                                }
-                                if total == 0 {
-                                    let mut resp_start = 0usize;
-                                    let mut second_hdr_off = 0usize;
-                                    let mut resp_end = 0usize;
-                                    out.frames(|b| {
-                                        b.reserve(hint_cap + 9 + wire.len());
-                                        resp_start = b.len();
-                                        if has_hints {
-                                            super::send::write_field_block(b, sid, 0, hints, mf);
-                                            second_hdr_off = b.len();
-                                        }
-                                        super::send::write_field_block(
-                                            b,
-                                            sid,
-                                            flags::END_STREAM,
-                                            wire,
-                                            mf,
-                                        );
-                                        resp_end = b.len();
-                                    });
-                                    if batch_eligible
-                                        && tid != 0
-                                        && wire.len() <= mf
-                                        && (!has_hints || hints.len() <= mf)
-                                        && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
+                                    let mf = (peer.max_frame_size as usize).max(1);
+                                    let has_hints = !hints.is_empty();
+                                    let hint_cap = if has_hints { 9 + hints.len() } else { 0 };
+                                    let total = body.len();
+                                    #[cfg(feature = "monoio")]
+                                    if let Some(timing) = out.timing.as_mut()
+                                        && total <= 2048
                                     {
-                                        *seed_slot = Some(BatchSeed {
-                                            template_id: tid,
-                                            resp_start,
-                                            resp_end,
-                                            second_hdr_off,
-                                            data_hdr_off: 0,
-                                            body_len: 0,
-                                            shared_body: None,
-                                            shared_backing: None,
-                                        });
-                                        return true;
+                                        timing.short_ready();
                                     }
-                                    return false;
-                                }
-                                let credit = if ctx.pending_window.is_empty() {
-                                    0
-                                } else {
-                                    ctx.pending_window.remove(&sid).unwrap_or(0)
-                                };
-                                let window = (peer.initial_window + credit).min(i32::MAX as i64);
-                                if ctx.outstreams.is_empty()
-                                    && total <= super::send::DIRECT_EMIT_MAX_BYTES
-                                    && total <= out.remaining_data_for(total)
-                                    && (total as i64) <= (*ctx.send_conn).min(window)
-                                {
-                                    if total <= super::SMALL_BODY_INLINE_MAX && total <= mf {
+                                    if total == 0 {
+                                        let mut resp_start = 0usize;
+                                        let mut second_hdr_off = 0usize;
+                                        let mut resp_end = 0usize;
+                                        out.frames(|b| {
+                                            b.reserve(hint_cap + 9 + wire.len());
+                                            resp_start = b.len();
+                                            if has_hints {
+                                                super::send::write_field_block(
+                                                    b, sid, 0, hints, mf,
+                                                );
+                                                second_hdr_off = b.len();
+                                            }
+                                            super::send::write_field_block(
+                                                b,
+                                                sid,
+                                                flags::END_STREAM,
+                                                wire,
+                                                mf,
+                                            );
+                                            resp_end = b.len();
+                                        });
+                                        if batch_eligible
+                                            && tid != 0
+                                            && wire.len() <= mf
+                                            && (!has_hints || hints.len() <= mf)
+                                            && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
+                                        {
+                                            *seed_slot = Some(BatchSeed {
+                                                template_id: tid,
+                                                resp_start,
+                                                resp_end,
+                                                second_hdr_off,
+                                                data_hdr_off: 0,
+                                                body_len: 0,
+                                                shared_body: None,
+                                                shared_backing: None,
+                                            });
+                                            return true;
+                                        }
+                                        return false;
+                                    }
+                                    let credit = if ctx.pending_window.is_empty() {
+                                        0
+                                    } else {
+                                        ctx.pending_window.remove(&sid).unwrap_or(0)
+                                    };
+                                    let window =
+                                        (peer.initial_window + credit).min(i32::MAX as i64);
+                                    if ctx.outstreams.is_empty()
+                                        && total <= super::send::DIRECT_EMIT_MAX_BYTES
+                                        && total <= out.remaining_data_for(total)
+                                        && (total as i64) <= (*ctx.send_conn).min(window)
+                                    {
+                                        if total <= super::SMALL_BODY_INLINE_MAX && total <= mf {
+                                            let mut resp_start = 0usize;
+                                            let mut second_hdr_off = 0usize;
+                                            let mut data_hdr_off = 0usize;
+                                            let mut resp_end = 0usize;
+                                            out.frames(|b| {
+                                                b.reserve(hint_cap + 18 + wire.len() + total);
+                                                resp_start = b.len();
+                                                if has_hints {
+                                                    super::send::write_field_block(
+                                                        b, sid, 0, hints, mf,
+                                                    );
+                                                    second_hdr_off = b.len();
+                                                }
+                                                super::send::write_field_block(b, sid, 0, wire, mf);
+                                                data_hdr_off = b.len();
+                                                FrameHeader {
+                                                    length: total as u32,
+                                                    kind: kind::DATA,
+                                                    flags: flags::END_STREAM,
+                                                    stream_id: sid,
+                                                }
+                                                .write(b);
+                                                b.extend_from_slice(body.as_ref());
+                                                resp_end = b.len();
+                                            });
+                                            out.consume_data(total);
+                                            *ctx.send_conn -= total as i64;
+                                            if batch_eligible
+                                                && tid != 0
+                                                && wire.len() <= mf
+                                                && (!has_hints || hints.len() <= mf)
+                                                && let Some(seed_slot) =
+                                                    ctx.batch_seed.as_deref_mut()
+                                            {
+                                                *seed_slot = Some(BatchSeed {
+                                                    template_id: tid,
+                                                    resp_start,
+                                                    resp_end,
+                                                    second_hdr_off,
+                                                    data_hdr_off,
+                                                    body_len: total,
+                                                    shared_body: None,
+                                                    shared_backing: None,
+                                                });
+                                                return true;
+                                            }
+                                            return false;
+                                        }
+                                        out.reserve_bulk_headroom(total);
                                         let mut resp_start = 0usize;
                                         let mut second_hdr_off = 0usize;
                                         let mut data_hdr_off = 0usize;
                                         let mut resp_end = 0usize;
+                                        let single_frame = total <= mf;
                                         out.frames(|b| {
-                                            b.reserve(hint_cap + 18 + wire.len() + total);
+                                            b.reserve(hint_cap + 18 + wire.len());
                                             resp_start = b.len();
                                             if has_hints {
                                                 super::send::write_field_block(
@@ -935,18 +994,26 @@ where
                                                 second_hdr_off = b.len();
                                             }
                                             super::send::write_field_block(b, sid, 0, wire, mf);
-                                            data_hdr_off = b.len();
-                                            FrameHeader {
-                                                length: total as u32,
-                                                kind: kind::DATA,
-                                                flags: flags::END_STREAM,
-                                                stream_id: sid,
+                                            if single_frame {
+                                                data_hdr_off = b.len();
+                                                FrameHeader {
+                                                    length: total as u32,
+                                                    kind: kind::DATA,
+                                                    flags: flags::END_STREAM,
+                                                    stream_id: sid,
+                                                }
+                                                .write(b);
                                             }
-                                            .write(b);
-                                            b.extend_from_slice(body.as_ref());
                                             resp_end = b.len();
                                         });
-                                        out.consume_data(total);
+                                        let backing = out.push_body_backing_dedup(body);
+                                        if single_frame {
+                                            out.body_slice(backing, 0, total);
+                                        } else {
+                                            super::send::emit_direct_backing_frames(
+                                                out, sid, backing, total, mf,
+                                            );
+                                        }
                                         *ctx.send_conn -= total as i64;
                                         if batch_eligible
                                             && tid != 0
@@ -961,48 +1028,49 @@ where
                                                 second_hdr_off,
                                                 data_hdr_off,
                                                 body_len: total,
-                                                shared_body: None,
-                                                shared_backing: None,
+                                                shared_body: Some(body.clone()),
+                                                shared_backing: Some(backing),
                                             });
                                             return true;
                                         }
                                         return false;
                                     }
-                                    out.reserve_bulk_headroom(total);
+                                    // Multi-frame or queued body (e.g. 64 KiB `big-h2` or 40 KiB
+                                    // XenForo pages with 103 Early Hints): emit HEADERS directly and
+                                    // register the OutStream in place, avoiding `Arc::clone(headers)`,
+                                    // `ready_responses`, and a duplicate lookup.
                                     let mut resp_start = 0usize;
                                     let mut second_hdr_off = 0usize;
-                                    let mut data_hdr_off = 0usize;
                                     let mut resp_end = 0usize;
-                                    let single_frame = total <= mf;
                                     out.frames(|b| {
-                                        b.reserve(hint_cap + 18 + wire.len());
+                                        b.reserve(hint_cap + 9 + wire.len());
                                         resp_start = b.len();
                                         if has_hints {
                                             super::send::write_field_block(b, sid, 0, hints, mf);
                                             second_hdr_off = b.len();
                                         }
                                         super::send::write_field_block(b, sid, 0, wire, mf);
-                                        if single_frame {
-                                            data_hdr_off = b.len();
-                                            FrameHeader {
-                                                length: total as u32,
-                                                kind: kind::DATA,
-                                                flags: flags::END_STREAM,
-                                                stream_id: sid,
-                                            }
-                                            .write(b);
-                                        }
                                         resp_end = b.len();
                                     });
-                                    let backing = out.push_body_backing_dedup(body);
-                                    if single_frame {
-                                        out.body_slice(backing, 0, total);
-                                    } else {
-                                        super::send::emit_direct_backing_frames(
-                                            out, sid, backing, total, mf,
-                                        );
-                                    }
-                                    *ctx.send_conn -= total as i64;
+                                    ctx.outstreams.insert(
+                                        sid,
+                                        super::state::OutStream {
+                                            completion: None,
+                                            pending: body.clone(),
+                                            pending_off: 0,
+                                            out_backing: None,
+                                            body: None,
+                                            pulling: false,
+                                            eof: true,
+                                            done: false,
+                                            window,
+                                            cancel: None,
+                                            stall: None,
+                                            send_blocked: false,
+                                            send_queued: true,
+                                        },
+                                    );
+                                    ctx.send_schedule.ready.push_back(sid);
                                     if batch_eligible
                                         && tid != 0
                                         && wire.len() <= mf
@@ -1014,81 +1082,27 @@ where
                                             resp_start,
                                             resp_end,
                                             second_hdr_off,
-                                            data_hdr_off,
+                                            data_hdr_off: 0,
                                             body_len: total,
                                             shared_body: Some(body.clone()),
-                                            shared_backing: Some(backing),
+                                            shared_backing: None,
                                         });
                                         return true;
                                     }
                                     return false;
                                 }
-                                // Multi-frame or queued body (e.g. 64 KiB `big-h2` or 40 KiB
-                                // XenForo pages with 103 Early Hints): emit HEADERS directly and
-                                // register the OutStream in place, avoiding `Arc::clone(headers)`,
-                                // `ready_responses`, and a duplicate lookup.
-                                let mut resp_start = 0usize;
-                                let mut second_hdr_off = 0usize;
-                                let mut resp_end = 0usize;
-                                out.frames(|b| {
-                                    b.reserve(hint_cap + 9 + wire.len());
-                                    resp_start = b.len();
-                                    if has_hints {
-                                        super::send::write_field_block(b, sid, 0, hints, mf);
-                                        second_hdr_off = b.len();
-                                    }
-                                    super::send::write_field_block(b, sid, 0, wire, mf);
-                                    resp_end = b.len();
-                                });
-                                ctx.outstreams.insert(
+                                ready.push((
                                     sid,
-                                    super::state::OutStream {
-                                        completion: None,
-                                        pending: body.clone(),
-                                        pending_off: 0,
-                                        out_backing: None,
-                                        body: None,
-                                        pulling: false,
-                                        eof: true,
-                                        done: false,
-                                        window,
-                                        cancel: None,
-                                        stall: None,
-                                        send_blocked: false,
-                                        send_queued: true,
-                                    },
-                                );
-                                ctx.send_schedule.ready.push_back(sid);
-                                if batch_eligible
-                                    && tid != 0
-                                    && wire.len() <= mf
-                                    && (!has_hints || hints.len() <= mf)
-                                    && let Some(seed_slot) = ctx.batch_seed.as_deref_mut()
-                                {
-                                    *seed_slot = Some(BatchSeed {
-                                        template_id: tid,
-                                        resp_start,
-                                        resp_end,
-                                        second_hdr_off,
-                                        data_hdr_off: 0,
-                                        body_len: total,
-                                        shared_body: Some(body.clone()),
-                                        shared_backing: None,
-                                    });
-                                    return true;
-                                }
-                                return false;
-                            }
-                            ready.push((
-                                sid,
-                                false,
-                                super::ReadyResponse::SharedFull(super::SharedFullResponse {
-                                    headers: std::sync::Arc::clone(headers),
-                                    body: body.clone(),
-                                }),
-                            ));
-                            false
-                        });
+                                    false,
+                                    super::ReadyResponse::SharedFull(super::SharedFullResponse {
+                                        headers: std::sync::Arc::clone(headers),
+                                        body: body.clone(),
+                                        date_override: date_override.copied(),
+                                    }),
+                                ));
+                                false
+                            },
+                        );
                         if hit {
                             if let Some(done) = out.replay_completion(started, response_len) {
                                 if let Some((id, _, response)) = ready.last_mut()
@@ -2083,9 +2097,14 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
     let mut path_is_asterisk = false;
     let mut seen = [false; 5]; // :method, :scheme, :path, :authority, :protocol
     let mut decoded_bytes = 0usize;
+    let mut list_bytes = 0usize;
     let result =
         dec.decode_octets_with_header_name(block, |name, pre_validated, value, pre_val| {
             decoded_bytes += name.len() + value.len();
+            list_bytes = list_bytes
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(32);
             if malformed {
                 return;
             }
@@ -2312,7 +2331,10 @@ fn decode_block_from(dec: &mut Decoder, st: &mut StreamState, block: &[u8]) -> D
                 return Decoded::Malformed;
             }
         }
+        st.initial_header_list_size = list_bytes;
         st.headers_done = true;
+    } else if st.initial_header_list_size.saturating_add(list_bytes) > dec.max_list_size() {
+        return Decoded::TooLarge;
     }
     if st
         .trailers
@@ -2983,9 +3005,14 @@ mod pseudo_header_tests {
     }
 }
 
+enum BuildRequestError {
+    Malformed,
+    OverBudget,
+}
+
 /// Translate the captured pseudo-headers, decoded HeaderMap, and buffered body into a
 /// Request — moving the HeaderMap in without re-copying its entries.
-fn build_request(mut st: StreamState) -> Option<Request> {
+fn build_request(mut st: StreamState) -> Result<Request, BuildRequestError> {
     let mut trailer_lease = None;
     if let (Some(fields), Some(lease)) = (&st.trailers, st.body_lease.as_mut()) {
         let bytes: usize = fields
@@ -2993,7 +3020,7 @@ fn build_request(mut st: StreamState) -> Option<Request> {
             .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
             .sum();
         if !lease.reserve(bytes as u64) {
-            return None;
+            return Err(BuildRequestError::OverBudget);
         }
         trailer_lease = lease.split_off(bytes as u64);
     }
@@ -3022,13 +3049,13 @@ fn build_request(mut st: StreamState) -> Option<Request> {
         }
         None => body,
     };
-    let mut request = build_request_head(&mut st, body)?;
+    let mut request = build_request_head(&mut st, body).ok_or(BuildRequestError::Malformed)?;
     if let Some(names) = trailer_names {
         request
             .extensions_mut()
             .insert(hj_core::body::RequestTrailers(names));
     }
-    Some(request)
+    Ok(request)
 }
 
 fn build_request_head(st: &mut StreamState, body: IncomingBody) -> Option<Request> {

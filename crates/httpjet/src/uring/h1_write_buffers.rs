@@ -300,7 +300,19 @@ impl ResponseBuffers {
                 let slot = self.head.get_mut(off..off.saturating_add(29))?;
                 if slot != new_date {
                     slot.copy_from_slice(new_date);
+                    self.date_patched = true;
                 }
+            } else if self.date_patched {
+                let off = self.date_offset?;
+                let orig = headers.get(http::header::DATE)?.as_bytes();
+                if orig.len() != 29 {
+                    return None;
+                }
+                let slot = self.head.get_mut(off..off.saturating_add(29))?;
+                if slot != orig {
+                    slot.copy_from_slice(orig);
+                }
+                self.date_patched = false;
             }
             Some(std::mem::take(&mut self.head))
         } else {
@@ -1058,5 +1070,36 @@ mod tests {
                 .take_shared_head_with_date(&headers, 65536, Some(b"short"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn shared_head_restores_original_date_when_override_clears() {
+        let mut cache = ResponseBuffers::default();
+        let orig_date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::DATE,
+            http::HeaderValue::from_static(orig_date),
+        );
+        let headers = Arc::new(headers);
+        let head =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 65536\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n";
+        cache.recycle_shared_head(head.to_vec(), head.len(), &headers, 65536);
+
+        let next_date = b"Sun, 06 Nov 1994 08:49:38 GMT";
+        let patched = cache
+            .take_shared_head_with_date(&headers, 65536, Some(next_date))
+            .expect("patched hit");
+        let expected_patched =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 65536\r\ndate: Sun, 06 Nov 1994 08:49:38 GMT\r\n\r\n";
+        assert_eq!(patched.as_slice(), expected_patched);
+        let mut full = cache.full(patched, Bytes::from(vec![b'a'; 65536])).unwrap();
+        full.consume(expected_patched.len() + 65536).unwrap();
+        cache.recycle_full_shared_head_fast(full);
+
+        let restored = cache
+            .take_shared_head_with_date(&headers, 65536, None)
+            .expect("restored hit");
+        assert_eq!(restored.as_slice(), head);
     }
 }

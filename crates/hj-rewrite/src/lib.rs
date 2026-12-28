@@ -86,7 +86,7 @@ pub use input::{
     FileTests, HeaderFn, HeaderLookup, HeaderLookupFn, RewriteInput, StatSource, header_fn,
 };
 pub use rules::{
-    CacheKeyVar, REWRITE_COOKIE_KEY_PREFIX, RewriteOutcome, RuleSet, evaluate,
+    CacheKeyVar, CompiledRegex, REWRITE_COOKIE_KEY_PREFIX, RewriteOutcome, RuleSet, evaluate,
     evaluate_with_engine, proxy_authority_substituted,
 };
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deps-advisory.sh — fail when RustSec reports anything for Cargo.lock, or when a
+# deps-advisory.sh — fail when RustSec reports findings in any lock, or when a
 # transport-critical crate has a newer compatible release than the lockfiles pin.
 #
 # Advisory databases lag upstream security releases: quinn-proto 0.11.19 (2026-09-30,
@@ -11,6 +11,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source scripts/lib/dependency-manifests.sh
 
 CRITICAL='quinn-proto|quinn-udp|rustls|rustls-webpki|rustls-pki-types|aws-lc-rs|aws-lc-sys|tokio|httparse|io-uring|zstd-safe|zstd-sys|brotli|brotli-decompressor|h2|hyper|http|mio|socket2|openssl|openssl-sys|bcrypt|libc'
 # Scratch files live in a private directory: root runs this from cron, and names next to a
@@ -89,9 +90,26 @@ else
   { echo; echo "## Vendored releases: none."; echo; } >>"$report"
 fi
 
-for manifest in Cargo.toml fuzz/Cargo.toml "$PINS/Cargo.toml"; do
+for manifest in "${all_manifests[@]}"; do
   [ -f "$manifest" ] || continue
-  { echo; echo "## Newer compatible transport-critical releases (${manifest%Cargo.toml}Cargo.lock)"; echo; } >>"$report"
+  lock="${manifest%Cargo.toml}Cargo.lock"
+  if [[ ! -f "$lock" ]]; then
+    findings=1
+    printf '\nMissing lockfile for `%s`.\n' "$manifest" >>"$report"
+    continue
+  fi
+  # Reuse the database fetched above. Exceptions for upstream pprof
+  # dependencies apply only to the separate vendor-pins graph.
+  if [[ "$manifest" != Cargo.toml && "$manifest" != "$PINS/Cargo.toml" ]]; then
+    printf '\n## RustSec (%s, warnings denied)\n\n' "$lock" >>"$report"
+    if cargo audit --no-fetch --deny warnings --file "$lock" >"$report.audit" 2>&1; then
+      echo "No advisories." >>"$report"
+    else
+      findings=1
+      { echo '```'; cat "$report.audit"; echo '```'; } >>"$report"
+    fi
+  fi
+  { echo; echo "## Newer compatible transport-critical releases ($lock)"; echo; } >>"$report"
   if ! cargo update --dry-run --manifest-path "$manifest" >"$report.update" 2>&1; then
     { echo '```'; cat "$report.update"; echo '```'; } >>"$report"
     exit 2

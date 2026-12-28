@@ -344,9 +344,9 @@ fn affinity_score(key: &[u8; 20], peer: &Peer) -> f64 {
     digest.update([kind]);
     digest.update(endpoint.as_bytes());
     let hash = digest.finalize();
-    let bits = u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 12;
+    let bits = u64::from_be_bytes(std::array::from_fn(|i| hash[i])) >> 12;
     let uniform = (bits + 1) as f64 / ((1u64 << 52) + 1) as f64;
-    -uniform.ln() / f64::from(peer.weight)
+    -uniform.ln() / f64::from(peer.weight.max(1))
 }
 
 impl UpstreamPool {
@@ -362,7 +362,7 @@ impl UpstreamPool {
         if target.name.is_none() || target.load_balance == LoadBalanceConfig::default() {
             return Ok((self.get_or_create(target, max, keep, connect)?, None));
         }
-        self.group(target, max, keep, connect)
+        self.group(target, max, keep, connect)?
             .select(request)
             .map(|(up, r)| (up, Some(r)))
             .ok_or(hj_core::HandlerError::ServiceUnavailable)
@@ -373,7 +373,7 @@ impl UpstreamPool {
         max: u32,
         keep: Duration,
         connect: Duration,
-    ) -> Arc<Group> {
+    ) -> Result<Arc<Group>, hj_core::HandlerError> {
         let key_ref = GroupKeyRef {
             target,
             max,
@@ -382,46 +382,43 @@ impl UpstreamPool {
         };
         let mut groups = self.groups.lock();
         if let Some(group) = groups.get(&key_ref) {
-            return group.clone();
+            return Ok(group.clone());
         }
+        let mut peers = Vec::new();
+        for (i, mut p) in target.peers().into_iter().enumerate() {
+            p.failover.clear();
+            let upstream = self.get_or_create(
+                &p,
+                target.max_conns.unwrap_or(max),
+                target.keep_alive.unwrap_or(keep),
+                target.connect_timeout.unwrap_or(connect),
+            )?;
+            peers.push(Arc::new(Peer {
+                health: Mutex::new(super::health::HealthState::new(
+                    target.load_balance.health_check.is_none(),
+                )),
+                target: p,
+                upstream,
+                weight: target
+                    .load_balance
+                    .weights
+                    .get(i)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1),
+                active: AtomicU64::new(0),
+                selected: AtomicU64::new(0),
+                failures: AtomicU64::new(0),
+            }));
+        }
+        let group = Arc::new(Group {
+            currents: Mutex::new(vec![0; peers.len()]),
+            peers,
+            config: target.load_balance.clone(),
+        });
         let key = GroupKey::new(target, max, keep, connect);
-        groups
-            .entry(key)
-            .or_insert_with(|| {
-                let peers: Vec<_> = target
-                    .peers()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mut p)| {
-                        p.failover.clear();
-                        let upstream = self
-                            .get_or_create(
-                                &p,
-                                target.max_conns.unwrap_or(max),
-                                target.keep_alive.unwrap_or(keep),
-                                target.connect_timeout.unwrap_or(connect),
-                            )
-                            .expect("operator-named upstream allocation");
-                        Arc::new(Peer {
-                            health: Mutex::new(super::health::HealthState::new(
-                                target.load_balance.health_check.is_none(),
-                            )),
-                            target: p,
-                            upstream,
-                            weight: target.load_balance.weights.get(i).copied().unwrap_or(1),
-                            active: AtomicU64::new(0),
-                            selected: AtomicU64::new(0),
-                            failures: AtomicU64::new(0),
-                        })
-                    })
-                    .collect();
-                Arc::new(Group {
-                    currents: Mutex::new(vec![0; peers.len()]),
-                    peers,
-                    config: target.load_balance.clone(),
-                })
-            })
-            .clone()
+        groups.insert(key, group.clone());
+        Ok(group)
     }
     pub fn peer_snapshots(&self) -> Vec<PeerSnapshot> {
         let published = self.published_groups.lock().clone();
@@ -471,8 +468,10 @@ mod tests {
     fn borrowed_group_lookup_reuses_only_exact_pool_identity() {
         let pool = UpstreamPool::new();
         let t = target(LoadBalancePolicy::WeightedRoundRobin);
-        let group =
-            |t: &ProxyTarget| pool.group(t, 10, Duration::from_secs(5), Duration::from_secs(1));
+        let group = |t: &ProxyTarget| {
+            pool.group(t, 10, Duration::from_secs(5), Duration::from_secs(1))
+                .unwrap()
+        };
         let original = group(&t);
         assert!(Arc::ptr_eq(&original, &group(&t.clone())));
         let mut path_only = t.clone();
@@ -593,6 +592,7 @@ mod tests {
         let request = Some(("127.0.0.1".parse().unwrap(), &headers));
         let group = |target: &ProxyTarget| {
             pool.group(target, 10, Duration::from_secs(5), Duration::from_secs(1))
+                .unwrap()
         };
         let first = group(&target);
         let chosen = first.select(request).unwrap().0.authority.clone();

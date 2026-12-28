@@ -151,7 +151,7 @@ impl UpstreamPool {
     ) {
         for target in targets {
             if target.name.is_some() && target.load_balance != LoadBalanceConfig::default() {
-                self.group(&target, max, keep, connect);
+                let _ = self.group(&target, max, keep, connect);
             }
         }
     }

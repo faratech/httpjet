@@ -75,7 +75,9 @@ class RunitReadiness(unittest.TestCase):
         self.service.mkdir(parents=True);script=self.service/'run';script.write_text('#!/bin/sh\nexec sleep 600\n');script.chmod(0o755)
         (self.service/'down').touch();active=Path(self.temporary.name)/'active';active.mkdir();link=active/'httpjet';link.symlink_to(self.service)
         old=subprocess.run(['sv','up',self.service],capture_output=True)
-        self.assertNotEqual(old.returncode,0);self.assertIn(b'supervise/ok',old.stdout+old.stderr)
+        # sv 2.3 checks the control FIFO first. Older builds report ok.
+        self.assertNotEqual(old.returncode,0)
+        self.assertRegex(old.stdout+old.stderr,rb'supervise/(?:ok|control)\b')
         processes=[]
         def launch():
             time.sleep(0.3);processes.append(subprocess.Popen(['runsvdir',active],start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL))
@@ -92,7 +94,9 @@ class RunitReadiness(unittest.TestCase):
                 try:os.killpg(process.pid,signal.SIGTERM)
                 except ProcessLookupError:pass
                 process.wait(timeout=3)
-        stale=Path(self.temporary.name)/'stale';(stale/'supervise').mkdir(parents=True);os.mkfifo(stale/'supervise/ok')
+        stale=Path(self.temporary.name)/'stale';(stale/'supervise').mkdir(parents=True)
+        for fifo in ('ok', 'control'):
+            os.mkfifo(stale/'supervise'/fifo)
         with self.assertRaisesRegex(generic.InstallError,'supervisor did not become ready'):
             self.manager.wait_runit_supervisor(stale,timeout=0.3)
 

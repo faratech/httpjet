@@ -22,7 +22,7 @@ use tracing::{info_span, trace};
 
 use super::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use super::*;
-use crate::{Duration, Instant};
+use crate::{Accepting, Duration, Instant};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
@@ -492,6 +492,38 @@ impl TestEndpoint {
         }
     }
 
+    pub(super) fn pop_waiting_incoming(&mut self) -> Incoming {
+        let incoming = self.waiting_incoming.pop().unwrap();
+        assert!(self.waiting_incoming.is_empty());
+        incoming
+    }
+
+    pub(super) fn start_split_accept(&mut self, incoming: Incoming, now: Instant) -> Accepting {
+        let mut buf = Vec::new();
+        self.endpoint
+            .start_accept(incoming, now, &mut buf, None)
+            .unwrap()
+    }
+
+    pub(super) fn finish_split_accept(&mut self, accepting: Accepting) -> ConnectionHandle {
+        let mut buf = Vec::new();
+        let (ch, conn) = self
+            .endpoint
+            .finish_accept(accepting.accept(), &mut buf)
+            .expect("split accept unexpectedly failed");
+        self.connections.insert(ch, conn);
+        ch
+    }
+
+    /// Like `finish_split_accept`, but expects the handshake to fail, returning the cause
+    pub(super) fn finish_split_accept_error(&mut self, accepting: Accepting) -> ConnectionError {
+        let mut buf = Vec::new();
+        let Err(error) = self.endpoint.finish_accept(accepting.accept(), &mut buf) else {
+            panic!("split accept unexpectedly succeeded")
+        };
+        error.cause
+    }
+
     pub(super) fn retry(&mut self, incoming: Incoming) {
         let mut buf = Vec::new();
         let transmit = self.endpoint.retry(incoming, &mut buf).unwrap();
@@ -563,6 +595,23 @@ impl Write for TestWriter {
     }
 }
 
+/// A writer whose output can be read back, e.g. to inspect a qlog trace
+#[cfg(feature = "qlog")]
+#[derive(Clone, Default)]
+pub(super) struct SharedBuffer(pub(super) Arc<Mutex<Vec<u8>>>);
+
+#[cfg(feature = "qlog")]
+impl Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn server_config() -> ServerConfig {
     let mut config = ServerConfig::with_crypto(Arc::new(server_crypto()));
     if !cfg!(feature = "bloom") {
@@ -618,6 +667,24 @@ fn server_crypto_inner(
     }
 
     config.try_into().unwrap()
+}
+
+/// For tests that require exactly one callback per Initial flight or
+/// an error before any follow-up datagrams are processed. Keep the TLS
+/// provider and its full handshake intact on a larger simulated link.
+pub(super) fn single_initial_pair(
+    server: ServerConfig,
+    mut client: ClientConfig,
+) -> (Pair, ClientConfig) {
+    const MTU: u16 = 2048;
+    let mut endpoint = EndpointConfig::default();
+    endpoint.max_udp_payload_size(MTU).unwrap();
+    let mut pair = Pair::new(Arc::new(endpoint), server);
+    pair.mtu = usize::from(MTU);
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(MTU).mtu_discovery_config(None);
+    client.transport_config(Arc::new(transport));
+    (pair, client)
 }
 
 pub(super) fn client_config() -> ClientConfig {

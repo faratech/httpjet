@@ -122,18 +122,26 @@ fn selected(n: u64) -> bool {
 }
 
 #[inline]
-pub(crate) fn enqueue(req: &mut hj_core::Request) {
+pub(crate) fn sample_enqueue() -> Option<Instant> {
     thread_local! {static TICK: std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
-    if TICK.with(|t| {
+    TICK.with(|t| {
         let n = t.get();
         t.set(n.wrapping_add(1));
         selected(n)
-    }) {
-        req.extensions_mut().insert(Queued(Instant::now()));
-    }
+    })
+    .then(Instant::now)
 }
 
 impl Telemetry {
+    #[inline]
+    pub(crate) fn dequeued_at(&self, queued_at: Option<Instant>, proto: Proto) {
+        if let Some(at) = queued_at {
+            by_protocol(&self.delivery.timers, proto)
+                .queue
+                .observe(at.elapsed());
+        }
+    }
+
     #[inline]
     pub(crate) fn dequeued(&self, req: &mut hj_core::Request, proto: Proto) {
         if !req.extensions().is_empty()
@@ -386,8 +394,77 @@ impl Group {
     }
 }
 
+// Disjoint bands (lower, next lower] aligned with the elapsed histogram.
+// Sums come from the SAME completions. Subtracting p99s of independent
+// histograms cannot tell which wait a slow request actually experienced.
+pub(crate) const TAIL_LOWER_US: [u64; 4] = [32_768, 65_536, 131_072, 262_144];
+pub(crate) const TAIL_STEPS: [&str; 9] = [
+    "elapsed",
+    "upstream",
+    "credit",
+    "socket",
+    "overlap",
+    "external",
+    "queue",
+    "first_write",
+    "after_first_write",
+];
+
+#[derive(Default)]
+struct TailBand {
+    samples: AtomicU64,
+    written: AtomicU64,
+    nanos: [AtomicU64; TAIL_STEPS.len()],
+}
+
+impl TailBand {
+    fn observe(&self, t: &Times) {
+        // The three pending intervals can overlap. Only external is their
+        // union. Missing first-write marks contribute to neither write sum.
+        let write = t.first_write.filter(|&w| w <= t.total);
+        if write.is_some() {
+            self.written.fetch_add(1, Relaxed);
+        }
+        let spans = [
+            t.total,
+            t.upstream,
+            t.credit,
+            t.socket,
+            t.overlap,
+            t.external,
+            t.queue.unwrap_or_default(),
+            write.unwrap_or_default(),
+            write.map_or(Duration::ZERO, |w| t.total - w),
+        ];
+        for (sum, span) in self.nanos.iter().zip(spans) {
+            if !span.is_zero() {
+                sum.fetch_add(span.as_nanos().min(u64::MAX as u128) as u64, Relaxed);
+            }
+        }
+        self.samples.fetch_add(1, Relaxed);
+    }
+
+    fn render(&self, out: &mut String, proto: &str, lower_us: u64) {
+        for (suffix, n) in [("samples", &self.samples), ("written", &self.written)] {
+            let _ = writeln!(
+                out,
+                "httpjet_path_tail_{suffix}_total{{proto=\"{proto}\",lower_us=\"{lower_us}\"}} {}",
+                n.load(Relaxed)
+            );
+        }
+        for (stage, n) in TAIL_STEPS.iter().zip(&self.nanos) {
+            let _ = writeln!(
+                out,
+                "httpjet_path_tail_nanoseconds_total{{proto=\"{proto}\",lower_us=\"{lower_us}\",stage=\"{stage}\"}} {}",
+                n.load(Relaxed)
+            );
+        }
+    }
+}
+
 struct PathStats {
     stages: [Distribution; STEPS.len()],
+    tail: [TailBand; TAIL_LOWER_US.len()],
     groups: [Group; CATEGORIES.len()],
     reasons: [Group; FastBridge::ALL.len()],
     failed: [AtomicU64; 2],
@@ -396,6 +473,7 @@ impl Default for PathStats {
     fn default() -> Self {
         Self {
             stages: std::array::from_fn(|_| Distribution::default()),
+            tail: Default::default(),
             groups: std::array::from_fn(|_| Group::default()),
             reasons: std::array::from_fn(|_| Group::default()),
             failed: Default::default(),
@@ -416,6 +494,13 @@ impl PathStats {
             return;
         }
         let local = t.total.saturating_sub(t.external);
+        if t.total > Duration::from_micros(TAIL_LOWER_US[0]) {
+            let index =
+                TAIL_LOWER_US.partition_point(|&edge| t.total > Duration::from_micros(edge));
+            if let Some(band) = self.tail.get(index - 1) {
+                band.observe(&t);
+            }
+        }
         let handler = t.selected.map(|ready| {
             ready
                 .saturating_sub(t.fast.unwrap_or_default())
@@ -530,6 +615,11 @@ impl Telemetry {
         Some(self.replay_path(proto, start.unwrap_or_else(Instant::now), len as u64))
     }
     fn render_paths(&self, out: &mut String) {
+        let stride = hj_core::timing::path_sample_stride();
+        let _ = writeln!(
+            out,
+            "# HELP httpjet_path_sample_stride Requests per correlated path sample after startup.\n# TYPE httpjet_path_sample_stride gauge\nhttpjet_path_sample_stride {stride}"
+        );
         let protos = [
             ("h1", Proto::Http1),
             ("h2", Proto::Http2),
@@ -539,7 +629,7 @@ impl Telemetry {
             let name = format!("httpjet_path_{step}_seconds");
             let _ = writeln!(
                 out,
-                "# HELP {name} Correlated HTTPJet {step} time on completed requests, sampled 1 in {STRIDE}.\n# TYPE {name} histogram"
+                "# HELP {name} Correlated HTTPJet {step} time on completed requests, sampled 1 in {stride}.\n# TYPE {name} histogram"
             );
             for (label, proto) in protos {
                 if let Some(d) = by_protocol(&self.delivery.paths, proto).stages.get(index) {
@@ -555,6 +645,18 @@ impl Telemetry {
                 "Elapsed time excluding observed wait intervals.",
             ),
             ("aborted_total", "Sampled requests ended before completion."),
+            (
+                "tail_samples_total",
+                "Completed samples in disjoint (lower_us, next lower_us] elapsed bands, last band open ended.",
+            ),
+            (
+                "tail_written_total",
+                "Tail samples with a first write timestamp.",
+            ),
+            (
+                "tail_nanoseconds_total",
+                "Observed stage duration in each elapsed band. Waits can overlap. Write stages use written samples only.",
+            ),
         ] {
             let _ = writeln!(
                 out,
@@ -563,6 +665,9 @@ impl Telemetry {
         }
         for (label, proto) in protos {
             let data = by_protocol(&self.delivery.paths, proto);
+            for (lower, band) in TAIL_LOWER_US.into_iter().zip(&data.tail) {
+                band.render(out, label, lower);
+            }
             for (group, name) in data.groups.iter().zip(CATEGORIES) {
                 let dim = match name {
                     "borrowed" | "direct" | "bridged" => "route",
@@ -736,6 +841,70 @@ mod tests {
         ] {
             assert!(all.nanos.load(Relaxed) >= ready.nanos.load(Relaxed) + 2_000_000_000);
         }
+    }
+
+    #[test]
+    fn tail_bands_follow_elapsed_edges_and_keep_missing_writes_separate() {
+        let tel = Telemetry::default();
+        let s = by_protocol(&tel.delivery.paths, Proto::Http2);
+        let record = |end, total, first_write| {
+            s.record(
+                end,
+                Times {
+                    total,
+                    first_write,
+                    upstream: Duration::from_millis(20),
+                    credit: Duration::from_millis(8),
+                    socket: Duration::from_millis(3),
+                    overlap: Duration::from_millis(5),
+                    external: Duration::from_millis(26),
+                    queue: Some(Duration::from_micros(10)),
+                    ..Times::default()
+                },
+            );
+        };
+        for us in TAIL_LOWER_US {
+            assert!(DELIVERY_US.contains(&us));
+            let edge = Duration::from_micros(us);
+            record(ResponseEnd::Complete, edge, None);
+            record(
+                ResponseEnd::Complete,
+                edge + Duration::from_nanos(1),
+                Some(Duration::from_millis(25)),
+            );
+            record(ResponseEnd::Error, edge, None);
+            record(ResponseEnd::Cancelled, edge, None);
+        }
+        for (band, count) in s.tail.iter().zip([2, 2, 2, 1]) {
+            assert_eq!(band.samples.load(Relaxed), count);
+            assert_eq!(band.written.load(Relaxed), 1);
+        }
+        let mut text = String::new();
+        tel.render_paths(&mut text);
+        for (stage, ns) in [
+            ("elapsed", 98_304_001),
+            ("first_write", 25_000_000),
+            ("after_first_write", 7_768_001),
+            ("upstream", 40_000_000),
+            ("credit", 16_000_000),
+            ("socket", 6_000_000),
+            ("overlap", 10_000_000),
+            ("external", 52_000_000),
+            ("queue", 20_000),
+        ] {
+            assert!(text.contains(&format!(
+                "httpjet_path_tail_nanoseconds_total{{proto=\"h2\",lower_us=\"32768\",stage=\"{stage}\"}} {ns}\n"
+            )));
+        }
+        assert!(
+            text.contains("httpjet_path_tail_samples_total{proto=\"h2\",lower_us=\"32768\"} 2\n")
+        );
+        assert!(
+            text.contains("httpjet_path_tail_written_total{proto=\"h2\",lower_us=\"32768\"} 1\n")
+        );
+        assert!(
+            text.contains("httpjet_path_tail_samples_total{proto=\"h3\",lower_us=\"32768\"} 0\n")
+        );
     }
 
     #[test]

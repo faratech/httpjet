@@ -414,6 +414,10 @@ struct SharedHeaderBlock {
     headers: Weak<http::HeaderMap>,
     /// Early Hints, if present, precede the final header block.
     hints_len: u16,
+    /// Offset of the 29-byte raw ASCII `date` value within `bytes` (including `hints_len`).
+    date_offset: Option<u16>,
+    original_date: [u8; HTTP_DATE_BYTES],
+    applied_date: [u8; HTTP_DATE_BYTES],
     bytes: Vec<u8>,
 }
 
@@ -443,11 +447,12 @@ impl SharedResponses {
     }
 
     #[inline]
-    fn lookup(
-        &self,
+    fn lookup_mut(
+        &mut self,
         position: TablePosition,
         status: http::StatusCode,
         headers: &Arc<http::HeaderMap>,
+        date_override: Option<&[u8; HTTP_DATE_BYTES]>,
     ) -> Option<(&[u8], &[u8])> {
         if self.position != Some(position) {
             return None;
@@ -457,12 +462,24 @@ impl SharedResponses {
         let ptr = Arc::as_ptr(headers);
         let hit = self
             .blocks
-            .iter()
+            .iter_mut()
             .rev()
             .find(|b| std::ptr::eq(b.headers.as_ptr(), ptr) && b.status == status)?;
+        if let Some(off) = hit.date_offset {
+            let desired = date_override.unwrap_or(&hit.original_date);
+            if *desired != hit.applied_date {
+                let start = usize::from(off);
+                let slot = hit.bytes.get_mut(start..start + HTTP_DATE_BYTES)?;
+                slot.copy_from_slice(desired);
+                hit.applied_date = *desired;
+            }
+        } else if date_override.is_some() {
+            return None;
+        }
         hit.bytes.split_at_checked(usize::from(hit.hints_len))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remember(
         &mut self,
         position: TablePosition,
@@ -470,6 +487,9 @@ impl SharedResponses {
         headers: &Arc<http::HeaderMap>,
         hints: &[u8],
         wire: &[u8],
+        wire_date_offset: Option<u16>,
+        original_date: [u8; HTTP_DATE_BYTES],
+        applied_date: [u8; HTTP_DATE_BYTES],
     ) {
         let len = hints.len().saturating_add(wire.len());
         if len > Self::MAX_BLOCK {
@@ -511,10 +531,17 @@ impl SharedResponses {
             return;
         }
         self.reserved += bytes.capacity();
+        let hints_len = hints.len() as u16;
+        let date_offset = wire_date_offset
+            .and_then(|off| hints_len.checked_add(off))
+            .filter(|&off| usize::from(off) + HTTP_DATE_BYTES <= bytes.len());
         self.blocks.push_back(SharedHeaderBlock {
             status,
             headers: Arc::downgrade(headers),
-            hints_len: hints.len() as u16,
+            hints_len,
+            date_offset,
+            original_date,
+            applied_date,
             bytes,
         });
     }
@@ -595,14 +622,17 @@ impl Encoder {
     }
 
     #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub(crate) fn replay_shared_response(&self, headers: &Arc<http::HeaderMap>) -> Option<&[u8]> {
+    pub(crate) fn replay_shared_response(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+    ) -> Option<&[u8]> {
         self.replay_shared_response_with_status(http::StatusCode::OK, headers)
             .and_then(|(hints, wire)| hints.is_empty().then_some(wire))
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn replay_shared_response_for_status(
-        &self,
+        &mut self,
         status: http::StatusCode,
         headers: &Arc<http::HeaderMap>,
     ) -> Option<&[u8]> {
@@ -612,22 +642,35 @@ impl Encoder {
 
     /// The remembered 103 Early Hints block (empty when there is none) and final header
     /// block for `headers`, when the dynamic table is where it was when they were encoded.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn replay_shared_response_with_hints(
-        &self,
+        &mut self,
         headers: &Arc<http::HeaderMap>,
     ) -> Option<(&[u8], &[u8])> {
-        self.replay_shared_response_with_status(http::StatusCode::OK, headers)
+        self.replay_shared_response_with_hints_and_date(headers, None)
+    }
+
+    /// Like [`Self::replay_shared_response_with_hints`], optionally patching the 29-byte
+    /// non-Huffman ASCII `date` field in place without invalidating the cached entry.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn replay_shared_response_with_hints_and_date(
+        &mut self,
+        headers: &Arc<http::HeaderMap>,
+        date_override: Option<&[u8; HTTP_DATE_BYTES]>,
+    ) -> Option<(&[u8], &[u8])> {
+        let pos = self.table_position()?;
+        self.shared_responses
+            .lookup_mut(pos, http::StatusCode::OK, headers, date_override)
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn replay_shared_response_with_status(
-        &self,
+        &mut self,
         status: http::StatusCode,
         headers: &Arc<http::HeaderMap>,
     ) -> Option<(&[u8], &[u8])> {
-        self.shared_responses
-            .lookup(self.table_position()?, status, headers)
+        let pos = self.table_position()?;
+        self.shared_responses.lookup_mut(pos, status, headers, None)
     }
 
     #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -644,10 +687,14 @@ impl Encoder {
             before,
             hints,
             wire,
+            None,
+            [0u8; HTTP_DATE_BYTES],
+            [0u8; HTTP_DATE_BYTES],
         );
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn remember_shared_response_with_status(
         &mut self,
         status: http::StatusCode,
@@ -655,11 +702,41 @@ impl Encoder {
         before: Option<TablePosition>,
         hints: &[u8],
         wire: &[u8],
+        wire_date_offset: Option<u16>,
+        original_date: [u8; HTTP_DATE_BYTES],
+        applied_date: [u8; HTTP_DATE_BYTES],
     ) {
         let Some(position) = before else { return };
         if self.table_position() == Some(position) {
-            self.shared_responses
-                .remember(position, status, headers, hints, wire);
+            self.shared_responses.remember(
+                position,
+                status,
+                headers,
+                hints,
+                wire,
+                wire_date_offset,
+                original_date,
+                applied_date,
+            );
+        }
+    }
+
+    fn reset_for_pool(&mut self) {
+        self.dynamic.clear();
+        self.seqnos.clear();
+        self.ins_count = 0;
+        self.name_index.clear();
+        self.size = 0;
+        self.max_size = 4096;
+        self.preferred_max = 16_384;
+        self.pending_size_update = None;
+        self.pending_min_size = None;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.shared_responses.position = None;
+            self.shared_responses.blocks.clear();
+            self.shared_responses.reserved = 0;
+            self.shared_responses.keep = 0;
         }
     }
 
@@ -938,13 +1015,82 @@ impl Encoder {
                 encode_string(out, name);
             }
         }
-        if name == "date" || name == "expires" {
+        if name == "date" && value.len() == HTTP_DATE_BYTES {
+            // Emit fixed-width non-Huffman ASCII literal (H=0, len=29) so
+            // `SharedHeaderBlock` can patch the 29-byte HTTP-date in place on
+            // 1-second ticks without re-encoding or invalidating Weak caches.
+            out.push(HTTP_DATE_BYTES as u8);
+            out.extend_from_slice(value);
+        } else if name == "date" || name == "expires" {
             encode_date_literal(out, value);
         } else if value_is_secret(name) {
             encode_string_literal(out, value);
         } else {
             encode_string_bytes(out, value);
         }
+    }
+}
+
+const ENCODER_POOL_CAP: usize = 32;
+const ENCODER_KEEP_ENTRIES: usize = 512;
+
+std::thread_local! {
+    static ENCODER_POOL: std::cell::RefCell<Vec<Encoder>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Connection-scoped HPACK encoder backed by a thread-local pool so short-lived
+/// H2 connections reuse `dynamic`/`seqnos`/`name_index`/`shared_responses`
+/// allocations without per-connection page faults.
+pub(crate) struct PooledEncoder(Encoder);
+
+impl PooledEncoder {
+    pub(crate) fn take() -> Self {
+        let enc = ENCODER_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok()?.pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(Encoder::new);
+        Self(enc)
+    }
+}
+
+impl std::ops::Deref for PooledEncoder {
+    type Target = Encoder;
+    #[inline]
+    fn deref(&self) -> &Encoder {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledEncoder {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Encoder {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledEncoder {
+    fn drop(&mut self) {
+        let mut enc = std::mem::take(&mut self.0);
+        if enc.dynamic.capacity() > ENCODER_KEEP_ENTRIES
+            || enc.seqnos.capacity() > ENCODER_KEEP_ENTRIES
+            || enc.name_index.capacity() > ENCODER_KEEP_ENTRIES
+        {
+            return;
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if enc.shared_responses.blocks.capacity() > 128 {
+            return;
+        }
+        enc.reset_for_pool();
+        let _ = ENCODER_POOL.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < ENCODER_POOL_CAP
+            {
+                pool.push(enc);
+            }
+        });
     }
 }
 
@@ -1106,6 +1252,11 @@ impl Decoder {
             hard_max: max_size,
             max_list_size,
         }
+    }
+
+    #[inline]
+    pub fn max_list_size(&self) -> usize {
+        self.max_list_size
     }
 
     /// Dynamic indexed fields depend on the current table revision.
@@ -1447,13 +1598,16 @@ mod tests {
             pos,
             b"early",
             b"redirect",
+            None,
+            [0u8; HTTP_DATE_BYTES],
+            [0u8; HTTP_DATE_BYTES],
         );
         enc.remember_shared_response(last, pos, b"other", b"second");
         let normal = enc.replay_shared_response_with_hints(last).unwrap();
+        assert_eq!(normal, (&b"other"[..], &b"second"[..]));
         let found = enc
             .replay_shared_response_with_status(StatusCode::FOUND, last)
             .unwrap();
-        assert_eq!(normal, (&b"other"[..], &b"second"[..]));
         assert_eq!(found, (&b"early"[..], &b"redirect"[..]));
         assert_eq!(
             enc.shared_responses.blocks.len(),
@@ -1477,6 +1631,70 @@ mod tests {
             assert_eq!(encoder.shared_responses.blocks.len(), 1);
             assert_eq!(encoder.shared_responses.reserved, bytes.len());
         }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn shared_header_block_patches_date_override_without_invalidating_weak_cache() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096, 64 * 1024);
+        let orig = *b"Wed, 21 Oct 2015 07:28:00 GMT";
+        let tick1 = *b"Wed, 21 Oct 2015 07:28:01 GMT";
+        let mut map = http::HeaderMap::new();
+        map.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain"),
+        );
+        map.insert(
+            http::header::DATE,
+            http::HeaderValue::from_bytes(&orig).unwrap(),
+        );
+        let shared = Arc::new(map);
+
+        // Warm dynamic table so the second encode leaves table_position unchanged.
+        let mut warm = Vec::new();
+        enc.encode_header(&mut warm, ":status", "200");
+        enc.encode_header(&mut warm, "content-type", "text/plain");
+        enc.encode_header(&mut warm, "date", &orig);
+        dec.decode_octets(&warm, |_, _| {}).unwrap();
+
+        let before = enc.table_position();
+        let mut wire = Vec::new();
+        enc.encode_header(&mut wire, ":status", "200");
+        enc.encode_header(&mut wire, "content-type", "text/plain");
+        enc.encode_header(&mut wire, "date", &orig);
+        let date_off = u16::try_from(wire.len() - HTTP_DATE_BYTES).unwrap();
+        assert_eq!(&wire[usize::from(date_off)..], &orig);
+        enc.remember_shared_response_with_status(
+            http::StatusCode::OK,
+            &shared,
+            before,
+            &[],
+            &wire,
+            Some(date_off),
+            orig,
+            orig,
+        );
+        assert_eq!(Arc::weak_count(&shared), 1);
+
+        // Patch to tick1 in place without cloning/re-allocating `shared`.
+        let (_, patched) = enc
+            .replay_shared_response_with_hints_and_date(&shared, Some(&tick1))
+            .expect("must hit cached SharedHeaderBlock");
+        let mut decoded = Vec::new();
+        dec.decode_octets(patched, |n, v| decoded.push((n.to_vec(), v.to_vec())))
+            .unwrap();
+        assert!(decoded.contains(&(b"date".to_vec(), tick1.to_vec())));
+        assert_eq!(Arc::weak_count(&shared), 1);
+
+        // Subsequent lookup without override restores `orig`.
+        let (_, restored) = enc
+            .replay_shared_response_with_hints_and_date(&shared, None)
+            .expect("must hit cached SharedHeaderBlock");
+        decoded.clear();
+        dec.decode_octets(restored, |n, v| decoded.push((n.to_vec(), v.to_vec())))
+            .unwrap();
+        assert!(decoded.contains(&(b"date".to_vec(), orig.to_vec())));
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

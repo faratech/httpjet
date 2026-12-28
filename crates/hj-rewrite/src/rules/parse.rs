@@ -58,39 +58,59 @@ fn combine_or_conds(conds: Vec<Cond>) -> Vec<Cond> {
         // The OR group starting at i runs while `or_next` holds; it ends at the
         // first cond with `or_next == false` (inclusive).
         let mut end = i;
-        while end < n && slots[end].as_ref().unwrap().or_next {
+        while end < n
+            && slots
+                .get(end)
+                .and_then(Option::as_ref)
+                .is_some_and(|c| c.or_next)
+        {
             end += 1;
         }
         if end >= n {
             end = n - 1; // trailing `[OR]` with no following cond (malformed); treat as group end
         }
 
-        let first = slots[i].as_ref().unwrap();
+        let Some(first) = slots.get(i).and_then(Option::as_ref) else {
+            i = end + 1;
+            continue;
+        };
         let foldable = end > i
             && (i..=end).all(|k| {
-                let c = slots[k].as_ref().unwrap();
-                cond_or_foldable(c)
-                    && c.test_string == first.test_string
-                    && c.nocase == first.nocase
+                slots.get(k).and_then(Option::as_ref).is_some_and(|c| {
+                    cond_or_foldable(c)
+                        && c.test_string == first.test_string
+                        && c.nocase == first.nocase
+                })
             });
 
         if foldable {
             let nocase = first.nocase;
             let line = first.line;
             let test_string = first.test_string.clone();
-            let last_or = slots[end].as_ref().unwrap().or_next; // always false here
-            let alt = (i..=end)
-                .map(|k| match &slots[k].as_ref().unwrap().pattern {
-                    CondPattern::Regex(_, src) => format!("(?:{src})"),
-                    _ => unreachable!("foldable implies Regex"),
-                })
-                .collect::<Vec<_>>()
-                .join("|");
+            let last_or = slots
+                .get(end)
+                .and_then(Option::as_ref)
+                .is_some_and(|c| c.or_next); // always false here
+            let mut alt_parts = Vec::with_capacity(end - i + 1);
+            for k in i..=end {
+                if let Some(Cond {
+                    pattern: CondPattern::Regex(_, src),
+                    ..
+                }) = slots.get(k).and_then(Option::as_ref)
+                {
+                    alt_parts.push(format!("(?:{src})"));
+                }
+            }
+            let alt = alt_parts.join("|");
             // Only fold if the alternation actually compiles; otherwise keep the
             // originals (never drop conditions on a compile error).
-            if let Ok(re) = CompiledRegex::compile(&alt, nocase, line) {
-                for slot in &mut slots[i..=end] {
-                    *slot = None;
+            if alt_parts.len() == end - i + 1
+                && let Ok(re) = CompiledRegex::compile(&alt, nocase, line)
+            {
+                if let Some(group) = slots.get_mut(i..=end) {
+                    for slot in group {
+                        *slot = None;
+                    }
                 }
                 out.push(Cond {
                     test_string,
@@ -105,8 +125,12 @@ fn combine_or_conds(conds: Vec<Cond>) -> Vec<Cond> {
             }
         }
 
-        for slot in &mut slots[i..=end] {
-            out.push(slot.take().unwrap());
+        if let Some(group) = slots.get_mut(i..=end) {
+            for slot in group {
+                if let Some(cond) = slot.take() {
+                    out.push(cond);
+                }
+            }
         }
         i = end + 1;
     }
@@ -665,6 +689,7 @@ impl RuleSet {
         // (audit) Does anything read %{THE_REQUEST}? The pipeline only then pays to
         // attach the verbatim pre-decode target to the rewrite input.
         set.uses_the_request = rules_reference_the_request(&set.rules);
+        set.reads_conn_addrs = rules_reference_conn_addrs(&set.rules);
         set.uses_query_string = set.uses_the_request || rules_reference_query_string(&set.rules);
         set.sets_per_request_env = set
             .rules
@@ -701,6 +726,46 @@ fn rules_reference_the_request(rules: &[Rule]) -> bool {
     fn mentions(s: &str) -> bool {
         // Case-insensitive: %{THE_REQUEST} / %{the_request}.
         s.to_ascii_uppercase().contains("%{THE_REQUEST}")
+    }
+    rules.iter().any(|r| {
+        mentions(&r.subst)
+            || mentions(&r.pattern_src)
+            || r.flags
+                .env_sets
+                .iter()
+                .any(|(k, v)| mentions(k) || mentions(v))
+            || r.conds.iter().any(|c| {
+                mentions(&c.test_string)
+                    || match &c.pattern {
+                        CondPattern::Regex(_, s)
+                        | CondPattern::Lexical(_, s)
+                        | CondPattern::Numeric(_, s) => mentions(s),
+                        CondPattern::FileTest(_) | CondPattern::UrlAccess => false,
+                    }
+            })
+    })
+}
+
+/// True when any rule references `%{REMOTE_ADDR}`, `%{REMOTE_HOST}`, or
+/// `%{SERVER_ADDR}`: lets the pipeline skip formatting IP strings otherwise.
+fn rules_reference_conn_addrs(rules: &[Rule]) -> bool {
+    fn mentions(s: &str) -> bool {
+        let mut rest = s;
+        while let Some(p) = rest.find("%{") {
+            let after = &rest[p + 2..];
+            let Some(end) = after.find('}') else {
+                return false;
+            };
+            let var = &after[..end];
+            if var.eq_ignore_ascii_case("REMOTE_ADDR")
+                || var.eq_ignore_ascii_case("REMOTE_HOST")
+                || var.eq_ignore_ascii_case("SERVER_ADDR")
+            {
+                return true;
+            }
+            rest = &after[end + 1..];
+        }
+        false
     }
     rules.iter().any(|r| {
         mentions(&r.subst)

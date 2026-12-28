@@ -11,12 +11,66 @@ use brotli::enc::combined_alloc::BrotliAlloc;
 use brotli::enc::writer::CompressorWriterCustomAlloc;
 use brotli::memory::{Allocator, SliceWrapper, SliceWrapperMut};
 
-pub(crate) type BrotliWriter<W> = CompressorWriterCustomAlloc<W, Table<u8>, Tables>;
+pub(crate) type BrotliWriter<W> = CompressorWriterCustomAlloc<W, RingBuf, Tables>;
+
+const BROTLI_RING_BYTES: usize = 4096;
+const BROTLI_RING_POOL_CAP: usize = 16;
+
+thread_local! {
+    static BROTLI_RING_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Pooled 4 KiB output ring buffer for [`BrotliWriter`], avoiding an unpooled
+/// 4 KiB zeroed allocation + `madvise(MADV_DONTNEED)` page fault per brotli encode.
+pub(crate) struct RingBuf(Vec<u8>);
+
+impl RingBuf {
+    fn take() -> Self {
+        let buf = BROTLI_RING_POOL
+            .with(|cell| cell.borrow_mut().pop())
+            .unwrap_or_else(|| vec![0u8; BROTLI_RING_BYTES]);
+        Self(buf)
+    }
+}
+
+impl Default for RingBuf {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl SliceWrapper<u8> for RingBuf {
+    fn slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl SliceWrapperMut<u8> for RingBuf {
+    fn slice_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for RingBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.len() == BROTLI_RING_BYTES && buf.capacity() == BROTLI_RING_BYTES {
+            let _ = BROTLI_RING_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut()
+                    && pool.len() < BROTLI_RING_POOL_CAP
+                {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 
 pub(crate) fn brotli_writer<W: Write>(out: W, quality: u32, lgwin: u32) -> BrotliWriter<W> {
     CompressorWriterCustomAlloc::new(
         out,
-        Table(vec![0; 4096]),
+        RingBuf::take(),
         Tables::take((quality, lgwin)),
         quality,
         lgwin,

@@ -39,7 +39,9 @@ use std::future::Future;
 // where SipHash's DoS resistance is pure overhead. Internal/trusted keys only.
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::hpack::{Decoder, Encoder};
+#[cfg(test)]
+use crate::hpack::Encoder;
+use crate::hpack::{Decoder, PooledEncoder};
 use bytes::Bytes;
 use futures_util::future::{AbortHandle, Abortable};
 use hj_core::body_deadline::BodyProgress;
@@ -476,11 +478,17 @@ pub struct BorrowedRequestHead<'a> {
 pub struct SharedFullResponse {
     pub headers: std::sync::Arc<http::HeaderMap>,
     pub body: bytes::Bytes,
+    pub date_override: Option<[u8; 29]>,
 }
 
 pub type BorrowedMemoProbeFn = dyn Fn(
         &BorrowedRequestHead<'_>,
-        &mut dyn FnMut(&std::sync::Arc<http::HeaderMap>, &bytes::Bytes, bool) -> bool,
+        &mut dyn FnMut(
+            &std::sync::Arc<http::HeaderMap>,
+            &bytes::Bytes,
+            Option<&[u8; 29]>,
+            bool,
+        ) -> bool,
     ) -> bool
     + Send
     + Sync;
@@ -950,7 +958,7 @@ where
         config.header_table_size as usize,
         config.header_list_size as usize,
     );
-    let mut enc = Encoder::new();
+    let mut enc = PooledEncoder::take();
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
         streaming: None,
@@ -1888,6 +1896,18 @@ impl PooledInlineBuf {
                 .unwrap_or_else(|| Vec::with_capacity(OUT_INLINE_INIT_CAP)),
         )
     }
+
+    /// A read can be a partial frame, credit for an empty stream or a request
+    /// that waits on PHP. Leave parked storage available to other connections
+    /// until this one actually needs to encode output.
+    #[inline]
+    fn for_append(&mut self) -> &mut Vec<u8> {
+        #[cfg(feature = "monoio")]
+        if self.0.capacity() == 0 {
+            *self = Self::take_pooled();
+        }
+        &mut self.0
+    }
 }
 
 impl std::ops::Deref for PooledInlineBuf {
@@ -1934,6 +1954,22 @@ mod fairness;
 mod send_timing;
 
 impl OutQueue {
+    /// Only called after a completed flush with no streams or handlers left.
+    /// Park the empty assembly storage on the worker. The HPACK state, posted
+    /// read and all transport-owned writes keep their original owners.
+    #[cfg(feature = "monoio")]
+    fn park_idle_output(&mut self) {
+        if self.inline.capacity() >= OUT_INLINE_INIT_CAP
+            && self.inline.is_empty()
+            && self.is_empty()
+            && self.body_backings.is_empty()
+            && self.queued_bytes == 0
+        {
+            // Dropping the wrapper uses the existing size and count limits.
+            self.inline = PooledInlineBuf::default();
+        }
+    }
+
     #[inline]
     fn observe_write(&mut self, done: &hj_core::ResponseCompletion) {
         if let Some(t) = done.trace() {
@@ -2027,9 +2063,10 @@ impl OutQueue {
     /// header), recording the written span as one inline segment.
     #[inline]
     pub(super) fn frames(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
-        let start = self.inline.len();
-        f(&mut self.inline);
-        let len = self.inline.len() - start;
+        let inline = self.inline.for_append();
+        let start = inline.len();
+        f(inline);
+        let len = inline.len() - start;
         if len > 0 {
             self.queued_bytes += len;
             if let Some(Seg::Inline(offset, previous)) = self.segs.last_mut()
@@ -2177,8 +2214,9 @@ impl OutQueue {
                 .get(backing)
                 .and_then(|b| b.get(offset..offset + len))
         {
-            let start = self.inline.len();
-            self.inline.extend_from_slice(slice);
+            let inline = self.inline.for_append();
+            let start = inline.len();
+            inline.extend_from_slice(slice);
             if let Some(Seg::Inline(off, prev)) = self.segs.last_mut()
                 && *off + *prev == start
             {
@@ -2957,6 +2995,15 @@ pub struct StreamLoad {
 }
 
 impl StreamLoad {
+    /// Track the current count when a transport shares a local counter
+    /// across handlers. Read it again after asynchronous PHP dispatch.
+    pub fn tracked(live: std::rc::Rc<std::cell::Cell<usize>>) -> Self {
+        Self {
+            peak: live.get(),
+            live: Some(live),
+        }
+    }
+
     /// The number now, which has changed since the request arrived.
     pub fn live(&self) -> usize {
         self.live.as_ref().map_or(self.peak, |live| live.get())
@@ -3040,9 +3087,10 @@ where
         .or(config.conn_idle_timeout)
         .map(|duration| monoio::time::Instant::now() + duration);
     if inbuf.len() < crate::conn::PREFACE.len() {
-        // Scoped so the read buffer is freed once the preface is in, not held by the
-        // connection future for its whole lifetime.
-        let mut preface_buffer = vec![0u8; 4096];
+        // Reuse a warm 16 KiB pool buffer instead of allocating + zeroing a fresh
+        // 4 KiB Vec per connection; returned to the pool immediately once the
+        // 24-byte preface is received (or on early exit/cancellation).
+        let mut preface_buffer = inbuf_pool_take();
         while inbuf.len() < crate::conn::PREFACE.len() {
             // (#1034) No stream exists yet, so the shutdown signal closes at once instead
             // of letting a silent peer hold the drain to its bound.
@@ -3056,13 +3104,24 @@ where
                     return Ok(());
                 }
             };
-            let n = res?;
+            preface_buffer = b;
+            let n = match res {
+                Ok(n) => n,
+                Err(e) => {
+                    inbuf_pool_put(preface_buffer);
+                    return Err(e);
+                }
+            };
             if n == 0 {
+                inbuf_pool_put(preface_buffer);
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            inbuf.extend_from_slice(&b[..n]);
-            preface_buffer = b;
+            if let Some(chunk) = preface_buffer.get(..n) {
+                inbuf.extend_from_slice(chunk);
+            }
+            preface_buffer.clear();
         }
+        inbuf_pool_put(preface_buffer);
     }
     if &inbuf[..crate::conn::PREFACE.len()] != crate::conn::PREFACE {
         return Err(std::io::Error::new(
@@ -3093,7 +3152,6 @@ where
         .get_or_init(|| !std::env::var_os("HJ_H2_DATA_BATCH_64K").is_some_and(|v| v == "0")))
     .then_some(batch);
     let mut out = OutQueue {
-        inline: PooledInlineBuf::take_pooled(),
         replay_observer: config.replay_observer.clone(),
         data_remaining: data_limit,
         #[cfg(any(target_arch = "aarch64", test))]
@@ -3125,7 +3183,7 @@ where
         config.header_table_size as usize,
         config.header_list_size as usize,
     );
-    let mut enc = Encoder::new();
+    let mut enc = PooledEncoder::take();
     let mut peer = PeerSettings::default();
     let mut recv = Recv {
         streaming: None,
@@ -3950,21 +4008,28 @@ where
         )
         .await?;
         // A nonblocking TLS send can complete without yielding to the ring.
-        // Submit pending reads and reap available completions before deciding
-        // whether to send the next bulk quantum.
+        // Always reap available userspace CQ completions (~3 ns ring head/tail
+        // check, zero syscalls when empty) on `send_again` so a bulk H2 stream
+        // yields at 240 KiB instead of holding the core for 2.16 MiB while
+        // sibling connections arrive.
         #[cfg(feature = "experimental-h2-scheduling")]
         let check_io = fairness.yield_due(&mut slice_started, mixed, send_again);
         #[cfg(not(feature = "experimental-h2-scheduling"))]
-        let check_io = mixed && send_again;
+        let check_io = send_again;
         let mixed_yield = if check_io {
             #[cfg(target_os = "linux")]
             let reaped = {
-                monoio::buf_ring::submit_if_pending();
+                if mixed {
+                    monoio::buf_ring::submit_if_pending();
+                }
                 monoio::buf_ring::reap_completions()
             };
             #[cfg(not(target_os = "linux"))]
             let reaped = false;
-            if let Some(t) = out.timing.as_mut() {
+            if reaped {
+                mixed = true;
+            }
+            if mixed && let Some(t) = out.timing.as_mut() {
                 t.mixed_yield(reaped);
             }
             reaped
@@ -4063,12 +4128,27 @@ where
                 .as_ref()
                 .map(|connection| connection.shared.clone())
         };
-        live_streams.set(streams.len() + inflight.len() + outstreams.len());
+        let active = streams.len() + inflight.len() + outstreams.len();
+        live_streams.set(active);
+        let idle = active == 0
+            && !send_again
+            && pulls.is_empty()
+            && inbuf.is_empty()
+            && recv.open_header_block.is_none()
+            && !recv.discarding_header_block;
         monoio::select! {
             biased;
             // With whole frames still buffered, take no new input until they are
             // handled: the read stays queued in the kernel and the buffer bounded.
-            rb = read_fut.as_mut(), if reading && !more_input => { read_done = Some(rb); }
+            // A ready read can reuse the assembly buffer immediately. Return
+            // it to the worker only when an idle connection actually waits.
+            rb = std::future::poll_fn(|cx| {
+                let next = read_fut.as_mut().poll(cx);
+                if next.is_pending() && idle {
+                    out.park_idle_output();
+                }
+                next
+            }), if reading && !more_input => { read_done = Some(rb); }
             _ = async {
                 match deadline_sleep.as_mut() {
                     Some((_, sleep)) => sleep.as_mut().await,
@@ -5680,7 +5760,7 @@ mod tests {
             hit_count.fetch_add(1, Ordering::Relaxed);
             let hdrs = Arc::new(http::HeaderMap::new());
             let body = Bytes::from_static(b"ok");
-            let _ = visit(&hdrs, &body, false);
+            let _ = visit(&hdrs, &body, None, false);
             true
         }));
         let mut dec = Decoder::new(4096, 8192);
@@ -7130,6 +7210,51 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "monoio")]
+    #[test]
+    fn monoio_idle_resume_preserves_hpack_and_control_frames() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            let mut encoder = Encoder::new();
+            let mut seen = Vec::new();
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            for sid in [1, 3, 5] {
+                if sid != 1 {
+                    wire.clear();
+                    frame::write_frame(&mut wire, frame::kind::PING, 0, 0, b"pingpong");
+                }
+                get_headers(&mut encoder, sid, "/body", &mut wire);
+                stream.write_all(&wire).unwrap();
+                let frames =
+                    read_frames_until(&mut stream, &mut seen, Duration::from_secs(3), |f| {
+                        f.iter().any(|&(kind, flags, id, _)| {
+                            kind == frame::kind::DATA
+                                && sid == id
+                                && flags & frame::flags::END_STREAM != 0
+                        })
+                    });
+                assert!(frames.iter().any(|(kind, _, id, data)| {
+                    *kind == frame::kind::DATA && *id == sid && data == b"0123456789"
+                }));
+                if sid != 1 {
+                    assert!(frames.iter().any(|(kind, flags, _, data)| {
+                        *kind == frame::kind::PING
+                            && *flags == frame::flags::ACK
+                            && data == b"pingpong"
+                    }));
+                }
+            }
+        });
+        serve_one_monoio_connection(listener, Config::default());
+        client.join().unwrap();
+    }
+
     fn trailer_block_split_wire() -> (Vec<u8>, Vec<u8>) {
         let mut block = Vec::new();
         Encoder::new().encode_header(&mut block, "x-trailer", "split-across-continuation");
@@ -8225,6 +8350,57 @@ mod peer_goaway_monoio_tests {
         assert!(ended && body == BODY_LEN, "truncated: {body}/{BODY_LEN}");
         assert_eq!(refused, vec![3]);
         assert!(closed);
+    }
+
+    #[test]
+    fn idle_output_can_move_between_connections_only_after_flush() {
+        OUT_INLINE_POOL.with(|cell| cell.borrow_mut().clear());
+        let mut a = OutQueue {
+            inline: PooledInlineBuf::take_pooled(),
+            ..OutQueue::default()
+        };
+        let original = a.inline.as_ptr();
+        a.frames(|out| out.extend_from_slice(b"first"));
+        a.park_idle_output();
+        assert_eq!(a.inline.as_slice(), b"first");
+        assert_eq!(a.total_bytes(), 5);
+        a.clear();
+        a.park_idle_output();
+        a.park_idle_output();
+        assert_eq!(a.inline.capacity(), 0);
+        let mut b = OutQueue::default();
+        // An input-only turn (including a flush with no output) must not
+        // check the buffer back out. The first writer gets it.
+        a.clear();
+        assert_eq!(a.inline.capacity(), 0);
+        assert!(b.inline.is_empty());
+        b.frames(|out| out.extend_from_slice(b"second"));
+        assert_eq!(b.inline.as_ptr(), original);
+        a.frames(|out| out.extend_from_slice(b"third"));
+        assert_ne!(a.inline.as_ptr(), b.inline.as_ptr());
+        assert_eq!(b.inline.as_slice(), b"second");
+        assert_eq!(a.inline.as_slice(), b"third");
+    }
+
+    #[test]
+    fn inline_body_slice_reclaims_only_on_first_copy() {
+        OUT_INLINE_POOL.with(|cell| cell.borrow_mut().clear());
+        let mut out = OutQueue::default();
+        out.frames(|buf| buf.extend_from_slice(b"flushed"));
+        let original = out.inline.as_ptr();
+        out.clear();
+        out.park_idle_output();
+        let backing = out.push_body_backing(Bytes::from_static(b"012345"));
+        out.body_slice(backing, 2, 0);
+        assert_eq!(out.inline.capacity(), 0);
+        out.body_slice(backing, 2, 2);
+        out.frames(|buf| buf.push(b'!'));
+        assert_eq!(out.inline.as_ptr(), original);
+        assert_eq!(out.inline.as_slice(), b"23!");
+        assert_eq!(out.total_bytes(), 3);
+        assert!(matches!(out.segs.as_slice(), [Seg::Inline(0, 3)]));
+        out.park_idle_output();
+        assert_eq!(out.inline.as_slice(), b"23!");
     }
 
     #[test]

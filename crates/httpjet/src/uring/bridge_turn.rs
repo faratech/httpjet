@@ -322,6 +322,8 @@ mod tests {
                 queued: 1.into(),
                 idle: 0.into(),
                 steal_wake: tokio::sync::Notify::new(),
+                mask_bit: 0,
+                masks: None,
             }
         };
         let mut shards = [make(), make()];

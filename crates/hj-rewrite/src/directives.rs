@@ -377,6 +377,7 @@ impl Htaccess {
         status: u16,
         request_headers: Option<&http::HeaderMap>,
         env: &[(String, String)],
+        phase_filter: Option<u8>,
         mut sink: impl FnMut(StagedHeader<'a>),
     ) {
         let ext = ext_lower(basename);
@@ -385,7 +386,9 @@ impl Htaccess {
         // The checks that depend only on the paths and the status class: these are what
         // the per-file memo remembers.
         let matches_request = |i: usize| -> bool {
-            let h = &self.headers[i];
+            let Some(h) = self.headers.get(i) else {
+                return false;
+            };
             (h.always || success)
                 && (h.expr.is_empty() || uri_tests_match(&h.expr, request_path, false))
                 // FilesMatch / DirectoryMatch / If scoping (conjunction of all
@@ -395,7 +398,12 @@ impl Htaccess {
                 && scopes_match(&h.scopes, rel_path, rel_path, basename)
         };
         let mut emit = |i: usize| {
-            let h = &self.headers[i];
+            let Some(h) = self.headers.get(i) else {
+                return;
+            };
+            if phase_filter.is_some_and(|p| h.merge_phase != p) {
+                return;
+            }
             // env=[!]NAME guard: depends on this response's environment, never memoized.
             if let Some(g) = &h.env
                 && !env_guard_passes(g, env, env_lens)
@@ -419,27 +427,68 @@ impl Htaccess {
         };
         // `header_index` narrows the scan to directives whose scope could match
         // (superset filter); candidates arrive in ascending source order, and the memo
-        // keeps that order.
-        if self.header_memo_useful
-            && self.header_memo[usize::from(success)].visit_matched(
-                rel_path,
-                if self.header_memo_by_url {
-                    request_path
-                } else {
-                    ""
-                },
-                basename,
-                self.headers.len(),
-                || {
-                    self.header_index
-                        .candidates(basename, &ext)
-                        .filter(|&i| matches_request(i))
-                        .collect()
-                },
-                &mut emit,
-            )
-        {
-            return;
+        // keeps that order. Non-`expr=` directives are always keyed on `(rel_path, "",
+        // basename)` so high-cardinality request URLs never poison front-controller
+        // memo hits; any `expr=` directives are merge-joined in ascending source order.
+        if self.header_memo_useful {
+            if self.expr_header_indices.is_empty() {
+                if self.header_memo[usize::from(success)].visit_matched_headers(
+                    rel_path,
+                    "",
+                    basename,
+                    self.headers.len(),
+                    || {
+                        self.header_index
+                            .candidates(basename, &ext)
+                            .filter(|&i| matches_request(i))
+                            .collect()
+                    },
+                    &mut emit,
+                ) {
+                    return;
+                }
+            } else {
+                let exprs = &self.expr_header_indices;
+                let mut expr_pos = 0usize;
+                let hit = self.header_memo[usize::from(success)].visit_matched_headers(
+                    rel_path,
+                    "",
+                    basename,
+                    self.headers.len(),
+                    || {
+                        self.header_index
+                            .candidates(basename, &ext)
+                            .filter(|&i| {
+                                self.headers.get(i).is_some_and(|h| h.expr.is_empty())
+                                    && matches_request(i)
+                            })
+                            .collect()
+                    },
+                    |i| {
+                        while let Some(&ei) = exprs.get(expr_pos) {
+                            let idx = usize::from(ei);
+                            if idx >= i {
+                                break;
+                            }
+                            expr_pos += 1;
+                            if matches_request(idx) {
+                                emit(idx);
+                            }
+                        }
+                        emit(i);
+                    },
+                );
+                if hit {
+                    while let Some(&ei) = exprs.get(expr_pos) {
+                        expr_pos += 1;
+                        let idx = usize::from(ei);
+                        if matches_request(idx) {
+                            emit(idx);
+                        }
+                    }
+                    return;
+                }
+            }
         }
         for i in self.header_index.candidates(basename, &ext) {
             if matches_request(i) {
@@ -467,6 +516,7 @@ impl Htaccess {
             status,
             request_headers,
             env,
+            None,
             |staged| out.push(staged),
         );
     }
@@ -794,8 +844,8 @@ pub fn for_each_response_header_with_request<'a>(
     if stack_len == 0 && overflow.is_none() {
         return;
     }
+    let basename = target_basename.unwrap_or_else(|| basename(rel_path));
     if chain_monotonic {
-        let basename = target_basename.unwrap_or_else(|| basename(rel_path));
         if let Some(vec) = overflow {
             for ht in vec {
                 ht.visit_response_headers(
@@ -805,11 +855,12 @@ pub fn for_each_response_header_with_request<'a>(
                     status,
                     request_headers,
                     env,
+                    None,
                     &mut dispatch,
                 );
             }
         } else {
-            for ht in stack[..stack_len].iter().flatten() {
+            for ht in stack.iter().take(stack_len).flatten() {
                 ht.visit_response_headers(
                     rel_path,
                     basename,
@@ -817,6 +868,7 @@ pub fn for_each_response_header_with_request<'a>(
                     status,
                     request_headers,
                     env,
+                    None,
                     &mut dispatch,
                 );
             }
@@ -824,29 +876,42 @@ pub fn for_each_response_header_with_request<'a>(
         return;
     }
 
-    let staged = if let Some(vec) = overflow {
-        stage_chain_headers(
-            vec,
-            rel_path,
-            target_basename,
-            request_path,
-            status,
-            env,
-            request_headers,
-        )
-    } else {
-        stage_chain_headers(
-            stack[..stack_len].iter().copied().flatten(),
-            rel_path,
-            target_basename,
-            request_path,
-            status,
-            env,
-            request_headers,
-        )
-    };
-    for item in staged {
-        dispatch(item);
+    // Non-monotonic chain (e.g. a file with `<Files>` before top-level, or a
+    // multi-file chain spanning phases): stream across Apache's 3 merge phases
+    // (`0` = directory-wide, `1` = `<Files*>`, `2` = `<If>`) directly without
+    // allocating a staging `Vec` or running `sort_by_key`.
+    for phase in 0..=2u8 {
+        if let Some(ref vec) = overflow {
+            for ht in vec {
+                if ht.min_resp_header_phase <= phase && phase <= ht.max_resp_header_phase {
+                    ht.visit_response_headers(
+                        rel_path,
+                        basename,
+                        request_path,
+                        status,
+                        request_headers,
+                        env,
+                        Some(phase),
+                        &mut dispatch,
+                    );
+                }
+            }
+        } else {
+            for ht in stack.iter().take(stack_len).flatten() {
+                if ht.min_resp_header_phase <= phase && phase <= ht.max_resp_header_phase {
+                    ht.visit_response_headers(
+                        rel_path,
+                        basename,
+                        request_path,
+                        status,
+                        request_headers,
+                        env,
+                        Some(phase),
+                        &mut dispatch,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -987,9 +1052,9 @@ fn env_guard_passes(g: &EnvGuard, env: &[(String, String)], lens: EnvLengths) ->
 
 fn uri_tests_match(tests: &[crate::htaccess::UriCond], path: &str, on_err: bool) -> bool {
     tests.iter().all(|test| match &test.regex {
-        Some(re) => match re.is_match(path) {
+        Some(re) => match re.is_match_checked(path) {
             Ok(m) => m != test.negate,
-            Err(_) => on_err,
+            Err(()) => on_err,
         },
         None => true,
     })
@@ -1023,11 +1088,11 @@ fn scope_matches(scope: &Scope, rel_path: &str, request_path: &str, basename: &s
         ScopeKind::Files | ScopeKind::FilesMatch => scope
             .regex
             .as_ref()
-            .is_some_and(|re| re.is_match(basename).unwrap_or(false)),
+            .is_some_and(|re| re.is_match_checked(basename).unwrap_or(false)),
         ScopeKind::DirectoryMatch | ScopeKind::Directory => scope
             .regex
             .as_ref()
-            .is_some_and(|re| re.is_match(rel_path).unwrap_or(false)),
+            .is_some_and(|re| re.is_match_checked(rel_path).unwrap_or(false)),
         // `<If "%{REQUEST_URI} =~ m#...#">` — evaluate the parsed boolean expression.
         // If we could not understand it, conservatively apply the header (headers are not
         // security-critical, so a superset is acceptable).

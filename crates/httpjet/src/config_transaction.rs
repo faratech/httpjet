@@ -67,7 +67,10 @@ impl Coordinator {
         self
     }
     pub(crate) fn close(&self) {
-        let mut publication = self.publication.lock().expect("publication mutex poisoned");
+        let mut publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         publication.closed = true;
         publication.resources.stop();
         for quic in &publication.quic {
@@ -97,7 +100,10 @@ impl Coordinator {
         resources: TransportResources,
         mut quic: Vec<QuicResources>,
     ) -> Result<(), PublishError> {
-        let mut publication = self.publication.lock().expect("publication mutex poisoned");
+        let mut publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if publication.closed {
             return Err(PublishError::Closed);
         }
@@ -157,7 +163,10 @@ impl Coordinator {
 
     pub(crate) fn reap_retired(&self) -> usize {
         let finished = {
-            let mut publication = self.publication.lock().expect("publication mutex poisoned");
+            let mut publication = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             publication.resources.take_finished()
         };
         let count = finished.iter().filter(|owner| owner.is_some()).count();
@@ -169,7 +178,10 @@ impl Coordinator {
     /// Unlike periodic reaping this may wait for the worker drain deadline.
     pub(crate) fn finish_shutdown(&self) {
         let resources = {
-            let mut publication = self.publication.lock().expect("publication mutex poisoned");
+            let mut publication = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             publication.closed = true;
             publication.resources.stop();
             for quic in &publication.quic {
@@ -266,7 +278,7 @@ impl Transaction<'_> {
                 .owner
                 .publication
                 .lock()
-                .expect("publication mutex poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if publication.closed || !Arc::ptr_eq(&self.current, &self.owner.holder.load_full()) {
                 anyhow::bail!("certificate reload generation is no longer active");
             }
@@ -429,7 +441,7 @@ impl Transaction<'_> {
                     .owner
                     .publication
                     .lock()
-                    .expect("publication mutex poisoned");
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if publication.closed {
                     return Err(PublishError::Closed);
                 }
@@ -533,7 +545,7 @@ impl Transaction<'_> {
                 .owner
                 .publication
                 .lock()
-                .expect("publication mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .resources
                 .is_retiring()
         {
@@ -619,7 +631,7 @@ impl Transaction<'_> {
                 .owner
                 .publication
                 .lock()
-                .expect("publication mutex poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if publication.closed {
                 return Err(PublishError::Closed);
             }
@@ -655,7 +667,7 @@ impl Transaction<'_> {
             .owner
             .publication
             .lock()
-            .expect("publication mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if publication.closed {
             return Err(PublishError::Closed);
         }
@@ -724,7 +736,7 @@ impl Transaction<'_> {
             .owner
             .publication
             .lock()
-            .expect("publication mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if publication.closed {
             return Err(PublishError::Closed);
         }

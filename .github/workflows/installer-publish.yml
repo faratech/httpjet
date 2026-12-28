@@ -36,9 +36,9 @@ jobs:
       - name: Install archive tools
         run: sudo apt-get update && sudo apt-get install -y apt-utils gnupg python3 binutils rpm createrepo-c
       - name: Install the Pages CLI runtime
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '26'
       - name: Verify qualification run and exact release tag
         env:
           QUALIFICATION_RUN: ${{ inputs.qualification_run_id }}

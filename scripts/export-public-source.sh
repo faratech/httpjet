@@ -38,7 +38,8 @@ mapfile -t paths < <(
 git -C "$repo" archive --format=tar "$ref" -- "${paths[@]}" |
     tar -xf - -C "$destination" \
         --exclude='crates/hj-pagecache/BESPOKE_DESIGN.md' \
-        --exclude='vendor/*/.github'
+        --exclude='vendor/*/.github' \
+        --exclude='vendor/*/*.orig'
 
 for forbidden in \
     AGENTS.md CLAUDE.md REMEDIATION.md RESULTS.md notes.md \

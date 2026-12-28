@@ -543,6 +543,15 @@ pub async fn backend(
     kind: BackendKind,
     future: impl Future<Output = Result<hj_core::Response, hj_core::HandlerError>>,
 ) -> Result<hj_core::Response, hj_core::HandlerError> {
+    backend_with(kind, async move { (future.await, ()) })
+        .await
+        .0
+}
+
+pub async fn backend_with<T>(
+    kind: BackendKind,
+    future: impl Future<Output = (Result<hj_core::Response, hj_core::HandlerError>, T)>,
+) -> (Result<hj_core::Response, hj_core::HandlerError>, T) {
     let tracer = global::tracer("httpjet");
     let (name, span_kind) = kind.span_spec();
     let span = tracer
@@ -551,7 +560,7 @@ pub async fn backend(
         .start_with_context(&tracer, &Context::current());
     let context = Context::current().with_span(span);
     let end = End(context.clone());
-    let mut result = future.with_context(context.clone()).await;
+    let (mut result, extra) = future.with_context(context.clone()).await;
     let status = result
         .as_ref()
         .map(|r| r.status())
@@ -563,7 +572,7 @@ pub async fn backend(
     if let Ok(response) = &mut result {
         retain_stream_span(response, end);
     }
-    result
+    (result, extra)
 }
 
 pub fn inject(headers: &mut http::HeaderMap) {

@@ -35,7 +35,6 @@ struct ConnBlock<V> {
 struct ConnMap<V> {
     blocks: Vec<ConnBlock<V>>,
     overflow: Option<Box<FxHashMap<ConnectionHandle, V>>>,
-    len: usize,
 }
 
 impl<V> Default for ConnMap<V> {
@@ -43,7 +42,6 @@ impl<V> Default for ConnMap<V> {
         Self {
             blocks: Vec::new(),
             overflow: None,
-            len: 0,
         }
     }
 }
@@ -84,7 +82,7 @@ impl<V> ConnMap<V> {
 
     #[inline]
     fn insert(&mut self, key: ConnectionHandle, value: V) -> Option<V> {
-        let prev = if key.0 < CONN_SLAB_CAP {
+        if key.0 < CONN_SLAB_CAP {
             let (index, slot) = (key.0 / CONN_BLOCK, key.0 % CONN_BLOCK);
             if index >= self.blocks.len() {
                 self.blocks.resize_with(index + 1, || ConnBlock {
@@ -106,16 +104,12 @@ impl<V> ConnMap<V> {
             self.overflow
                 .get_or_insert_with(Default::default)
                 .insert(key, value)
-        };
-        if prev.is_none() {
-            self.len += 1;
         }
-        prev
     }
 
     #[inline]
     fn remove(&mut self, key: &ConnectionHandle) -> Option<V> {
-        let prev = if key.0 < CONN_SLAB_CAP {
+        if key.0 < CONN_SLAB_CAP {
             let index = key.0 / CONN_BLOCK;
             let block = self.blocks.get_mut(index)?;
             let (_, value) = block.slots.get_mut(key.0 % CONN_BLOCK)?.take()?;
@@ -129,34 +123,15 @@ impl<V> ConnMap<V> {
                     block.slots.clear();
                 }
             }
-            value
+            Some(value)
         } else {
             let map = self.overflow.as_mut()?;
             let value = map.remove(key)?;
             if map.is_empty() {
                 self.overflow = None;
             }
-            value
-        };
-        self.len -= 1;
-        Some(prev)
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.blocks.clear();
-        self.overflow = None;
-        self.len = 0;
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.len
+            Some(value)
+        }
     }
 
     #[inline]
@@ -250,6 +225,21 @@ impl<'a, V: Default> ConnMapEntry<'a, V> {
 
 #[cfg(test)]
 impl<V> ConnMap<V> {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    // Only tests count the entries. Timer rescheduling needs just the
+    // per-block occupancy used to release and reuse empty blocks.
+    fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.used).sum::<usize>()
+            + self.overflow.as_ref().map_or(0, |map| map.len())
+    }
+
     fn entry(&mut self, key: ConnectionHandle) -> ConnMapEntry<'_, V> {
         ConnMapEntry { map: self, key }
     }
@@ -720,7 +710,10 @@ fn admit_incoming(
         return Admission::Transmit(endpoint.refuse(incoming, scratch));
     };
     match endpoint.accept(incoming, now, scratch, replacement_config) {
-        Ok((handle, conn)) => Admission::Accepted(handle, conn, slot, source),
+        Ok((handle, conn)) => {
+            crate::pipeline::h3_pages::accepted();
+            Admission::Accepted(handle, conn, slot, source)
+        }
         Err(error) => {
             tracing::debug!(error = ?error.cause, "uring h3: accept rejected");
             error
@@ -1122,27 +1115,43 @@ fn reserve_h3_egress(
 /// QUIC Connection ID generator that embeds the owning H3 worker index in
 /// DCID byte 0 so Linux `SO_ATTACH_REUSEPORT_CBPF` steers every 1-RTT packet
 /// (including after NAT rebinding / migration) straight to its owning core.
-/// Remaining 7 bytes come from the OS/AWS-LC CSPRNG (RFC 9000 §5.1).
+/// Remaining 7 bytes come from a buffered 256-byte OS/AWS-LC CSPRNG slice
+/// (amortizing `aws_lc_rs::rand::fill` to 1 call per 36 CIDs; RFC 9000 §5.1).
 struct WorkerCidGenerator {
     worker_idx: u8,
+    rand_buf: [u8; 256],
+    rand_pos: usize,
 }
 
 impl WorkerCidGenerator {
     fn new(worker_idx: u8) -> Self {
-        Self { worker_idx }
+        Self {
+            worker_idx,
+            rand_buf: [0u8; 256],
+            rand_pos: 256,
+        }
     }
 }
 
 impl quinn_proto::ConnectionIdGenerator for WorkerCidGenerator {
     fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
-        let mut bytes = [0u8; 8];
-        if aws_lc_rs::rand::fill(&mut bytes).is_err() {
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u8(self.worker_idx);
-            bytes = h.finish().to_le_bytes();
+        if self.rand_pos + 7 > self.rand_buf.len() {
+            if aws_lc_rs::rand::fill(&mut self.rand_buf).is_err() {
+                use std::hash::{BuildHasher, Hasher};
+                for chunk in self.rand_buf.chunks_exact_mut(8) {
+                    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                    h.write_u8(self.worker_idx);
+                    chunk.copy_from_slice(&h.finish().to_le_bytes());
+                }
+            }
+            self.rand_pos = 0;
         }
+        let mut bytes = [0u8; 8];
         bytes[0] = self.worker_idx;
+        if let Some(src) = self.rand_buf.get(self.rand_pos..self.rand_pos + 7) {
+            bytes[1..8].copy_from_slice(src);
+        }
+        self.rand_pos += 7;
         quinn_proto::ConnectionId::new(&bytes)
     }
 
@@ -1589,6 +1598,9 @@ struct H3State {
     /// STOP_SENDING must drop the monoio request task so the bridge drops its response
     /// receiver, cancels the tokio pipeline future, and releases the global slot.
     request_cancellations: RequestCancellations,
+    /// Concurrent handlers for this connection, including handlers
+    /// admitted while a previous request was waiting for PHP.
+    active_handlers: Option<std::rc::Rc<std::cell::Cell<usize>>>,
     cancel_budget: CancelBudget,
     /// Per-connection generation, assigned from a per-core counter at accept. quinn-proto
     /// reuses `ConnectionHandle` indices after a connection drains, so a response from a
@@ -2071,6 +2083,10 @@ struct PendingSend {
     completion: Option<hj_core::ResponseCompletion>,
     parts: std::collections::VecDeque<PendingPart>,
     fin: bool,
+    /// True once at least one byte of this response (i.e. its HEADERS frame) has
+    /// entered `quinn_proto::SendStream`. If cancelled/reclaimed while still `false`,
+    /// any QPACK dynamic `stream_rics` reservation for this stream can be rolled back.
+    headers_on_wire: bool,
     /// Runs while queued bytes wait on the peer's flow-control credit (#599 on h2).
     stall: Option<SendStall>,
 }
@@ -2141,6 +2157,7 @@ impl PendingSend {
             completion,
             parts,
             fin: true,
+            headers_on_wire: false,
             stall: None,
         }
     }
@@ -2349,7 +2366,11 @@ fn cancel_dispatched_request(st: &mut H3State, id: StreamId) {
     if let Some(Some(token)) = st.request_cancellations.remove(&id) {
         token.cancel();
     }
-    st.pending.remove(&id);
+    if let Some(pending) = st.pending.remove(&id)
+        && !pending.headers_on_wire
+    {
+        st.qpack_dyn.rollback_stream_ric(u64::from(id));
+    }
     st.remove_response_fin(id);
 }
 
@@ -2432,6 +2453,22 @@ fn acknowledge_front_part(entry: &mut PendingSend) -> bool {
 /// when the spawned task ends (covers normal completion, drop, and panic). Single-threaded
 /// monoio core ⇒ `Rc<Cell>`, no atomics.
 struct InflightGuard(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl H3State {
+    fn enter_handler(&mut self) -> (InflightGuard, hj_h2::server::StreamLoad) {
+        let active = self.active_handlers.get_or_insert_with(Default::default);
+        active.set(active.get() + 1);
+        // A flow-controlled send can keep the connection busy after its
+        // handler has finished. Treat it as competing for this dispatch.
+        let load = if self.pending.is_empty() {
+            hj_h2::server::StreamLoad::tracked(active.clone())
+        } else {
+            hj_h2::server::StreamLoad::from(active.get() + self.pending.len())
+        };
+        (InflightGuard(active.clone()), load)
+    }
+}
+
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
@@ -2524,6 +2561,14 @@ fn qpack_write_value(out: &mut Vec<u8>, name: &str, value: &[u8]) {
     const LONG_MAX: usize = 16 * 1024;
     const LONG_SLOTS: usize = 16;
 
+    if name == "date" && value.len() == 29 {
+        // Emit fixed-width non-Huffman ASCII literal (H=0, len=29) so QPACK
+        // shared/coalesced templates can patch the 29-byte HTTP-date once per
+        // second without invalidating `Weak<HeaderMap>` caches.
+        out.push(29u8);
+        out.extend_from_slice(value);
+        return;
+    }
     if name == "date" && !value.is_empty() && value.len() <= 64 {
         thread_local! {
             static QPACK_DATE: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
@@ -3344,9 +3389,68 @@ fn service_conn(
             return;
         }
     }
-    let mut writable: Vec<StreamId> = Vec::new();
-    let mut readable: Vec<StreamId> = Vec::new();
-    let mut stopped: Vec<StreamId> = Vec::new();
+    struct ServiceConnScratch {
+        writable: Vec<StreamId>,
+        readable: Vec<StreamId>,
+        stopped: Vec<StreamId>,
+    }
+    thread_local! {
+        static SERVICE_SCRATCH: std::cell::RefCell<ServiceConnScratch> =
+            const {
+                std::cell::RefCell::new(ServiceConnScratch {
+                    writable: Vec::new(),
+                    readable: Vec::new(),
+                    stopped: Vec::new(),
+                })
+            };
+    }
+    let (mut writable, mut readable, mut stopped) = SERVICE_SCRATCH.with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            (
+                std::mem::take(&mut s.writable),
+                std::mem::take(&mut s.readable),
+                std::mem::take(&mut s.stopped),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        }
+    });
+    writable.clear();
+    readable.clear();
+    stopped.clear();
+    struct ReturnServiceScratch {
+        writable: Vec<StreamId>,
+        readable: Vec<StreamId>,
+        stopped: Vec<StreamId>,
+    }
+    impl Drop for ReturnServiceScratch {
+        fn drop(&mut self) {
+            self.writable.clear();
+            self.readable.clear();
+            self.stopped.clear();
+            if self.writable.capacity() > 256 {
+                self.writable.shrink_to(256);
+            }
+            if self.readable.capacity() > 256 {
+                self.readable.shrink_to(256);
+            }
+            if self.stopped.capacity() > 256 {
+                self.stopped.shrink_to(256);
+            }
+            let _ = SERVICE_SCRATCH.try_with(|cell| {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    s.writable = std::mem::take(&mut self.writable);
+                    s.readable = std::mem::take(&mut self.readable);
+                    s.stopped = std::mem::take(&mut self.stopped);
+                }
+            });
+        }
+    }
+    let mut ev_scratch = ReturnServiceScratch {
+        writable,
+        readable,
+        stopped,
+    };
     let mut connection_lost = false;
     while let Some(ev) = conn.poll() {
         match ev {
@@ -3406,9 +3510,9 @@ fn service_conn(
                 }
             }
             // A previously flow-control-blocked response stream can now write more.
-            Event::Stream(StreamEvent::Writable { id }) => writable.push(id),
-            Event::Stream(StreamEvent::Readable { id }) => readable.push(id),
-            Event::Stream(StreamEvent::Stopped { id, .. }) => stopped.push(id),
+            Event::Stream(StreamEvent::Writable { id }) => ev_scratch.writable.push(id),
+            Event::Stream(StreamEvent::Readable { id }) => ev_scratch.readable.push(id),
+            Event::Stream(StreamEvent::Stopped { id, .. }) => ev_scratch.stopped.push(id),
             Event::Stream(StreamEvent::Finished { id }) => {
                 st.remove_response_fin(id);
             }
@@ -3451,7 +3555,7 @@ fn service_conn(
     if (st.connected || st.rejected) && !st.discard {
         st.source_handshake = None;
     }
-    for id in readable {
+    for &id in &ev_scratch.readable {
         if st.queue_readable_request(id) || !st.request_cancellations.contains_key(&id) {
             continue;
         }
@@ -3479,7 +3583,7 @@ fn service_conn(
     // Resume any large responses that were blocked on the stream window, interleaving
     // concurrent streams in fair 16 KiB quanta so a single large body does not monopolize
     // the connection send queue ahead of smaller sibling streams.
-    pump_streams_fair(conn, st, writable);
+    pump_streams_fair(conn, st, &ev_scratch.writable);
     if st.connected && !st.control_setup {
         // Each prefix retains its accepted offset. QUIC may accept only a prefix or return
         // Blocked when the peer's uni-stream data window is small; setup remains unlatched
@@ -3552,7 +3656,7 @@ fn service_conn(
             let mut raw_memo_probed = false;
             if let Some(listener_name) = inline_listener_ref
                 && mtls_inline_ok
-                && !stopped.contains(&id)
+                && !ev_scratch.stopped.contains(&id)
                 && let Some(snap_ref) = request_snapshot.as_ref()
                 && let Some(req_gen) = snap_ref.generation.as_ref()
             {
@@ -3606,14 +3710,21 @@ fn service_conn(
                             has_client_cert,
                             raw_field,
                             now,
-                            &mut |shared_headers, body| {
+                            &mut |shared_headers, body, date_override| {
                                 if let Some(max_fields) = peer_max_fields
                                     && cached_h3_shared_field_section_size(shared_headers)
                                         > max_fields
                                 {
                                     return false;
                                 }
-                                if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                                if write_h3_memo_hit_direct(
+                                    conn,
+                                    st,
+                                    id,
+                                    shared_headers,
+                                    body,
+                                    date_override,
+                                ) {
                                     if let Some(done) = req_gen.0.telemetry.borrowed_path(
                                         hj_core::Proto::Http3,
                                         started,
@@ -3716,7 +3827,7 @@ fn service_conn(
     }
     // After the accept loop: a STOP_SENDING that arrived with its request must find the
     // stream tracked, or the stream would later be dispatched with no cancellation token.
-    for id in stopped {
+    for &id in &ev_scratch.stopped {
         if let Some(error) = reject_stopped_local_critical_stream(st, id) {
             close_h3_connection(conn, st, now, error);
             return;
@@ -4165,11 +4276,7 @@ fn completion_is_live(h3: &FxConnMap<H3State>, conn: ConnectionHandle, epoch: u6
 /// unfinished stream runs to `WriteError::Blocked` (guaranteeing `StreamEvent::Writable`).
 const H3_PUMP_FAIR_QUANTUM: u64 = 16 * 1024;
 
-fn pump_streams_fair(
-    conn: &mut quinn_proto::Connection,
-    st: &mut H3State,
-    writable: Vec<StreamId>,
-) {
+fn pump_streams_fair(conn: &mut quinn_proto::Connection, st: &mut H3State, writable: &[StreamId]) {
     if writable.is_empty() {
         return;
     }
@@ -4177,7 +4284,7 @@ fn pump_streams_fair(
         pump_stream(conn, st, writable[0]);
         return;
     }
-    let mut queue: std::collections::VecDeque<StreamId> = writable.into();
+    let mut queue: std::collections::VecDeque<StreamId> = writable.iter().copied().collect();
     while let Some(id) = queue.pop_front() {
         let cap = (queue.is_empty() && st.pending.len() <= 1)
             .then_some(None)
@@ -4235,6 +4342,9 @@ fn pump_stream_capped(
     };
     // FIN consumes the completion. Include this turn's final bytes first,
     // including when the entire stream drained in one writable event.
+    if sent > 0 {
+        entry.headers_on_wire = true;
+    }
     count_sent(&entry.completion, sent);
     if blocked {
         credit(&entry.completion, true);
@@ -4248,7 +4358,11 @@ fn pump_stream_capped(
         cancel_dispatched_request(st, id);
         false
     } else if done {
-        st.pending.remove(&id);
+        if let Some(pending) = st.pending.remove(&id)
+            && !pending.headers_on_wire
+        {
+            st.qpack_dyn.rollback_stream_ric(u64::from(id));
+        }
         if fin_accepted && id.dir() == Dir::Bi && id.initiator() == quinn_proto::Side::Client {
             // Only a multi-turn write can have earlier acknowledgements at FIN.
             let mut fin = ResponseFin::new(fin_coarse_now(), None);
@@ -4387,7 +4501,7 @@ fn write_direct_or_queue(
     mut first: PendingPart,
     mut second: Option<PendingPart>,
     completion: Option<hj_core::ResponseCompletion>,
-) {
+) -> bool {
     let mut ss = conn.send_stream(stream);
     let mut sent = 0u64;
     match first.write(&mut ss, &mut sent) {
@@ -4409,19 +4523,20 @@ fn write_direct_or_queue(
                     completion,
                     parts,
                     fin: true,
+                    headers_on_wire: sent > 0,
                     stall: advance_send_stall(None, sent, true, Instant::now()),
                 },
             );
-            return;
+            return true;
         }
         Err(WriteError::Stopped(_)) => {
             count_sent(&completion, sent);
-            return;
+            return sent > 0;
         }
         Err(_) => {
             count_sent(&completion, sent);
             cancel_dispatched_request(st, stream);
-            return;
+            return sent > 0;
         }
     }
     if let Some(mut p2) = second.take() {
@@ -4440,19 +4555,20 @@ fn write_direct_or_queue(
                         completion,
                         parts,
                         fin: true,
+                        headers_on_wire: sent > 0,
                         stall: advance_send_stall(None, sent, true, Instant::now()),
                     },
                 );
-                return;
+                return true;
             }
             Err(WriteError::Stopped(_)) => {
                 count_sent(&completion, sent);
-                return;
+                return sent > 0;
             }
             Err(_) => {
                 count_sent(&completion, sent);
                 cancel_dispatched_request(st, stream);
-                return;
+                return sent > 0;
             }
         }
     }
@@ -4468,6 +4584,7 @@ fn write_direct_or_queue(
     if fin_accepted && stream.dir() == Dir::Bi && stream.initiator() == quinn_proto::Side::Client {
         st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
     }
+    true
 }
 
 /// Report bytes written for a response whose owner asked for the count.
@@ -4624,6 +4741,7 @@ fn write_completion(
                             completion,
                             parts,
                             fin: true,
+                            headers_on_wire: sent > 0,
                             stall: advance_send_stall(None, sent, true, Instant::now()),
                         },
                     );
@@ -4710,14 +4828,17 @@ fn write_completion(
                 None => None,
             };
             if body.is_empty() {
-                write_direct_or_queue(
+                if !write_direct_or_queue(
                     conn,
                     st,
                     stream,
                     PendingPart::contiguous(head, lease),
                     None,
                     completion,
-                );
+                ) && used_qpack_dyn
+                {
+                    st.qpack_dyn.rollback_stream_ric(stream_id);
+                }
             } else {
                 let data_hdr = if has_data_hdr {
                     Bytes::new()
@@ -4816,6 +4937,7 @@ fn write_completion(
                             completion,
                             parts,
                             fin: true,
+                            headers_on_wire: sent > 0,
                             stall: advance_send_stall(None, sent, true, Instant::now()),
                         },
                     );
@@ -4831,6 +4953,7 @@ fn write_completion(
                     completion,
                     parts: std::iter::once(PendingPart::contiguous(head, lease)).collect(),
                     fin: false,
+                    headers_on_wire: false,
                     stall: None,
                 },
             );
@@ -4872,6 +4995,9 @@ fn write_completion(
             st.request_cancellations.remove(&stream);
             st.remove_response_fin(stream);
             if let Some(mut pending) = st.pending.remove(&stream) {
+                if !pending.headers_on_wire {
+                    st.qpack_dyn.rollback_stream_ric(u64::from(stream));
+                }
                 if let Some(completion) = pending.completion.take() {
                     completion.finish(hj_core::ResponseEnd::Error);
                 }
@@ -5298,13 +5424,13 @@ async fn drive_one_conn(
                 has_client_cert,
                 raw_field,
                 now,
-                &mut |shared_headers, body| {
+                &mut |shared_headers, body, date_override| {
                     if let Some(max_fields) = peer_max_fields
                         && cached_h3_shared_field_section_size(shared_headers) > max_fields
                     {
                         return false;
                     }
-                    if write_h3_memo_hit_direct(conn, st, id, shared_headers, body) {
+                    if write_h3_memo_hit_direct(conn, st, id, shared_headers, body, date_override) {
                         if let Some(done) = snapshot.0.telemetry.borrowed_path(
                             hj_core::Proto::Http3,
                             started,
@@ -5354,6 +5480,7 @@ async fn drive_one_conn(
         let request_limits = request_snapshot.config.limits;
         let request_generation = request_snapshot.generation;
         let request_engine = st.request_engine.clone();
+        let handler = crate::pipeline::h3_pages::adaptive().then(|| st.enter_handler());
         let inline = req_body.is_empty()
             && request_engine
                 .as_ref()
@@ -5361,6 +5488,7 @@ async fn drive_one_conn(
         // spawn() is synchronous (no await) — `st`'s borrow of `h3` is not held across an await.
         let work = async move {
             let _g = guard; // frees the in-flight slot on completion / drop / panic
+            let (_active, stream_load) = handler.unzip();
             let send = |kind| {
                 tx.send_async(Completion {
                     conn: hd,
@@ -5382,7 +5510,9 @@ async fn drive_one_conn(
                 client_auth,
                 request_limits,
                 request_generation,
-                request_engine.as_ref(),
+                request_engine
+                    .as_ref()
+                    .map(|engine| (engine, stream_load.unwrap_or_default())),
                 egress_budget.clone(),
                 peer_max_field_section,
             )
@@ -5904,7 +6034,7 @@ async fn handle_received_datagram(
 #[allow(clippy::too_many_arguments)]
 async fn recv_drain(
     udp: &IoUringDatagram,
-    recv_bufs: &mut RecvSlots,
+    recv_bufs: &mut Option<Box<RecvSlots>>,
     recv_metas: &mut [quinn_udp::RecvMeta; GRO_BATCH],
     scratch: &mut Vec<u8>,
     endpoint: &mut Endpoint,
@@ -5919,6 +6049,7 @@ async fn recv_drain(
     now: Instant,
     affected: &mut FxConnSet,
 ) {
+    let recv_bufs = recv_bufs.get_or_insert_with(|| Box::new(recv_slots()));
     let mut completed_batches = 0;
     loop {
         let nmsg = {
@@ -5976,7 +6107,7 @@ async fn drain_rx(
     pbuf_ring: Option<&std::rc::Rc<monoio::buf_ring::ProvidedBufRing>>,
     recv_multi: &mut Option<monoio::buf_ring::RecvMsgMultiStream>,
     max_multi: usize,
-    recv_bufs: &mut RecvSlots,
+    recv_bufs: &mut Option<Box<RecvSlots>>,
     recv_metas: &mut [quinn_udp::RecvMeta; GRO_BATCH],
     scratch: &mut Vec<u8>,
     endpoint: &mut Endpoint,
@@ -6094,7 +6225,7 @@ async fn pump<const ROUND_LIMIT: usize>(
     udp: &IoUringDatagram,
     pbuf_ring: Option<&std::rc::Rc<monoio::buf_ring::ProvidedBufRing>>,
     recv_multi: &mut Option<monoio::buf_ring::RecvMsgMultiStream>,
-    recv_bufs: &mut RecvSlots,
+    recv_bufs: &mut Option<Box<RecvSlots>>,
     recv_metas: &mut [quinn_udp::RecvMeta; GRO_BATCH],
     scratch: &mut Vec<u8>,
     tx_scratch: &mut Vec<u8>,
@@ -6488,11 +6619,9 @@ async fn endpoint_loop_concurrent(
     let mut writable_wait = udp.batch_enabled().then(|| Box::pin(udp.writable()));
     let mut readable_wait = std::pin::pin!(udp.readable());
     let mut shutdown_wait = std::pin::pin!(shutdown.cancelled());
-    // GRO recv: drain many datagrams per readiness wake into reused buffers (one recvmmsg
-    // returns up to GRO_BATCH messages, each GRO-coalescing up to ~64 segments). Batching ACK
-    // processing into ONE flush per wake stops the send-bunching (one flush per ACK) that
-    // overwhelmed the path and caused ~48% loss on large transfers.
-    let mut recv_bufs = recv_slots();
+    // Lazily allocate the 2 MiB GRO recvmmsg fallback slab only if multishot
+    // `IORING_OP_RECVMSG_MULTI` is unavailable or ever falls back to `recv_drain`.
+    let mut recv_bufs: Option<Box<RecvSlots>> = None;
     let mut recv_metas = [quinn_udp::RecvMeta::default(); GRO_BATCH];
     let mut deadlines = ConnectionDeadlineIndex::default();
     let mut pending_work = FxConnSet::default();
@@ -6576,40 +6705,6 @@ async fn endpoint_loop_concurrent(
         overdue_streak = 0;
         let has_pending_work = !pending_work.is_empty() && !udp.send_blocked();
         let next_timeout = deadlines.next().into_iter().chain(drain_deadline).min();
-        if !has_pending_work && let Some(target_dl) = next_timeout {
-            const PRECISE_COALESCE_HYSTERESIS: Duration = Duration::from_micros(40);
-            let needs_rearm = match &timeout_sleep {
-                None => true,
-                Some((armed_dl, H3Timer::Precise(_))) => {
-                    *armed_dl <= now
-                        || armed_dl.saturating_duration_since(target_dl)
-                            > PRECISE_COALESCE_HYSTERESIS
-                }
-                Some((armed_dl, H3Timer::Wheel(_))) => target_dl < *armed_dl,
-            };
-            if needs_rearm {
-                let wait = target_dl.saturating_duration_since(now);
-                if wait < PRECISE_TIMEOUT_MAX {
-                    timeout_sleep = Some((
-                        target_dl,
-                        H3Timer::Precise(Box::pin(monoio::buf_ring::PreciseSleep::new(wait))),
-                    ));
-                } else {
-                    match timeout_sleep.as_mut() {
-                        Some((armed_dl, H3Timer::Wheel(sleep))) => {
-                            *armed_dl = target_dl;
-                            sleep.as_mut().set(monoio::time::sleep(wait));
-                        }
-                        _ => {
-                            timeout_sleep = Some((
-                                target_dl,
-                                H3Timer::Wheel(Box::pin(monoio::time::sleep(wait))),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
         monoio::select! {
             biased;
             // (0) Stop new admissions, send GOAWAY, and keep driving established streams
@@ -6633,8 +6728,9 @@ async fn endpoint_loop_concurrent(
                 }
             }, if udp.has_pending_sends() => {
                 result?;
-                writable_wait.as_mut().expect("a queued batch has a readiness waiter")
-                    .as_mut().set(udp.writable());
+                if let Some(wait) = writable_wait.as_mut() {
+                    wait.as_mut().set(udp.writable());
+                }
                 udp.flush_pending();
                 pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
@@ -6698,8 +6794,11 @@ async fn endpoint_loop_concurrent(
                             )
                             .await;
                         }
-                        drop(lease);
+                        lease.recycle_deferred();
                         drain_rx(&udp, pbuf_ring.as_ref(), &mut recv_multi, MAX_RECV_DRAIN_BATCHES * GRO_BATCH - 1, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &runtime, &policy, !draining, now, &mut pending_work).await;
+                        if let Some(ring) = pbuf_ring.as_ref() {
+                            ring.publish_tail();
+                        }
                         pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
                     }
                     Ok(None) | Err(_) => {
@@ -6722,15 +6821,55 @@ async fn endpoint_loop_concurrent(
             }
             // (3) A QUIC timer (handshake retransmit / idle / pacing) or absolute
             // HTTP/3 deadline fired — pump every connection the index holds as due.
-            // Reuses one pinned `Sleep` across wakeups and lazily extends when a
-            // deadline moved later, avoiding per-packet monoio timer-wheel churn.
+            // Lazily arms/rearms `PreciseSleep` / `Wheel` ONLY when arms (0)..(2b)
+            // are all Pending, avoiding `IORING_OP_TIMEOUT` + `AsyncCancel` SQE
+            // churn on every active packet burst.
             _ = async {
+                if has_pending_work {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(target_dl) = next_timeout {
+                    const PRECISE_COALESCE_HYSTERESIS: Duration = Duration::from_micros(40);
+                    let needs_rearm = match &timeout_sleep {
+                        None => true,
+                        Some((armed_dl, H3Timer::Precise(_))) => {
+                            *armed_dl <= now
+                                || armed_dl.saturating_duration_since(target_dl)
+                                    > PRECISE_COALESCE_HYSTERESIS
+                        }
+                        Some((armed_dl, H3Timer::Wheel(_))) => target_dl < *armed_dl,
+                    };
+                    if needs_rearm {
+                        let wait = target_dl.saturating_duration_since(now);
+                        if wait < PRECISE_TIMEOUT_MAX {
+                            timeout_sleep = Some((
+                                target_dl,
+                                H3Timer::Precise(Box::pin(monoio::buf_ring::PreciseSleep::new(
+                                    wait,
+                                ))),
+                            ));
+                        } else {
+                            match timeout_sleep.as_mut() {
+                                Some((armed_dl, H3Timer::Wheel(sleep))) => {
+                                    *armed_dl = target_dl;
+                                    sleep.as_mut().set(monoio::time::sleep(wait));
+                                }
+                                _ => {
+                                    timeout_sleep = Some((
+                                        target_dl,
+                                        H3Timer::Wheel(Box::pin(monoio::time::sleep(wait))),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 match timeout_sleep.as_mut() {
                     Some((_, H3Timer::Wheel(sleep))) => sleep.as_mut().await,
                     Some((_, H3Timer::Precise(fut))) => fut.as_mut().await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if next_timeout.is_some() => {
+            }, if !has_pending_work && next_timeout.is_some() => {
                 let now = Instant::now();
                 if let Some(target_dl) = next_timeout
                     && now < target_dl
@@ -6872,6 +7011,10 @@ struct CachedQpackHeaders {
     ptr: usize,
     guard: std::sync::Weak<http::HeaderMap>,
     field_section_size: u64,
+    template: Box<[u8]>,
+    date_offset: Option<u16>,
+    original_date: [u8; 29],
+    applied_date: [u8; 29],
     wire: Bytes,
 }
 
@@ -6885,18 +7028,30 @@ fn populate_cached_h3_shared_headers(
     ptr: usize,
     slot: usize,
     extra_cap: usize,
-) -> (u64, Bytes, Option<Vec<u8>>) {
+    date_override: Option<&[u8; 29]>,
+) -> (
+    u64,
+    Bytes,
+    Option<(Vec<u8>, Option<u16>, [u8; 29], [u8; 29])>,
+) {
     let field_section_size = h3_field_section_size(http::StatusCode::OK, shared.as_ref());
-    let wire = Bytes::from(encode_h3_headers_frame_with_extra(
-        http::StatusCode::OK,
-        shared.as_ref(),
-        0,
-    ));
+    let (mut raw, date_offset, original_date) =
+        encode_h3_headers_frame_with_date_offset(http::StatusCode::OK, shared.as_ref(), 0);
+    let mut applied_date = original_date;
+    if let Some(d) = date_override
+        && let Some(off) = date_offset
+        && let Some(dst) = raw.get_mut(usize::from(off)..usize::from(off) + 29)
+    {
+        dst.copy_from_slice(d);
+        applied_date = *d;
+    }
+    let template: Box<[u8]> = raw.as_slice().into();
+    let wire = Bytes::from(raw);
     let out = if extra_cap != usize::MAX {
         let need = wire.len() + extra_cap;
         let mut buf = hj_core::recycle::BODY_BUFS.take_buf(need, need);
         buf.extend_from_slice(&wire);
-        Some(buf)
+        Some((buf, date_offset, original_date, applied_date))
     } else {
         None
     };
@@ -6907,6 +7062,10 @@ fn populate_cached_h3_shared_headers(
                 ptr,
                 guard: Arc::downgrade(shared),
                 field_section_size,
+                template,
+                date_offset,
+                original_date,
+                applied_date,
                 wire: wire.clone(),
             });
         }
@@ -6932,33 +7091,60 @@ fn cached_h3_shared_field_section_size(shared: &Arc<http::HeaderMap>) -> u64 {
     if let Some(size) = cached {
         return size;
     }
-    populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).0
+    populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX, None).0
 }
 
 /// Zero-copy cached status-200 QPACK HEADERS frame `Bytes` (atomic refcount clone only).
-fn with_cached_h3_shared_headers_bytes<R, F: FnOnce(&Bytes) -> R>(
+/// When `date_override` advances on a 1-second tick, patches the 29-byte `date`
+/// inside `template` and re-freezes a fresh `Bytes` once per second (never mutating
+/// live `Bytes` shared with QUIC retransmit queues).
+fn with_cached_h3_shared_headers_bytes_with_date<R, F: FnOnce(&Bytes) -> R>(
     shared: &Arc<http::HeaderMap>,
+    date_override: Option<&[u8; 29]>,
     f: F,
 ) -> R {
     let ptr = Arc::as_ptr(shared) as usize;
     let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
     let res = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let table = cell.borrow();
-        if let Some(entry) = table.get(slot).and_then(Option::as_ref)
+        let mut table = cell.borrow_mut();
+        if let Some(entry) = table.get_mut(slot).and_then(Option::as_mut)
             && entry.ptr == ptr
             && entry.guard.strong_count() > 0
         {
-            return Ok(f(&entry.wire));
+            if let Some(off) = entry.date_offset {
+                let desired = date_override.unwrap_or(&entry.original_date);
+                if *desired != entry.applied_date {
+                    let start = usize::from(off);
+                    if let Some(dst) = entry.template.get_mut(start..start + 29) {
+                        dst.copy_from_slice(desired);
+                        entry.applied_date = *desired;
+                        entry.wire = Bytes::copy_from_slice(&entry.template);
+                    } else {
+                        return Err(f);
+                    }
+                }
+                return Ok(f(&entry.wire));
+            } else if date_override.is_none() {
+                return Ok(f(&entry.wire));
+            }
         }
         Err(f)
     });
     match res {
         Ok(val) => val,
         Err(f) => {
-            let wire = populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX).1;
+            let wire =
+                populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX, date_override).1;
             f(&wire)
         }
     }
+}
+
+fn with_cached_h3_shared_headers_bytes<R, F: FnOnce(&Bytes) -> R>(
+    shared: &Arc<http::HeaderMap>,
+    f: F,
+) -> R {
+    with_cached_h3_shared_headers_bytes_with_date(shared, None, f)
 }
 
 fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes {
@@ -6967,27 +7153,42 @@ fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes
 
 /// Cache encoded status-200 QPACK HEADERS frame bytes per `Arc<HeaderMap>`
 /// identity on the current H3 core (keyed by pointer + `Weak` liveness guard,
-/// just like H2's `replay_shared_response`). When `fast_memo` refreshes `Date`
-/// or `Age`, `Arc::make_mut` allocates a new `Arc` when shared, or if refcount
-/// was 1 the old `Weak` is invalidated when dropped — wait: if `Arc::make_mut`
-/// mutates in place while a `Weak` exists, `Arc::strong_count` is 1 and
-/// `Arc::weak_count` is 1, so `Arc::make_mut` ALWAYS clones (`Arc::get_mut`
-/// requires strong==1 && weak==0)! Thus a live `Weak` guarantees immutability
-/// of the underlying `HeaderMap`!
-fn encode_cached_h3_shared_headers_with_extra(
+/// just like H2's `replay_shared_response`).
+fn encode_cached_h3_shared_headers_with_meta(
     shared: &Arc<http::HeaderMap>,
     extra_cap: usize,
-) -> Vec<u8> {
+    date_override: Option<&[u8; 29]>,
+) -> (Vec<u8>, Option<u16>, [u8; 29], [u8; 29]) {
     let ptr = Arc::as_ptr(shared) as usize;
     let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
     let cached = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let table = cell.borrow();
-        let entry = table.get(slot)?.as_ref()?;
+        let mut table = cell.borrow_mut();
+        let entry = table.get_mut(slot)?.as_mut()?;
         if entry.ptr == ptr && entry.guard.strong_count() > 0 {
+            if let Some(off) = entry.date_offset {
+                let desired = date_override.unwrap_or(&entry.original_date);
+                if *desired != entry.applied_date {
+                    let start = usize::from(off);
+                    if let Some(dst) = entry.template.get_mut(start..start + 29) {
+                        dst.copy_from_slice(desired);
+                        entry.applied_date = *desired;
+                        entry.wire = Bytes::copy_from_slice(&entry.template);
+                    } else {
+                        return None;
+                    }
+                }
+            } else if date_override.is_some() {
+                return None;
+            }
             let need = entry.wire.len() + extra_cap;
             let mut out = hj_core::recycle::BODY_BUFS.take_buf(need, need);
             out.extend_from_slice(&entry.wire);
-            Some(out)
+            Some((
+                out,
+                entry.date_offset,
+                entry.original_date,
+                entry.applied_date,
+            ))
         } else {
             None
         }
@@ -6995,46 +7196,84 @@ fn encode_cached_h3_shared_headers_with_extra(
     if let Some(out) = cached {
         return out;
     }
-    populate_cached_h3_shared_headers(shared, ptr, slot, extra_cap)
+    populate_cached_h3_shared_headers(shared, ptr, slot, extra_cap, date_override)
         .2
-        .unwrap_or_default()
+        .unwrap_or_else(|| (Vec::new(), None, [0u8; 29], [0u8; 29]))
+}
+
+fn encode_cached_h3_shared_headers_with_extra(
+    shared: &Arc<http::HeaderMap>,
+    extra_cap: usize,
+) -> Vec<u8> {
+    encode_cached_h3_shared_headers_with_meta(shared, extra_cap, None).0
 }
 
 /// headroom for coalescing a small DATA frame) with zero intermediate scratch copy:
 /// reserves a 3-byte prefix `[0x01, len_hi, len_lo]` which covers the common
 /// `64..16384`-byte field-section length in place, shifts `< 64` bytes by 1 byte for
 /// minimal 1-byte varints, and splices only for rare `>= 16384`-byte blocks.
-fn encode_h3_headers_frame_with_extra(
+fn encode_h3_headers_frame_with_date_offset(
     status: http::StatusCode,
     headers: &http::HeaderMap,
     extra_cap: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<u16>, [u8; 29]) {
     let cap = 3 + 2 + 16 + headers.len() * 24 + extra_cap;
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]); // 3-byte frame hdr placeholder + RIC=0, Base=0
     qpack_field(&mut out, ":status", status.as_str().as_bytes());
+    let mut date_pos_pre_shift: Option<usize> = None;
+    let mut dup_date = false;
+    let mut original_date = [0u8; 29];
     for (name, value) in headers {
-        qpack_field(&mut out, name.as_str(), value.as_bytes());
+        let raw = value.as_bytes();
+        qpack_field(&mut out, name.as_str(), raw);
+        if name == http::header::DATE {
+            if date_pos_pre_shift.is_none() && !dup_date && raw.len() == 29 {
+                let pos = out.len().saturating_sub(29);
+                if out.get(pos..out.len()) == Some(raw) {
+                    date_pos_pre_shift = Some(pos);
+                    original_date.copy_from_slice(raw);
+                }
+            } else {
+                dup_date = true;
+                date_pos_pre_shift = None;
+            }
+        }
     }
     let field_len = out.len() - 3;
-    if (64..16384).contains(&field_len) {
+    let final_pos = if (64..16384).contains(&field_len) {
         if let Some([h1, h2]) = out.get_mut(1..3) {
             *h1 = 0x40 | ((field_len >> 8) as u8);
             *h2 = (field_len & 0xff) as u8;
         }
+        date_pos_pre_shift
     } else if field_len < 64 {
         if let Some(slot) = out.get_mut(1) {
             *slot = field_len as u8;
         }
         out.copy_within(3.., 2);
         out.pop();
+        date_pos_pre_shift.and_then(|p| p.checked_sub(1))
     } else {
         let mut hdr = Vec::with_capacity(9);
         write_varint(&mut hdr, 0x01);
         write_varint(&mut hdr, field_len as u64);
+        let delta = hdr.len().saturating_sub(3);
         out.splice(0..3, hdr);
-    }
-    out
+        date_pos_pre_shift.and_then(|p| p.checked_add(delta))
+    };
+    let date_offset = final_pos
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| out.get(usize::from(p)..usize::from(p) + 29) == Some(&original_date[..]));
+    (out, date_offset, original_date)
+}
+
+fn encode_h3_headers_frame_with_extra(
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    extra_cap: usize,
+) -> Vec<u8> {
+    encode_h3_headers_frame_with_date_offset(status, headers, extra_cap).0
 }
 fn encode_h3_trailers_frame(headers: &http::HeaderMap) -> Vec<u8> {
     let cap = 3 + 2 + 16 + headers.len() * 24;
@@ -7095,6 +7334,7 @@ fn queue_final_response(
             completion: None,
             parts: std::iter::once(PendingPart::contiguous(response, None)).collect(),
             fin: true,
+            headers_on_wire: false,
             stall: None,
         },
     );
@@ -7512,7 +7752,7 @@ async fn handle_h3_request(
     client_auth: crate::uring::ClientAuth,
     request_limits: H3RequestLimits,
     request_generation: Option<crate::serving_generation::RequestGeneration>,
-    request_engine: Option<&H3RequestEngine>,
+    request_engine: Option<(&H3RequestEngine, hj_h2::server::StreamLoad)>,
     egress_budget: Option<H3EgressBudget>,
     max_field_section_size: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 ) -> H3Outcome {
@@ -7619,6 +7859,9 @@ async fn handle_h3_request(
         tls,
         request_generation,
         prepared_prefix: None,
+        queued_at: None,
+        trace: None,
+        lsapi_resume: None,
         response_budget: egress_budget
             .as_ref()
             .map_or_else(crate::uring::bridge::connection_response_budget, |budget| {
@@ -7634,9 +7877,9 @@ async fn handle_h3_request(
         (body_len == 0 && parsed.trailers.is_none() && (!had_decoded_head || static_only_qpack))
             .then_some(parsed.field.as_slice());
     let response = match request_engine {
-        Some(engine) => {
+        Some((engine, stream_load)) => {
             engine
-                .dispatch_with_raw_qpack(bridge, req, ctx, raw_qpack)
+                .dispatch_with_raw_qpack(bridge, req, ctx, raw_qpack, stream_load)
                 .await
         }
         None => bridge.dispatch(req, ctx).await,
@@ -7800,7 +8043,7 @@ async fn handle_h3_request(
                     }
                 }
                 crate::uring::bridge::BridgeBody::File(_) => {
-                    unreachable!("direct file bridge bodies are plaintext H1-only")
+                    H3Outcome::full(h3_error(http::StatusCode::INTERNAL_SERVER_ERROR))
                 }
                 crate::uring::bridge::BridgeBody::Frames { mut rx, .. } => {
                     let head = encode_h3_headers_frame(status, headers_ref);
@@ -8023,6 +8266,7 @@ fn per_core_h3_pipeline(
         };
         let mut ep_cfg = EndpointConfig::default();
         let worker_cid_idx = (core & 0xff) as u8;
+        crate::pipeline::h3_pages::register(core);
         ep_cfg.cid_generator(move || Box::new(WorkerCidGenerator::new(worker_cid_idx)));
         let endpoint = Endpoint::new(
             Arc::new(ep_cfg),
@@ -8033,6 +8277,8 @@ fn per_core_h3_pipeline(
         thread_local! {
             static H3_CHUNK_TICKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
+        let core_shutdown = super::CoreShutdown::from_parent(shutdown);
+        let shutdown = core_shutdown.token();
         if !H3_CHUNK_TICKER.with(|started| started.replace(true)) {
             monoio::spawn(super::access_chunk_flush_ticker(shutdown.clone(), None));
         }

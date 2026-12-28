@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.85"
 name = "rustls"
 version = "0.23.49"
 build = "build.rs"
@@ -124,17 +124,17 @@ path = "../../crates/hj-gcm"
 optional = true
 
 [dependencies.brotli]
-version = "8"
+version = "9"
 features = ["std"]
 optional = true
 default-features = false
 
 [dependencies.brotli-decompressor]
-version = "5.0.0"
+version = "6"
 optional = true
 
 [dependencies.hashbrown]
-version = "0.15"
+version = "0.17.2"
 features = [
     "default-hasher",
     "inline-more",
@@ -181,7 +181,7 @@ version = "0.6"
 optional = true
 
 [dev-dependencies.base64]
-version = "0.22"
+version = "0.23"
 
 [dev-dependencies.bencher]
 version = "0.1.5"
@@ -199,7 +199,7 @@ version = "0.4.8"
 version = "0.2"
 
 [dev-dependencies.num-bigint]
-version = "0.4.4"
+version = "0.5"
 
 [dev-dependencies.rcgen]
 version = "0.14"
@@ -224,7 +224,7 @@ default-features = false
 version = "1"
 
 [dev-dependencies.x509-parser]
-version = "0.17"
+version = "0.18"
 
 [build-dependencies.rustversion]
 version = "1.0.6"

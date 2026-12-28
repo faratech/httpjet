@@ -22,7 +22,7 @@ import universal
 
 ORIGIN = 'https://httpjet-packages.pages.dev'
 PROJECT = 'httpjet-packages'
-WRANGLER = '4.153.0'
+WRANGLER = '4.177.0'
 MAX_FILE = 25 * 1024 * 1024
 MAX_FILES = 20000
 MAX_REDIRECTS = 100

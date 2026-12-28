@@ -1,3 +1,59 @@
+httpjet (0.3.9-1) stable; urgency=medium
+
+  * Build with Rust 1.101.0 and refresh the Rust dependency graph,
+    mimalloc, zstd and the local transport and TLS forks.
+  * Add httpjet doctor for read-only configuration and runtime checks.
+  * Report web process CPU, resident memory, swap and page faults even
+    when the page cache is off.
+  * Separate HTTP/3 scheduling counters from HTTP/1.1 and HTTP/2.
+    Limit the optional HTML preset to HTTP/3 PHP pages with
+    HJ_FAST_HTML_ZSTD=h3.
+  * Reuse approved PHP response context across a compression handoff.
+    Share an in-flight zstd frame only for identical eligible responses.
+    Allow HTTP/3 to check another worker. Keep HTTP/2 lookups local.
+  * Drain a shared log writer once when several virtual hosts shut down.
+    Let every waiter observe completion even if the first waiter exits.
+  * Let pipeline workers take the oldest ready HTTP/2 page first. Reuse
+    smaller buffers for known sizes within the shared memory limit.
+  * Let a busy serving thread pass a PHP slot to an idle worker in
+    the same pool. Keep the connection limit and cancellation rules.
+  * Avoid copying static encodings that exceed a cache shard's RAM budget.
+  * Add opt-in faster HTML compression for negotiated zstd responses.
+  * Reuse HTTP/1.1 request heads when OpenTelemetry is built but inactive.
+  * Track accepted sockets per worker and release undrained handoffs when
+    listeners close.
+  * Leave an HTTP/2 output buffer in the shared pool until the connection
+    has bytes to send. Choose PHP slow-log records before reading the
+    response headers.
+  * Report how many sampled HTTP/2 and HTTP/3 responses exceeded fixed
+    thresholds in httpjet doctor, and where the slow ones waited.
+  * Reduce memory used to trim cache purge timestamps. Validate file read
+    bounds, route inheritance and upstream TLS client configuration.
+  * Count a finished PHP page as waiting only when no pipeline worker is
+    free to take it, so that serving threads keep their own pages. When
+    every worker is held up, take a few pages out of the queue at a time.
+  * Start the buffer for a page of unknown length at full size.
+  * After a PHP reload, keep the new connections of requests that waited
+    for a slot across it.
+  * httpjet doctor: add --listener-mode, name percentiles above the
+    highest histogram bucket and end quietly when its output is closed.
+  * Write out the error logs and the PHP slow log at shutdown. Count and
+    log a connection that had to be closed when its thread stopped.
+  * Packages set MIMALLOC_ALLOW_THP=1 and MIMALLOC_ARENA_PURGE_MULT=1, the
+    defaults before the mimalloc update, so that freed memory goes back to
+    the system as before.
+  * Coalesce TLS, HTTP/1.1 and HTTP/2 socket writes, scatter small TLS
+    records without extra payload allocation, replenish io_uring buffer
+    rings adaptively and encode HTTP/3 QPACK headers in a single pass.
+  * Cache hot .htaccess scope and access decisions, borrow H1/H2/H3 fast
+    memos across responses, use inline cache slots with in-place background
+    promotion and reduce copies on tmpfs page-cache reads.
+  * Reuse a 128 KiB output buffer in background log-archive gzip without
+    per-file helper thread spawns, bound worker response-buffer burst pins
+    and eliminate additional panic sites across workspace crates.
+
+ -- httpjet <mjfara@gmail.com>  Mon, 28 Dec 2026 15:33:27 +0000
+
 httpjet (0.3.8-1) stable; urgency=medium
 
   * Collect the latency work of 0.3.7-6 to 0.3.7-11, listed below, in one

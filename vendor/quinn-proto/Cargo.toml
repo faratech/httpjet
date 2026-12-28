@@ -103,7 +103,7 @@ default-features = false
 version = "0.1.2"
 
 [dependencies.qlog]
-version = "0.15.2"
+version = "0.18"
 optional = true
 
 [dependencies.rand]
@@ -120,7 +120,7 @@ optional = true
 version = "2"
 
 [dependencies.rustls]
-version = "0.23.5"
+version = "0.23.49"
 features = ["std"]
 optional = true
 default-features = false

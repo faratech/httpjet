@@ -91,8 +91,10 @@ fn decode_php_get_param_name(raw: &str) -> Option<(String, bool)> {
     }
     let s = std::str::from_utf8(&decoded).ok()?;
     let trimmed = s.trim_start_matches(' ');
-    // Only treat `[` as array syntax when a closing `]` follows; PHP maps an
-    // unmatched `[` to `_` and stops replacing ` ` / `.` / `[` after it (#1305, #1315).
+    // Only treat `[` as array syntax when a closing `]` follows; PHP 8's
+    // `php_register_variable_ex` maps an unmatched `[` to `_` and continues
+    // replacing ` ` / `.` / `[` with `_` across the remainder of the name
+    // (matching `hj_pagecache::key::php_cookie_name` and live lsphp 8.x).
     match trimmed.split_once('[') {
         Some((prefix, rest)) if rest.contains(']') => {
             let mut norm = String::with_capacity(prefix.len());
@@ -107,7 +109,13 @@ fn decode_php_get_param_name(raw: &str) -> Option<(String, bool)> {
                 norm.push(if matches!(ch, ' ' | '.') { '_' } else { ch });
             }
             norm.push('_');
-            norm.push_str(rest);
+            for ch in rest.chars() {
+                norm.push(if matches!(ch, ' ' | '.' | '[') {
+                    '_'
+                } else {
+                    ch
+                });
+            }
             Some((norm, false))
         }
         None => {
@@ -323,9 +331,12 @@ mod tests {
         let m_under = &parse_shared_paths("proxy.php?foo_bar").unwrap()[0];
         assert!(!m_under.matches("/proxy.php", "foo_bar=1&foo[bar="));
         assert!(m_under.matches("/proxy.php", "foo[bar=1"));
-        // Characters after an unmatched `[` are NOT mapped to `_` in PHP (#1315).
+        // Unmatched `[` maps to `_` and PHP 8 keeps mapping ` `, `.`, `[` after it.
         let m_two = &parse_shared_paths("proxy.php?foo_bar_baz").unwrap()[0];
-        assert!(!m_two.matches("/proxy.php", "foo[bar.baz=1"));
+        assert!(m_two.matches("/proxy.php", "foo[bar.baz=1"));
+        assert!(!m_two.matches("/proxy.php", "foo_bar_baz=1&foo[bar.baz="));
+        assert!(!m_two.matches("/proxy.php", "foo_bar_baz=1&foo[bar[baz="));
+        assert!(!m_two.matches("/proxy.php", "foo_bar_baz=1&foo[bar+baz="));
     }
 
     #[test]

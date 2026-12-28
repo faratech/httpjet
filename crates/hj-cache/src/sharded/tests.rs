@@ -700,3 +700,44 @@ fn replaced_and_removed_entries_do_not_pile_up_in_the_deadline_queue() {
     assert_eq!(hook.expired.load(Ordering::Relaxed), 5_000);
     assert_eq!(c.entry_count(), 0);
 }
+
+#[test]
+fn mutate_skips_deadline_push_when_deadline_is_unchanged() {
+    let (c, hook) = cache(1 << 30, 0);
+    let queued = || {
+        c.shards
+            .iter()
+            .map(|s| s.read().expiry.len())
+            .sum::<usize>()
+    };
+    let later = Instant::now() + Duration::from_secs(60);
+    c.with_shard(&TestKey(1), |a| {
+        assert!(a.insert_replacing(&TestKey(1), Arc::new(TestValue::expiring(10, later))));
+    });
+    assert_eq!(queued(), 1);
+    for ram in 11..25 {
+        c.with_shard(&TestKey(1), |a| {
+            assert!(a.mutate(&TestKey(1), |v| {
+                *v = Arc::new(TestValue::expiring(ram, later));
+                true
+            }));
+        });
+    }
+    assert_eq!(
+        queued(),
+        1,
+        "unchanged-deadline mutations must not push duplicate expiry entries"
+    );
+    // Changing the deadline must push a new entry and still expire on time.
+    let soon = Instant::now() + Duration::from_millis(2);
+    c.with_shard(&TestKey(1), |a| {
+        assert!(a.mutate(&TestKey(1), |v| {
+            *v = Arc::new(TestValue::expiring(10, soon));
+            true
+        }));
+    });
+    assert!(queued() >= 2);
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(c.sweep_expired(), 1);
+    assert_eq!(hook.expired.load(Ordering::Relaxed), 1);
+}

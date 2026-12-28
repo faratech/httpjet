@@ -5093,3 +5093,46 @@ fn loopback_skips_cpu_steering() {
         "10.10.0.3:443".parse().unwrap()
     ));
 }
+
+#[test]
+fn core_shutdown_propagates_parent_cancel_and_recycles_dropped_waiters() {
+    let mut rt = build_core_runtime().unwrap();
+    rt.block_on(async {
+        let parent = CancellationToken::new();
+        let local = CoreShutdown::from_parent(parent.clone());
+        assert!(!local.is_cancelled());
+        assert!(!local.token().is_cancelled());
+
+        // Drop a waiter before cancellation so its slot recycles cleanly.
+        {
+            let mut dropped = std::pin::pin!(local.cancelled());
+            let polled = std::future::poll_fn(|cx| {
+                assert!(dropped.as_mut().poll(cx).is_pending());
+                // Poll a second time with the same waker (fast path).
+                assert!(dropped.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            });
+            polled.await;
+        }
+
+        let w1 = monoio::spawn({
+            let l = local.clone();
+            async move { l.cancelled().await }
+        });
+        let w2 = monoio::spawn({
+            let tok = local.token();
+            async move { tok.cancelled().await }
+        });
+        monoio::time::sleep(std::time::Duration::from_millis(5)).await;
+        parent.cancel();
+        w1.await;
+        w2.await;
+        assert!(local.is_cancelled());
+        assert!(local.token().is_cancelled());
+
+        // Pre-cancelled parent resolves immediately.
+        let precancelled = CoreShutdown::from_parent(parent);
+        assert!(precancelled.is_cancelled());
+        precancelled.cancelled().await;
+    });
+}

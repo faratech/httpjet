@@ -270,11 +270,12 @@ impl Proxy {
             None => return Err(HandlerError::ServiceUnavailable),
         };
 
-        let mut sender = upstream.checkout().await.map_err(HandlerError::from)?;
+        let (mut sender, reused) = upstream.checkout().await.map_err(HandlerError::from)?;
 
-        // Snapshot the PRE-rewrite head for a one-shot fresh-connection retry on
-        // idempotent bodyless requests.
-        let retry_head = if !has_request_body && req.method().is_idempotent() {
+        // Snapshot the PRE-rewrite head for a one-shot fresh-connection retry only
+        // when reusing an idle/existing pooled connection on an idempotent bodyless
+        // request (a brand-new dial that fails must not double-dial a failing backend).
+        let retry_head = if reused && !has_request_body && req.method().is_idempotent() {
             Some((
                 req.method().clone(),
                 req.uri().clone(),

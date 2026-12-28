@@ -271,7 +271,7 @@ fn suffix_arms(s: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fancy_regex::Regex;
+    use crate::rules::CompiledRegex;
 
     fn bucket_of(src: &str) -> &'static str {
         match classify_regex_source(src) {
@@ -362,14 +362,16 @@ mod tests {
     #[test]
     fn access_basename_indexed_path_and_if_are_dir_wide() {
         let files = AccessRule {
-            matchers: vec![AccessMatcher::Basename(Regex::new(r"\.log$").unwrap())],
+            matchers: vec![AccessMatcher::Basename(
+                CompiledRegex::compile_prepared(r"\.log$").unwrap(),
+            )],
             denied: true,
             host_access: None,
             alias: false,
         };
         let dir = AccessRule {
             matchers: vec![AccessMatcher::Path(
-                Regex::new(r"^.*/internal_data$").unwrap(),
+                CompiledRegex::compile_prepared(r"^.*/internal_data$").unwrap(),
             )],
             denied: true,
             host_access: None,

@@ -79,7 +79,8 @@ impl OpAble for Open {
         use std::{ffi::OsString, os::windows::ffi::OsStrExt};
 
         use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::CreateFileW,
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::CreateFileW,
         };
 
         let os_str = OsString::from(self.path.to_string_lossy().into_owned());
@@ -87,18 +88,30 @@ impl OpAble for Open {
         // Convert OsString to wide character format (Vec<u16>).
         let wide_path: Vec<u16> = os_str.encode_wide().chain(Some(0)).collect();
 
-        crate::syscall!(
-            CreateFileW@FD(
+        // SAFETY: wide_path is NUL-terminated and remains live across this call.
+        let handle = unsafe {
+            CreateFileW(
                 wide_path.as_ptr(),
                 self.opts.access_mode()?,
                 self.opts.share_mode,
                 self.opts.security_attributes,
                 self.opts.creation_mode()?,
                 self.opts.get_flags_and_attributes(),
-                0,
-            ),
-            PartialEq::eq,
-            INVALID_HANDLE_VALUE
-        )
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let Ok(fd) = u32::try_from(handle as usize) else {
+            // SAFETY: CreateFileW succeeded and ownership has not been transferred.
+            unsafe { CloseHandle(handle) };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "handle exceeds u32",
+            ));
+        };
+        // SAFETY: fd represents the successfully opened handle without truncation.
+        Ok(unsafe { MaybeFd::new_fd(fd) })
     }
 }

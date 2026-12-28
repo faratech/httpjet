@@ -669,13 +669,13 @@ fn etag_format_with_all_components() {
     // fileETag=28 = Size|MTime|INode (all three), order Size-MTime-INode, then
     // ";;;" inside the quotes. Whole-second mtimes also carry a fraction.
     let rf = ResolvedFile {
-        path: PathBuf::from("/tmp/x"),
+        path: PathBuf::from("/tmp/x").into(),
         len: 0x4a,
         mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(0x69b4b394),
         inode: 0x4db0_94e9_ecec_531e,
         dev: 0,
         ctime: (0, 0),
-        resolved_path: PathBuf::from("/tmp/x"),
+        resolved_path: PathBuf::from("/tmp/x").into(),
         file: None,
     };
     assert_eq!(
@@ -687,13 +687,13 @@ fn etag_format_with_all_components() {
 #[test]
 fn etag_format_bitmask_variants() {
     let rf = ResolvedFile {
-        path: PathBuf::from("/tmp/x"),
+        path: PathBuf::from("/tmp/x").into(),
         len: 255,
         mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(0x1234),
         inode: 0xabcd,
         dev: 0,
         ctime: (0, 0),
-        resolved_path: PathBuf::from("/tmp/x"),
+        resolved_path: PathBuf::from("/tmp/x").into(),
         file: None,
     };
     // Size only (16).
@@ -2962,13 +2962,13 @@ async fn symlinked_docroot_and_tree_symlinks_report_canonical_targets() {
 fn full_header_caches_clear_and_keep_admitting() {
     let handler = StaticFiles::new();
     let file = ResolvedFile {
-        path: PathBuf::from("/x"),
+        path: PathBuf::from("/x").into(),
         len: 1,
         mtime: UNIX_EPOCH,
         inode: 1,
         dev: 1,
         ctime: (0, 0),
-        resolved_path: PathBuf::from("/x"),
+        resolved_path: PathBuf::from("/x").into(),
         file: None,
     };
     let key = |inode| MetaKey {
@@ -3012,27 +3012,25 @@ async fn full_resolve_memo_makes_room_for_new_paths() {
         ..Default::default()
     });
     let server = Arc::new(make_server());
-    let filler = |expires| {
+    let filler = |expires_ns: u64| {
         Arc::new(ResolveEntry {
             root: root.clone(),
             rel: PathBuf::from("old"),
             wants_dir: false,
             allow_symlink: true,
             file: ResolvedFile {
-                path: root.join("old"),
+                path: root.join("old").into(),
                 len: 0,
                 mtime: UNIX_EPOCH,
                 inode: 0,
                 dev: 0,
                 ctime: (0, 0),
-                resolved_path: root.join("old"),
+                resolved_path: root.join("old").into(),
                 file: None,
             },
-            expires,
+            expires_ns: AtomicU64::new(expires_ns),
         })
     };
-    let past = Instant::now() - Duration::from_millis(1);
-    let future = Instant::now() + Duration::from_secs(60);
     // (expired filler, live filler) -> entries expected to survive after bounded 25% pruning.
     for (expired, live, survivors) in [
         (RESOLVE_CACHE_CAP - 10, 10, 10),
@@ -3043,11 +3041,15 @@ async fn full_resolve_memo_makes_room_for_new_paths() {
         ),
     ] {
         let handler = StaticFiles::new();
+        let past_ns = 0u64;
+        let future_ns = handler
+            .hdr
+            .deadline_ns(Instant::now(), Duration::from_secs(60));
         for n in 0..expired {
-            handler.hdr.resolve.insert(n as u64, filler(past));
+            handler.hdr.resolve.insert(n as u64, filler(past_ns));
         }
         for n in expired..expired + live {
-            handler.hdr.resolve.insert(n as u64, filler(future));
+            handler.hdr.resolve.insert(n as u64, filler(future_ns));
         }
         handler
             .hdr
@@ -3305,5 +3307,79 @@ fn no_follow_walk_matches_resolve_beneath_without_openat2() {
             assert_eq!(walk(rel), kernel, "{rel}");
         }
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_regular_file_no_symlinks_rejects_symlinks_and_dirs() {
+    let root = temp_root("verify_nosym");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/index.php"), b"<?php").unwrap();
+    std::os::unix::fs::symlink(root.join("sub/index.php"), root.join("sub/link.php")).unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), root.join("link_dir")).unwrap();
+
+    let handler = StaticFiles::new();
+    assert!(handler.verify_regular_file_no_symlinks(&root, &root.join("sub/index.php")));
+    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("sub/link.php")));
+    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("link_dir/index.php")));
+    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("sub")));
+    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("missing.php")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn zst_precompressed_sibling_honors_accept_encoding_and_cf_send_zstd() {
+    let root = temp_root("zst_sibling");
+    fs::write(root.join("app.js"), b"console.log('plain');").unwrap();
+    fs::write(root.join("app.js.zst"), b"ZST-BYTES").unwrap();
+    fs::write(root.join("app.js.gz"), b"GZ-BYTES").unwrap();
+
+    let server = Arc::new(make_server());
+    let vhost = Arc::new(VHostConfig {
+        doc_root: root.clone(),
+        ..Default::default()
+    });
+    let handler = StaticFiles::new().with_cf_send_zstd(true);
+
+    // Standard client advertising zstd gets `.zst` ahead of `.gz`.
+    let mut ctx = make_ctx(Arc::clone(&server), Arc::clone(&vhost));
+    let mut r1 = req(Method::GET, "/app.js");
+    r1.headers_mut().insert(
+        ACCEPT_ENCODING,
+        http::HeaderValue::from_static("gzip, zstd"),
+    );
+    let resp = handler.handle(&mut ctx, r1).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(CONTENT_ENCODING).unwrap(), "zstd");
+    let Body::File(f) = resp.into_body() else {
+        panic!("expected FileBody");
+    };
+    assert!(f.path.ends_with("app.js.zst"));
+
+    // Trusted proxy (Cloudflare) with `cf_send_zstd = true` gets `.zst` even when
+    // Accept-Encoding only lists gzip; untrusted peer with gzip gets `.gz`.
+    let mut trusted_ctx = make_ctx(Arc::clone(&server), Arc::clone(&vhost));
+    trusted_ctx.trusted_proxy = true;
+    let mut r_cf = req(Method::GET, "/app.js");
+    r_cf.headers_mut()
+        .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("gzip"));
+    let resp_cf = handler.handle(&mut trusted_ctx, r_cf).await.unwrap();
+    assert_eq!(resp_cf.headers().get(CONTENT_ENCODING).unwrap(), "zstd");
+    let Body::File(f_cf) = resp_cf.into_body() else {
+        panic!("expected FileBody");
+    };
+    assert!(f_cf.path.ends_with("app.js.zst"));
+
+    let mut direct_ctx = make_ctx(server, vhost);
+    let mut r_gz = req(Method::GET, "/app.js");
+    r_gz.headers_mut()
+        .insert(ACCEPT_ENCODING, http::HeaderValue::from_static("gzip"));
+    let resp_gz = handler.handle(&mut direct_ctx, r_gz).await.unwrap();
+    assert_eq!(resp_gz.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+    let Body::File(f_gz) = resp_gz.into_body() else {
+        panic!("expected FileBody");
+    };
+    assert!(f_gz.path.ends_with("app.js.gz"));
+
     let _ = fs::remove_dir_all(&root);
 }

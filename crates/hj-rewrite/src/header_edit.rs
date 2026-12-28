@@ -139,29 +139,54 @@ pub fn apply_header_mutation(
                 headers.append(name, built()?);
                 return Ok(());
             }
-            let fields: Vec<&[u8]> = headers
-                .get_all(name)
-                .iter()
-                .map(HeaderValue::as_bytes)
-                .collect();
-            let existing_len: usize = fields
-                .iter()
-                .map(|f| f.len())
-                .sum::<usize>()
-                .saturating_add(fields.len().saturating_sub(1).saturating_mul(2));
+            let mut existing_len = 0usize;
+            let mut field_count = 0usize;
+            for field in headers.get_all(name) {
+                if field_count > 0 {
+                    existing_len = existing_len.saturating_add(2);
+                }
+                existing_len = existing_len.saturating_add(field.as_bytes().len());
+                field_count += 1;
+            }
             let merged_len = existing_len
                 .saturating_add(if existing_len > 0 { 2 } else { 0 })
                 .saturating_add(value.len());
             if merged_len > HEADER_MUTATION_MAX_BYTES {
                 return Err(HeaderMutationError::Limit);
             }
-            let mut merged = fields.join(&b", "[..]);
-            if !merged.is_empty() {
-                merged.extend_from_slice(b", ");
-            }
-            merged.extend_from_slice(value.as_bytes());
-            let merged =
-                HeaderValue::from_bytes(&merged).map_err(|_| HeaderMutationError::InvalidValue)?;
+            let merged = if merged_len <= 256 {
+                use std::io::Write;
+                const STACK_LEN: usize = 256;
+                let mut stack = [0u8; STACK_LEN];
+                let mut dst = stack.as_mut_slice();
+                for (idx, field) in headers.get_all(name).iter().enumerate() {
+                    if idx > 0 {
+                        let _ = dst.write_all(b", ");
+                    }
+                    let _ = dst.write_all(field.as_bytes());
+                }
+                let used = STACK_LEN.saturating_sub(dst.len());
+                if used > 0 {
+                    let _ = dst.write_all(b", ");
+                }
+                let _ = dst.write_all(value.as_bytes());
+                let total = STACK_LEN.saturating_sub(dst.len());
+                let slice = stack.get(..total).ok_or(HeaderMutationError::Limit)?;
+                HeaderValue::from_bytes(slice).map_err(|_| HeaderMutationError::InvalidValue)?
+            } else {
+                let mut merged = Vec::with_capacity(merged_len);
+                for (idx, field) in headers.get_all(name).iter().enumerate() {
+                    if idx > 0 {
+                        merged.extend_from_slice(b", ");
+                    }
+                    merged.extend_from_slice(field.as_bytes());
+                }
+                if !merged.is_empty() {
+                    merged.extend_from_slice(b", ");
+                }
+                merged.extend_from_slice(value.as_bytes());
+                HeaderValue::from_bytes(&merged).map_err(|_| HeaderMutationError::InvalidValue)?
+            };
             headers.insert(name, merged);
         }
     }

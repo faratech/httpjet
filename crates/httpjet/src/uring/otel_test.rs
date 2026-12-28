@@ -86,6 +86,9 @@ fn traced_fast_and_bridged_requests() {
         tls: None,
         request_generation: None,
         prepared_prefix: None,
+        queued_at: None,
+        trace: None,
+        lsapi_resume: None,
         response_budget: crate::uring::bridge::connection_response_budget(),
         tcp_fd: None,
     };
@@ -197,13 +200,21 @@ fn traced_fast_and_bridged_requests() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        stream
-            .write_all(b"GET /index.html HTTP/1.1\r\nHost: canon.test\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        // Identical pipelined heads would normally be eligible for replay.
+        let mut batch = "GET /index.html HTTP/1.1\r\nHost: canon.test\r\n\r\n".repeat(4);
+        batch.push_str("GET /index.html HTTP/1.1\r\nHost: canon.test\r\nConnection: close\r\n\r\n");
+        stream.write_all(batch.as_bytes()).unwrap();
         let mut wire = Vec::new();
         stream.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.1 200"));
         assert!(wire.ends_with(b"synthetic telemetry response"));
+        assert_eq!(
+            String::from_utf8(wire)
+                .unwrap()
+                .matches("synthetic telemetry response")
+                .count(),
+            5
+        );
     });
     let mut monoio = build_core_runtime().unwrap();
     monoio.block_on(async {
@@ -233,7 +244,7 @@ fn traced_fast_and_bridged_requests() {
         .collect();
     assert_eq!(
         requests.len(),
-        9,
+        13,
         "one root per request, no duplicate bridge roots"
     );
     assert!(

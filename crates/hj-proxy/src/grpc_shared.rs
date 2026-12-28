@@ -154,14 +154,14 @@ async fn send_body(mut body: StreamBody, upload: &Mutex<Upload>) -> Result<(), B
                     let wanted = data.len().min(16 * 1024);
                     poll_fn(|cx| -> Poll<Result<(), BoxError>> {
                         let mut upload = upload.lock();
-                        upload.stream.reserve_capacity(wanted);
-                        if upload.stream.capacity() == 0 {
+                        while upload.stream.capacity() == 0 {
+                            upload.stream.reserve_capacity(wanted);
+                            if upload.stream.capacity() > 0 {
+                                break;
+                            }
                             match ready!(upload.stream.poll_capacity(cx)) {
-                                Some(Ok(0)) => {
-                                    cx.waker().wake_by_ref();
-                                    return Poll::Pending;
-                                }
-                                Some(Ok(_)) => {}
+                                Some(Ok(0)) => continue,
+                                Some(Ok(_)) => break,
                                 Some(Err(error)) => return Poll::Ready(Err(error.into())),
                                 None => {
                                     return Poll::Ready(Err(

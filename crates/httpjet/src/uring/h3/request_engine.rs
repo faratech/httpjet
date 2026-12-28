@@ -30,7 +30,8 @@ struct PaddedCounter(AtomicU64);
 const ENGINE_COUNTER_SHARDS: usize = 64;
 static ON_CORE_RESPONSES: [PaddedCounter; ENGINE_COUNTER_SHARDS] =
     [const { PaddedCounter(AtomicU64::new(0)) }; ENGINE_COUNTER_SHARDS];
-static BRIDGED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static BRIDGED_REQUESTS: [PaddedCounter; ENGINE_COUNTER_SHARDS] =
+    [const { PaddedCounter(AtomicU64::new(0)) }; ENGINE_COUNTER_SHARDS];
 static TELEMETRY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Startup configuration is snapshotted by each listener generation. Existing
@@ -50,9 +51,13 @@ pub(crate) fn engine_counts() -> H3EngineCounts {
         .iter()
         .map(|c| c.0.load(Ordering::Relaxed))
         .sum();
+    let bridged_requests = BRIDGED_REQUESTS
+        .iter()
+        .map(|c| c.0.load(Ordering::Relaxed))
+        .sum();
     H3EngineCounts {
         on_core_responses,
-        bridged_requests: BRIDGED_REQUESTS.load(Ordering::Relaxed),
+        bridged_requests,
         telemetry_fallbacks: TELEMETRY_FALLBACKS.load(Ordering::Relaxed),
     }
 }
@@ -60,7 +65,17 @@ pub(crate) fn engine_counts() -> H3EngineCounts {
 #[inline]
 pub(super) fn record_on_core_response() {
     let idx = crate::telemetry::shard_index() & (ENGINE_COUNTER_SHARDS - 1);
-    ON_CORE_RESPONSES[idx].0.fetch_add(1, Ordering::Relaxed);
+    if let Some(counter) = ON_CORE_RESPONSES.get(idx) {
+        counter.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_bridged_request() {
+    let idx = crate::telemetry::shard_index() & (ENGINE_COUNTER_SHARDS - 1);
+    if let Some(counter) = BRIDGED_REQUESTS.get(idx) {
+        counter.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -97,7 +112,7 @@ impl H3RequestEngine {
         request: hj_core::Request,
         context: BridgeCtx,
     ) -> Option<BridgeResp> {
-        self.dispatch_with_raw_qpack(bridge, request, context, None)
+        self.dispatch_with_raw_qpack(bridge, request, context, None, Default::default())
             .await
     }
 
@@ -105,8 +120,9 @@ impl H3RequestEngine {
         &self,
         bridge: &Bridge,
         mut request: hj_core::Request,
-        context: BridgeCtx,
+        mut context: BridgeCtx,
         raw_qpack: Option<&[u8]>,
+        stream_load: hj_h2::server::StreamLoad,
     ) -> Option<BridgeResp> {
         let trace = context
             .request_generation
@@ -166,14 +182,15 @@ impl H3RequestEngine {
                             false
                         };
                         if *ONCORE_PHP {
+                            let mut prefix = None;
                             match super::super::CoreHandler::fast_local_for_listener(
                                 &self.listener_name,
                                 &snapshot.0,
                                 &context,
                                 &mut request,
                                 skip_memo_probe,
-                                hj_h2::server::StreamLoad::default(),
-                                &mut None,
+                                stream_load,
+                                &mut prefix,
                             )
                             .await
                             {
@@ -189,9 +206,12 @@ impl H3RequestEngine {
                                 }
                                 Some(super::super::FastLocal::Executed(resume, open)) => {
                                     _open = Some(open);
-                                    request.extensions_mut().insert(resume);
+                                    context.prepared_prefix = prefix;
+                                    context.lsapi_resume = Some(resume);
                                 }
-                                None => {}
+                                None => {
+                                    context.prepared_prefix = prefix;
+                                }
                             }
                         } else
                         // Only synchronous work runs here then: static files, page-cache and
@@ -222,10 +242,10 @@ impl H3RequestEngine {
                 // its Monoio task with its generation, trust context and guards intact.
                 super::scheduling::defer_bridge_from_inline().await;
             }
-            BRIDGED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            record_bridged_request();
             if let Some(t) = trace {
                 t.probed();
-                request.extensions_mut().insert(t);
+                context.trace = Some(t);
             }
             bridge.dispatch(request, context).await
         })
@@ -448,12 +468,24 @@ mod tests {
         let raw_qpack = b"\x00\x00\xd1\xd7\x50\x0a\x63\x61\x6e\x6f\x6e\x2e\x74\x65\x73\x74\x51\x0a\x2f\x61\x73\x73\x65\x74\x2e\x74\x78\x74";
         // 1. Cold serve populates fast_memo.
         let _ = engine(H3EngineMode::Accelerated)
-            .dispatch_with_raw_qpack(&bridge, request(), fixture.context(), Some(raw_qpack))
+            .dispatch_with_raw_qpack(
+                &bridge,
+                request(),
+                fixture.context(),
+                Some(raw_qpack),
+                Default::default(),
+            )
             .await
             .unwrap();
         // 2. Warm memo hit populates H3_RAW_MEMO_HINTS for `raw_qpack`.
         let _ = engine(H3EngineMode::Accelerated)
-            .dispatch_with_raw_qpack(&bridge, request(), fixture.context(), Some(raw_qpack))
+            .dispatch_with_raw_qpack(
+                &bridge,
+                request(),
+                fixture.context(),
+                Some(raw_qpack),
+                Default::default(),
+            )
             .await
             .unwrap();
         let peer_ip = fixture.context().peer.ip();
@@ -468,7 +500,7 @@ mod tests {
             false,
             raw_qpack,
             now,
-            &mut |headers, body| {
+            &mut |headers, body, _date_override| {
                 assert!(headers.contains_key(http::header::DATE));
                 seen = Some(body.clone());
                 true
@@ -487,7 +519,7 @@ mod tests {
             false,
             b"\x00\x00\xd1\xd7\xc1",
             now,
-            &mut |_, _| true,
+            &mut |_, _, _| true,
         ));
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
@@ -497,7 +529,7 @@ mod tests {
             false,
             raw_qpack,
             now,
-            &mut |_, _| true,
+            &mut |_, _, _| true,
         ));
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
@@ -507,7 +539,7 @@ mod tests {
             true,
             raw_qpack,
             now,
-            &mut |_, _| true,
+            &mut |_, _, _| true,
         ));
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
@@ -517,7 +549,7 @@ mod tests {
             false,
             raw_qpack,
             now,
-            &mut |_, _| false,
+            &mut |_, _, _| false,
         ));
     }
 

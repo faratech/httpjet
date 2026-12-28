@@ -275,6 +275,9 @@ pub(super) struct StreamState {
     /// Bytes this stream charged to `Recv::pending_header_bytes` (and to the server-wide
     /// budget through `body_lease`) while its decoded headers wait for the body.
     pub(super) header_charge: u32,
+    /// RFC 7541 §4.1 header-list size of the initial HEADERS section so trailers share
+    /// the same advertised `SETTINGS_MAX_HEADER_LIST_SIZE` cap (matching HTTP/3).
+    pub(super) initial_header_list_size: usize,
     pub(super) body: Vec<u8>,
     pub(super) streaming: Option<Box<super::streaming::Input>>,
     pub(super) trailers: Option<Box<http::HeaderMap>>,

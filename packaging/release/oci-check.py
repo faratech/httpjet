@@ -18,7 +18,7 @@ import probe
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-CLIENT_BASE = 'rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea'
+CLIENT_BASE = 'rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d'
 
 
 def command(engine, *arguments, check=True, timeout=180):
@@ -45,8 +45,8 @@ def client_image(engine, supplied=None):
         (directory / 'Dockerfile').write_text(
             f'FROM {CLIENT_BASE}\nRUN apt-get update && apt-get install -y --no-install-recommends '
             'python3 python3-venv ca-certificates && python3 -m venv /opt/client '
-            '&& /opt/client/bin/pip install --no-cache-dir aioquic==1.7.0 h2==4.4.1 '
-            'cryptography==50.0.2 pylsqpack==1.0.0 && rm -rf /var/lib/apt/lists/*\n'
+            '&& /opt/client/bin/pip install --no-cache-dir aioquic==1.10.0 h2==4.4.1 '
+            'cryptography==51.0.1 pylsqpack==1.2.1 && rm -rf /var/lib/apt/lists/*\n'
             'ENV PATH=/opt/client/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n')
         tag = 'httpjet-qualification-client:1'
         command(engine, 'build', '--network', 'host', '--tag', tag, directory, timeout=900)

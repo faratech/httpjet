@@ -34,6 +34,17 @@ pub(crate) struct ChunkVecBuffer {
     limit: Option<usize>,
 }
 
+impl Drop for ChunkVecBuffer {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        if !self.retain_reusable {
+            for chunk in self.chunks.drain(..) {
+                crate::msgs::message::recycle_tls_record_vec(chunk);
+            }
+        }
+    }
+}
+
 impl ChunkVecBuffer {
     pub(crate) fn new(limit: Option<usize>) -> Self {
         Self {
@@ -257,6 +268,9 @@ impl ChunkVecBuffer {
                     {
                         old.clear();
                         self.reusable = Some(old);
+                    } else if !self.retain_reusable {
+                        #[cfg(feature = "std")]
+                        crate::msgs::message::recycle_tls_record_vec(old);
                     }
                 }
             }

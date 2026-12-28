@@ -73,9 +73,9 @@ jobs:
           PY
       - name: Install archive tools
         run: sudo apt-get update && sudo apt-get install -y apt-utils gnupg python3 binutils rpm createrepo-c
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '26'
       - name: Assemble the signed build-only release
         env:
           ARCHIVE_KEY: ${{ vars.HTTPJET_ARCHIVE_PUBLIC_KEY }}
@@ -192,7 +192,7 @@ jobs:
                                   'cache-control': 'no-store', 'x-amz-meta-sha256': hashlib.sha256(body).hexdigest()}):pass
           with publication_lock(store, publication['stable_sha256']):
               pages.precondition(publication, pathlib.Path('archive.asc'), os.environ['ARCHIVE_FINGERPRINT'])
-              subprocess.run(['npx', '--yes', 'wrangler@4.153.0', 'pages', 'deploy', 'pages-site',
+              subprocess.run(['npx', '--yes', 'wrangler@4.177.0', 'pages', 'deploy', 'pages-site',
                               '--project-name', 'httpjet-packages', '--branch', 'main', '--commit-dirty=true'], check=True)
               release_id = publication['release_id']
               for name in ('manifest.json', 'manifest.json.asc', 'publication-status.json', 'RELEASE-NOTES.txt'):

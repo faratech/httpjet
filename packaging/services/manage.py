@@ -927,7 +927,9 @@ def launch():
                  "--metrics-addr=", "--no-php", "--no-multishot-accept", "--ready-file", str(ready)]
     # This redirection is evaluated only after the identity/capability drop.
     arguments = ["/bin/sh", "-c", 'exec "$@" >> /var/log/httpjet/service.log 2>&1', "httpjet-log", *arguments]
-    environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HTTPJET_LOG_DIR": "/var/log/httpjet", "RUST_LOG": "httpjet=info"}
+    environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HTTPJET_LOG_DIR": "/var/log/httpjet", "RUST_LOG": "httpjet=info",
+                   # Return freed memory as soon as earlier mimalloc releases did.
+                   "MIMALLOC_ALLOW_THP": "1", "MIMALLOC_ARENA_PURGE_MULT": "1"}
     environment.update({key: value for key, value in acme_settings.items() if value})
     if os.environ.get("NOTIFY_SOCKET"):
         environment["NOTIFY_SOCKET"] = os.environ["NOTIFY_SOCKET"]

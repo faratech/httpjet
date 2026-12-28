@@ -14,7 +14,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.74.0"
+rust-version = "1.100"
 name = "pprof"
 version = "0.15.0"
 authors = ["Yang Keao <keao.yang@yahoo.com>"]
@@ -78,18 +78,18 @@ version = "0.3"
 
 
 [dependencies.criterion]
-version = "0.5"
+version = "0.8"
 optional = true
 
 [dependencies.findshlibs]
 version = "0.10"
 
 [dependencies.framehop]
-version = "0.13"
+version = "0.17"
 optional = true
 
 [dependencies.inferno]
-version = "0.11"
+version = "0.12"
 features = ["nameattr"]
 optional = true
 default-features = false
@@ -101,7 +101,7 @@ version = "^0.2.66"
 version = "0.4"
 
 [dependencies.memmap2]
-version = "0.5.5"
+version = "0.9"
 optional = true
 
 [dependencies.nix]
@@ -113,14 +113,14 @@ features = [
 default-features = false
 
 [dependencies.object]
-version = "0.29.0"
+version = "0.41"
 optional = true
 
 [dependencies.once_cell]
 version = "1.9"
 
 [dependencies.prost]
-version = "0.12"
+version = "0.14"
 optional = true
 
 
@@ -129,13 +129,13 @@ version = ">=3.7.2"
 optional = true
 
 [dependencies.smallvec]
-version = "1.7"
+version = "2"
 
 [dependencies.spin]
-version = "0.10"
+version = "0.12"
 
 [dependencies.symbolic-demangle]
-version = "12.1"
+version = "13"
 features = ["rust"]
 default-features = false
 
@@ -146,13 +146,13 @@ version = "3.1"
 version = "2.0"
 
 [dev-dependencies.criterion]
-version = "0.5"
+version = "0.8"
 
 [dev-dependencies.rand]
-version = "0.8.0"
+version = "0.10"
 
 [build-dependencies.prost-build]
-version = "0.12"
+version = "0.14"
 optional = true
 
 [build-dependencies.protobuf-codegen]

@@ -880,16 +880,11 @@ pub(super) async fn serve_plain_page(
     let Some(store) = state.page_cache.as_ref() else {
         return;
     };
-    let Some(page) = resp
-        .extensions()
-        .get::<crate::lscache::PublicResponseMemo>()
-    else {
+    let Some(page) = crate::lscache::public_response_memo(resp) else {
         return;
     };
-    let Some(entry) = resp
-        .extensions()
-        .get::<crate::lscache::PageHitSharedKey>()
-        .and_then(|key| key.entry.as_ref()?.upgrade())
+    let Some(entry) =
+        crate::lscache::page_hit_shared_key(resp).and_then(|key| key.entry.as_ref()?.upgrade())
     else {
         return;
     };
@@ -948,12 +943,43 @@ async fn prepare_file_page(
     if !lease.reserve_spare(len as u64) {
         return None;
     }
-    // The read owns the permit and reservation through completion,
-    // including when the original stream is cancelled.
+    let mut raw = Vec::<u8>::with_capacity(len);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let iov = libc::iovec {
+            iov_base: raw.spare_capacity_mut().as_mut_ptr().cast(),
+            iov_len: len,
+        };
+        // Fast path for tmpfs and warm kernel page-cache files: complete in one
+        // non-blocking `preadv2(RWF_NOWAIT)` without `dup()`, `close()`, or a
+        // detached `monoio::spawn` task, keeping exact `capacity == len` for HotTier.
+        // SAFETY: `file` is a valid open fd and `raw` has at least `len` bytes of
+        // writable spare capacity; `set_len(len)` runs only after an exact read.
+        let n = unsafe {
+            libc::preadv2(
+                file.as_raw_fd(),
+                &iov,
+                1,
+                offset as libc::off_t,
+                libc::RWF_NOWAIT,
+            )
+        };
+        if n == len as isize {
+            unsafe { raw.set_len(len) };
+            return Some(PreparedFilePage {
+                bytes: Bytes::from(raw),
+                _lease: lease,
+                _permit: permit,
+            });
+        }
+    }
+    // Cold non-resident fallback: the read owns the permit and reservation
+    // through completion, including when the original stream is cancelled.
     let file = file.try_clone().ok()?;
     monoio::spawn(async move {
         let pinned = monoio::fs::File::from_std(file).ok()?;
-        let buf = Vec::<u8>::with_capacity(len).slice_mut(0..len);
+        let buf = raw.slice_mut(0..len);
         let (result, buf) = pinned.read_at(buf, offset).await;
         if result.ok()? != len {
             return None;
@@ -1052,6 +1078,7 @@ pub(super) struct PageMemoServe {
     pub lease: hj_pagecache::SnapshotLease,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn probe_serve<E>(
     k: &MemoKey,
@@ -1462,10 +1489,7 @@ pub(super) fn install(
     policy_deadline: Instant,
     replay: ReplayOptions,
 ) -> Option<Installed> {
-    let page = resp
-        .extensions()
-        .get::<crate::lscache::PublicResponseMemo>()
-        .cloned();
+    let page = crate::lscache::public_response_memo(resp).cloned();
     if page.as_ref().is_some_and(|page| {
         !k.allow_page_responses || page.purge_epoch != k.purge_epoch || !page.lease.is_current()
     }) || (page.is_some()

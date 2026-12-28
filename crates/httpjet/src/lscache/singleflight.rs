@@ -249,6 +249,7 @@ pub enum RefreshStart {
     Started,
     Duplicate,
     Saturated,
+    #[cfg(test)]
     Unavailable,
 }
 

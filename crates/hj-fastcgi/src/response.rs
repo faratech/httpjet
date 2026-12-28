@@ -122,10 +122,10 @@ fn is_origin_cache_control(name: &HeaderName) -> bool {
 /// Return the application status from a successful END_REQUEST record. The
 /// reserved bytes are ignored: php-cgi/php-fpm leave them uninitialized.
 pub fn parse_end_request(content: &[u8]) -> Result<u32, ResponseError> {
-    if content.len() != 8 || content[4] != 0 {
+    let &[b0, b1, b2, b3, 0, _, _, _] = content else {
         return Err(ResponseError::IncompleteRequest);
-    }
-    Ok(u32::from_be_bytes(content[..4].try_into().unwrap()))
+    };
+    Ok(u32::from_be_bytes([b0, b1, b2, b3]))
 }
 
 #[cfg(test)]

@@ -148,6 +148,7 @@ fn borrowed_h2_sender_matches_ordinary_settings_hints_and_window_pressure() {
             ReadyResponse::SharedFull(SharedFullResponse {
                 headers: headers.clone(),
                 body: Bytes::from_static(b"ok"),
+                date_override: None,
             }),
             &mut borrowed_encoder,
             &mut borrowed_out,
@@ -881,6 +882,7 @@ mod borrowed_h2_wire_regressions {
                 ReadyResponse::SharedFull(SharedFullResponse {
                     headers: shared.clone(),
                     body: Bytes::new(),
+                    date_override: None,
                 }),
                 &mut encoder,
                 &mut out,
@@ -1163,7 +1165,7 @@ mod borrowed_h2_wire_regressions {
                     }
                     assert_eq!(head.headers[http::header::HOST], "first.local");
                     probe_hits.fetch_add(1, Ordering::Relaxed);
-                    let _ = visit(&headers, &body, false);
+                    let _ = visit(&headers, &body, None, false);
                     true
                 }))),
                 ..Config::default()
@@ -1311,7 +1313,7 @@ mod borrowed_h2_wire_regressions {
                         return false;
                     }
                     probe_hits.fetch_add(1, Ordering::Relaxed);
-                    let _ = visit(&headers, &body, true);
+                    let _ = visit(&headers, &body, None, true);
                     true
                 }))),
                 borrowed_memo_batch_commit: Some(BorrowedMemoBatchCommit(Arc::new(
@@ -1507,7 +1509,7 @@ mod borrowed_h2_wire_regressions {
                         return false;
                     }
                     probe_hits.fetch_add(1, Ordering::Relaxed);
-                    let _ = visit(&headers, &body, true);
+                    let _ = visit(&headers, &body, None, true);
                     true
                 }))),
                 borrowed_memo_batch_commit: Some(BorrowedMemoBatchCommit(Arc::new(
@@ -1565,6 +1567,7 @@ fn an_empty_replayed_response_takes_its_early_window_credit() {
                 ReadyResponse::SharedFull(SharedFullResponse {
                     headers: headers.clone(),
                     body: Bytes::new(),
+                    date_override: None,
                 })
             } else {
                 let mut response = Response::new(Body::Empty);

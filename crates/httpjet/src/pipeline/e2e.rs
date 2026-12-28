@@ -3778,6 +3778,77 @@ fn file_memo_keeps_large_and_opted_out_pages_on_the_normal_file_path() {
     });
 }
 
+#[tokio::test]
+async fn h2_early_miss_hands_off_decoded_bytes_and_still_runs_the_rewrite_chain() {
+    use crate::uring::bridge::PreparedPrefix;
+    let doc_root = temp_root("decoded-early-miss");
+    std::fs::write(
+        doc_root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^threads/item/$ /article/ [R=302,L]\n",
+    )
+    .unwrap();
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        standard_cc_vhosts: vec![VHOST.into()],
+        path_presence: true,
+        ..Default::default()
+    }));
+    let state = build_state_full(doc_root.clone(), vec![], vec![], Some(store), None);
+    state.early_bridge.set_mode(super::early_bridge::Mode::On);
+    let req = get(CANON_HOST, "/threads/%69tem/", None);
+    let local = SocketAddr::from(([127, 0, 0, 1], 80));
+    let mut prefix = None;
+    assert!(
+        super::fast_serve_inner(
+            &state,
+            LISTENER,
+            local.ip(),
+            local,
+            40001,
+            false,
+            false,
+            false,
+            Proto::Http2,
+            None,
+            &req,
+            false,
+            false,
+            None,
+            Some(&mut prefix),
+            super::fast_serve::PageFiles::Forward,
+        )
+        .await
+        .is_none()
+    );
+    assert!(matches!(
+        prefix.as_deref(),
+        Some(PreparedPrefix::Decoded(_) | PreparedPrefix::Route(_))
+    ));
+    let response = super::handle_inner(
+        state,
+        LISTENER,
+        local.ip(),
+        local,
+        40001,
+        false,
+        false,
+        false,
+        None,
+        Proto::Http2,
+        None,
+        req,
+        prefix,
+    )
+    .await;
+    assert_eq!(response.status(), http::StatusCode::FOUND);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("/article/")
+    );
+    std::fs::remove_dir_all(doc_root).unwrap();
+}
+
 /// (--fast-early-bridge) With the private tier on, a request whose cookies name no member
 /// session bridges before the prefix like a cookieless one; a member's request, and a path
 /// that may be resident, keep the prefix.
@@ -5960,7 +6031,7 @@ RewriteRule ^.*$ index.php [NC,L]
             request.uri(),
             request.headers(),
             None,
-            &mut |headers, body, _| {
+            &mut |headers, body, _, _| {
                 out = Some((Arc::clone(headers), body.clone()));
                 false
             },
@@ -6277,7 +6348,7 @@ RewriteRule ^.*$ index.php [NC,L]
                 request.uri(),
                 request.headers(),
                 None,
-                &mut |_, _, _| false,
+                &mut |_, _, _, _| false,
             ) == super::super::BorrowedMemoOutcome::Hit
         };
         assert!(

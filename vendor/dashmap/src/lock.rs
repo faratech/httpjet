@@ -2,8 +2,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot_core::{ParkToken, SpinWait, UnparkToken};
 
 pub type RwLock<T> = lock_api::RwLock<RawRwLock, T>;
-pub(crate) type RwLockReadGuardDetached<'a> = crate::util::RwLockReadGuardDetached<'a, RawRwLock>;
-pub(crate) type RwLockWriteGuardDetached<'a> = crate::util::RwLockWriteGuardDetached<'a, RawRwLock>;
+pub(crate) use crate::util::{RwLockReadGuardDetached, RwLockWriteGuardDetached};
 
 const READERS_PARKED: usize = 0b0001;
 const WRITERS_PARKED: usize = 0b0010;
@@ -20,13 +19,27 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         state: AtomicUsize::new(0),
     };
 
-    type GuardMarker = lock_api::GuardSend;
+    // State lives entirely in this lock. Unit tokens keep both guard
+    // kinds stateless and transferable, including detached map references.
+    type SharedGuard = ();
+    type ExclusiveGuard = ();
 
     #[inline]
-    fn try_lock_exclusive(&self) -> bool {
+    fn is_locked(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & ONE_WRITER != 0
+    }
+
+    #[inline]
+    fn is_locked_exclusive(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & ONE_WRITER == ONE_WRITER
+    }
+
+    #[inline]
+    fn try_lock_exclusive(&self) -> Option<()> {
         self.state
             .compare_exchange(0, ONE_WRITER, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
+            .ok()
+            .map(|_| ())
     }
 
     #[inline]
@@ -41,7 +54,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
     }
 
     #[inline]
-    unsafe fn unlock_exclusive(&self) {
+    unsafe fn unlock_exclusive(&self, _: ()) {
         if self
             .state
             .compare_exchange(ONE_WRITER, 0, Ordering::Release, Ordering::Relaxed)
@@ -52,8 +65,8 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
     }
 
     #[inline]
-    fn try_lock_shared(&self) -> bool {
-        self.try_lock_shared_fast() || self.try_lock_shared_slow()
+    fn try_lock_shared(&self) -> Option<()> {
+        (self.try_lock_shared_fast() || self.try_lock_shared_slow()).then_some(())
     }
 
     #[inline]
@@ -64,7 +77,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
     }
 
     #[inline]
-    unsafe fn unlock_shared(&self) {
+    unsafe fn unlock_shared(&self, _: ()) {
         let state = self.state.fetch_sub(ONE_READER, Ordering::Release);
 
         if state == (ONE_READER | WRITERS_PARKED) {
@@ -75,7 +88,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
 
 unsafe impl lock_api::RawRwLockDowngrade for RawRwLock {
     #[inline]
-    unsafe fn downgrade(&self) {
+    unsafe fn downgrade(&self, _: ()) {
         let state = self
             .state
             .fetch_and(ONE_READER | WRITERS_PARKED, Ordering::Release);
@@ -296,5 +309,53 @@ impl RawRwLock {
                 parking_lot_core::unpark_one(self as *const _ as usize, |_| UnparkToken(0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod httpjet_tests {
+    use super::*;
+    use crate::DashMap;
+
+    #[test]
+    fn parked_bits_do_not_claim_an_acquisition() {
+        use lock_api::RawRwLock as _;
+        let raw = RawRwLock::INIT;
+        for pending in [
+            0,
+            READERS_PARKED,
+            WRITERS_PARKED,
+            READERS_PARKED | WRITERS_PARKED,
+        ] {
+            raw.state.store(pending, Ordering::Relaxed);
+            assert!(!raw.is_locked());
+            assert!(!raw.is_locked_exclusive());
+            raw.state.store(ONE_READER | pending, Ordering::Relaxed);
+            assert!(raw.is_locked());
+            assert!(!raw.is_locked_exclusive());
+            raw.state.store(ONE_WRITER | pending, Ordering::Relaxed);
+            assert!(raw.is_locked());
+            assert!(raw.is_locked_exclusive());
+        }
+    }
+
+    #[test]
+    fn detached_guards_release_the_correct_mode_on_another_thread() {
+        let map = DashMap::new();
+        map.insert(1, 5);
+        let mut writer = map.try_get_mut(&1).unwrap();
+        *writer = 7;
+        assert!(map.try_get(&1).is_locked());
+        let reader = writer.downgrade();
+        assert!(map.try_get_mut(&1).is_locked());
+        let second = map.try_get(&1).unwrap();
+        assert_eq!(*second, 7);
+        std::thread::scope(|s| s.spawn(move || drop(reader)).join().unwrap());
+        assert!(map.try_get_mut(&1).is_locked());
+        drop(second);
+        let writer = map.try_get_mut(&1).unwrap();
+        assert!(map.try_get(&1).is_locked());
+        std::thread::scope(|s| s.spawn(move || drop(writer)).join().unwrap());
+        assert_eq!(*map.try_get(&1).unwrap(), 7);
     }
 }

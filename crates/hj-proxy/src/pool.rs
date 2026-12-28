@@ -29,30 +29,38 @@ mod balance;
 mod health;
 pub use balance::{PeerSnapshot, RequestReservation};
 
+type ClientBuilder = rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>;
+
 /// A client configuration on the crypto provider `hj-tls` installed at server startup.
-pub fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>
-{
+pub fn client_config_builder() -> Result<ClientBuilder, String> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    builder_for_provider(provider)
+}
+
+fn builder_for_provider(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<ClientBuilder, String> {
     rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("the provider supports TLS 1.2 or 1.3")
+        .map_err(|error| format!("upstream TLS protocol configuration: {error}"))
 }
 
 /// Process-shared rustls client config for upstream TLS, built once on first use: the webpki
 /// (Mozilla) root store, server-auth only, no client certificate.
-fn client_tls_config(http2: bool) -> Arc<rustls::ClientConfig> {
-    static H1_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    static H2_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+fn client_tls_config(http2: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+    type SharedConfig = OnceLock<Result<Arc<rustls::ClientConfig>, String>>;
+    static H1_CFG: SharedConfig = OnceLock::new();
+    static H2_CFG: SharedConfig = OnceLock::new();
     let slot = if http2 { &H2_CFG } else { &H1_CFG };
     slot.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = client_config_builder()
+        let config = client_config_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Arc::new(with_upstream_alpn(config, http2))
+        Ok(Arc::new(with_upstream_alpn(config, http2)))
     })
     .clone()
 }
@@ -91,7 +99,7 @@ fn upstream_tls_config(
     use rustls::pki_types::pem::PemObject as _;
 
     if ca_path.is_none() && cert_path.is_none() && key_path.is_none() {
-        return Ok(client_tls_config(http2));
+        return client_tls_config(http2);
     }
     if cert_path.is_some() != key_path.is_some() {
         return Err(
@@ -101,7 +109,7 @@ fn upstream_tls_config(
     }
     let roots = upstream_roots(ca_path)
         .map_err(|error| format!("invalid upstream TLS CA bundle: {error}"))?;
-    let config = client_config_builder().with_root_certificates(roots);
+    let config = client_config_builder()?.with_root_certificates(roots);
     let config = if let Some((cert_path, key_path)) = cert_path.zip(key_path) {
         let load = || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             let certs: Vec<_> =
@@ -583,8 +591,9 @@ impl Upstream {
     }
 
     /// Check out a usable connection, reusing a live idle one if available, else
-    /// dialing a new connection and driving it on a background task.
-    pub(crate) async fn checkout(&self) -> Result<AnySender, ProxyError> {
+    /// dialing a new connection and driving it on a background task. Returns
+    /// `(sender, reused)` so callers only retry stale-connection races on pooled senders.
+    pub(crate) async fn checkout(&self) -> Result<(AnySender, bool), ProxyError> {
         // Breaker open: fast-fail (502) instead of dialing a known-dead upstream
         // and eating a full connect timeout. Checked before idle reuse, since idle
         // entries to a dead upstream are stale anyway. The half-open trial must
@@ -601,12 +610,12 @@ impl Upstream {
                         last_active_ms: AtomicU64::new(now_epoch_ms()),
                     })));
                 }
-                return Ok(sender);
+                return Ok((sender, false));
             }
             BreakerGate::Closed => {}
         }
         if let Some(sender) = self.take_idle() {
-            return Ok(sender);
+            return Ok((sender, true));
         }
         let _h2_guard = if self.requires_h2 {
             // A single cold HTTP/2 connection can serve the other waiters.
@@ -614,7 +623,7 @@ impl Upstream {
                 .await
                 .map_err(|_| ProxyError::ConnectTimeout)?;
             if let Some(sender) = self.take_idle() {
-                return Ok(sender);
+                return Ok((sender, true));
             }
             Some(guard)
         } else {
@@ -639,7 +648,12 @@ impl Upstream {
                 waited = true;
                 match tokio::time::timeout(budget, self.dials.acquire()).await {
                     Ok(permit) => permit.map_err(|_| ProxyError::DialBusy)?,
-                    Err(_) => return self.take_idle().ok_or(ProxyError::DialBusy),
+                    Err(_) => {
+                        return self
+                            .take_idle()
+                            .map(|s| (s, true))
+                            .ok_or(ProxyError::DialBusy);
+                    }
                 }
             }
         };
@@ -655,7 +669,7 @@ impl Upstream {
                 BreakerGate::Open => return Err(ProxyError::CircuitOpen),
                 BreakerGate::Closed => {
                     if let Some(sender) = self.take_idle() {
-                        return Ok(sender);
+                        return Ok((sender, true));
                     }
                 }
                 BreakerGate::HalfOpenTrial => {}
@@ -670,7 +684,7 @@ impl Upstream {
                 last_active_ms: AtomicU64::new(now_epoch_ms()),
             })));
         }
-        Ok(sender)
+        Ok((sender, false))
     }
 
     fn take_idle(&self) -> Option<AnySender> {
@@ -2558,10 +2572,11 @@ mod tests {
         assert_eq!(u.idle_count(), 3);
 
         // The expired prefix is removed before selecting the newest live entry.
-        let reused = u
+        let (reused, was_reused) = u
             .checkout()
             .await
             .expect("a fresh idle connection is reusable");
+        assert!(was_reused, "idle checkout must report reused=true");
         assert!(reused.is_ready(), "the reused connection is live");
 
         // Only the two fresh entries existed after pruning; one was consumed, one remains.
@@ -2597,7 +2612,8 @@ mod tests {
             }
             let fresh = count - count / 2;
             for remaining in (0..fresh).rev() {
-                let sender = upstream.checkout().await.unwrap();
+                let (sender, was_reused) = upstream.checkout().await.unwrap();
+                assert!(was_reused);
                 assert!(sender.is_ready());
                 assert_eq!(upstream.idle_count(), remaining);
             }
@@ -2622,14 +2638,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_provider_returns_a_configuration_error() {
+        // Local fixture only. Never replace the process-wide provider in a test.
+        let mut empty = rustls::crypto::aws_lc_rs::default_provider();
+        empty.cipher_suites.clear();
+        assert!(builder_for_provider(Arc::new(empty)).is_err());
+    }
+
+    #[test]
     fn tls_client_configs_offer_only_the_selected_protocol() {
         ensure_crypto_provider();
         assert!(
-            client_tls_config(false).alpn_protocols.is_empty(),
+            client_tls_config(false).unwrap().alpn_protocols.is_empty(),
             "the explicit https:// HTTP/1 arm must not negotiate h2"
         );
         assert_eq!(
-            client_tls_config(true).alpn_protocols,
+            client_tls_config(true).unwrap().alpn_protocols,
             [b"h2".to_vec()],
             "h2s:// must offer exactly h2"
         );

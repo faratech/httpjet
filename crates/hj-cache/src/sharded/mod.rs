@@ -829,6 +829,12 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         self.shards.iter().map(|s| s.read().map.len() as u64).sum()
     }
 
+    /// Fixed RAM allowance for one shard. Optional additions can use this
+    /// upper bound before allocating. The locked update still checks usage.
+    pub fn ram_budget_per_shard(&self) -> u64 {
+        self.ram_budget_per_shard
+    }
+
     /// Σ shard `ram_used`.
     pub fn ram_bytes(&self) -> u64 {
         self.shards.iter().map(|s| s.read().ram_used).sum()
@@ -1212,7 +1218,10 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
         let Some(&idx) = self.shard.map.get(id) else {
             return false;
         };
-        let Some((old_ram, old_disk)) = self.shard.node(idx).map(|n| (n.ram_weight, n.disk_weight))
+        let Some((old_ram, old_disk, old_deadline)) = self
+            .shard
+            .node(idx)
+            .map(|n| (n.ram_weight, n.disk_weight, n.value.deadline()))
         else {
             return false;
         };
@@ -1250,11 +1259,13 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
         }
         self.shard.ram_used = self.shard.ram_used.saturating_sub(old_ram) + new_ram;
         self.shard.disk_used = self.shard.disk_used.saturating_sub(old_disk) + new_disk;
-        let g = self.shard.bump_gen();
-        if let Some(n) = self.shard.node_mut(idx) {
-            n.generation = g;
+        if deadline != old_deadline {
+            let g = self.shard.bump_gen();
+            if let Some(n) = self.shard.node_mut(idx) {
+                n.generation = g;
+            }
+            self.shard.push_deadline(id, deadline, g);
         }
-        self.shard.push_deadline(id, deadline, g);
         self.enforce_budgets(id);
         true
     }

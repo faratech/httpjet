@@ -191,7 +191,7 @@ default-features = false
 version = "0.3"
 
 [dev-dependencies.local-sync]
-version = "0.0.5"
+version = "0.1"
 
 [dev-dependencies.tempfile]
 version = "3.2"
@@ -250,11 +250,15 @@ features = [
 optional = true
 
 [target."cfg(windows)".dependencies.windows-sys]
-version = "0.48.0"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_WindowsProgramming",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_Security",
 ]

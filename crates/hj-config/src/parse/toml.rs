@@ -695,11 +695,21 @@ fn convert_forward_auth(
 /// A FastCGI route takes what it does not set from the static route whose files it
 /// shares. Declared for the same path, the two are one mount: what the FastCGI route
 /// sets and either one's `allow_browse = false` hold for both.
-fn inherit_static_routes(contexts: &mut [Context], fastcgi: &[usize]) {
-    let mut order = fastcgi.to_vec();
-    order.sort_by_key(|&index| (contexts[index].uri.len(), index));
-    for index in order {
-        let uri = &contexts[index].uri;
+fn inherit_static_routes(path: &Path, contexts: &mut [Context], fastcgi: &[usize]) -> Result<()> {
+    let invalid = |index: usize| ConfigError::InvalidValue {
+        path: path.to_path_buf(),
+        directive: "routes",
+        value: index.to_string(),
+        reason: "invalid FastCGI mount reference".into(),
+    };
+    let mut order = Vec::with_capacity(fastcgi.len());
+    for &index in fastcgi {
+        let route = contexts.get(index).ok_or_else(|| invalid(index))?;
+        order.push((route.uri.len(), index));
+    }
+    order.sort_unstable();
+    for (_, index) in order {
+        let uri = &contexts.get(index).ok_or_else(|| invalid(index))?.uri;
         let outer = contexts
             .iter()
             .enumerate()
@@ -710,11 +720,12 @@ fn inherit_static_routes(contexts: &mut [Context], fastcgi: &[usize]) {
                     && (outer.uri != *uri || at < index || !fastcgi.contains(&at))
             })
             .max_by_key(|&(at, outer)| (outer.uri.len(), at));
-        let Some((at, outer)) = outer.filter(|(_, outer)| outer.kind == ContextKind::Static) else {
+        let Some((at, _)) = outer.filter(|(_, outer)| outer.kind == ContextKind::Static) else {
             continue;
         };
-        let outer = outer.clone();
-        let route = &mut contexts[index];
+        let [route, outer] = contexts
+            .get_disjoint_mut([index, at])
+            .map_err(|_| invalid(index))?;
         if !route.enabled {
             continue;
         }
@@ -722,6 +733,7 @@ fn inherit_static_routes(contexts: &mut [Context], fastcgi: &[usize]) {
             let below = route.uri.strip_prefix(&outer.uri).unwrap_or_default();
             route.location = outer
                 .location
+                .as_ref()
                 .map(|location| location.join(below.trim_start_matches('/')));
         }
         if route.uri == outer.uri {
@@ -732,15 +744,18 @@ fn inherit_static_routes(contexts: &mut [Context], fastcgi: &[usize]) {
         }
         route.max_body_override = route.max_body_override.or(outer.max_body_override);
         route.timeout_override = route.timeout_override.or(outer.timeout_override);
-        route.sub_filter = route.sub_filter.take().or(outer.sub_filter);
+        if route.sub_filter.is_none() {
+            route.sub_filter.clone_from(&outer.sub_filter);
+        }
         // The last context of a path is the one that serves it.
         if route.uri == outer.uri && at > index {
-            contexts[at] = Context {
-                extra_headers: outer.extra_headers,
+            *outer = Context {
+                extra_headers: std::mem::take(&mut outer.extra_headers),
                 ..route.clone()
             };
         }
     }
+    Ok(())
 }
 
 /// Whether the route mounted at `outer` also covers the one at `inner`.
@@ -1389,7 +1404,7 @@ pub(crate) fn parse_toml_config(
             }
         }
 
-        inherit_static_routes(&mut contexts, &fastcgi_contexts);
+        inherit_static_routes(config_path, &mut contexts, &fastcgi_contexts)?;
 
         // Outside the FastCGI routes no processor runs their scripts, and the source
         // must not be served there either.
@@ -2128,6 +2143,11 @@ allow_credentials = true
     }
 
     /// #1526: the FastCGI route's own context hid the static route's folder and refusal.
+    #[test]
+    fn fastcgi_mount_with_a_missing_context_is_an_error() {
+        assert!(inherit_static_routes(Path::new("test.toml"), &mut [], &[0]).is_err());
+    }
+
     #[test]
     fn a_fastcgi_route_keeps_the_settings_of_the_static_route_around_it() {
         let contexts = |routes: &str| {

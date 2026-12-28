@@ -183,7 +183,7 @@ impl FastCgiPool {
             // landing between two callers' checks and their first polls woke only one.
             notified.as_mut().enable();
             let reserve = {
-                let mut state = self.0.state.lock().expect("FastCGI pool lock poisoned");
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 while state
                     .idle
@@ -282,7 +282,7 @@ impl FastCgiPool {
 
 impl Inner {
     fn release_open(&self) {
-        let mut state = self.state.lock().expect("FastCGI pool lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.open -= 1;
         drop(state);
         self.changed.notify_one();
@@ -314,7 +314,13 @@ impl AsyncRead for PooledConnection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(self.stream.as_mut().expect("connection stream missing")).poll_read(cx, buf)
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection stream missing",
+            )));
+        };
+        Pin::new(stream).poll_read(cx, buf)
     }
 }
 
@@ -324,29 +330,49 @@ impl AsyncWrite for PooledConnection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(self.stream.as_mut().expect("connection stream missing")).poll_write(cx, buf)
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection stream missing",
+            )));
+        };
+        Pin::new(stream).poll_write(cx, buf)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(self.stream.as_mut().expect("connection stream missing")).poll_flush(cx)
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection stream missing",
+            )));
+        };
+        Pin::new(stream).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(self.stream.as_mut().expect("connection stream missing")).poll_shutdown(cx)
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection stream missing",
+            )));
+        };
+        Pin::new(stream).poll_shutdown(cx)
     }
 }
 
 impl Drop for PooledConnection {
     fn drop(&mut self) {
-        let stream = self.stream.take().expect("connection stream missing");
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
         if self.reusable {
-            let mut state = self.inner.state.lock().expect("FastCGI pool lock poisoned");
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.idle.push_back(Idle {
                 stream,
                 since: Instant::now(),

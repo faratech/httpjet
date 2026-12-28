@@ -27,10 +27,10 @@ panic = "warn"
 unreachable = "warn"
 
 [workspace.package]
-version = "0.3.8"
+version = "0.3.9"
 edition = "2024"
 publish = false
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 license = "GPL-3.0-only"
 repository = "https://github.com/faratech/httpjet"
 homepage = "https://httpjet.net"
@@ -138,17 +138,10 @@ parking_lot = "0.13"
 # global allocator — cuts glibc arena lock/futex contention across the per-core
 # monoio workers + the tokio side-runtime (Pingora ships jemalloc for the same
 # reason; httpjet's bottleneck analysis named futex ~75% of syscall time).
-mimalloc = "0.1"
-# Direct handle on mimalloc's C API (mi_collect / mi_stats_print_out) for the
-# periodic OS-trim task + the loopback /__mimalloc-stats diagnostics. Already in
-# the tree as a transitive dep of `mimalloc`; the version unifies to the SAME
-# compiled libmimalloc that backs #[global_allocator] (one allocator, not two —
-# a second copy would make mi_collect a silent no-op). The `mimalloc` wrapper
-# re-exports only the allocator type, so the FFI must come from here directly.
-# `extended` exposes mi_collect / mi_stats_print_out; feature unification means
-# libmimalloc-sys still builds ONCE (union of features), same allocator. Leave the
-# C tree at its v3 default (no `v2`) so option numbering matches the linked source.
-libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+# The wrapper exposes safe size and collection helpers and re-exports
+# its exact libmimalloc-sys dependency for the diagnostic callback.
+# Trimming and allocation must operate on the same copy of the C library.
+mimalloc = "3.7.3"
 
 # Vendored monoio-rustls fork: a REAL `writev` (upstream 0.4.0 ships a first-iovec-only
 # stub marked "TODO: use real writev"). Lets the io_uring h2 flush writev straight into

@@ -66,6 +66,101 @@ default: `acme`, `ocsp`, `otel`, `profiling`, `allocount`, and the staged
 
 ## Performance
 
+### [HTTPJet v0.3.9](https://github.com/faratech/httpjet/releases/tag/v0.3.9)
+
+For a large PHP GET that already passed request and response policy,
+HTTPJet can send the completed response and its approved context to a
+pipeline worker for compression. H2 and H3 keep their existing stream
+and memory limits. A cache fill, purge, cookie change, error or sliced
+encode still uses the full dispatch path when required. The
+`httpjet_resumed_page_total` counter records completed handoffs by
+protocol. Set `HJ_RESUME_RENDERED_PAGE=0` to disable this shortcut.
+
+For HTTP/2, a pipeline worker takes the oldest approved page waiting for
+compression. This protects streams that would otherwise wait for a
+specific worker to be scheduled. `HJ_H2_PAGE_FIFO=0` restores the
+preference for assigning a page directly to a parked worker. HTTP/3
+has its own queue and does not use this switch.
+
+The PHP pool is shared. When a serving thread has at least eight
+requests waiting, it can pass a released slot to a worker with no
+PHP slot of its own. The worker still waits in the regular queue until
+it receives a slot. This works across protocols and keeps the same limit
+on PHP concurrency. A busy worker can transfer at most one of every
+eight releases by default. `HJ_LSAPI_TURN_INTERVAL=0` disables this
+transfer. The `httpjet_lsapi_turn_interval` gauge and
+`httpjet_lsapi_slot_transfers_total` counter show the setting and use.
+
+When PHP responses of 48–256 KiB overlap, a worker can share an in-flight zstd
+frame. Each request still executes PHP and produces its own headers.
+Sharing requires the same site, URI, protocol, compression profile and
+exactly identical HTML. Cookie, authorization, query, cache-control and
+ETag cases are excluded. The original send owns the input bytes.
+HTTP/2 checks only the current worker. After a local miss, HTTP/3 can
+check one other worker's frame without waiting for a lock. Both lookups
+use weak references. Set `HJ_H3_ZSTD_PEERS=0` to keep HTTP/3 lookups
+local or `HJ_PHP_ZSTD_OVERLAP=0` to disable all frame sharing.
+The `httpjet_php_frame_peers_enabled` gauge shows which protocols can
+look across workers. `httpjet_php_frame_peer_hits_total` counts those
+matches. Watch `httpjet_php_frame_active` and
+`httpjet_php_frame_total` for occupancy and reuse by protocol.
+
+Temporary responses and encoder output with a known size bound up to
+128 KiB can start in a smaller buffer. The shared free list retains its
+32 MiB limit. `httpjet_response_pool_shared_charge_bytes` measures the
+shared allowance in use. `httpjet_response_pool_misses_total` counts
+new allocations within the size limit and
+`httpjet_response_pool_discards_total` counts returns to a full pool.
+
+To tune HTTP/3 independently, use `HJ_H3_PAGE_POLICY=adaptive` with
+`HJ_FAST_HTML_ZSTD=h3`. This limits the compression preset to eligible
+buffered PHP pages on a QUIC worker handling overlapping PHP requests
+after eight consecutive large pages. Lone requests and pages handed
+to the pipeline keep their normal encoding.
+HTTP/1.1, HTTP/2, shared cache encodings, static variants and progressive
+streams keep their configured compression settings. TCP and QUIC track
+open PHP work and waiting pages separately. They still share physical
+CPUs and the backend pool. Compare HTTP/2 alone and with the same
+background HTTP/3 load before changing an installation.
+
+`HJ_FAST_HTML_ZSTD=1` selects the preset across protocols. It trades
+compression ratio for lower CPU cost on
+eligible HTML responses when the selected coding is zstd at level 1–3.
+It uses a smaller match table for buffered pages of 16–512 KiB, including
+cache fills that share their egress frame, and a level 1 encoder sized
+for 256 KiB on progressive HTML streams. Strong entity tags, proxied
+streams and higher compression levels keep their usual settings.
+Negotiation and `no-transform` still apply. The preset is off by default.
+Measure body bytes, latency and CPU on representative content before use.
+Use `httpjet doctor --metrics-only` or the
+`httpjet_fast_html_zstd_enabled` and `httpjet_fast_html_zstd_h3_only`
+gauges to confirm the running setting.
+
+`HJ_H3_PAGE_POLICY=observe` records per-worker HTTP/3 connections, PHP
+page placement and transform times. `adaptive` also allows a worker
+serving consecutive large PHP pages to compress more of them locally.
+The worker tracks simultaneous handlers on each connection and hands
+off large transforms when other streams are active. The default is off.
+This is independent of the HTTP/3 engine and TLS configuration.
+
+For a useful comparison, alternate the same binary with and without
+the preset at the same arrival rate. Check all decoded response bodies,
+including those that finish after the load window. Keep any synthetic
+results separate from the published release measurements below.
+
+### [HTTPJet v0.3.8](https://github.com/faratech/httpjet/releases/tag/v0.3.8) vs v0.3.7-5
+
+In the December 25 x86 tests, PHP throughput increased by 11% on HTTP/1.1,
+16% on HTTP/2 and 25% on HTTP/3. Throughput for 20 MB transfers increased
+by 10–24%. PHP pages on eight HTTP/3 connections had a longer p99
+(1.39 to 1.65 ms). Polling also increased CPU per small request on four
+connections. The release notes give the connection counts and run lengths.
+
+Both versions used profile-guided builds. The signed packages use generic
+CPU targets without PGO. Most tests preceded the final PHP scheduling
+change. The [full December 23 comparison](https://httpjet.net/performance/v0.3.7/)
+covers the previous release.
+
 ### [HTTPJet v0.3.6](https://github.com/faratech/httpjet/releases/tag/v0.3.6) vs v0.3.5
 
 All four core HTTP/3 serving workloads won **10 out of 10** paired rounds
@@ -554,7 +649,7 @@ not evidence that it has been qualified.
 
 ## Build and try it
 
-Requires Linux with io_uring and Rust 1.100.0 or newer (the workspace
+Requires Linux with io_uring and Rust 1.101.0 or newer (the workspace
 `rust-version`).
 
 ```bash
@@ -620,6 +715,48 @@ surface:
   independently supervised backend. It does not spawn application processes.
 
 ## Operations
+
+### Local diagnostics
+
+`httpjet doctor` checks the selected configuration and samples a running
+server's loopback metrics for five seconds. It never starts a server,
+reloads PHP or changes configuration. On a fresh package installation
+the metrics listener is disabled. Start with the offline check.
+
+```sh
+httpjet --root /etc/httpjet doctor --offline --packaged-listeners
+httpjet --root /etc/httpjet doctor --offline --listener-mode legacy
+httpjet --config ./httpjet.toml doctor --seconds 60
+httpjet doctor --metrics-only --metrics-addr 127.0.0.1:9090 --seconds 0 --format json
+```
+
+Use a numeric loopback address. A zero-second window reports cumulative
+counters. The signed change in open connections needs two observations.
+The handler latency figures are histogram bucket ceilings for individually
+timed handlers. HTTP/2 and HTTP/3 completion percentiles use sampled successful
+transport completions. Check the sample count before interpreting p99.
+With fewer than 200 samples one or two responses decide it. The JSON field
+`completion_tail` counts the sampled responses over 32.8, 65.5, 131.1 and
+262.1 ms, and shows where they waited when the server reports it.
+The PHP first-byte mean covers measured LSAPI responses across all protocols.
+The JSON field `php_ttfb_by_protocol` also gives counts, means and p50/p99
+bucket ceilings for each protocol. It is empty with older servers. Each
+measured LSAPI response contributes once, including requests handed from a
+serving core to the pipeline. Counts exclude attempts with no first byte.
+HTTP/1.0 and HTTP/1.1 share the `h1` group. Prometheus exposes the same
+breakdown as `httpjet_lsapi_ttfb_by_protocol_seconds` with a `proto` label.
+PHP acquisition is part of dispatch. The upstream 5xx
+counts include 503 responses and cover matching backend statuses.
+HTTP/2 and HTTP/3 send stalls are reported separately. Cache lookup counts
+exclude loopback, while web-process CPU and page faults include background
+activity and exclude separate PHP workers. Read both the raw fault counts
+and per-request figures alongside connection growth after a restart.
+Missing values appear as `n/a` or JSON `null`. Read failures, counter
+resets and configuration errors return a nonzero status. Warnings and
+performance suggestions are advisory. Configuration checks describe
+the supplied files, which can differ from the running server's settings.
+
+### Other tools
 
 - **OCI / containers:** a hardened, non-root
   [OCI example](packaging/oci/README.md) documents the required writable

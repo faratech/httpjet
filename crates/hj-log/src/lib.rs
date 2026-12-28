@@ -85,9 +85,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
-pub use fmt::clf_time;
+pub use fmt::{clf_time, clf_time_bytes};
 pub use syslog::{SyslogConfig, SyslogFacility, SyslogSeverity, SyslogTap, SyslogTarget};
 pub use tracing_layer::ErrorLogLayer;
 pub use writer::RollConfig;
@@ -165,12 +165,22 @@ pub(crate) struct LoggerStateInner {
     /// Buffers of single lines the writer is done with. It frees up to a quarter second of
     /// lines in one go, which would hand their pages back to the kernel each time.
     line_bufs: std::sync::Mutex<Vec<Vec<u8>>>,
+    shutdown: std::sync::Once,
+    /// Only the writer thread owns the sender. Its exit releases every
+    /// waiter, including on unwind or if thread creation failed.
+    stopped: watch::Receiver<()>,
 }
 
 impl LoggerStateInner {
-    pub(crate) fn new() -> Self {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_writer().0
+    }
+
+    fn with_writer() -> (Self, watch::Sender<()>) {
         let (chunk_tx, chunk_rx) = flume::bounded(CHUNK_POOL_SLOTS);
-        LoggerStateInner {
+        let (lifetime, stopped) = watch::channel(());
+        let state = LoggerStateInner {
             backlog: CachePadded(AtomicU64::new(0)),
             dropped: CachePadded(AtomicU64::new(0)),
             burst: AtomicU64::new(0),
@@ -179,7 +189,21 @@ impl LoggerStateInner {
             chunk_tx,
             chunk_rx,
             line_bufs: std::sync::Mutex::new(Vec::new()),
-        }
+            shutdown: std::sync::Once::new(),
+            stopped,
+        };
+        (state, lifetime)
+    }
+
+    async fn shutdown(&self, tx: &flume::Sender<Msg>) {
+        // The writer exits at its first marker. A second acknowledgement
+        // queued behind it can stay in flume as long as any handle lives.
+        // Cancellation of the first waiter must not cancel the drain.
+        self.shutdown.call_once(|| {
+            let _ = tx.send(Msg::Shutdown);
+            self.wake_writer();
+        });
+        let _ = self.stopped.clone().changed().await;
     }
 
     pub(crate) fn is_line_buf(buf: &Vec<u8>) -> bool {
@@ -373,17 +397,26 @@ fn send_or_warn(tx: &flume::Sender<Msg>, state: &LoggerState, msg: Msg, what: &s
 /// shouts to stderr with the logger name instead of silently vanishing. Running
 /// file I/O on a dedicated OS thread avoids Tokio's per-flush `spawn_blocking`
 /// cross-thread hop and keeps `tokio-rt-worker` from preempting pinned serving cores.
-fn spawn_writer_thread(f: impl FnOnce() + Send + 'static, what: &'static str) {
+fn spawn_writer_thread(
+    f: impl FnOnce(LoggerState) + Send + 'static,
+    what: &'static str,
+) -> LoggerState {
+    let (state, lifetime) = LoggerStateInner::with_writer();
+    let state = Arc::new(state);
+    let writer_state = state.clone();
     let res = std::thread::Builder::new()
         .name(format!("hj-{what}"))
         .spawn(move || {
+            let _lifetime = lifetime;
             #[cfg(target_os = "linux")]
             // SAFETY: `pid = 0` lowers only this background writer thread's nice value
             // so log flushing never preempts active io_uring serving cores.
             unsafe {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(writer_state)))
+            {
                 let msg = payload
                     .downcast_ref::<&str>()
                     .copied()
@@ -397,6 +430,7 @@ fn spawn_writer_thread(f: impl FnOnce() + Send + 'static, what: &'static str) {
     if let Err(e) = res {
         eprintln!("hj-log: {what} writer thread failed to spawn ({e})");
     }
+    state
 }
 
 /// Access-log line format.
@@ -1062,8 +1096,8 @@ enum Msg {
     Chunk(Vec<u8>, u32),
     /// Close and re-open the underlying file (logrotate / SIGUSR1).
     Reopen,
-    /// Flush and shut down; the writer replies on the oneshot.
-    Shutdown(oneshot::Sender<()>),
+    /// Flush and shut down. All handles observe the same writer exit.
+    Shutdown,
 }
 
 impl Msg {
@@ -1090,7 +1124,7 @@ impl Msg {
                     + text(&record.request_id)
                     + text(extra)
             }
-            Msg::Reopen | Msg::Shutdown(_) => 0,
+            Msg::Reopen | Msg::Shutdown => 0,
         };
         bytes as u64
     }
@@ -1194,10 +1228,8 @@ impl AccessLogger {
             compress_archive,
         };
         let (tx, rx) = flume::unbounded();
-        let state: LoggerState = Arc::new(LoggerStateInner::new());
-        let writer_state = state.clone();
-        spawn_writer_thread(
-            move || writer::run_access(cfg, rx, writer_state, syslog, coalesce),
+        let state = spawn_writer_thread(
+            move |state| writer::run_access(cfg, rx, state, syslog, coalesce),
             "access-log",
         );
         AccessLogger { tx, format, state }
@@ -1326,11 +1358,7 @@ impl AccessLogger {
     /// Flush all queued records and stop the writer task. Awaiting this returns
     /// once everything queued before the call has hit disk.
     pub async fn shutdown(self) {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(Msg::Shutdown(ack_tx)).is_ok() {
-            self.state.wake_writer();
-            let _ = ack_rx.await;
-        }
+        self.state.shutdown(&self.tx).await;
     }
 }
 
@@ -1411,12 +1439,8 @@ impl ErrorLogger {
             compress_archive,
         };
         let (tx, rx) = flume::unbounded();
-        let state: LoggerState = Arc::new(LoggerStateInner::new());
-        let writer_state = state.clone();
-        spawn_writer_thread(
-            move || writer::run(cfg, rx, writer_state, None),
-            "error-log",
-        );
+        let state =
+            spawn_writer_thread(move |state| writer::run(cfg, rx, state, None), "error-log");
         ErrorLogger { tx, state, format }
     }
 
@@ -1469,11 +1493,7 @@ impl ErrorLogger {
 
     /// Flush and stop the writer task.
     pub async fn shutdown(self) {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(Msg::Shutdown(ack_tx)).is_ok() {
-            self.state.wake_writer();
-            let _ = ack_rx.await;
-        }
+        self.state.shutdown(&self.tx).await;
     }
 }
 
@@ -1674,6 +1694,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn shared_shutdown_has_one_marker_even_if_the_first_waiter_is_cancelled() {
+        use std::task::{Context, Waker};
+        let (tx, rx) = flume::unbounded();
+        let (state, lifetime) = LoggerStateInner::with_writer();
+        let logger = AccessLogger {
+            tx,
+            state: Arc::new(state),
+            format: LogFormat::Common,
+        };
+        let mut ctx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(logger.clone().shutdown());
+        let mut second = Box::pin(logger.clone().shutdown());
+        assert!(first.as_mut().poll(&mut ctx).is_pending());
+        assert!(matches!(rx.try_recv(), Ok(Msg::Shutdown)));
+        assert!(second.as_mut().poll(&mut ctx).is_pending());
+        drop(first);
+        assert!(rx.is_empty());
+        // Stop the writer while a logger is still alive. A second marker
+        // would be stranded in the queue even after the receiver exits.
+        drop(rx);
+        drop(lifetime);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            second.await;
+            logger.shutdown().await;
+        })
+        .await
+        .expect("all remaining and later waiters observe the writer exit");
+    }
+
     #[test]
     fn stalled_writer_drains_compact_bursts_without_losing_records() {
         use std::io::Read;
@@ -1718,8 +1768,7 @@ mod tests {
             assert_eq!(state.usage().0, expected as u64);
             assert_eq!(logger.dropped_lines(), (total - expected) as u64);
             assert_eq!(logger.burst_lines(), expected as u64 - MAX_QUEUED_LINES);
-            let (ack, mut arrived) = tokio::sync::oneshot::channel();
-            logger.tx.send(Msg::Shutdown(ack)).unwrap();
+            logger.tx.send(Msg::Shutdown).unwrap();
             let path = dir.join(format!("{compact}.log"));
             let cfg = RollConfig {
                 path: path.clone(),
@@ -1728,7 +1777,6 @@ mod tests {
                 compress_archive: false,
             };
             writer::run_access(cfg, rx, state.clone(), None, true);
-            arrived.try_recv().unwrap();
             assert_eq!(logger.dropped_lines(), (total - expected) as u64);
             assert_eq!(state.usage(), (0, 0));
             let mut file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
@@ -1763,8 +1811,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("access.log");
         logger.log_line("before shutdown");
-        let (ack, mut done) = tokio::sync::oneshot::channel();
-        logger.tx.send(Msg::Shutdown(ack)).unwrap();
+        logger.tx.send(Msg::Shutdown).unwrap();
         logger.log_chunk(b"late 1\nlate 2\n".to_vec(), 2);
         assert!(logger.try_admit_chunk(1, 8));
         let cfg = RollConfig {
@@ -1774,7 +1821,6 @@ mod tests {
             compress_archive: false,
         };
         writer::run_access(cfg, rx, state.clone(), None, true);
-        done.try_recv().unwrap();
         assert_eq!(logger.dropped_lines(), 3);
         logger.log_admitted_chunk(b"inflight".to_vec(), 1);
         assert_eq!(logger.dropped_lines(), 3);
@@ -2029,16 +2075,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("access.log");
         let logger = AccessLogger::spawn(&path, LogFormat::Common, 0, 0, false);
-        let mut sent = std::collections::HashSet::new();
-        for n in 0..3 * LINE_BUF_BATCH {
-            let mut buf = logger.take_line_buf();
-            assert!(buf.is_empty());
-            buf.extend_from_slice(format!("line {n}\n").as_bytes());
-            sent.insert(buf.as_ptr() as usize);
-            logger.log_chunk(buf, 1);
-        }
+        // Once the writer has returned a batch, take_line_buf can move it
+        // to this thread's stash. Acquire every buffer first, including
+        // the oversized one, so shutdown leaves a deterministic pool.
+        let lines: Vec<_> = (0..3 * LINE_BUF_BATCH)
+            .map(|_| logger.take_line_buf())
+            .collect();
         let mut long = logger.take_line_buf();
         long.resize(2 * LINE_BUF_MAX_CAP, b'x');
+        let mut sent = std::collections::HashSet::new();
+        for (n, mut buf) in lines.into_iter().enumerate() {
+            assert!(buf.is_empty());
+            buf.extend_from_slice(format!("line {n}\n").as_bytes());
+            assert!(sent.insert(buf.as_ptr() as usize));
+            logger.log_chunk(buf, 1);
+        }
         logger.log_chunk(long, 1);
         let state = logger.state.clone();
         logger.shutdown().await;
@@ -2056,6 +2107,7 @@ mod tests {
         for n in 0..3 * LINE_BUF_BATCH {
             assert!(written.contains(&format!("line {n}\n")));
         }
+        assert!(written.ends_with(&"x".repeat(2 * LINE_BUF_MAX_CAP)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2208,7 +2260,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let live = dir.join("access.log");
         let (tx, rx) = flume::unbounded();
-        let state = Arc::new(LoggerStateInner::new());
+        let (state, lifetime) = LoggerStateInner::with_writer();
+        let state = Arc::new(state);
         let logger = AccessLogger {
             tx,
             format: LogFormat::Common,
@@ -2222,6 +2275,7 @@ mod tests {
         };
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
+            let _lifetime = lifetime;
             // SAFETY: gettid has no preconditions.
             tid_tx.send(unsafe { libc::gettid() }).unwrap();
             writer::run_access(cfg, rx, state, None, true);

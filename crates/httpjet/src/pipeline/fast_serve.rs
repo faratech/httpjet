@@ -668,7 +668,7 @@ pub(super) async fn fast_serve_inner(
             state
                 .telemetry
                 .record_cache_hit(peer_ip.is_loopback(), &ctx.vhost_name);
-            let is_public_hit = resp.extensions().get::<lscache::PublicPageHit>().is_some();
+            let is_public_hit = lscache::is_public_page_hit(&resp);
             let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
             if proto == Proto::Http2
                 && !state.request_id_header
@@ -753,6 +753,9 @@ pub(super) async fn fast_serve_inner(
                         .iter()
                         .all(|v| v.matches_headers_cookieless(req.headers(), &state.ua_classify))
                 {
+                    return ScriptRouteProbe::Miss;
+                }
+                if !entry.target.handler.is_admitted_fast() {
                     return ScriptRouteProbe::Miss;
                 }
                 if entry.has_cache_policy && method != http::Method::POST {
@@ -840,6 +843,7 @@ pub(super) async fn fast_serve_inner(
                     vhost_idx: entry.vhost_idx,
                     script: Arc::clone(&entry.script),
                     route_memo_until: None,
+                    checked_route: prefix_out.is_some().then_some(route_kind),
                 }))
             })
         };
@@ -849,27 +853,6 @@ pub(super) async fn fast_serve_inner(
         };
         match probed {
             ScriptRouteProbe::Hit(prep) => {
-                if let Some(p_slot) = prefix_out.as_deref_mut() {
-                    let req_host = lscache::request_host(req, &prep.ctx);
-                    let host_foreign =
-                        !route_exact && !req_host.eq_ignore_ascii_case(&prep.ctx.vhost_name);
-                    *p_slot = Some(Recycled::new(
-                        crate::uring::bridge::PreparedPrefix::Checked(
-                            crate::uring::bridge::CheckedPrefix {
-                                generation: state.generation,
-                                vhost_name: prep.ctx.vhost_name.clone(),
-                                vhost: Arc::clone(&prep.ctx.vhost),
-                                route_kind,
-                                trusted_proxy: prep.ctx.trusted_proxy,
-                                effective_https: prep.ctx.is_tls,
-                                forwarding_trusted: prep.ctx.forwarding_trusted,
-                                client_ip: prep.ctx.client_ip,
-                                req_host,
-                                host_foreign,
-                            },
-                        ),
-                    ));
-                }
                 if let Some(slot) = lsapi_out {
                     *slot = Some(prep);
                     return None;
@@ -943,13 +926,21 @@ pub(super) async fn fast_serve_inner(
     } else {
         None
     };
-    let route_hint = |slot: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>, why| {
+    let route_hint = |slot: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
+                      why,
+                      decoded| {
         if let Some(route) = super::early_route::EarlyRoute::capture(
             state, listener, proto, is_tls, req, why, route_key, vhost_name, vhost_cfg, route_kind,
         ) {
             *slot = Some(Recycled::new(crate::uring::bridge::PreparedPrefix::Route(
                 route,
             )));
+        } else if proto == Proto::Http2
+            && let Some(path) = super::DecodedPath::capture(req.uri(), decoded)
+        {
+            *slot = Some(Recycled::new(
+                crate::uring::bridge::PreparedPrefix::Decoded(path),
+            ));
         }
     };
     if mode == early_bridge::Mode::Scripts
@@ -957,7 +948,7 @@ pub(super) async fn fast_serve_inner(
         && let Some(why) = script_decline
     {
         if let Some(p) = prefix_out.as_deref_mut() {
-            route_hint(p, why);
+            route_hint(p, why, orig_path_decoded);
         }
         return bridge(state, why);
     }
@@ -1026,7 +1017,7 @@ pub(super) async fn fast_serve_inner(
         if let Some(why) = decline {
             if mode == early_bridge::Mode::On {
                 if let Some(p) = prefix_out.as_deref_mut() {
-                    route_hint(p, why);
+                    route_hint(p, why, orig_path_decoded);
                 }
                 return bridge(state, why);
             }
@@ -1193,16 +1184,22 @@ pub(super) async fn fast_serve_inner(
         return bridge(state, FastBridge::Acl);
     }
     let res: Option<Response> = (|| async {
+        let ae_needs_early = seen_ae
+            && (!memo_chain_ok
+                || chain.iter().any(|h| h.sets_per_request_env)
+                || memo_inline.is_some_and(|r| r.sets_per_request_env()));
+        let mut ae_env_seeded = false;
         let env_cap = if !chain.is_empty() {
             8
         } else {
-            usize::from(seen_ae) + usize::from(ctx.is_tls)
+            usize::from(ae_needs_early) + usize::from(ctx.is_tls)
         };
         if env_cap > 0 {
             ctx.env.reserve(env_cap);
         }
-        if seen_ae && let Ok(ae) = std::str::from_utf8(ae_bytes) {
+        if ae_needs_early && let Ok(ae) = std::str::from_utf8(ae_bytes) {
             ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+            ae_env_seeded = true;
         }
         seed_server_env(&mut ctx);
         let orig_rel = rewrite_glue::rel_from_normalized(&orig_path);
@@ -1486,6 +1483,12 @@ pub(super) async fn fast_serve_inner(
                 req_start,
             )
         {
+            if seen_ae
+                && !ae_env_seeded
+                && let Ok(ae) = std::str::from_utf8(ae_bytes)
+            {
+                ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+            }
             if let Some(prep) = prepare_fast_lsapi(
                 state,
                 ctx.clone(),
@@ -1547,7 +1550,14 @@ pub(super) async fn fast_serve_inner(
         {
             if matches!(why, FastBridge::Script)
                 && let Some(slot) = lsapi_out
-                && let Some(prep) = prepare_fast_lsapi(
+            {
+                if seen_ae
+                    && !ae_env_seeded
+                    && let Ok(ae) = std::str::from_utf8(ae_bytes)
+                {
+                    ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+                }
+                if let Some(prep) = prepare_fast_lsapi(
                     state,
                     ctx.clone(),
                     req,
@@ -1567,27 +1577,27 @@ pub(super) async fn fast_serve_inner(
                     orig_virtual_prefix.then_some((true, None)),
                     pre_split,
                     None,
-                )
-            {
-                if !rewritten_query_changed {
-                    maybe_store_fast_script_route(
-                        state,
-                        listener,
-                        effective_https,
-                        trusted_proxy,
-                        host_src,
-                        route_key.unwrap_or("").as_bytes(),
-                        req,
-                        &orig_path,
-                        memo_chain_ok,
-                        memo_inline,
-                        &chain_with_dirs,
-                        policy_deadline,
-                        &prep,
-                    );
+                ) {
+                    if !rewritten_query_changed {
+                        maybe_store_fast_script_route(
+                            state,
+                            listener,
+                            effective_https,
+                            trusted_proxy,
+                            host_src,
+                            route_key.unwrap_or("").as_bytes(),
+                            req,
+                            &orig_path,
+                            memo_chain_ok,
+                            memo_inline,
+                            &chain_with_dirs,
+                            policy_deadline,
+                            &prep,
+                        );
+                    }
+                    *slot = Some(Recycled::new(prep));
+                    return None;
                 }
-                *slot = Some(Recycled::new(prep));
-                return None;
             }
             return bridge(state, why);
         }
@@ -1761,12 +1771,20 @@ pub(super) async fn fast_serve_inner(
             {
                 break 'page_hit;
             }
-            let identity = cache_identity_for(
+            let identity = cache_identity_buf(
                 ctx.is_tls,
                 &ctx.vhost_name,
                 lscache::cache_alias_host(&ctx.vhost_name, &req_host, host_foreign),
                 &orig_path,
             );
+            let identity = identity.as_str();
+            if seen_ae
+                && !ae_env_seeded
+                && let Ok(ae) = std::str::from_utf8(ae_bytes)
+            {
+                ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+                ae_env_seeded = true;
+            }
             let origin_vary = req
                 .headers()
                 .get(http::header::ORIGIN)
@@ -1887,10 +1905,7 @@ pub(super) async fn fast_serve_inner(
                     )
                     && !resp.headers().contains_key(http::header::SET_COOKIE)
                     && !lscache::has_purge_header(resp.headers())
-                    && resp
-                        .extensions()
-                        .get::<lscache::PublicResponseMemo>()
-                        .is_some();
+                    && lscache::public_response_memo(&resp).is_some();
                 let file_page = matches!(resp.body(), Body::File(_));
                 if memo_candidate && matches!(file_io, PageFiles::OnCore(..)) && file_page {
                     let allow_file_replay =
@@ -1998,7 +2013,7 @@ pub(super) async fn fast_serve_inner(
                             orig_path: orig_path.as_ref().into(),
                             route_path: route_path.as_ref().into(),
                             route_rel: route_rel.as_ref().into(),
-                            identity: identity.as_str().into(),
+                            identity: identity.into(),
                             ua_class: ua_class.as_deref().map(Into::into),
                             non_cookie_env: non_cookie_env.into(),
                             non_cookie_header_vary: super::prefix_memo::strip_cookie_env_vary(
@@ -2022,7 +2037,7 @@ pub(super) async fn fast_serve_inner(
                         }
                     }
                 }
-                let is_public_hit = resp.extensions().get::<lscache::PublicPageHit>().is_some();
+                let is_public_hit = lscache::is_public_page_hit(&resp);
                 let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
                 if proto == Proto::Http2
                     && !state.request_id_header
@@ -2064,6 +2079,12 @@ pub(super) async fn fast_serve_inner(
                 req_start,
             )
         {
+            if seen_ae
+                && !ae_env_seeded
+                && let Ok(ae) = std::str::from_utf8(ae_bytes)
+            {
+                ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+            }
             if let Some(prep) = prepare_fast_lsapi(
                 state,
                 ctx.clone(),
@@ -2125,7 +2146,14 @@ pub(super) async fn fast_serve_inner(
         {
             if matches!(why, FastBridge::Script)
                 && let Some(slot) = lsapi_out
-                && let Some(prep) = prepare_fast_lsapi(
+            {
+                if seen_ae
+                    && !ae_env_seeded
+                    && let Ok(ae) = std::str::from_utf8(ae_bytes)
+                {
+                    ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+                }
+                if let Some(prep) = prepare_fast_lsapi(
                     state,
                     ctx.clone(),
                     req,
@@ -2145,27 +2173,27 @@ pub(super) async fn fast_serve_inner(
                     Some((target_policy.memo_ok, target_policy.deadline)),
                     pre_split,
                     None,
-                )
-            {
-                if !rewritten_query_changed {
-                    maybe_store_fast_script_route(
-                        state,
-                        listener,
-                        effective_https,
-                        trusted_proxy,
-                        host_src,
-                        route_key.unwrap_or("").as_bytes(),
-                        req,
-                        &orig_path,
-                        memo_chain_ok,
-                        memo_inline,
-                        &chain_with_dirs,
-                        policy_deadline,
-                        &prep,
-                    );
+                ) {
+                    if !rewritten_query_changed {
+                        maybe_store_fast_script_route(
+                            state,
+                            listener,
+                            effective_https,
+                            trusted_proxy,
+                            host_src,
+                            route_key.unwrap_or("").as_bytes(),
+                            req,
+                            &orig_path,
+                            memo_chain_ok,
+                            memo_inline,
+                            &chain_with_dirs,
+                            policy_deadline,
+                            &prep,
+                        );
+                    }
+                    *slot = Some(Recycled::new(prep));
+                    return None;
                 }
-                *slot = Some(Recycled::new(prep));
-                return None;
             }
             return bridge(state, why);
         }
@@ -2249,6 +2277,12 @@ pub(super) async fn fast_serve_inner(
         let static_filter = sub_filter_matches(&ctx, &orig_path);
         if range_request && static_filter {
             return bridge(state, FastBridge::Range);
+        }
+        if seen_ae
+            && !ae_env_seeded
+            && let Ok(ae) = std::str::from_utf8(ae_bytes)
+        {
+            ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
         }
         let static_overrides = hj_static::StaticRequestOverrides {
             doc_root: static_location_override(&ctx, &route_path)
@@ -2367,10 +2401,11 @@ pub(super) async fn fast_serve_inner(
             .extensions()
             .get::<hj_static::PrecompressedSiblingSelected>()
             .is_some();
-        // Rewritten files reuse the bytes filled by full dispatch. Keep cold
-        // reads on that pipeline so a series of new aliases cannot add blocking
-        // body reads to the connection worker.
-        let read_mode = if local_rewrite || range_request {
+        // Rewritten files reuse the bytes filled by full dispatch, and cold files
+        // above 16 KiB bridge to Tokio so block-device reads never stall a pinned
+        // monoio serving core. Warm hits still serve on-core via `CacheOnly`.
+        let cold_large = matches!(resp.body(), Body::File(f) if f.len > 16 * 1024);
+        let read_mode = if local_rewrite || range_request || cold_large {
             StaticReadMode::CacheOnly
         } else {
             StaticReadMode::Direct

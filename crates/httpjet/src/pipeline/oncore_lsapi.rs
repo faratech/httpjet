@@ -1,5 +1,8 @@
 use super::*;
+use crate::state::ShardedAtomic;
+use std::sync::LazyLock;
 
+#[derive(Clone)]
 pub(super) struct PreparedFastLsapi {
     pub(super) target: Arc<hj_lsapi::MonoioPoolTarget>,
     pub(super) ctx: ReqCtx,
@@ -12,6 +15,9 @@ pub(super) struct PreparedFastLsapi {
     /// Until when this request's route may be memoized: every mapped target's
     /// access chain was memo-eligible (`None` = never).
     pub(super) route_memo_until: Option<std::time::Instant>,
+    /// A script-route hit already owns the verified context. Materialize
+    /// a separate prefix only if the request returns to full dispatch.
+    pub(super) checked_route: Option<hj_core::RouteMatch>,
 }
 
 pub(super) const FAST_SCRIPT_ROUTE_SLOTS: usize = 64;
@@ -184,7 +190,7 @@ pub(crate) async fn fast_serve_uring_local(
                 .throttled
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        *prepared_prefix = prefix;
+        *prepared_prefix = fallback_prefix(state, prep, req, prefix);
         return bridge(state, FastBridge::Throttle);
     }
     let _inflight_guard = OncorePhpInflightGuard::enter();
@@ -194,7 +200,7 @@ pub(crate) async fn fast_serve_uring_local(
         // The transport buffered the body; it is taken out to be sent and put back,
         // so a request this path does not send still carries it into dispatch.
         let Some(body) = buffered_small_body(req).await else {
-            *prepared_prefix = prefix;
+            *prepared_prefix = fallback_prefix(state, prep, req, prefix);
             return bridge(state, FastBridge::RequestBody);
         };
         if let Some(slot) = ack_first::try_slot(req.uri().path(), req.uri().query().unwrap_or("")) {
@@ -406,12 +412,43 @@ pub(super) fn admit_to_php(
     true
 }
 
+/// The common memo hit finishes locally or transfers the entire approved
+/// context. Neither needs a second vhost name, lowercased host or vhost Arc.
+fn fallback_prefix(
+    state: &ServerState,
+    prep: Recycled<PreparedFastLsapi>,
+    req: &Request,
+    existing: Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
+) -> Option<Recycled<crate::uring::bridge::PreparedPrefix>> {
+    use crate::uring::bridge::{CheckedPrefix, PreparedPrefix};
+    if existing.is_some() {
+        return existing;
+    }
+    let route_kind = prep.checked_route?;
+    let ctx = prep.into_inner().ctx;
+    let req_host = lscache::request_host(req, &ctx);
+    let host_foreign =
+        route_kind != hj_core::RouteMatch::Exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name);
+    Some(Recycled::new(PreparedPrefix::Checked(CheckedPrefix {
+        generation: state.generation,
+        vhost_name: ctx.vhost_name,
+        vhost: ctx.vhost,
+        route_kind,
+        trusted_proxy: ctx.trusted_proxy,
+        effective_https: ctx.is_tls,
+        forwarding_trusted: ctx.forwarding_trusted,
+        client_ip: ctx.client_ip,
+        req_host,
+        host_foreign,
+    })))
+}
+
 /// What an on-core dispatch's result becomes: finalized here, or handed to the bridged
 /// pipeline without sending the request again.
 #[allow(clippy::too_many_arguments)]
-fn settle_inline_dispatch(
+pub(super) fn settle_inline_dispatch(
     state: &Arc<ServerState>,
-    prep: Recycled<PreparedFastLsapi>,
+    mut prep: Recycled<PreparedFastLsapi>,
     req: &Request,
     dispatched: crate::uring::monoio_lsapi::InlineDispatch,
     live_streams: usize,
@@ -421,37 +458,69 @@ fn settle_inline_dispatch(
 ) -> Option<Response> {
     use crate::uring::monoio_lsapi::InlineDispatch;
     match dispatched {
-        InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
-            match finish_fast_lsapi_inner(
-                state,
-                prep.into_inner(),
-                req,
-                resp,
-                sent_at,
-                acquire,
-                ttfb,
-                live_streams,
-            ) {
-                Ok(done) => Some(done),
-                Err(response) => {
-                    *prepared_prefix = prefix;
-                    *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+        InlineDispatch::Response(mut response, sent_at, acquire, ttfb) => {
+            let at = place_response(state, &prep, req, &mut response, live_streams);
+            let elapsed = sent_at.elapsed();
+            if prep.proto == Proto::Http3
+                && let Some(worker) = h3_pages::current()
+            {
+                worker.php(acquire, elapsed);
+            }
+            match at {
+                Finish::Here { worker, parallel } => {
+                    return Some(finish_approved(
+                        state,
+                        &mut prep,
+                        req,
                         response,
-                        elapsed: sent_at.elapsed(),
-                        acquire,
-                    }));
-                    bridge(state, FastBridge::ScriptExecuted)
+                        PhpTiming {
+                            sent_at,
+                            elapsed,
+                            acquire,
+                            ttfb,
+                        },
+                        Finalizer::Local(worker),
+                        parallel,
+                    ));
+                }
+                Finish::Page if can_resume_page(state, &prep, req, &response) => {
+                    *prepared_prefix = Some(Recycled::new(
+                        crate::uring::bridge::PreparedPrefix::Rendered(RenderedPage {
+                            generation: state.generation,
+                            prep,
+                            sent_at,
+                            ttfb,
+                        }),
+                    ));
+                }
+                Finish::Page | Finish::Dispatch => {
+                    *prepared_prefix = fallback_prefix(state, prep, req, prefix)
                 }
             }
+            *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
+                response,
+                elapsed,
+                acquire,
+            }));
+            bridge(state, FastBridge::ScriptExecuted)
         }
         InlineDispatch::Executed(executed) => {
             note_handback(req.method(), 8);
-            *prepared_prefix = prefix;
+            *prepared_prefix = fallback_prefix(state, prep, req, prefix);
             *resume = Some(executed);
             bridge(state, FastBridge::ScriptExecuted)
         }
+        InlineDispatch::PoolTimeout { elapsed } => {
+            note_handback(req.method(), 8);
+            *prepared_prefix = fallback_prefix(state, prep, req, prefix);
+            *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Failed {
+                err: hj_core::HandlerError::ServiceUnavailable,
+                elapsed,
+            }));
+            bridge(state, FastBridge::ScriptExecuted)
+        }
         InlineDispatch::NotSent => {
-            *prepared_prefix = prefix;
+            *prepared_prefix = fallback_prefix(state, prep, req, prefix);
             bridge(state, FastBridge::Script)
         }
     }
@@ -470,7 +539,15 @@ async fn ack_first_finish(
     use crate::uring::monoio_lsapi::InlineDispatch;
     let result = match dispatched {
         InlineDispatch::Response(resp, sent_at, acquire, ttfb) => {
-            record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
+            record_oncore_lsapi(
+                state,
+                &prep.ctx,
+                req,
+                &resp,
+                sent_at.elapsed(),
+                acquire,
+                ttfb,
+            );
             Ok(ack_first_settle(
                 state,
                 &prep.ctx.vhost_name,
@@ -479,6 +556,7 @@ async fn ack_first_finish(
             ))
         }
         InlineDispatch::Executed(resume) => ack_first_resume(state, prep, req, resume).await,
+        InlineDispatch::PoolTimeout { .. } => Err(hj_core::HandlerError::ServiceUnavailable),
         InlineDispatch::NotSent => Err(hj_core::HandlerError::BadGateway(
             "acknowledged request never reached PHP".into(),
         )),
@@ -1055,6 +1133,7 @@ pub(super) fn prepare_fast_lsapi(
             orig_path_override,
             vhost_idx,
             script,
+            checked_route: None,
             route_memo_until: memo_until(true, Some(cached_until), source_memo_until),
         });
     }
@@ -1193,6 +1272,7 @@ pub(super) fn prepare_fast_lsapi(
         orig_path_override,
         vhost_idx,
         script,
+        checked_route: None,
         route_memo_until: memo_until(policy.memo_ok, policy.deadline, source_memo_until),
     })
 }
@@ -1259,51 +1339,34 @@ pub(super) fn oncore_lsapi_enabled() -> bool {
 
 /// PHP counters, backend timing and the slow log for a response read on-core.
 /// `ttfb` is measured at `RespHeader` arrival so `lsapi_ttfb` stays distinct from
-/// total `lsapi_dispatch` (`sent_at.elapsed()`).
+/// total `lsapi_dispatch`. Stop the PHP clock before any wait for a pipeline worker.
 fn record_oncore_lsapi(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
     req: &Request,
     resp: &Response,
-    sent_at: std::time::Instant,
+    lsapi_elapsed: std::time::Duration,
     acquire: std::time::Duration,
     ttfb: std::time::Duration,
 ) {
-    state
-        .telemetry
-        .shard()
+    let shard = state.telemetry.shard();
+    shard
         .served_php
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let lsapi_elapsed = sent_at.elapsed();
+    shard.record_lsapi(ctx.protocol, lsapi_elapsed, Some((acquire, ttfb)));
+    if let Some(slow) = state.php_slow.as_ref()
+        && let Some(record) = slow.select(Some((acquire, ttfb)), lsapi_elapsed)
     {
-        let shard = state.telemetry.shard();
-        shard.lsapi_dispatch.record(lsapi_elapsed);
-        shard.lsapi_acquire.record(acquire);
-        shard.lsapi_ttfb.record(ttfb);
-    }
-    if let Some(slow) = state.php_slow.as_ref() {
-        let bytes = resp.body().content_length().unwrap_or(0);
-        const HDR_X_XF_CACHE_STATUS: http::HeaderName =
-            http::HeaderName::from_static("x-xf-cache-status");
-        let xf_cache = resp
-            .headers()
-            .get(&HDR_X_XF_CACHE_STATUS)
-            .and_then(|v| v.to_str().ok());
-        slow.record(
-            || {
-                crate::phpslow::PreCapture::from_request(
-                    req,
-                    lscache::request_host(req, ctx),
-                    ctx.request_id.to_string(),
-                )
-            },
-            Some((acquire, ttfb)),
-            lsapi_elapsed,
-            resp.status().as_u16(),
-            bytes,
+        record.record(
+            crate::phpslow::PreCapture::from_request(
+                req,
+                lscache::request_host(req, ctx),
+                ctx.request_id.to_string(),
+            ),
+            resp,
+            resp.body().content_length().unwrap_or(0),
             ctx.peer_ip.is_loopback(),
             "-",
-            xf_cache,
         );
     }
 }
@@ -1397,8 +1460,9 @@ fn note_handback(method: &http::Method, reason: usize) {
         http::Method::POST => 1,
         _ => 2,
     };
-    HANDBACKS[m * HANDBACK_REASONS.len() + reason]
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(counter) = HANDBACKS.get(m * HANDBACK_REASONS.len() + reason) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why an on-core response must be finished by dispatch: an index into [`HANDBACK_REASONS`].
@@ -1423,14 +1487,51 @@ fn handback_reason(state: &ServerState, status: StatusCode, headers: &http::Head
 
 /// Counter lines for `/metrics`.
 pub(crate) fn render_handbacks(out: &mut String) {
+    page_core::overlap::render(out);
+    use std::fmt::Write;
+    let _ = writeln!(
+        out,
+        "# HELP httpjet_lsapi_turn_interval Minimum releases between cross-worker PHP slot transfers, zero if disabled.\n\
+         # TYPE httpjet_lsapi_turn_interval gauge\n\
+         httpjet_lsapi_turn_interval {}\n\
+         # HELP httpjet_lsapi_slot_transfers_total PHP slots received from a backlogged serving thread.\n\
+         # TYPE httpjet_lsapi_slot_transfers_total counter\n\
+         httpjet_lsapi_slot_transfers_total {}",
+        crate::uring::monoio_lsapi::turn_interval(),
+        crate::uring::monoio_lsapi::TURNS.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP httpjet_h2_page_fifo_enabled Prefer the first ready H2 page on compression handoff.\n\
+         # TYPE httpjet_h2_page_fifo_enabled gauge\n\
+         httpjet_h2_page_fifo_enabled {}",
+        u8::from(crate::uring::bridge::h2_page_fifo())
+    );
+    let _ = writeln!(
+        out,
+        "# HELP httpjet_resume_rendered_page_enabled Reuse an approved PHP GET context on a pipeline worker.\n\
+         # TYPE httpjet_resume_rendered_page_enabled gauge\n\
+         httpjet_resume_rendered_page_enabled {}",
+        u8::from(*RESUME_PAGE)
+    );
+    out.push_str("# HELP httpjet_resumed_page_total PHP responses finalized on the pipeline with their original approved context.\n# TYPE httpjet_resumed_page_total counter\n");
+    for (proto, count) in [("h2", &RESUMED_H2), ("h3", &RESUMED_H3)] {
+        let _ = writeln!(
+            out,
+            "httpjet_resumed_page_total{{proto=\"{proto}\"}} {}",
+            count.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
     out.push_str("# HELP httpjet_oncore_handback_total On-core PHP responses handed to dispatch to finish, by method and reason.\n# TYPE httpjet_oncore_handback_total counter\n");
     for (mi, m) in HANDBACK_METHODS.iter().enumerate() {
         for (ri, r) in HANDBACK_REASONS.iter().enumerate() {
-            let n = HANDBACKS[mi * HANDBACK_REASONS.len() + ri]
-                .load(std::sync::atomic::Ordering::Relaxed);
-            out.push_str(&format!(
-                "httpjet_oncore_handback_total{{method=\"{m}\",reason=\"{r}\"}} {n}\n"
-            ));
+            let n = HANDBACKS
+                .get(mi * HANDBACK_REASONS.len() + ri)
+                .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed));
+            let _ = writeln!(
+                out,
+                "httpjet_oncore_handback_total{{method=\"{m}\",reason=\"{r}\"}} {n}"
+            );
         }
     }
 }
@@ -1500,6 +1601,45 @@ pub(super) fn finish_fast_lsapi_inner(
     ttfb: std::time::Duration,
     live_streams: usize,
 ) -> Result<Response, Response> {
+    let Finish::Here { worker, parallel } =
+        place_response(state, &prep, req, &mut resp, live_streams)
+    else {
+        return Err(resp);
+    };
+    Ok(finish_approved(
+        state,
+        &mut prep,
+        req,
+        resp,
+        PhpTiming {
+            sent_at,
+            elapsed: sent_at.elapsed(),
+            acquire,
+            ttfb,
+        },
+        Finalizer::Local(worker),
+        parallel,
+    ))
+}
+
+enum Finish {
+    Here {
+        worker: Option<h3_pages::Worker>,
+        parallel: bool,
+    },
+    /// Ready for finalization, only the CPU cost of the transform caused a handoff.
+    Page,
+    /// Cache policy, a control header, status or another operation requires full dispatch.
+    Dispatch,
+}
+
+fn place_response(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    resp: &mut Response,
+    live_streams: usize,
+) -> Finish {
     // Only clean 200 OK responses without purge/cache-control headers finalize
     // on-core; any 3xx/4xx/5xx, purge header, or cacheable X-LiteSpeed-Cache-Control
     // response (when page cache is active) goes to dispatch() so page-cache
@@ -1517,27 +1657,169 @@ pub(super) fn finish_fast_lsapi_inner(
                 && (lscache::has_control_header(resp.headers())
                     || resp.headers().contains_key(http::header::SET_COOKIE)))
     };
-    if needs_dispatch && !oncore_finish_allowed(state, req, &resp) {
+    if needs_dispatch && !oncore_finish_allowed(state, req, resp) {
         note_handback(
             req.method(),
             handback_reason(state, resp.status(), resp.headers()),
         );
-        forget_script_memo(state, &prep, req, &resp);
-        return Err(resp);
+        forget_script_memo(state, prep, req, resp);
+        return Finish::Dispatch;
     }
     // A large compressible body that would hold up this connection's other streams or the
     // core's other requests goes back via `LsapiResume`, so that Tokio compresses it off the
     // core, in the order the pages were rendered.
-    if (state.server.tuning.enable_dyn_gzip || state.server.tuning.enable_dyn_brotli)
-        && matches!(resp.body(), hj_core::Body::Full(b) if b.len() > 48 * 1024)
+    let mut page_worker = None;
+    let mut parallel_page = false;
+    // A full response uses the buffered codecs even if streaming compression
+    // is disabled. Trusted-proxy zstd can also apply without a forwarded
+    // Accept-Encoding. The final transform still checks all response policy.
+    if matches!(resp.body(), hj_core::Body::Full(b) if b.len() > 48 * 1024)
+        && state.compress.is_enabled()
         && !resp.headers().contains_key(http::header::CONTENT_ENCODING)
-        && req.headers().contains_key(http::header::ACCEPT_ENCODING)
-        && (!page_core::keeps_page(oncore_php_inflight()) || live_streams > 1)
+        && (req.headers().contains_key(http::header::ACCEPT_ENCODING)
+            || (state.compress.cf_send_zstd() && prep.ctx.trusted_proxy)
+            || prep.ctx.get_env(hj_compress::ACCEPT_ENCODING_ENV).is_some())
     {
-        note_handback(req.method(), HANDBACK_LARGE_BODY);
-        return Err(resp);
+        if prep.proto == Proto::Http3 {
+            page_worker = h3_pages::current();
+        }
+        if !page_core::keeps_page(oncore_php_inflight(), prep.proto, live_streams, page_worker) {
+            if let Some(worker) = page_worker {
+                worker.hand_back(resp);
+            }
+            note_handback(req.method(), HANDBACK_LARGE_BODY);
+            return Finish::Page;
+        }
+        parallel_page = prep.proto == Proto::Http3 && page_core::parallel_h3_pages();
     }
-    if lscache::has_control_header(resp.headers()) {
+    Finish::Here {
+        worker: page_worker,
+        parallel: parallel_page,
+    }
+}
+
+struct PhpTiming {
+    sent_at: std::time::Instant,
+    elapsed: Duration,
+    acquire: Duration,
+    ttfb: Duration,
+}
+
+/// Carry the original access decisions and environment across the thread hop.
+/// The response is still owned exclusively by LsapiResume. Never duplicate it
+/// or allow a missing response to cause another script dispatch.
+#[derive(Clone)]
+pub(crate) struct RenderedPage {
+    generation: u64,
+    prep: Recycled<PreparedFastLsapi>,
+    sent_at: std::time::Instant,
+    ttfb: Duration,
+}
+
+static RESUME_PAGE: LazyLock<bool> =
+    LazyLock::new(|| !std::env::var("HJ_RESUME_RENDERED_PAGE").is_ok_and(|v| v == "0"));
+
+fn can_resume_page(
+    state: &ServerState,
+    prep: &PreparedFastLsapi,
+    req: &Request,
+    resp: &Response,
+) -> bool {
+    let threshold = state.buffered_work.threshold();
+    matches!(prep.proto, Proto::Http2 | Proto::Http3)
+        && req.method() == http::Method::GET
+        && resp.status() == StatusCode::OK
+        && !lscache::has_control_header(resp.headers())
+        && !resp.headers().contains_key(http::header::SET_COOKIE)
+        && matches!(resp.body(), Body::Full(bytes) if threshold == 0 || (bytes.len() as u64) < threshold)
+        && *RESUME_PAGE
+}
+
+impl RenderedPage {
+    pub(super) fn matches(&self, state: &ServerState, proto: Proto) -> bool {
+        self.generation == state.generation && self.prep.proto == proto
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        state: &Arc<ServerState>,
+        proto: Proto,
+        req: &Request,
+        lsapi_resume: Option<hj_lsapi::LsapiResume>,
+    ) -> Response {
+        if !self.matches(state, proto) {
+            // Never send an executed request through routing again, even if
+            // a broken transport supplied the wrong reload snapshot.
+            return hj_core::text_response(
+                StatusCode::BAD_GATEWAY,
+                "PHP response context changed\n",
+            );
+        }
+        let outcome = lsapi_resume.and_then(|r| r.take()).or_else(|| {
+            if req.extensions().is_empty() {
+                None
+            } else {
+                req.extensions()
+                    .get::<hj_lsapi::LsapiResume>()
+                    .and_then(hj_lsapi::LsapiResume::take)
+            }
+        });
+        let Some(hj_lsapi::LsapiOutcome::Done {
+            response,
+            elapsed,
+            acquire,
+        }) = outcome
+        else {
+            return hj_core::text_response(StatusCode::BAD_GATEWAY, "missing PHP response\n");
+        };
+        let counter = if self.prep.proto == Proto::Http3 {
+            &RESUMED_H3
+        } else {
+            &RESUMED_H2
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        finish_approved(
+            state,
+            &mut self.prep,
+            req,
+            response,
+            PhpTiming {
+                sent_at: self.sent_at,
+                elapsed,
+                acquire,
+                ttfb: self.ttfb,
+            },
+            Finalizer::Pipeline,
+            false,
+        )
+    }
+}
+
+static RESUMED_H2: LazyLock<ShardedAtomic> = LazyLock::new(ShardedAtomic::default);
+static RESUMED_H3: LazyLock<ShardedAtomic> = LazyLock::new(ShardedAtomic::default);
+
+enum Finalizer {
+    Local(Option<h3_pages::Worker>),
+    Pipeline,
+}
+
+fn finish_approved(
+    state: &Arc<ServerState>,
+    prep: &mut PreparedFastLsapi,
+    req: &Request,
+    mut resp: Response,
+    timing: PhpTiming,
+    finalizer: Finalizer,
+    parallel_page: bool,
+) -> Response {
+    let PhpTiming {
+        sent_at,
+        elapsed,
+        acquire,
+        ttfb,
+    } = timing;
+    let mut controlled = lscache::has_control_header(resp.headers());
+    if controlled {
         let owner = lscache::request_session_owner(state, req.headers());
         lscache::settle_control_headers_for(state, &prep.ctx.vhost_name, resp.headers_mut(), owner);
     }
@@ -1546,7 +1828,7 @@ pub(super) fn finish_fast_lsapi_inner(
     {
         crate::script_memo::SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    record_oncore_lsapi(state, &prep.ctx, req, &resp, sent_at, acquire, ttfb);
+    record_oncore_lsapi(state, &prep.ctx, req, &resp, elapsed, acquire, ttfb);
     let shard = state.telemetry.shard();
     if shard.phase_oncore_pre_dispatch.sample() {
         let pre_dispatch = sent_at
@@ -1554,10 +1836,11 @@ pub(super) fn finish_fast_lsapi_inner(
             .saturating_sub(acquire);
         shard.phase_oncore_pre_dispatch.record(pre_dispatch);
     }
-    let finalize_sample = shard
-        .phase_oncore_finalize
-        .sample()
-        .then(std::time::Instant::now);
+    let phase = match finalizer {
+        Finalizer::Local(_) => &shard.phase_oncore_finalize,
+        Finalizer::Pipeline => &shard.phase_compress,
+    };
+    let finalize_sample = phase.sample().then(std::time::Instant::now);
     let orig_path = prep
         .orig_path_override
         .as_deref()
@@ -1582,7 +1865,8 @@ pub(super) fn finish_fast_lsapi_inner(
         // run inside `apply_error_response_headers` above: hand any purge to the
         // blocking pool and strip the control headers here.
         if lscache::has_control_header(resp.headers()) {
-            script_memo_flip(state, &prep, req, crate::script_memo::Flip::Control);
+            controlled = true;
+            script_memo_flip(state, prep, req, crate::script_memo::Flip::Control);
             let owner = lscache::request_session_owner(state, req.headers());
             lscache::defer_purges_for(state, &prep.ctx.vhost_name, resp.headers_mut(), owner);
             lscache::settle_control_headers_for(
@@ -1601,12 +1885,36 @@ pub(super) fn finish_fast_lsapi_inner(
     if req.method() == http::Method::HEAD {
         resp.extensions_mut().insert(hj_compress::HeadResponse);
     }
-    // `prepare_fast_lsapi` already gated `extensions.is_empty()` and
-    // `!sub_filter_matches`, and on-core `bridged == false` sets compression
-    // slicing threshold to 0: run expires, sync compression, CDN label strip,
-    // and Alt-Svc advertisement directly (#1288).
+    // The original preparation excluded extensions and sub_filter. A
+    // deferred page requiring sliced compression stayed on full dispatch.
     state.expires_transform.apply(&prep.ctx, &mut resp);
-    state.compress.transform_sync(&prep.ctx, &mut resp);
+    let worker = match finalizer {
+        Finalizer::Local(worker) => worker,
+        Finalizer::Pipeline if prep.proto == Proto::Http3 => {
+            resp.extensions_mut().remove::<h3_pages::Worker>()
+        }
+        Finalizer::Pipeline => None,
+    };
+    let timed = worker.map(|worker| (worker, std::time::Instant::now()));
+    // A local TCP response is normally written before the next one is
+    // ready. Avoid pinning its input or consulting the frame slot. The
+    // pipeline and a busy QUIC worker can have overlapping sends.
+    let encoded = !controlled
+        && (matches!(finalizer, Finalizer::Pipeline) || parallel_page)
+        && page_core::overlap::try_encode(state, &prep.ctx, req, &mut resp, parallel_page);
+    if !encoded {
+        if parallel_page {
+            state.compress.transform_php_page(&prep.ctx, &mut resp);
+        } else {
+            state.compress.transform_sync(&prep.ctx, &mut resp);
+        }
+    }
+    if let Some((worker, start)) = timed {
+        match finalizer {
+            Finalizer::Local(_) => worker.local(start, parallel_page),
+            Finalizer::Pipeline => worker.remote(start),
+        }
+    }
     DenyRedirectCdnTransform::apply(&prep.ctx, &mut resp);
     if prep.ctx.tls.is_some() && prep.ctx.protocol != Proto::Http3 {
         if let Some(alt) = state.alt_svc_for(prep.ctx.local_addr) {
@@ -1634,13 +1942,9 @@ pub(super) fn finish_fast_lsapi_inner(
         maybe_attach_lsapi_shared_headers(state.generation, &prep.script, &mut resp);
     }
     if let Some(t0) = finalize_sample {
-        state
-            .telemetry
-            .shard()
-            .phase_oncore_finalize
-            .record(t0.elapsed());
+        phase.record(t0.elapsed());
     }
-    Ok(record_served_response_with_vhost_idx(
+    record_served_response_with_vhost_idx(
         state,
         &prep.ctx,
         prep.proto,
@@ -1648,5 +1952,5 @@ pub(super) fn finish_fast_lsapi_inner(
         prep.req_start,
         prep.vhost_idx,
         resp,
-    ))
+    )
 }

@@ -292,9 +292,9 @@ fn try_parse_packet(
 }
 
 enum AttemptResult {
-    /// Complete inline response, its measured TTFB (`RespHeader` arrival minus `sent_at`)
-    /// and what becomes of its connection.
-    Response(Response, Duration, After),
+    /// Complete inline response, its measured TTFB (`RespHeader` arrival minus `sent_at`),
+    /// what becomes of its connection, and any worker PID hint advertised in STDERR.
+    Response(Response, Duration, After, Option<u32>),
     /// Clean pre-header EOF/reset on a reused idle socket: safe to retry once on a fresh dial.
     RetryFresh,
     /// The request was not sent: the full Tokio pipeline serves it.
@@ -351,10 +351,16 @@ struct LiveParts {
     consumed_body: Bytes,
     /// A request body was written on the socket.
     carried_body: bool,
+    /// Worker PID hint observed on this request before switching to streamed resume.
+    worker_pid_hint: Option<u32>,
 }
 
 impl LiveParts {
-    fn into_outcome(self, permit: hj_lsapi::PoolPermit) -> hj_lsapi::LsapiOutcome {
+    fn into_outcome(
+        self,
+        permit: hj_lsapi::PoolPermit,
+        worker: MonoioWorker,
+    ) -> hj_lsapi::LsapiOutcome {
         hj_lsapi::LsapiOutcome::Live(hj_lsapi::LiveResume {
             socket: self.socket,
             permit,
@@ -366,6 +372,7 @@ impl LiveParts {
             from_head: self.from_head,
             consumed_body: self.consumed_body,
             carried_body: self.carried_body,
+            worker: worker.with_pid_hint(self.worker_pid_hint),
         })
     }
 }
@@ -378,6 +385,10 @@ pub(crate) enum InlineDispatch {
     Response(Response, Instant, Duration, Duration),
     /// Nothing was sent: the full pipeline dispatches the request.
     NotSent,
+    /// Pool permit acquisition timed out on-core (`--php-children` saturated):
+    /// fail fast instead of double-queueing at the back of Tokio's semaphore for +60s,
+    /// while still letting Tokio's `cache_store` serve `stale-if-error` when configured.
+    PoolTimeout { elapsed: Duration },
     /// The request ran: the pipeline must finish this result instead of dispatching again.
     Executed(hj_lsapi::LsapiResume),
 }
@@ -431,7 +442,11 @@ pub(crate) async fn dispatch_preread_post_until_sent(
     let mut resent = 0u32;
     loop {
         let dispatched = dispatch_preread_post(target, req, ctx, script, body).await;
-        if !matches!(dispatched, InlineDispatch::NotSent) || Instant::now() >= give_up {
+        if !matches!(
+            dispatched,
+            InlineDispatch::NotSent | InlineDispatch::PoolTimeout { .. }
+        ) || Instant::now() >= give_up
+        {
             return (dispatched, resent);
         }
         resent += 1;
@@ -471,6 +486,29 @@ static LOCAL_HANDOFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("HJ_LSAPI_LOCAL_HANDOFF").is_none_or(|v| v != "0")
 });
 
+/// When a busy worker has this many local waiters, a worker with no
+/// active PHP requests can ask it for a turn. No protocol gets priority.
+const BACKLOG: usize = 8;
+
+/// At most one handoff per interval of releases from a busy core.
+/// Zero restores the previous local handoff and semaphore queues.
+pub(crate) fn turn_interval() -> u8 {
+    static INTERVAL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        if !*LOCAL_HANDOFF {
+            return 0;
+        }
+        std::env::var("HJ_LSAPI_TURN_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|&n| n == 0 || n >= 2)
+            .unwrap_or(8)
+    });
+    *INTERVAL
+}
+
+pub(crate) static TURNS: std::sync::LazyLock<crate::state::ShardedAtomic> =
+    std::sync::LazyLock::new(crate::state::ShardedAtomic::default);
+
 /// What one serving core holds of a pool's slots, and its requests that wait for one.
 ///
 /// A slot released to the pool-wide queue usually wakes a request on another core: once every
@@ -482,6 +520,8 @@ struct CoreShare {
     pool: Arc<LsapiPool>,
     held: Cell<usize>,
     waiters: RefCell<VecDeque<Rc<Waiter>>>,
+    cooldown: Cell<u8>,
+    interval: u8,
 }
 
 struct Waiter {
@@ -505,6 +545,8 @@ impl CoreShare {
                 pool: Arc::clone(pool),
                 held: Cell::new(0),
                 waiters: RefCell::default(),
+                cooldown: Cell::new(0),
+                interval: turn_interval(),
             });
             shares.push(Rc::clone(&share));
             share
@@ -517,6 +559,9 @@ impl CoreShare {
             self.pool.waiting_cores().fetch_add(1, Ordering::Relaxed);
         }
         waiters.push_back(waiter);
+        if waiters.len() == BACKLOG && self.interval != 0 {
+            self.pool.backlogged_cores().fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn remove(
@@ -525,11 +570,13 @@ impl CoreShare {
     ) -> Option<Rc<Waiter>> {
         let mut waiters = self.waiters.borrow_mut();
         let at = at(&waiters)?;
-        let removed = waiters.remove(at);
+        let removed = waiters.remove(at)?;
         if waiters.is_empty() {
             self.pool.waiting_cores().fetch_sub(1, Ordering::Relaxed);
+        } else if waiters.len() == BACKLOG - 1 && self.interval != 0 {
+            self.pool.backlogged_cores().fetch_sub(1, Ordering::Relaxed);
         }
-        removed
+        Some(removed)
     }
 
     /// Whether this core keeps a slot it gives up. The count includes that slot.
@@ -577,8 +624,24 @@ impl LeasedPermit<'_> {
     }
 
     /// Give up a slot whose socket, if any, is already parked.
-    fn release(self) {
+    fn release(mut self) {
         let share = Rc::clone(&self.share.0);
+        if let Some(left) = share.cooldown.get().checked_sub(1) {
+            share.cooldown.set(left);
+        } else if share.interval != 0
+            && matches!(self.permit, MonoioPermit::Borrowed(_))
+            && share.waiters.borrow().len() >= BACKLOG
+        {
+            // A transferred permit is owned, so it cannot pass between
+            // workers again before returning to the semaphore.
+            match share.pool.pass_monoio_turn(self.permit) {
+                Some(permit) => self.permit = permit,
+                None => {
+                    share.cooldown.set(share.interval - 1);
+                    return;
+                }
+            }
+        }
         if share.within_share()
             && let Some(next) = share.remove(|waiters| (!waiters.is_empty()).then_some(0))
         {
@@ -598,6 +661,9 @@ impl Drop for Queued<'_> {
     fn drop(&mut self) {
         self.share
             .remove(|waiters| waiters.iter().position(|w| Rc::ptr_eq(w, &self.waiter)));
+        if let Some(leased) = self.waiter.granted.take() {
+            leased.release();
+        }
     }
 }
 
@@ -608,9 +674,23 @@ async fn queue_for_permit<'a>(
 ) -> Result<LeasedPermit<'a>, hj_lsapi::PoolError> {
     let mut global = pin!(pool.acquire_monoio_permit());
     let mut queued: Option<Queued> = None;
+    let mut turn: Option<tokio::sync::oneshot::Receiver<hj_lsapi::PoolPermit>> = None;
     poll_fn(|cx| {
         if let Some(leased) = queued.as_ref().and_then(|q| q.waiter.granted.take()) {
             return Poll::Ready(Ok(leased));
+        }
+        if let Some(receiver) = &mut turn {
+            match std::pin::Pin::new(receiver).poll(cx) {
+                Poll::Ready(Ok(permit)) => {
+                    TURNS.fetch_add(1, Ordering::Relaxed);
+                    return Poll::Ready(Ok(LeasedPermit {
+                        permit: MonoioPermit::Owned(permit),
+                        share: HeldSlot::new(Rc::clone(share)),
+                    }));
+                }
+                Poll::Ready(Err(_)) => turn = None,
+                Poll::Pending => {}
+            }
         }
         if let Poll::Ready(permit) = global.as_mut().poll(cx) {
             return Poll::Ready(permit.map(|permit| LeasedPermit {
@@ -622,6 +702,23 @@ async fn queue_for_permit<'a>(
             Some(queued) => queued.waiter.waker.borrow_mut().clone_from(cx.waker()),
             None if !*LOCAL_HANDOFF => {}
             None => {
+                if share.interval != 0 && share.held.get() == 0 && share.waiters.borrow().is_empty()
+                {
+                    turn = pool.request_monoio_turn();
+                    if let Some(receiver) = &mut turn {
+                        match std::pin::Pin::new(receiver).poll(cx) {
+                            Poll::Ready(Ok(permit)) => {
+                                TURNS.fetch_add(1, Ordering::Relaxed);
+                                return Poll::Ready(Ok(LeasedPermit {
+                                    permit: MonoioPermit::Owned(permit),
+                                    share: HeldSlot::new(Rc::clone(share)),
+                                }));
+                            }
+                            Poll::Ready(Err(_)) => turn = None,
+                            Poll::Pending => {}
+                        }
+                    }
+                }
                 let waiter = Rc::new(Waiter {
                     granted: Cell::new(None),
                     waker: RefCell::new(cx.waker().clone()),
@@ -643,6 +740,9 @@ async fn dispatch_inline(
     body: Option<&bytes::Bytes>,
     mut sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> InlineDispatch {
+    if !target.handler.is_admitted_fast() {
+        return InlineDispatch::NotSent;
+    }
     let mut begin = take_begin_buf();
     let encoded = match body {
         None => target
@@ -668,7 +768,6 @@ async fn dispatch_inline(
     let is_head = req.method() == http::Method::HEAD;
     let read_timeout = target.handler.read_timeout_duration();
     let max_process_time = target.handler.max_process_time_duration();
-    let generation = target.pool.generation();
 
     // Acquire a global `max_conns` permit shared with the Tokio pool so total
     // concurrent + idle sockets never exceed `--php-children` (#896).
@@ -693,7 +792,13 @@ async fn dispatch_inline(
             .await
             {
                 Ok(Ok(p)) => p,
-                _ => {
+                Err(()) => {
+                    return_begin_buf(begin);
+                    return InlineDispatch::PoolTimeout {
+                        elapsed: acq_start.elapsed(),
+                    };
+                }
+                Ok(Err(_)) => {
                     return_begin_buf(begin);
                     return InlineDispatch::NotSent;
                 }
@@ -702,6 +807,10 @@ async fn dispatch_inline(
             (p, now, now.saturating_duration_since(acq_start))
         }
     };
+    target.pool.note_monoio_inflight();
+    // Read after the wait. PHP may have been reloaded meanwhile, and a socket
+    // released under the older generation is dropped instead of pooled.
+    let generation = target.pool.generation();
     let shard = worker_lsapi_shard();
     for attempt in 0..2u8 {
         let (stream, worker, reused) = if attempt == 0 {
@@ -712,8 +821,13 @@ async fn dispatch_inline(
                 (s, worker, true)
             } else {
                 match connect_with_eagain_retry(&target.socket_path).await {
-                    Ok(s) => (s, MonoioWorker::default(), false),
-                    Err(_) => {
+                    Ok(s) => {
+                        target.pool.note_monoio_dial_success();
+                        (s, MonoioWorker::default(), false)
+                    }
+                    Err(e) => {
+                        target.pool.note_monoio_dial_error(&e);
+                        permit.release();
                         return_begin_buf(begin);
                         return InlineDispatch::NotSent;
                     }
@@ -721,8 +835,13 @@ async fn dispatch_inline(
             }
         } else {
             match connect_with_eagain_retry(&target.socket_path).await {
-                Ok(s) => (s, MonoioWorker::default(), false),
-                Err(_) => {
+                Ok(s) => {
+                    target.pool.note_monoio_dial_success();
+                    (s, MonoioWorker::default(), false)
+                }
+                Err(e) => {
+                    target.pool.note_monoio_dial_error(&e);
+                    permit.release();
                     return_begin_buf(begin);
                     return InlineDispatch::NotSent;
                 }
@@ -745,19 +864,26 @@ async fn dispatch_inline(
         .await;
         begin = returned_buf;
         match result {
-            AttemptResult::Response(resp, ttfb, after) => {
+            AttemptResult::Response(resp, ttfb, after, worker_pid_hint) => {
                 return_begin_buf(begin);
                 let carried_body = body.is_some();
+                let worker = worker.with_pid_hint(worker_pid_hint);
+                let effective_pid_hint = worker.pid_hint();
                 let release = move |stream| MonoioRelease {
                     stream,
                     worker,
+                    worker_pid_hint: effective_pid_hint,
                     generation,
                     shard,
                     carried_body,
                 };
                 match after {
-                    After::Close => permit.release(),
+                    After::Close => {
+                        target.pool.note_monoio_inline();
+                        permit.release();
+                    }
                     After::Release(stream) => {
+                        target.pool.note_monoio_inline();
                         permit.park_and_release(release(into_std_stream(stream)));
                     }
                     After::Drain(stream, tail) => {
@@ -772,18 +898,31 @@ async fn dispatch_inline(
                 }
                 return InlineDispatch::Response(resp, now, acquire, ttfb);
             }
-            AttemptResult::RetryFresh if reused && attempt == 0 && !begin.is_empty() => continue,
-            AttemptResult::RetryFresh | AttemptResult::Fallback => {
+            AttemptResult::RetryFresh if reused && attempt == 0 && !begin.is_empty() => {
+                target.pool.note_monoio_reset_replay(false);
+                continue;
+            }
+            AttemptResult::RetryFresh => {
+                if attempt > 0 {
+                    target.pool.note_monoio_reset_replay(true);
+                }
+                permit.release();
+                return_begin_buf(begin);
+                return InlineDispatch::NotSent;
+            }
+            AttemptResult::Fallback => {
+                permit.release();
                 return_begin_buf(begin);
                 return InlineDispatch::NotSent;
             }
             AttemptResult::Executed(executed) => {
                 return_begin_buf(begin);
-                let outcome = finish_executed(executed, target, permit);
+                let outcome = finish_executed(executed, target, permit, worker);
                 return InlineDispatch::Executed(hj_lsapi::LsapiResume::new(outcome));
             }
         }
     }
+    permit.release();
     return_begin_buf(begin);
     InlineDispatch::NotSent
 }
@@ -795,10 +934,11 @@ fn finish_executed(
     executed: Executed,
     target: &MonoioPoolTarget,
     permit: LeasedPermit<'_>,
+    worker: MonoioWorker,
 ) -> hj_lsapi::LsapiOutcome {
     match executed {
         Executed::Failed { err, elapsed } => hj_lsapi::LsapiOutcome::Failed { err, elapsed },
-        Executed::Live(live) => live.into_outcome(permit.permit.into_owned(&target.pool)),
+        Executed::Live(live) => live.into_outcome(permit.permit.into_owned(&target.pool), worker),
     }
 }
 
@@ -1168,6 +1308,7 @@ async fn run_once(
 
     // 1. Read until RESP_HEADER and parse straight into `http::Response` head.
     let mut accept_worker_pid = true;
+    let mut worker_pid_hint: Option<u32> = None;
     let ((mut response, enforced_len, unbuffered), head_at) = loop {
         head_from = pos;
         match try_parse_packet(&acc, pos) {
@@ -1197,6 +1338,7 @@ async fn run_once(
                         if accept_worker_pid {
                             accept_worker_pid = false;
                             if let Some(pid) = hj_lsapi::handler::lsapi_worker_pid(body_slice) {
+                                worker_pid_hint = Some(pid);
                                 hj_lsapi::pool::record_known_lsphp_pid(pid);
                                 pos = next_pos;
                                 continue;
@@ -1309,6 +1451,7 @@ async fn run_once(
             from_head: Bytes::from(from_head),
             consumed_body,
             carried_body: request_body.is_some(),
+            worker_pid_hint,
         }))
     };
 
@@ -1360,13 +1503,13 @@ async fn run_once(
                                         && (len as usize) > body_slice.len()
                                         && (len as usize) <= MAX_BODY_CAP
                                     {
-                                        let mut buf = hj_core::BODY_BUFS
-                                            .take_buf(len as usize, hj_core::BODY_BUF_CAP);
+                                        let mut buf =
+                                            hj_core::recycle::take_sized_body(len as usize);
                                         buf.extend_from_slice(body_slice);
                                         body_acc = BodyAcc::Multi(buf);
                                     } else if body_slice.len() > 2048 {
-                                        let mut buf = hj_core::BODY_BUFS
-                                            .take_buf(body_slice.len(), hj_core::BODY_BUF_CAP);
+                                        let mut buf =
+                                            hj_core::recycle::take_open_body(body_slice.len());
                                         buf.extend_from_slice(body_slice);
                                         body_acc = BodyAcc::Multi(buf);
                                     } else {
@@ -1374,12 +1517,13 @@ async fn run_once(
                                     }
                                 }
                                 BodyAcc::One(first) => {
-                                    let cap = enforced_len
-                                        .map(|l| (l as usize).min(MAX_BODY_CAP))
-                                        .unwrap_or(0)
-                                        .max(first.len() + body_slice.len());
-                                    let mut buf =
-                                        hj_core::BODY_BUFS.take_buf(cap, hj_core::BODY_BUF_CAP);
+                                    let have = first.len() + body_slice.len();
+                                    let mut buf = match enforced_len {
+                                        Some(len) => hj_core::recycle::take_sized_body(
+                                            (len as usize).min(MAX_BODY_CAP).max(have),
+                                        ),
+                                        None => hj_core::recycle::take_open_body(have),
+                                    };
                                     buf.extend_from_slice(first);
                                     buf.extend_from_slice(body_slice);
                                     body_acc = BodyAcc::Multi(buf);
@@ -1506,7 +1650,10 @@ async fn run_once(
         Body::Full(body)
     };
     let ttfb = head_at.saturating_duration_since(sent_at);
-    (AttemptResult::Response(response, ttfb, after), begin_buf)
+    (
+        AttemptResult::Response(response, ttfb, after, worker_pid_hint),
+        begin_buf,
+    )
 }
 
 #[cfg(test)]
@@ -1561,6 +1708,135 @@ mod tests {
         LeasedPermit {
             permit: MonoioPermit::Borrowed(pool.try_acquire_monoio_permit().expect("a free slot")),
             share: HeldSlot::new(Rc::clone(share)),
+        }
+    }
+
+    fn transfer_share(pool: &Arc<LsapiPool>) -> Rc<CoreShare> {
+        Rc::new(CoreShare {
+            pool: pool.clone(),
+            held: Cell::new(0),
+            waiters: RefCell::default(),
+            cooldown: Cell::new(0),
+            interval: 8,
+        })
+    }
+
+    #[test]
+    fn a_busy_worker_can_pass_one_real_slot_to_an_idle_worker() {
+        let pool = Arc::new(LsapiPool::new("/nonexistent", 2, Duration::from_secs(1)));
+        let share = transfer_share(&pool);
+        let first = slot(&pool, &share);
+        let second = slot(&pool, &share);
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let mut requests: Vec<_> = (0..BACKLOG)
+            .map(|_| Box::pin(queue_for_permit(&pool, &share)))
+            .collect();
+        for r in &mut requests {
+            assert!(pool.request_monoio_turn().is_none());
+            assert!(r.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(pool.backlogged_cores().load(Ordering::Relaxed), 1);
+        std::thread::scope(|scope| {
+            let (registered, ready) = std::sync::mpsc::channel();
+            let (sent, receive) = std::sync::mpsc::channel();
+            let pool = &pool;
+            let task = scope.spawn(move || {
+                let idle = transfer_share(pool);
+                let signal = Arc::new(Woken(Default::default()));
+                let waker = Waker::from(Arc::clone(&signal));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut wait = pin!(queue_for_permit(pool, &idle));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                registered.send(()).unwrap();
+                receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(signal.0.load(Ordering::Relaxed));
+                let Poll::Ready(Ok(slot)) = wait.as_mut().poll(&mut cx) else {
+                    panic!("the idle serving core did not receive a turn");
+                };
+                assert!(matches!(slot.permit, MonoioPermit::Owned(_)));
+                assert_eq!(idle.held.get(), 1);
+                assert!(pool.try_acquire_monoio_permit().is_none());
+                slot.release();
+                assert_eq!(idle.held.get(), 0);
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            first.release();
+            sent.send(()).unwrap();
+            task.join().unwrap();
+        });
+        assert_eq!(share.cooldown.get(), 7);
+        let third = transfer_share(&pool);
+        let mut wait = Box::pin(queue_for_permit(&pool, &third));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        second.release();
+        assert!(wait.as_mut().poll(&mut cx).is_pending(), "cooldown");
+        assert!(requests[0].as_mut().poll(&mut cx).is_ready());
+        assert_eq!(pool.backlogged_cores().load(Ordering::Relaxed), 0);
+        drop(wait);
+        drop(requests);
+        assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 0);
+        assert_eq!(pool.inflight(), 0);
+    }
+
+    #[test]
+    fn a_turn_cannot_pass_through_a_second_worker_or_cross_pools() {
+        let pool = Arc::new(LsapiPool::new("/first", 1, Duration::from_secs(1)));
+        let other = LsapiPool::new("/second", 1, Duration::from_secs(1));
+        let busy = transfer_share(&pool);
+        let held = slot(&pool, &busy).into_owned();
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let mut pending: Vec<_> = (0..BACKLOG)
+            .map(|_| Box::pin(queue_for_permit(&pool, &busy)))
+            .collect();
+        for request in &mut pending {
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(other.request_monoio_turn().is_none());
+        let mut request = pool.request_monoio_turn().unwrap();
+        held.release();
+        assert!(std::pin::Pin::new(&mut request).poll(&mut cx).is_pending());
+        assert!(pending[0].as_mut().poll(&mut cx).is_ready());
+        drop(pending);
+        assert_eq!(pool.inflight(), 0);
+        assert_eq!(other.inflight(), 0);
+    }
+
+    #[test]
+    fn cancellation_on_either_side_of_a_turn_releases_exactly_one_slot() {
+        for before in [false, true] {
+            let pool = Arc::new(LsapiPool::new("/nonexistent", 1, Duration::from_secs(1)));
+            let busy = transfer_share(&pool);
+            let idle = transfer_share(&pool);
+            let held = slot(&pool, &busy);
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            let mut pending: Vec<_> = (0..BACKLOG)
+                .map(|_| Box::pin(queue_for_permit(&pool, &busy)))
+                .collect();
+            for request in &mut pending {
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+            }
+            let mut waiting = Box::pin(queue_for_permit(&pool, &idle));
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            if before {
+                drop(waiting);
+                held.release();
+                assert_eq!(busy.cooldown.get(), 0);
+            } else {
+                held.release();
+                assert!(pending[0].as_mut().poll(&mut cx).is_pending());
+                drop(waiting);
+            }
+            let Poll::Ready(Ok(permit)) = pending[0].as_mut().poll(&mut cx) else {
+                panic!("the global queue did not recover its slot");
+            };
+            drop(pending);
+            assert_eq!(pool.waiting_cores().load(Ordering::Relaxed), 0);
+            assert_eq!(pool.backlogged_cores().load(Ordering::Relaxed), 0);
+            assert!(pool.try_acquire_monoio_permit().is_none());
+            drop(permit);
+            let last = pool.try_acquire_monoio_permit().unwrap();
+            assert!(pool.try_acquire_monoio_permit().is_none());
+            drop(last);
         }
     }
 
@@ -1845,6 +2121,7 @@ mod tests {
         match result {
             InlineDispatch::Response(..) => "response",
             InlineDispatch::NotSent => "not sent",
+            InlineDispatch::PoolTimeout { .. } => "pool timeout",
             InlineDispatch::Executed(_) => "executed",
         }
     }
@@ -2197,6 +2474,7 @@ mod tests {
                 MonoioRelease {
                     stream: client,
                     worker: MonoioWorker::default(),
+                    worker_pid_hint: None,
                     generation: target.pool.generation(),
                     shard: worker_lsapi_shard(),
                     carried_body: false,
@@ -2326,6 +2604,43 @@ mod tests {
                 backend.report(),
                 (1, 2),
                 "two requests on one pooled connection, none left over"
+            );
+            let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// PHP is reloaded while a request waits for a slot. Its connection belongs to the new
+    /// workers, so the next request finds it in the pool.
+    #[test]
+    fn a_request_queued_across_a_reload_leaves_its_socket_for_the_next_one() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let backend = mock_lsphp("reload", |_n, conn| {
+                let mut out = Vec::new();
+                put_packet(
+                    &mut out,
+                    PacketType::RespHeader,
+                    &resp_header_body(200, &[("Content-Type", "text/plain")]),
+                );
+                put_packet(&mut out, PacketType::RespStream, b"ok");
+                put_packet(&mut out, PacketType::RespEnd, b"");
+                conn.send(&out);
+            });
+            let target = target(&backend.path);
+            let held: Vec<_> =
+                std::iter::from_fn(|| target.pool.try_acquire_monoio_permit()).collect();
+            let reload = async {
+                monoio::time::sleep(Duration::from_millis(30)).await;
+                target.pool.bump_generation(1);
+                drop(held);
+            };
+            let (first, ()) = monoio::join!(dispatch(&target, "GET"), reload);
+            assert_eq!(describe(&first), "response");
+            assert_eq!(describe(&dispatch(&target, "GET").await), "response");
+            assert_eq!(
+                backend.report(),
+                (1, 2),
+                "the second request must reuse the connection"
             );
             let _ = std::fs::remove_file(&backend.path);
         });

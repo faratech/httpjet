@@ -37,7 +37,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE/.ci-guix/inputs:/inputs:ro" \
             --volume "$GITHUB_WORKSPACE/.ci-guix/output:/work" \
             --env "HTTPJET_TEST_ARCH=$HTTPJET_TEST_ARCH" --entrypoint /bin/bash \
-            rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea -c '
+            rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d -c '
           set -euo pipefail
           python3 -B /inputs/guix_bootstrap.py --inside-builder --architecture "$HTTPJET_TEST_ARCH" --receipt /work/bootstrap.json
           export GUIX_PROFILE=/var/guix/profiles/per-user/root/current-guix

@@ -1182,6 +1182,9 @@ impl LsphpSupervisor {
     /// Is the child still alive? `Ok(true)` = running, `Ok(false)` = exited.
     pub fn is_alive(&self) -> io::Result<bool> {
         let mut guard = self.inner.lock();
+        if matches!(guard.state, WorkerState::Starting | WorkerState::Draining) {
+            return Ok(guard.child.is_some());
+        }
         match guard.child.as_mut() {
             Some(child) => match child.try_wait()? {
                 Some(_status) => Ok(false),
@@ -1506,21 +1509,42 @@ impl LsphpSupervisor {
             return Err(error);
         }
 
-        let (candidate_child, candidate_marker) = candidate.into_parts();
-        let promoted_marker = candidate_marker.clone();
-        let (mut old, committed_old_marker, generation) = {
+        let swap = {
             let mut inner = self.inner.lock();
-            let old = inner.child.replace(candidate_child).expect("checked above");
-            let committed_old_marker = inner
-                .child_marker
-                .replace(candidate_marker)
-                .expect("checked above");
-            let generation = inner.generation + 1;
-            inner.generation = generation;
-            inner.restart_failures = 0;
-            inner.last_restart = Instant::now();
-            inner.state = WorkerState::Good;
-            (old, committed_old_marker, generation)
+            match (inner.child.take(), inner.child_marker.take()) {
+                (Some(old), Some(committed_old_marker))
+                    if old.id() == Some(old_master) && committed_old_marker == old_marker =>
+                {
+                    let (candidate_child, candidate_marker) = candidate.into_parts();
+                    let promoted_marker = candidate_marker.clone();
+                    inner.child = Some(candidate_child);
+                    inner.child_marker = Some(candidate_marker);
+                    let generation = inner.generation + 1;
+                    inner.generation = generation;
+                    inner.restart_failures = 0;
+                    inner.last_restart = Instant::now();
+                    inner.state = WorkerState::Good;
+                    Ok((old, committed_old_marker, promoted_marker, generation))
+                }
+                (old, marker) => {
+                    inner.child = old;
+                    inner.child_marker = marker;
+                    Err(candidate)
+                }
+            }
+        };
+        let (mut old, committed_old_marker, promoted_marker, generation) = match swap {
+            Ok(committed) => committed,
+            Err(mut candidate) => {
+                drop(quiesced);
+                let error = io::Error::other("old lsphp generation changed before reload commit");
+                if let Err(cleanup_error) = self.discard_candidate(&mut candidate).await {
+                    return Err(io::Error::other(format!(
+                        "{error}; candidate cleanup also failed ({cleanup_error})"
+                    )));
+                }
+                return Err(error);
+            }
         };
         state_rollback.disarm();
         let mut retired = RetiredMarkerGuard::new(&self.inner, committed_old_marker);
@@ -1723,7 +1747,7 @@ fn readiness_dir(cfg: &SupervisorConfig) -> (PathBuf, bool) {
 impl ReadinessScript {
     fn create(cfg: &SupervisorConfig, master_pid: u32) -> io::Result<Self> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         if cfg.jail.chroot.is_some() {
             return Err(io::Error::new(
@@ -1747,11 +1771,16 @@ impl ReadinessScript {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o444)
+            .mode(0o400)
             .open(&path)?;
+        let script = Self { path };
         file.write_all(b"<?php echo getmypid();")?;
+        // The dropped worker must read this fixed, non-secret probe even
+        // when the supervisor inherited umask 077. Change only our new
+        // descriptor, never the process umask or a reopened temporary path.
+        file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
         file.sync_all()?;
-        Ok(Self { path })
+        Ok(script)
     }
 }
 
@@ -3822,6 +3851,25 @@ while True:
         drop(script);
         assert!(!stale.exists(), "the script is removed when dropped");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_script_remains_worker_readable_under_strict_umask() {
+        // A process-wide umask change would race the other tests.
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077; exec \"$1\" readiness_script_prefers_the_private_socket_dir",
+                "probe",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
     }
 
     /// A socket directory the privilege-dropped workers cannot traverse (a root 0700

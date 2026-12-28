@@ -18,9 +18,10 @@ pub struct CompletionPort {
 
 impl CompletionPort {
     pub fn new(value: u32) -> std::io::Result<Self> {
-        let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, 0, 0, value) };
+        let handle =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, value) };
 
-        if handle == 0 {
+        if handle.is_null() {
             Err(std::io::Error::last_os_error())
         } else {
             Ok(Self { handle })
@@ -30,7 +31,7 @@ impl CompletionPort {
     pub fn add_handle(&self, token: usize, handle: HANDLE) -> std::io::Result<()> {
         let result = unsafe { CreateIoCompletionPort(handle, self.handle, token, 0) };
 
-        if result == 0 {
+        if result.is_null() {
             Err(std::io::Error::last_os_error())
         } else {
             Ok(())

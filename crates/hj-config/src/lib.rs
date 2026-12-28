@@ -54,12 +54,45 @@ mod integration_tests {
     }
 
     #[test]
-    fn parses_live_server_config() {
-        if !live_config_available() {
-            eprintln!("skipping: live LSWS config not present");
-            return;
-        }
-        let cfg = load(LSWS_ROOT).expect("load live config");
+    fn parses_reference_server_config() {
+        // Keep coverage on machines without a LiteSpeed installation and
+        // on origins which map only explicit names or use different backends.
+        let xml = r#"<httpServerConfig>
+          <tuning><maxConnections>65000</maxConnections></tuning>
+          <quic><quicEnable>1</quicEnable></quic>
+          <security><accessControl><allow>192.0.2.0/24T</allow></accessControl></security>
+          <extProcessorList>
+            <extProcessor><name>php8</name><type>lsapi</type>
+              <address>uds://run/example-php.sock</address><backlog>512</backlog>
+            </extProcessor>
+            <extProcessor><name>backend</name><type>proxy</type>
+              <address>127.0.0.1:8002</address>
+            </extProcessor>
+          </extProcessorList>
+          <phpConfig><backlog>4096</backlog><phpHandler><id>php</id>
+            <command>/usr/local/bin/lsphp</command><suffixes>html</suffixes>
+          </phpHandler></phpConfig>
+          <virtualHostList><virtualHost><name>example.test</name>
+            <vhRoot>$SERVER_ROOT/site</vhRoot><configFile>conf/example.xml</configFile>
+          </virtualHost></virtualHostList>
+          <listenerList>
+            <listener><name>Default</name><address>127.0.0.1:80</address></listener>
+            <listener><name>TLS</name><address>127.0.0.1:443</address><secure>1</secure>
+              <certFile>conf/site.crt</certFile><keyFile>conf/site.key</keyFile>
+              <clientVerify>2</clientVerify><CACertFile>conf/cloudflare.crt</CACertFile>
+              <vhostMapList><vhostMap><vhost>example.test</vhost><domain>*</domain></vhostMap></vhostMapList>
+            </listener>
+          </listenerList>
+        </httpServerConfig>"#;
+        let vhosts = std::collections::BTreeMap::from([(
+            "example.test".into(),
+            "<virtualHostConfig><docRoot>$VH_ROOT/public</docRoot></virtualHostConfig>".into(),
+        )]);
+        let parse =
+            |text: &str| parse_bundle(std::path::Path::new("/example"), text, &vhosts, "").unwrap();
+        let cfg = parse(xml);
+        let no_backlog = parse(&xml.replace("<backlog>4096</backlog>", ""));
+        assert_eq!(no_backlog.php_config.unwrap().backlog, 1024);
 
         // Listeners: Default (:80) and TLS (:443, mTLS).
         assert!(
@@ -101,29 +134,13 @@ mod integration_tests {
         assert!(
             cfg.ext_processors.iter().any(|e| e.kind == ExtKind::Proxy
                 && matches!(&e.address, ExtAddress::Tcp(sa) if sa.port() == 8002)),
-            "mcp-api proxy backend on :8002 expected"
+            "proxy backend on :8002 expected"
         );
 
         // PHP handler maps both php AND html (the static-server trap).
         let php_cfg = cfg.php_config.as_ref().expect("phpConfig present");
-        // The backlog must track whatever the live XML's <phpConfig> declares
-        // (default 1024 when absent) WITHOUT pinning the operator-tunable value
-        // into the test suite. Scope the scan to the <phpConfig> block: the
-        // config carries unrelated <backlog> elements (extProcessor, rails).
-        let raw_config =
-            std::fs::read_to_string(std::path::Path::new(LSWS_ROOT).join("conf/httpd_config.xml"))
-                .expect("read live config XML");
-        let expected_backlog = raw_config
-            .split_once("<phpConfig>")
-            .and_then(|(_, rest)| rest.split_once("</phpConfig>"))
-            .and_then(|(block, _)| block.split_once("<backlog>"))
-            .and_then(|(_, rest)| rest.split_once("</backlog>"))
-            .and_then(|(value, _)| value.trim().parse::<u32>().ok())
-            .unwrap_or(1024);
-        assert_eq!(
-            php_cfg.backlog, expected_backlog,
-            "PHP backlog must flow from the live XML's <phpConfig> (or default to 1024)"
-        );
+        // The PHP setting is independent of an external processor's backlog.
+        assert_eq!(php_cfg.backlog, 4096);
         assert!(
             php_cfg.suffixes.iter().any(|s| s == "html"),
             ".html handled as PHP"
@@ -137,10 +154,10 @@ mod integration_tests {
         assert_eq!(cfg.tuning.max_connections, 65000);
         assert!(cfg.quic_enable, "QUIC enabled server-wide");
 
-        // Access control should include Cloudflare trusted ranges.
+        // A T suffix marks the configured range as trusted.
         assert!(
             cfg.security.access_control.iter().any(|r| r.trusted),
-            "trusted (T) Cloudflare CIDRs expected"
+            "trusted (T) CIDR expected"
         );
     }
 

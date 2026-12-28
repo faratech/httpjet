@@ -30,6 +30,8 @@ struct Client {
     pend_every: usize,
     /// This write call fails with a connection reset.
     fail_call: Option<usize>,
+    /// Allow `writev` for opt-in owned-ciphertext batch tests.
+    allow_writev: bool,
 }
 
 impl Client {
@@ -125,8 +127,28 @@ impl AsyncWriteRent for MemoryIo {
         (Ok(n), buf)
     }
 
-    async fn writev<T: IoVecBuf>(&mut self, _buf: T) -> BufResult<usize, T> {
-        panic!("the TLS adapter flushes ciphertext with write_all")
+    async fn writev<T: IoVecBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let allow_writev = self.0.borrow().allow_writev;
+        if !allow_writev {
+            panic!("the TLS adapter flushes ciphertext with write_all");
+        }
+        let ptr = buf.read_iovec_ptr();
+        let count = buf.read_iovec_len();
+        let mut combined = Vec::new();
+        for idx in 0..count {
+            // SAFETY: `IoVecBuf` owns `count` readable descriptors for this call.
+            let iov = unsafe { &*ptr.add(idx) };
+            if iov.iov_len > 0 {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len) };
+                combined.extend_from_slice(slice);
+            }
+        }
+        let mut client = self.0.borrow_mut();
+        client.calls += 1;
+        client.writes += 1;
+        client.deliver(&combined);
+        (Ok(combined.len()), buf)
     }
 
     async fn flush(&mut self) -> io::Result<()> {
@@ -150,6 +172,17 @@ async fn handshake(
 async fn handshake_with_tickets(
     version: &'static rustls::SupportedProtocolVersion,
     tickets: usize,
+) -> (
+    monoio_rustls::ServerTlsStream<MemoryIo>,
+    Rc<RefCell<Client>>,
+) {
+    handshake_with_options(version, tickets, false).await
+}
+
+async fn handshake_with_options(
+    version: &'static rustls::SupportedProtocolVersion,
+    tickets: usize,
+    owned_ciphertext: bool,
 ) -> (
     monoio_rustls::ServerTlsStream<MemoryIo>,
     Rc<RefCell<Client>>,
@@ -194,8 +227,10 @@ async fn handshake_with_tickets(
         max_write: usize::MAX,
         pend_every: 0,
         fail_call: None,
+        allow_writev: owned_ciphertext,
     }));
-    let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server));
+    let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server))
+        .with_owned_ciphertext_writes(owned_ciphertext);
     let stream = acceptor.accept(MemoryIo(client.clone())).await.unwrap();
     assert!(!client.borrow().tls.is_handshaking());
     (stream, client)
@@ -380,6 +415,31 @@ fn socket_error_mid_batch_is_returned_by_the_next_write() {
                 calls,
                 "split={split}: the stored error is returned without a socket write"
             );
+        });
+    }
+}
+
+#[test]
+fn owned_ciphertext_handshake_flushes_server_flight_with_writev_and_holds_no_buffer() {
+    let mut runtime = super::build_core_runtime().unwrap();
+    for (tickets, expected_writes) in [(0, 1), (2, 2)] {
+        runtime.block_on(async {
+            let (mut stream, client) =
+                handshake_with_options(&rustls::version::TLS13, tickets, true).await;
+            assert_eq!(
+                client.borrow().writes,
+                expected_writes,
+                "tickets={tickets}: owned-ciphertext handshake flushes each flight in one vectored write"
+            );
+            assert!(
+                !stream.holds_write_buffer(),
+                "tickets={tickets}: owned-ciphertext handshake never allocates an idle write buffer"
+            );
+            let body = pattern(40 * 1024);
+            let (written, _) = stream.write(body.clone()).await;
+            assert_eq!(written.unwrap(), body.len());
+            assert_eq!(client.borrow().plaintext, body);
+            assert!(!stream.holds_write_buffer());
         });
     }
 }

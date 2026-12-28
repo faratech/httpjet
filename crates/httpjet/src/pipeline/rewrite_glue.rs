@@ -1087,6 +1087,56 @@ pub(crate) fn page_cache_header_vary(
     if !has_any_header_read {
         return None;
     }
+    // Zero-alloc single-file fast path (root `.htaccess` without inline rules):
+    // reuse parse-time sorted, deduplicated `ht.header_vary` without building a
+    // `BTreeSet` or `Vec<&RuleSet>` on every page-cache miss.
+    if inline.is_none()
+        && let [(_, ht)] = chain
+    {
+        let hv = &ht.header_vary;
+        let rewrite_ua_unclassified = ht.rules.reads_user_agent()
+            && !(state.rewrite_ua_classify && ht.rules.ua_classify_eligible());
+        let include_ua = hv.setenv_reads_user_agent || rewrite_ua_unclassified;
+        let mut out = String::new();
+        let mut skip_raw_cookie = false;
+        if hv.has_cookie && !hv.rewrite_reads_cookie {
+            let cookie = keyed_header(headers, "cookie");
+            let mut assignments = String::new();
+            let evaluated: Result<(), &'static str> = (|| {
+                for (name, value) in ht.cookie_env(cookie.as_deref())?.iter() {
+                    use std::fmt::Write;
+                    let _ = write!(assignments, "{}:{name}{}:{value}", name.len(), value.len());
+                }
+                Ok(())
+            })();
+            if evaluated.is_ok() {
+                skip_raw_cookie = true;
+                if !assignments.is_empty() {
+                    append_header_vary(&mut out, "@cookie-env", &assignments);
+                }
+            }
+        }
+        let mut ua_emitted = !include_ua;
+        for name in hv.names.iter() {
+            let name = name.as_ref();
+            if !ua_emitted && "user-agent" < name {
+                ua_emitted = true;
+                if let Some(value) = keyed_header(headers, "user-agent") {
+                    append_header_vary(&mut out, "user-agent", &value);
+                }
+            }
+            if skip_raw_cookie && name == "cookie" {
+                continue;
+            }
+            if let Some(value) = keyed_header(headers, name) {
+                append_header_vary(&mut out, name, &value);
+            }
+        }
+        if !ua_emitted && let Some(value) = keyed_header(headers, "user-agent") {
+            append_header_vary(&mut out, "user-agent", &value);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
     let mut names: BTreeSet<&str> = BTreeSet::new();
     let mut rulesets: Vec<&hj_rewrite::RuleSet> = Vec::with_capacity(chain.len() + 1);
     if let Some(rs) = inline {
@@ -1346,11 +1396,6 @@ fn run_rewrite_inner(
             .next()
             .map(hj_core::header_value_lossy)
     });
-    // (#3 / A) Populate the expanded %{} variables from ctx. Only the formatted IPs must
-    // own; `method`/`host`/`uri`/`query`/`server_name`/`protocol` are borrowed into the
-    // `RewriteInput` (Cow), so the uncacheable hot path builds no per-request Strings for them.
-    let remote_addr = ip_to_string(ctx.client_ip);
-    let server_addr = ip_to_string(ctx.local_addr.ip());
     let server_port = ctx.local_addr.port();
 
     // A1: build the request representation ONCE — it is identical for every
@@ -1371,9 +1416,7 @@ fn run_rewrite_inner(
         .host(host)
         .https(ctx.is_tls)
         .query(query)
-        .remote_addr(remote_addr)
         .remote_port(ctx.peer_port)
-        .server_addr(server_addr)
         .server_name(server_name)
         .server_port(server_port)
         .protocol(ctx.protocol.as_str());
@@ -1387,11 +1430,15 @@ fn run_rewrite_inner(
     input.stat = StatSource::LiveTests(&stat);
 
     // (audit) %{THE_REQUEST} must resolve from the VERBATIM pre-decode target.
-    // `req.uri()` still carries the raw percent-encoded bytes — attach them only
-    // when some ruleset actually reads the variable (zero cost otherwise).
+    // Attach raw target and formatted client/server IP strings lazily only when
+    // a ruleset actually references them (covers internal-redirect chains too).
     let attach_the_request = |input: &mut RewriteInput<'_>, rs: &RuleSet| {
         if rs.uses_the_request && input.raw_request_target.is_none() {
             input.raw_request_target = Some(raw_request_target.to_owned());
+        }
+        if rs.reads_conn_addrs && input.remote_addr.is_empty() {
+            input.remote_addr = ip_to_string(ctx.client_ip).into();
+            input.server_addr = ip_to_string(ctx.local_addr.ip()).into();
         }
     };
 
@@ -1828,15 +1875,52 @@ fn is_canonical_abs(path: &str) -> bool {
 /// Zero-alloc fast path for `normalized_request_path`: returns `Cow::Borrowed` when
 /// `path` is already `"/"` or canonical (with or without a single trailing `'/'`).
 pub(super) fn normalized_request_path_cow(path: &str) -> Cow<'_, str> {
-    if path == "/" || is_canonical_abs(path) {
-        return Cow::Borrowed(path);
-    }
-    if let Some(stem) = path.strip_suffix('/')
-        && is_canonical_abs(stem)
-    {
+    // A trailing slash is preserved. Check the stem once, instead of
+    // scanning every segment twice on a front-controller route.
+    if canonical_request_path(path) {
         return Cow::Borrowed(path);
     }
     Cow::Owned(normalized_request_path_slow(path))
+}
+
+fn canonical_request_path(path: &str) -> bool {
+    path == "/" || is_canonical_abs(path.strip_suffix('/').unwrap_or(path))
+}
+
+/// An owned result of decoding a request path. It is valid for these exact
+/// input bytes only and carries no routing or access-control decision.
+#[derive(Clone)]
+pub(crate) struct DecodedPath {
+    source: http::uri::PathAndQuery,
+    decoded: String,
+}
+
+impl DecodedPath {
+    pub(super) fn capture(uri: &http::Uri, decoded: Cow<'_, str>) -> Option<Self> {
+        let Cow::Owned(decoded) = decoded else {
+            return None;
+        };
+        Some(Self {
+            source: uri.path_and_query()?.clone(),
+            decoded,
+        })
+    }
+
+    pub(super) fn for_dispatch<'a>(
+        raw: &'a str,
+        extensions: &mut http::Extensions,
+    ) -> Option<Cow<'a, str>> {
+        // The plain path needs no allocation or extension-table lookup.
+        if !raw.as_bytes().contains(&b'%') {
+            return Some(Cow::Borrowed(raw));
+        }
+        if let Some(hint) = extensions.remove::<Self>()
+            && hint.source.path() == raw
+        {
+            return Some(Cow::Owned(hint.decoded));
+        }
+        decode_request_path(raw)
+    }
 }
 
 /// Derive `resolved_rel_path` from an ALREADY-normalized request path with zero allocations.
@@ -2204,6 +2288,25 @@ mod tests {
         );
         // Outside docroot -> None (defensive).
         assert_eq!(per_dir_prefix(docroot, Path::new("/other")), None);
+    }
+
+    #[test]
+    fn decoded_hint_reuses_only_the_same_raw_path_and_does_not_decode_twice() {
+        let uri: http::Uri = "/a%2Fb/%252e%252e/?old".parse().unwrap();
+        let mut ext = http::Extensions::new();
+        let data = decode_request_path(uri.path()).unwrap();
+        let original = data.as_ptr();
+        let hint = DecodedPath::capture(&uri, data).unwrap();
+        ext.insert(hint.clone());
+        assert!(DecodedPath::for_dispatch("/bad%zz", &mut ext).is_none());
+        ext.insert(hint.clone());
+        assert_eq!(DecodedPath::for_dispatch("/%61/", &mut ext).unwrap(), "/a/");
+        ext.insert(hint);
+        let decoded = DecodedPath::for_dispatch(uri.path(), &mut ext).unwrap();
+        assert_eq!(decoded, "/a/b/%2e%2e/");
+        assert_eq!(decoded.as_ptr(), original);
+        assert!(ext.get::<DecodedPath>().is_none());
+        assert!(DecodedPath::capture(&uri, Cow::Borrowed("/unchanged/")).is_none());
     }
 
     #[test]

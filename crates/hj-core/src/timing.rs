@@ -341,23 +341,43 @@ impl Trace {
 
 pub struct Waiting(Trace, Wait);
 
+/// Correlated path timing only. Read once for the whole process. Keep the
+/// ordinary 1/256 rate unless both sides of a live comparison opt into 1/32.
+pub fn path_sample_stride() -> u32 {
+    static STRIDE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        if std::env::var("HJ_DENSE_PATH_TIMING").as_deref() == Ok("1") {
+            32
+        } else {
+            256
+        }
+    });
+    *STRIDE
+}
+
+#[inline]
+fn next_sample(offset: u32, stride: u32) -> u32 {
+    // 157 modulo 32 is 29. Even the denser mode still leaves more
+    // than a complete 16-request transport batch between samples.
+    let mask = stride - 1;
+    let next = (offset + 157) & mask;
+    (next << 16) | (mask + next - (offset & mask))
+}
+
 /// Select once per logical request, including inline replays. Vary the
 /// position within each block so periodic workloads are not sampled in phase.
 #[inline]
 fn choose(advance: bool) -> bool {
-    // High bits are the offset within a 256-request block. Low bits count
+    // High bits are the offset within a block. Low bits count
     // down, so an unsampled probe needs only a load, a test and a decrement.
-    // The odd increment visits every position and keeps adjacent samples
-    // at least 157 requests apart (a transport batch is at most 16).
+    // Both modes start at request 128 per thread. Read the process setting
+    // only on a committed sample, never on the ordinary unsampled path.
     thread_local! { static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new((127<<16)|127) }; }
     NEXT.with(|s| {
         let n = s.get();
         let selected = n & 0xffff == 0;
         if advance {
             if selected {
-                let offset = n >> 16;
-                let next = (offset + 157) & 255;
-                s.set((next << 16) | (255 + next - offset));
+                s.set(next_sample(n >> 16, path_sample_stride()));
             } else {
                 s.set(n - 1);
             }
@@ -509,19 +529,23 @@ mod tests {
     }
     #[test]
     fn one_sample_at_each_possible_offset_per_cycle() {
-        let mut offsets = [false; 256];
-        for _ in 0..256 {
-            let mut count = 0;
-            for slot in &mut offsets {
-                if selected() {
-                    assert!(!*slot);
-                    *slot = true;
-                    count += 1;
-                }
+        for stride in [32, 256] {
+            let mut offsets = std::collections::HashSet::new();
+            let mut pos = 127;
+            let mut offset = pos;
+            for _ in 0..stride {
+                assert!(offsets.insert(pos % stride));
+                let n = next_sample(offset, stride);
+                offset = n >> 16;
+                let gap = (n & 0xffff) + 1;
+                assert!(gap >= 16);
+                let next = pos + gap;
+                assert_eq!(next / stride, pos / stride + 1);
+                assert_eq!(next % stride, offset);
+                pos = next;
             }
-            assert_eq!(count, 1);
+            assert_eq!(offsets.len(), stride as usize);
         }
-        assert!(offsets.iter().all(|x| *x));
     }
 
     #[tokio::test]
@@ -560,7 +584,8 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 1024);
+        let stride = path_sample_stride();
+        assert_eq!(count, 256 * 1024 / stride - 127 / stride);
     }
     #[tokio::test]
     async fn nested_socket_intervals_close_on_cancellation() {

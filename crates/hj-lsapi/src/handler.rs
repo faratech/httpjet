@@ -139,7 +139,7 @@ fn inline_body(chunks: Vec<Bytes>, len: usize) -> Bytes {
             first
         };
     }
-    let mut body = hj_core::BODY_BUFS.take_buf(len, hj_core::BODY_BUF_CAP);
+    let mut body = hj_core::recycle::take_sized_body(len);
     body.extend_from_slice(&first);
     for chunk in chunks {
         let take = (len - body.len()).min(chunk.len());
@@ -552,6 +552,8 @@ pub struct LiveResume {
     /// A request body was written on this socket: it is closed when the response
     /// ends, never pooled again.
     pub carried_body: bool,
+    /// Worker retirement + `\0PID` hint carried from the on-core socket.
+    pub worker: crate::pool::MonoioWorker,
 }
 
 struct PreencodedEnvTail {
@@ -843,12 +845,46 @@ pub fn log_lsapi_stderr(body: &[u8]) {
     log_stderr(body);
 }
 
-/// Single-pass parser from raw LSAPI `RESP_HEADER` bytes straight into an
-/// `http::Response` head + `(enforced_content_length, unbuffered_flag)`,
-/// eliminating the intermediate `Vec<(HeaderName, HeaderValue)>` allocation.
-/// When `timing` is `None`, only upstream server errors need an extension.
-pub fn parse_inline_response_head_raw(
-    body: &[u8],
+const RESP_HDR_SLAB_CAP: usize = 8192;
+const RESP_HDR_SLAB_MAX: usize = 4096;
+
+thread_local! {
+    /// Rotating 8 KiB slab for LSAPI `RESP_HEADER` payloads so all 15–25 response
+    /// `HeaderValue`s share one compact allocation via `Bytes::slice_ref` instead
+    /// of pinning a 64 KiB `PACKET_BUFS` buffer or allocating one heap block per header.
+    static RESP_HDR_SLAB: std::cell::RefCell<bytes::BytesMut> =
+        std::cell::RefCell::new(bytes::BytesMut::new());
+}
+
+/// Copy a raw LSAPI `RESP_HEADER` payload into a compact 8 KiB rotating slab
+/// (or a dedicated `Bytes` if larger than 4 KiB) so parsed `HeaderValue`s can
+/// slice it zero-copy via `HeaderValue::from_maybe_shared`.
+pub fn carve_resp_header_bytes(raw: &[u8]) -> Bytes {
+    if raw.is_empty() {
+        return Bytes::new();
+    }
+    if raw.len() > RESP_HDR_SLAB_MAX {
+        return Bytes::copy_from_slice(raw);
+    }
+    RESP_HDR_SLAB
+        .try_with(|cell| {
+            let Ok(mut slab) = cell.try_borrow_mut() else {
+                return Bytes::copy_from_slice(raw);
+            };
+            if slab.capacity() - slab.len() < raw.len() {
+                *slab = bytes::BytesMut::with_capacity(RESP_HDR_SLAB_CAP);
+            }
+            slab.extend_from_slice(raw);
+            slab.split().freeze()
+        })
+        .unwrap_or_else(|_| Bytes::copy_from_slice(raw))
+}
+
+/// Single-pass parser from an owned compact `RESP_HEADER` [`Bytes`] slab straight
+/// into an `http::Response` head + `(enforced_content_length, unbuffered_flag)`,
+/// slicing every `HeaderValue` zero-copy out of `body` via `from_maybe_shared`.
+pub fn parse_inline_response_head_bytes(
+    body: Bytes,
     little_endian: bool,
     is_head: bool,
     timing: Option<(Duration, Duration)>,
@@ -874,7 +910,7 @@ pub fn parse_inline_response_head_raw(
     let mut declared_len: Option<u64> = None;
     let mut cl_err: Option<&'static str> = None;
     let (raw_status, _) =
-        crate::proto::parse_resp_header_raw_into(body, little_endian, |name, value| {
+        crate::proto::parse_resp_header_raw_into(&body, little_endian, |name, value| {
             if name.eq_ignore_ascii_case(b"status") {
                 if let Some(code) = std::str::from_utf8(value)
                     .ok()
@@ -895,9 +931,14 @@ pub fn parse_inline_response_head_raw(
                     }
                 }
             }
+            let sliced = if value.is_empty() {
+                Bytes::new()
+            } else {
+                body.slice_ref(value)
+            };
             if let (Ok(hn), Ok(hv)) = (
                 http::header::HeaderName::from_bytes(name),
-                http::header::HeaderValue::from_bytes(value),
+                http::header::HeaderValue::from_maybe_shared(sliced),
             ) {
                 head.try_append(hn, hv).map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
@@ -942,6 +983,24 @@ pub fn parse_inline_response_head_raw(
         });
     }
     Ok((response, enforced_len, unbuffered))
+}
+
+/// Single-pass parser from raw LSAPI `RESP_HEADER` bytes straight into an
+/// `http::Response` head + `(enforced_content_length, unbuffered_flag)`,
+/// carving the header block once from the 8 KiB rotating slab so every
+/// `HeaderValue` is sliced zero-copy out of one allocation.
+pub fn parse_inline_response_head_raw(
+    body: &[u8],
+    little_endian: bool,
+    is_head: bool,
+    timing: Option<(Duration, Duration)>,
+) -> Result<(Response, Option<u64>, bool), HandlerError> {
+    parse_inline_response_head_bytes(
+        carve_resp_header_bytes(body),
+        little_endian,
+        is_head,
+        timing,
+    )
 }
 
 fn parse_single_content_length_bytes(
@@ -1411,13 +1470,14 @@ impl Lsapi {
         let sent_at = live.sent_at;
         let acquire = live.acquire;
         let ttfb = live.ttfb;
-        let conn = match self
-            .pool
-            .adopt_monoio(live.socket, live.permit, live.generation)
-        {
-            Ok(conn) => conn,
-            Err(e) => return Err(HandlerError::BadGateway(format!("lsapi adopt: {e}"))),
-        };
+        let conn =
+            match self
+                .pool
+                .adopt_monoio(live.socket, live.permit, live.generation, live.worker)
+            {
+                Ok(conn) => conn,
+                Err(e) => return Err(HandlerError::BadGateway(format!("lsapi adopt: {e}"))),
+            };
         let inflight = self.monitor.as_ref().map(|m| m.inflight().begin());
         let read = self
             .read_response_unsplit(
@@ -2226,8 +2286,8 @@ impl Lsapi {
                     PacketType::RespHeader => {
                         let ttfb = sent_at.elapsed();
                         let little_endian = (frame.flag & ENDIAN_BIT) == HOST_LSAPI_ENDIAN;
-                        match parse_inline_response_head_raw(
-                            &frame.body,
+                        match parse_inline_response_head_bytes(
+                            frame.body,
                             little_endian,
                             is_head,
                             Some((acquire, ttfb)),
@@ -3796,6 +3856,17 @@ impl PacketReader {
             need = need.max(wire.saturating_sub(unparsed));
         }
         if let Some(frozen) = self.frozen.take() {
+            let tail_len = frozen.len().saturating_sub(self.start);
+            if tail_len == 0 {
+                // Release single-owner buffer back to its pool BEFORE `take_buf`
+                // so the very next read reuses the exact same warm allocation.
+                drop(frozen);
+                let want = need.min(hj_core::BODY_BUF_CAP);
+                let (pool, keep) = Self::pool_for(want);
+                self.buf = pool.take_buf(want.max(Self::MIN_READ_ROOM), keep);
+                self.start = 0;
+                return;
+            }
             let tail = frozen.get(self.start..).unwrap_or_default();
             let want = (tail.len() + need).min(hj_core::BODY_BUF_CAP);
             let (pool, keep) = Self::pool_for(want);
@@ -3974,11 +4045,10 @@ impl PacketReader {
         let ptype = PacketType::from_u8(header[2]).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "lsapi unknown packet type")
         })?;
-        // The response head is parsed straight out of the read buffer, like body frames;
-        // the frames that never carry much (end, stderr, notifications) are copied out.
-        let body = if matches!(ptype, PacketType::RespStream | PacketType::RespHeader)
-            && total > PACKET_HEADER_LEN
-        {
+        // Only `RespStream` freezes `self.buf` (zero-copy body chunks). `RespHeader`
+        // carves into the compact 8 KiB rotating header slab so parsed `HeaderValue`s
+        // never pin a 64 KiB `PACKET_BUFS` allocation; small control/stderr frames copy.
+        let body = if ptype == PacketType::RespStream && total > PACKET_HEADER_LEN {
             let body_at = self.start + PACKET_HEADER_LEN..self.start + total;
             let buf = &mut self.buf;
             self.frozen
@@ -3992,6 +4062,12 @@ impl PacketReader {
                     }
                 })
                 .slice(body_at)
+        } else if ptype == PacketType::RespHeader && total > PACKET_HEADER_LEN {
+            carve_resp_header_bytes(
+                self.unparsed()
+                    .get(PACKET_HEADER_LEN..total)
+                    .unwrap_or_default(),
+            )
         } else {
             Bytes::copy_from_slice(
                 self.unparsed()
