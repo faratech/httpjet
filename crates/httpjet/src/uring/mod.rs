@@ -677,8 +677,15 @@ async fn accept_drain_loop<F, Fut>(
     } else {
         None
     };
+    use std::ops::ControlFlow;
     let mut admit = |stream: TcpStream, peer: SocketAddr, held: Option<spread::Held>| {
-        let state = core.holder.load();
+        // Publication precedes the per-core shutdown wake. A socket can
+        // win that race even with a biased select. Transfer it before
+        // taking a permit, starting TLS or polling any request bytes.
+        let Some(state) = core.holder.load_for_accept() else {
+            transfer_accepted(&accept_stopped, stream);
+            return ControlFlow::Break(());
+        };
         let cap = state.server.tuning.max_connections;
         let active_conns = state.metrics.active_conns.clone();
         let Some(permit) = ConnectionPermit::try_acquire(active_conns, cap) else {
@@ -688,7 +695,7 @@ async fn accept_drain_loop<F, Fut>(
                 limit = cap,
                 "uring connection cap reached; rejecting"
             );
-            return;
+            return ControlFlow::Continue(());
         };
         if !listener_opts_ok {
             // Disable Nagle, mirroring the tokio accept path (server.rs). monoio
@@ -713,6 +720,7 @@ async fn accept_drain_loop<F, Fut>(
         }
         let fut = on_accept(stream, peer);
         connection_task::spawn(connection_task::track(fut, &inflight, permit, held));
+        ControlFlow::Continue(())
     };
     // Only with the multishot accept: receiving a passed-on socket ends the wait for an
     // accept, and a single-shot accept that ends that way loses its connection.
@@ -722,14 +730,16 @@ async fn accept_drain_loop<F, Fut>(
         place.open();
     }
     let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
-    loop {
+    'accepting: loop {
         crate::memtrim::collect_if_requested_on_thread();
         if multi.is_none()
             && let Some(place) = &spread
         {
             for moved in place.close() {
-                if let Ok(stream) = TcpStream::from_std(moved.stream) {
-                    admit(stream, moved.peer, Some(moved.held));
+                if let Ok(stream) = TcpStream::from_std(moved.stream)
+                    && admit(stream, moved.peer, Some(moved.held)).is_break()
+                {
+                    break 'accepting;
                 }
             }
         }
@@ -798,7 +808,11 @@ async fn accept_drain_loop<F, Fut>(
                     None => std::future::pending().await,
                 }
             } => match TcpStream::from_std(moved.stream) {
-                Ok(stream) => admit(stream, moved.peer, Some(moved.held)),
+                Ok(stream) => {
+                    if admit(stream, moved.peer, Some(moved.held)).is_break() {
+                        break;
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(core = core_idx, secure, %error, "uring accept: cannot adopt a passed-on socket");
                 }
@@ -817,7 +831,9 @@ async fn accept_drain_loop<F, Fut>(
                             },
                             None => (stream, None),
                         };
-                        admit(stream, peer, held);
+                        if admit(stream, peer, held).is_break() {
+                            break;
+                        }
                     }
                     Err(e) => {
                         tracing::debug!(core = core_idx, secure, error = %e, "uring accept failed");
@@ -860,7 +876,7 @@ async fn accept_drain_loop<F, Fut>(
     let start = std::time::Instant::now();
     // Acknowledged requests (--ack-first-paths) have no connection left but run on the
     // cores: the runtime keeps turning until they have finished too.
-    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::in_flight() > 0;
+    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::local_in_flight() > 0;
     while busy() && start.elapsed() < URING_DRAIN_GRACE {
         monoio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -869,7 +885,7 @@ async fn accept_drain_loop<F, Fut>(
             core = core_idx,
             secure,
             remaining = inflight.get(),
-            ack_first_in_flight = crate::pipeline::ack_first::in_flight(),
+            ack_first_in_flight = crate::pipeline::ack_first::local_in_flight(),
             "uring core: drain grace elapsed; closing the connections still open"
         );
     } else {
@@ -1888,6 +1904,13 @@ impl CoreShutdown {
             let weak = std::rc::Rc::downgrade(&local.0);
             monoio::spawn(async move {
                 parent.cancelled().await;
+                #[cfg(test)]
+                if let Some(gate) = generation_test::HOLD_RETIREMENT.get() {
+                    // Bound teardown if an assertion fails before the gate opens.
+                    let _ =
+                        monoio::time::timeout(std::time::Duration::from_secs(2), gate.cancelled())
+                            .await;
+                }
                 if let Some(inner) = weak.upgrade() {
                     inner.cancel_local();
                 }
@@ -2103,11 +2126,8 @@ async fn handle_tls_bridged(
     // peer address before the TLS handshake. Fail-closed: no header = close.
     if binding.proxy_protocol {
         if !state
-            .server
-            .listeners
-            .iter()
-            .find(|l| l.name == core.listener_name.as_ref())
-            .is_some_and(|l| l.proxy_sender_allowed(peer.ip()))
+            .router
+            .proxy_sender_allowed(&core.listener_name, peer.ip())
         {
             tracing::debug!(%peer, "proxy_protocol: unauthorized transport peer; closing");
             return;
@@ -2604,11 +2624,8 @@ where
     // and override the peer BEFORE the H1/h2c discriminator reads the first bytes.
     if binding.proxy_protocol {
         if !state
-            .server
-            .listeners
-            .iter()
-            .find(|l| l.name == core.listener_name.as_ref())
-            .is_some_and(|l| l.proxy_sender_allowed(peer.ip()))
+            .router
+            .proxy_sender_allowed(&core.listener_name, peer.ip())
         {
             tracing::debug!(%peer, "proxy_protocol: unauthorized transport peer; closing");
             return None;
@@ -2834,7 +2851,10 @@ async fn serve_h2_bridged<S>(
     let state = core.holder.load();
     let mut h2_cfg = hj_h2::server::Config::default();
     h2_cfg.websocket_connect = H2_WEBSOCKETS.load(std::sync::atomic::Ordering::Relaxed);
-    h2_cfg.rpc_streaming = state.has_grpc_proxy;
+    // A rewrite can select an H2 target without any named processors, and
+    // a compatible reload can add one on this connection. The receiver
+    // dispatches only gRPC POSTs early. The current route checks the backend.
+    h2_cfg.rpc_streaming = true;
     h2_cfg.header_table_size = h2_header_table_size();
     h2_cfg.conn_idle_timeout = conn_idle_timeout(&state, &ctx);
     h2_cfg.preface_timeout = state.serve_config.header_read_timeout;
@@ -4522,11 +4542,31 @@ async fn handle_h1_bridged<S>(
             }
         };
 
+        let mut buffered_upload = None;
         let (decode_tried, body_bytes) = if body_bytes.is_empty()
             && body_lease.is_none()
             && !headers.contains_key(http::header::CONTENT_ENCODING)
         {
             (false, bytes::Bytes::new())
+        } else if !state.fastcgi.is_empty()
+            && !body_bytes.is_empty()
+            && request_trailers.is_none()
+            && !headers.contains_key(http::header::CONTENT_ENCODING)
+            && !headers
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .any(|field| {
+                    field
+                        .as_bytes()
+                        .trim_ascii_start()
+                        .get(..10)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"multipart/"))
+                })
+            && let Some(lease) = body_lease.take()
+        {
+            let (bytes, proof) = hj_core::upload::BufferedUpload::finish(lease, body_bytes);
+            buffered_upload = Some(proof);
+            (false, bytes)
         } else {
             let decode_tried = request_body::finish_body_decodes(
                 &headers,
@@ -4585,6 +4625,9 @@ async fn handle_h1_bridged<S>(
         *req.uri_mut() = uri;
         *req.version_mut() = http::Version::HTTP_11;
         *req.headers_mut() = headers;
+        if let Some(upload) = buffered_upload {
+            req.extensions_mut().insert(upload);
+        }
         if let Some(names) = trailer_names {
             req.extensions_mut()
                 .insert(hj_core::body::RequestTrailers(names));
@@ -5453,6 +5496,20 @@ fn append_h1_response_head_into(
     is_head: bool,
     keep_alive: bool,
 ) {
+    // An empty buffered HEAD body is the handler dropping the payload, not a
+    // zero-length representation.
+    let known_len = (!is_head || body_len > 0).then_some(body_len as u64);
+    let framing = h1_response_framing(status, headers, known_len, is_head);
+    append_h1_head_framed(out, status, headers, framing, keep_alive);
+}
+
+fn append_h1_head_framed(
+    out: &mut Vec<u8>,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    framing: H1ResponseFraming,
+    keep_alive: bool,
+) {
     let heuristic = H1_HEAD_FIXED_BYTES + headers.len() * 64;
     if out.capacity() - out.len() < heuristic {
         out.reserve(h1_head_capacity(headers));
@@ -5468,10 +5525,7 @@ fn append_h1_response_head_into(
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    // An empty buffered HEAD body is the handler dropping the payload, not a
-    // zero-length representation.
-    let known_len = (!is_head || body_len > 0).then_some(body_len as u64);
-    match h1_response_framing(status, headers, known_len, is_head) {
+    match framing {
         H1ResponseFraming::ContentLength(n) => {
             out.extend_from_slice(b"content-length: ");
             push_u64_decimal(out, n);
@@ -6656,12 +6710,10 @@ where
             WriteOutcome::new(result.is_err(), keep_alive).with_close_notified(close_notified)
         }
         bridge::BridgeBody::File(file) => {
-            let interim = emit_103
-                .then(|| build_103_early_hints(&resp.headers))
-                .flatten();
             let result = write_h1_file(
                 stream,
-                interim,
+                buffers,
+                emit_103,
                 resp.status,
                 &resp.headers,
                 file,
@@ -6675,12 +6727,10 @@ where
             WriteOutcome::new(result.is_err(), keep_alive)
         }
         bridge::BridgeBody::Frames { rx, len } => {
-            let interim = emit_103
-                .then(|| build_103_early_hints(&resp.headers))
-                .flatten();
             write_h1_frames(
                 stream,
-                interim,
+                buffers,
+                emit_103,
                 resp.status,
                 &resp.headers,
                 rx,
@@ -6695,12 +6745,10 @@ where
             .await
         }
         bridge::BridgeBody::Stream { rx, len } => {
-            let interim = emit_103
-                .then(|| build_103_early_hints(&resp.headers))
-                .flatten();
             write_h1_stream(
                 stream,
-                interim,
+                buffers,
+                emit_103,
                 resp.status,
                 &resp.headers,
                 rx,
@@ -6733,7 +6781,8 @@ where
 /// even after a partial zero-copy transfer.
 async fn write_h1_file<S>(
     stream: &mut S,
-    interim: Option<Vec<u8>>,
+    buffers: &mut h1_write_buffers::ResponseBuffers,
+    emit_103: bool,
     status: http::StatusCode,
     headers: &http::HeaderMap,
     mut body: hj_core::FileBody,
@@ -6752,11 +6801,9 @@ where
     let (start, len) = body.range.map_or((0, body.len), |(start, end)| {
         (start, end.saturating_sub(start) + 1)
     });
-    let head = with_interim(
-        interim,
-        serialize_h1_stream_head(status, headers, Some(len), is_head, keep_alive),
-    );
-    progress.write_all(stream, head).await?;
+    let framing = h1_response_framing(status, headers, Some(len), is_head);
+    let (head, _) = stream_response_head(buffers, emit_103, status, headers, framing, keep_alive);
+    buffers.recycle_stream_head(progress.write_all(stream, head).await?);
     if hj_core::response_body_forbidden(is_head, status) || len == 0 {
         return Ok(());
     }
@@ -6770,6 +6817,9 @@ where
         .checked_add(len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file range overflow"))?;
     let mut use_sendfile = sendfile_fd.is_some_and(enable_nonblocking_sendfile);
+    // Reserve each interval exactly once. Short writes, EAGAIN and switching
+    // to read_at keep the unused part of the reservation until offset catches up.
+    let mut paid_until = start;
     const CHUNK: usize = 1024 * 1024;
     struct PooledFileBuf(Vec<u8>);
     impl Drop for PooledFileBuf {
@@ -6783,8 +6833,19 @@ where
     let mut read_buf = PooledFileBuf(Vec::new());
 
     while offset < end {
-        let chunk = if throttle.is_some() { 64 * 1024 } else { CHUNK };
-        let want = (end - offset).min(chunk as u64) as usize;
+        let want = if let Some(bucket) = throttle.as_mut() {
+            if offset == paid_until {
+                let count = (end - offset).min(bucket.rate_bps()).min(64 * 1024);
+                let wait = bucket.acquire(count);
+                if wait > 0 {
+                    monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
+                }
+                paid_until += count;
+            }
+            (paid_until - offset) as usize
+        } else {
+            (end - offset).min(CHUNK as u64) as usize
+        };
         if use_sendfile && let Some(out_fd) = sendfile_fd {
             // SAFETY: the connection owns `out_fd` for this entire response and
             // the file object owns its descriptor until the loop completes.
@@ -6804,12 +6865,6 @@ where
                 Ok(written) => {
                     observe_h1_sendfile(written);
                     progress.record(written, std::time::Duration::ZERO)?;
-                    if let Some(bucket) = throttle.as_mut() {
-                        let wait = bucket.acquire(written as u64);
-                        if wait > 0 {
-                            monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
-                        }
-                    }
                     continue;
                 }
                 Err(error) if error == rustix::io::Errno::INTR => continue,
@@ -6868,12 +6923,6 @@ where
                 io::ErrorKind::UnexpectedEof,
                 "file reached EOF before Content-Length",
             ));
-        }
-        if let Some(bucket) = throttle.as_mut() {
-            let wait = bucket.acquire(read as u64);
-            if wait > 0 {
-                monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
-            }
         }
         let buf = std::mem::take(&mut read_buf.0);
         read_buf.0 = progress
@@ -7598,7 +7647,8 @@ where
 /// desync the next pipelined request).
 async fn write_h1_stream<S>(
     stream: &mut S,
-    interim: Option<Vec<u8>>,
+    buffers: &mut h1_write_buffers::ResponseBuffers,
+    emit_103: bool,
     status: http::StatusCode,
     headers: &http::HeaderMap,
     mut rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
@@ -7615,31 +7665,26 @@ where
 {
     // An HTTP/1.0 recipient cannot decode chunked framing (RFC 9112 §6.1): an
     // unknown-length body is delimited by closing the connection instead (#609).
-    let close_delimited =
-        http10 && h1_response_framing(status, headers, len, is_head) == H1ResponseFraming::Chunked;
-    let keep_alive = keep_alive && !close_delimited;
-    let head = if close_delimited {
-        serialize_h1_head_framed(status, headers, H1ResponseFraming::None, false)
-    } else {
-        serialize_h1_stream_head(status, headers, len, is_head, keep_alive)
-    };
-    let has_interim = interim.is_some();
-    let head_buf = with_interim(interim, head);
-    if hj_core::response_body_forbidden(is_head, status) {
-        rx.close();
-        let failed = progress.write_all(stream, head_buf).await.is_err();
-        return WriteOutcome::new(failed, keep_alive);
+    let mut framing = h1_response_framing(status, headers, len, is_head);
+    let close_delimited = http10 && framing == H1ResponseFraming::Chunked;
+    if close_delimited {
+        framing = H1ResponseFraming::None;
     }
-    let chunked = len.is_none() && !close_delimited;
+    let keep_alive = keep_alive && !close_delimited;
+    let (mut head_buf, has_interim) =
+        stream_response_head(buffers, emit_103, status, headers, framing, keep_alive);
+    let mut stream_ended = hj_core::response_body_forbidden(is_head, status);
+    if stream_ended {
+        rx.close();
+    }
+    let chunked = framing == H1ResponseFraming::Chunked;
     // Non-blocking head+chunk coalescing: when the producer already queued an
     // initial body chunk (and possibly EOF) before we flush headers, merge small
     // payloads into the head buffer so small streamed responses emit one write /
     // TLS record without adding any TTFB wait. Keep 103 Early Hints head writes
     // separate from streamed body chunks (#975).
     let mut deferred_chunk: Option<bytes::Bytes> = None;
-    let mut stream_ended = false;
-    let mut head_buf = head_buf;
-    if throttle.is_none() && !has_interim {
+    if !stream_ended && throttle.is_none() && !has_interim {
         const COALESCE_MAX: usize = 16 * 1024;
         loop {
             match rx.try_recv() {
@@ -7697,8 +7742,9 @@ where
             }
         }
     }
-    if progress.write_all(stream, head_buf).await.is_err() {
-        return WriteOutcome::new(true, keep_alive);
+    match progress.write_all(stream, head_buf).await {
+        Ok(head) => buffers.recycle_stream_head(head),
+        Err(_) => return WriteOutcome::new(true, keep_alive),
     }
     if stream_ended {
         return WriteOutcome::new(false, keep_alive);
@@ -7802,7 +7848,8 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn write_h1_frames<S: AsyncWriteRent>(
     stream: &mut S,
-    interim: Option<Vec<u8>>,
+    buffers: &mut h1_write_buffers::ResponseBuffers,
+    emit_103: bool,
     status: http::StatusCode,
     headers: &http::HeaderMap,
     mut rx: tokio::sync::mpsc::Receiver<Result<bridge::StreamFrame, ()>>,
@@ -7815,23 +7862,20 @@ async fn write_h1_frames<S: AsyncWriteRent>(
     shutdown: &CancellationToken,
 ) -> WriteOutcome {
     let keep_alive = keep_alive && !http10;
-    let head = if http10 {
-        serialize_h1_head_framed(status, headers, H1ResponseFraming::None, false)
+    let framing = if http10 {
+        H1ResponseFraming::None
     } else {
-        serialize_h1_stream_head(
+        h1_response_framing(
             status,
             headers,
             if is_head { length } else { None },
             is_head,
-            keep_alive,
         )
     };
-    if progress
-        .write_all(stream, with_interim(interim, head))
-        .await
-        .is_err()
-    {
-        return WriteOutcome::new(true, keep_alive);
+    let (head, _) = stream_response_head(buffers, emit_103, status, headers, framing, keep_alive);
+    match progress.write_all(stream, head).await {
+        Ok(head) => buffers.recycle_stream_head(head),
+        Err(_) => return WriteOutcome::new(true, keep_alive),
     }
     if hj_core::response_body_forbidden(is_head, status) {
         rx.close();
@@ -7926,9 +7970,23 @@ async fn write_h1_frames<S: AsyncWriteRent>(
     WriteOutcome::new(failed, keep_alive)
 }
 
-/// Serialize the HEAD of a STREAMED H1 response. `len: Some(n)` ⇒ `content-length: n`;
-/// `None` ⇒ `transfer-encoding: chunked`. Same hop-by-hop / backend-CL stripping as
-/// [`serialize_h1_response_head`].
+/// Append interim and final headers in one owned buffer. Keep interim
+/// responses separate from the optional first body chunk.
+fn stream_response_head(
+    buffers: &mut h1_write_buffers::ResponseBuffers,
+    emit_103: bool,
+    status: http::StatusCode,
+    headers: &http::HeaderMap,
+    framing: H1ResponseFraming,
+    keep_alive: bool,
+) -> (Vec<u8>, bool) {
+    let mut head = buffers.take_stream_head();
+    let interim = emit_103 && append_103_early_hints(&mut head, headers);
+    append_h1_head_framed(&mut head, status, headers, framing, keep_alive);
+    (head, interim)
+}
+
+#[cfg(test)]
 fn serialize_h1_stream_head(
     status: http::StatusCode,
     headers: &http::HeaderMap,
@@ -7944,38 +8002,15 @@ fn serialize_h1_stream_head(
     )
 }
 
+#[cfg(test)]
 fn serialize_h1_head_framed(
     status: http::StatusCode,
     headers: &http::HeaderMap,
     framing: H1ResponseFraming,
     keep_alive: bool,
 ) -> Vec<u8> {
-    let reason = status.canonical_reason().unwrap_or("");
-    let mut out: Vec<u8> = Vec::with_capacity(h1_head_capacity(headers));
-    push_h1_status_line(&mut out, status, reason);
-    for (n, v) in headers.iter() {
-        if n == http::header::CONTENT_LENGTH || is_hop_by_hop_response(n) {
-            continue;
-        }
-        out.extend_from_slice(n.as_str().as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    match framing {
-        H1ResponseFraming::ContentLength(n) => {
-            out.extend_from_slice(b"content-length: ");
-            push_u64_decimal(&mut out, n);
-            out.extend_from_slice(b"\r\n");
-        }
-        H1ResponseFraming::Chunked => out.extend_from_slice(b"transfer-encoding: chunked\r\n"),
-        H1ResponseFraming::None => {}
-    }
-    out.extend_from_slice(if keep_alive {
-        b"connection: keep-alive\r\n\r\n"
-    } else {
-        b"connection: close\r\n\r\n"
-    });
+    let mut out = Vec::new();
+    append_h1_head_framed(&mut out, status, headers, framing, keep_alive);
     out
 }
 
@@ -8434,14 +8469,14 @@ async fn accept_drain_loop_unix(
     let start = std::time::Instant::now();
     // Acknowledged requests (--ack-first-paths) have no connection left but run on the
     // cores: the runtime keeps turning until they have finished too.
-    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::in_flight() > 0;
+    let busy = || inflight.get() > 0 || crate::pipeline::ack_first::local_in_flight() > 0;
     while busy() && start.elapsed() < URING_DRAIN_GRACE {
         monoio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     if busy() {
         tracing::warn!(
             remaining = inflight.get(),
-            ack_first_in_flight = crate::pipeline::ack_first::in_flight(),
+            ack_first_in_flight = crate::pipeline::ack_first::local_in_flight(),
             "uring UDS: drain grace elapsed; closing the connections still open"
         );
     }

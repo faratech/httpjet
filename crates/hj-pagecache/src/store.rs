@@ -2771,6 +2771,14 @@ impl PageStore {
     }
 
     fn purged_after(&self, tags: &[Arc<str>], epoch: u64) -> bool {
+        // Tag and purge-all stamps come from this same sequence under
+        // page_commit.write(). A publisher holding page_commit cannot see
+        // a newer stamp if the sequence is unchanged. The unlocked preflight
+        // is advisory and is repeated under the lock. Peer wall clocks and
+        // boot-scan tombstones have separate checks, even at equal epochs.
+        if self.purge_epoch() == epoch {
+            return false;
+        }
         if self.purge_all_epoch.load(Ordering::Acquire) > epoch {
             return true;
         }
@@ -3762,7 +3770,7 @@ impl PageStore {
         // Reject a render already vetoed by a completed purge before packing
         // metadata or touching tmpfs. The locked publication checks below
         // remain authoritative for races after this observation.
-        if self.purge_epoch() != render_epoch && self.purged_after(&entry.tags, render_epoch) {
+        if self.purged_after(&entry.tags, render_epoch) {
             self.store_purge_rejections.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -8648,6 +8656,43 @@ mod tests {
             restarted.get_entry_uncounted(&key, "id", Instant::now()),
             EntryState::Miss
         ));
+    }
+
+    #[test]
+    fn unchanged_purge_sequence_agrees_with_stamps_through_prune_and_purge_all() {
+        let store = PageStore::new(cfg());
+        let active = store.begin_render(store.purge_epoch());
+        let check = || {
+            let _commit = store.page_commit.read();
+            let tags: [Arc<str>; 2] = [Arc::from("news"), Arc::from("forum")];
+            for epoch in 0..=store.purge_epoch() {
+                for set in [&tags[..0], &tags[..1], &tags[1..], &tags[..]] {
+                    let expected = store.purge_all_epoch.load(Ordering::Acquire) > epoch
+                        || set.iter().any(|tag| {
+                            store
+                                .tag_purge_epoch
+                                .get(tag)
+                                .is_some_and(|e| e.epoch > epoch)
+                        });
+                    assert_eq!(store.purged_after(set, epoch), expected, "{epoch} {set:?}");
+                }
+            }
+        };
+        check();
+        store.purge_tags(&["other"]);
+        check();
+        store.purge_tags(&["news"]);
+        check();
+        store.maintenance(Duration::ZERO);
+        store.maintenance(Duration::ZERO);
+        check();
+        drop(active);
+        store.maintenance(Duration::ZERO);
+        check();
+        store.purge_all();
+        check();
+        store.purge_tags(&["forum"]);
+        check();
     }
 
     #[test]

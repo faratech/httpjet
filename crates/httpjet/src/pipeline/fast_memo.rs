@@ -183,6 +183,24 @@ pub(super) struct MemoKey<'a> {
     pub cookie_vary: &'a str,
 }
 
+/// A leading NUL marks each field, including empty fields. NUL cannot
+/// occur in a valid HTTP field value, so a list cannot alias a single
+/// field or a different split of the same comma-joined negotiation text.
+#[cold]
+pub(super) fn split_encoding_key(headers: &http::HeaderMap) -> Option<Vec<u8>> {
+    let fields = headers.get_all(http::header::ACCEPT_ENCODING);
+    let len = fields.iter().try_fold(0usize, |n, field| {
+        let n = n.checked_add(1)?.checked_add(field.as_bytes().len())?;
+        (n <= MAX_KEY_BYTES).then_some(n)
+    })?;
+    let mut encoded = Vec::with_capacity(len);
+    for field in fields {
+        encoded.push(0);
+        encoded.extend_from_slice(field.to_str().ok()?.as_bytes());
+    }
+    Some(encoded)
+}
+
 /// The ruleset a [`VaryItem::UaClass`] bitmap was computed against, pinned so a
 /// reparse can never be judged with stale bits (the entry dies with its TTL).
 #[derive(Clone)]
@@ -1157,6 +1175,7 @@ pub(super) fn probe_serve_with_inm<E>(
 /// An authorized immutable memo serve before protocol response allocation.
 /// Never retained as a permission token; all live checks below run per probe.
 pub(super) struct SharedMemoServe {
+    pub stamp_date: bool,
     pub suppress_h2_hints: bool,
     pub status: http::StatusCode,
     pub headers: Arc<http::HeaderMap>,
@@ -1350,6 +1369,7 @@ pub(super) fn probe_shared_serve_with_inm<E>(
                                 }
                             };
                             let response = SharedMemoServe {
+                                stamp_date: e.stamp_date,
                                 suppress_h2_hints: false,
                                 status: http::StatusCode::NOT_MODIFIED,
                                 headers: nm_headers,
@@ -1360,6 +1380,7 @@ pub(super) fn probe_shared_serve_with_inm<E>(
                             return Some(Ok((response, client_ip, page_serve, date_sec)));
                         }
                         let response = SharedMemoServe {
+                            stamp_date: e.stamp_date,
                             suppress_h2_hints: e.suppress_h2_hints,
                             status: e.status,
                             headers: Arc::clone(&e.headers),
@@ -2279,6 +2300,25 @@ mod tests {
         );
         store(&dated, Vec::new(), &backend, now);
         let (expected_sec, _) = hj_core::http_date_sec_if_changed(now, 0);
+        for (key, generated) in [(&dated, false), (&undated, true)] {
+            let (borrowed, _, _, second) = probe_shared_serve(
+                key,
+                request.headers(),
+                &cache,
+                now,
+                || Ok(std::net::Ipv4Addr::LOCALHOST.into()),
+                |_| true,
+                (),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(borrowed.stamp_date, generated);
+            assert_eq!(
+                borrowed.headers[http::header::DATE],
+                serve(key).0.headers()[http::header::DATE]
+            );
+            assert_eq!(second, expected_sec);
+        }
         for _ in 0..2 {
             let (hit, _, _, logged_sec) = serve(&dated);
             assert_eq!(logged_sec, expected_sec);

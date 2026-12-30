@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hj_compress::ExpiresHeaders;
+use hj_compress::{ExpiresBase, ExpiresHeaders};
 use hj_core::{Body, Handler, Proto, Recycled, ReqCtx, Request, Response, ResponseTransform};
 use hj_fastcgi::FastCgiScript;
 use hj_lsapi::{JailConfig, LsapiScript, SpecialEnvType};
@@ -311,6 +311,7 @@ fn record_fast_memo_hit(
 struct MemoRequestFacts<'a> {
     host_hdr: Option<&'a str>,
     seen_ae: bool,
+    multi_ae: bool,
     ae_bytes: &'a [u8],
     cookie_hdr: Option<&'a http::HeaderValue>,
     multi_cookie: bool,
@@ -324,6 +325,7 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
     let mut seen_host = false;
     let mut host_hdr: Option<&str> = None;
     let mut seen_ae = false;
+    let mut multi_ae = false;
     let mut ae_bytes: &[u8] = b"";
     let mut cookie_hdr: Option<&http::HeaderValue> = None;
     let mut multi_cookie = false;
@@ -343,6 +345,9 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
             if !seen_ae {
                 seen_ae = true;
                 ae_bytes = val.as_bytes();
+            } else {
+                multi_ae = true;
+                has_disqualifying_borrowed_hdr = true;
             }
         } else if name == http::header::COOKIE {
             if cookie_hdr.is_none() {
@@ -386,6 +391,7 @@ fn memo_request_facts(headers: &http::HeaderMap) -> MemoRequestFacts<'_> {
     MemoRequestFacts {
         host_hdr,
         seen_ae,
+        multi_ae,
         ae_bytes,
         cookie_hdr,
         multi_cookie,
@@ -2525,12 +2531,15 @@ async fn handle_inner(
             return record_unrouted(&state, proto, peer_ip, peer_unix, &req, req_start, response);
         }
         // Expose Accept-Encoding to the compression transform (which only sees ctx).
-        if let Some(ae) = req
-            .headers()
-            .get(http::header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-        {
-            ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
+        if let Some(ae) = hj_compress::combined_accept_encoding(req.headers()) {
+            if matches!(ae, Cow::Owned(_)) {
+                state
+                    .telemetry
+                    .split_encodings(proto)
+                    .dispatch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            ctx.set_env("HTTP_ACCEPT_ENCODING", ae.into_owned());
         }
         if sub_filtered {
             // A proxied upstream that honours the client's Accept-Encoding answers
@@ -2760,32 +2769,10 @@ async fn handle_inner(
                 Some(pq) => (pq.path(), pq.query()),
                 None => ("/", None),
             };
-            if PIPELINE_WORKER_CHUNKING.with(std::cell::Cell::get) {
-                chunk_access_line_at(log, req_start, |buf, format| {
-                    hj_log::render_access_line_with_host_reqid_u64_into(
-                        buf,
-                        format,
-                        client_ip,
-                        ctx.request_time,
-                        &log_method,
-                        path,
-                        query,
-                        proto.as_str(),
-                        resp.status().as_u16(),
-                        body_bytes,
-                        referer.as_ref().map(http::HeaderValue::as_bytes),
-                        user_agent.as_ref().map(http::HeaderValue::as_bytes),
-                        host_hdr.as_ref().map(http::HeaderValue::as_bytes),
-                        ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
-                        ctx.request_id.as_u64(),
-                        ctx.peer_unix,
-                    );
-                });
-            } else {
-                let mut buf = log.take_line_buf();
+            pipeline_access_line(log, req_start, |buf, format| {
                 hj_log::render_access_line_with_host_reqid_u64_into(
-                    &mut buf,
-                    log.format(),
+                    buf,
+                    format,
                     client_ip,
                     ctx.request_time,
                     &log_method,
@@ -2801,8 +2788,7 @@ async fn handle_inner(
                     ctx.request_id.as_u64(),
                     ctx.peer_unix,
                 );
-                log.log_chunk(buf, 1);
-            }
+            });
         } else {
             let log_uri = log_pq
                 .as_ref()
@@ -2995,40 +2981,55 @@ fn chunk_access_line_at(
     now: std::time::Instant,
     render: impl FnOnce(&mut Vec<u8>, hj_log::LogFormat),
 ) {
-    let key = Arc::as_ptr(log) as usize;
+    if PIPELINE_WORKER.with(|worker| worker.get().is_some()) {
+        pipeline_access_line(log, now, render);
+        return;
+    }
     ACCESS_CHUNKS.with(|chunks| {
-        let mut chunks = chunks.borrow_mut();
-        let entry = if let Some((_, e)) = chunks.iter_mut().find(|(k, _)| *k == key) {
-            e
-        } else {
-            chunks.push((
-                key,
-                PendingChunk {
-                    logger: log.clone(),
-                    buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
-                    lines: 0,
-                    first: now,
-                },
-            ));
-            let Some((_, e)) = chunks.last_mut() else {
-                return;
-            };
-            e
-        };
-        let started = entry.lines == 0;
-        if started {
-            entry.first = now;
-        }
-        render(&mut entry.buf, log.format());
-        entry.lines += 1;
-        if entry.buf.len() >= ACCESS_CHUNK_FLUSH_BYTES
-            || now.saturating_duration_since(entry.first) >= ACCESS_CHUNK_MAX_AGE
-        {
-            entry.ship();
-        } else if started {
-            access_chunk_started();
-        }
+        append_chunk(&mut chunks.borrow_mut(), log, now, true, render);
     });
+}
+
+type AccessChunks = Vec<(usize, PendingChunk)>;
+
+fn append_chunk(
+    chunks: &mut AccessChunks,
+    log: &Arc<hj_log::AccessLogger>,
+    now: std::time::Instant,
+    wake_transport: bool,
+    render: impl FnOnce(&mut Vec<u8>, hj_log::LogFormat),
+) {
+    let key = Arc::as_ptr(log) as usize;
+    let entry = if let Some((_, e)) = chunks.iter_mut().find(|(k, _)| *k == key) {
+        e
+    } else {
+        chunks.push((
+            key,
+            PendingChunk {
+                logger: log.clone(),
+                buf: log.take_chunk_buf(ACCESS_CHUNK_CAPACITY),
+                lines: 0,
+                first: now,
+            },
+        ));
+        let Some((_, e)) = chunks.last_mut() else {
+            return;
+        };
+        e
+    };
+    let started = entry.lines == 0;
+    if started {
+        entry.first = now;
+    }
+    render(&mut entry.buf, log.format());
+    entry.lines += 1;
+    if entry.buf.len() >= ACCESS_CHUNK_FLUSH_BYTES
+        || now.saturating_duration_since(entry.first) >= ACCESS_CHUNK_MAX_AGE
+    {
+        entry.ship();
+    } else if started && wake_transport {
+        access_chunk_started();
+    }
 }
 
 #[inline]
@@ -3079,16 +3080,85 @@ fn chunk_access_line_slotted(
     });
 }
 
-thread_local! {
-    /// Enabled on dedicated `pipeline_runtime` worker threads (which flush
-    /// `ACCESS_CHUNKS` on bridge idle, `on_thread_park`, and `on_thread_stop`).
-    /// Stays `false` on standalone `#[tokio::test]` threads so unit tests
-    /// observe synchronous log delivery without explicit flush calls.
-    static PIPELINE_WORKER_CHUNKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+// Tokio jobs can migrate before the next poll. Each worker appends to a
+// runtime-owned batch that a timer and shutdown can reach from any thread.
+// A late worker (including a blocking-pool thread) can share an index. A
+// contended or closed batch falls back to direct enqueueing without waiting.
+pub(crate) struct PipelineLogs {
+    batches: Box<[std::sync::Mutex<Option<AccessChunks>>]>,
+    next: std::sync::atomic::AtomicUsize,
 }
 
-pub(crate) fn enable_pipeline_worker_access_chunks() {
-    PIPELINE_WORKER_CHUNKING.with(|c| c.set(true));
+thread_local! {
+    static PIPELINE_WORKER: std::cell::OnceCell<(Arc<PipelineLogs>,usize)> = const { std::cell::OnceCell::new() };
+}
+
+impl PipelineLogs {
+    pub(crate) fn new(workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            batches: (0..workers.max(1))
+                .map(|_| std::sync::Mutex::new(Some(Vec::new())))
+                .collect(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn attach(self: &Arc<Self>) {
+        let index =
+            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.batches.len();
+        PIPELINE_WORKER.with(|slot| {
+            let _ = slot.set((self.clone(), index));
+        });
+    }
+
+    pub(crate) async fn run(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(ACCESS_CHUNK_MAX_AGE).await;
+            self.drain(false);
+        }
+    }
+
+    fn drain(&self, close: bool) {
+        for batch in &self.batches {
+            let mut slot = batch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(chunks) = slot.as_mut() {
+                // Keep warm buffers only for active loggers. In particular a
+                // retired generation must not leave a writer pinned forever.
+                chunks.retain_mut(|(_, chunk)| {
+                    let active = chunk.lines > 0;
+                    chunk.ship();
+                    active
+                });
+            }
+            if close {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.drain(true);
+    }
+}
+
+fn pipeline_access_line(
+    log: &Arc<hj_log::AccessLogger>,
+    now: std::time::Instant,
+    render: impl FnOnce(&mut Vec<u8>, hj_log::LogFormat),
+) {
+    PIPELINE_WORKER.with(|worker| {
+        if let Some((logs, index)) = worker.get()
+            && let Some(batch) = logs.batches.get(*index)
+            && let Ok(mut slot) = batch.try_lock()
+            && let Some(chunks) = slot.as_mut()
+        {
+            append_chunk(chunks, log, now, false, render);
+            return;
+        }
+        let mut buf = log.take_line_buf();
+        render(&mut buf, log.format());
+        log.log_chunk(buf, 1);
+    });
 }
 
 /// Fast-finish a `PreparedPrefix::Rendered` page directly from the `BridgeCtx`
@@ -6265,6 +6335,9 @@ async fn dispatch(
             if !path_info.is_empty() {
                 fcgi_script = fcgi_script.path_info(path_info.clone());
             }
+            if let Some(secs) = effective_response_timeout(ctx, cur_path.as_ref()) {
+                fcgi_script = fcgi_script.response_timeout(std::time::Duration::from_secs(secs));
+            }
             req.extensions_mut().insert(fcgi_script);
             if rewritten {
                 ctx.set_env("SCRIPT_NAME", script_name.clone());
@@ -8806,14 +8879,17 @@ fn apply_selected_expires(rule: Option<hj_compress::ExpiresRule>, now: i64, resp
         return;
     }
     let Some(rule) = rule else { return };
-    let last_mod = resp
-        .headers()
-        .get(http::header::LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| httpdate::parse_http_date(s).ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(now);
+    let last_mod = match rule.base {
+        ExpiresBase::Access => now,
+        ExpiresBase::Modify => resp
+            .headers()
+            .get(http::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| httpdate::parse_http_date(s).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now),
+    };
     let h = ExpiresHeaders::compute(rule, now, last_mod);
     if let Ok(v) = http::HeaderValue::from_str(&h.cache_control) {
         resp.headers_mut().insert(http::header::CACHE_CONTROL, v);

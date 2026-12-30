@@ -1509,6 +1509,11 @@ impl LsapiPool {
         self.max_conns
     }
 
+    /// Maximum wait for a permit, shared by both dispatch paths.
+    pub fn init_timeout(&self) -> Duration {
+        self.init_timeout
+    }
+
     pub fn idle_ttl_duration(&self) -> Duration {
         self.idle_ttl
     }
@@ -2016,12 +2021,6 @@ impl LsapiPool {
     /// A request body was refused before any of it reached lsphp.
     pub(crate) fn note_embedded_begin(&self) {
         note_embedded_begin(&self.counters);
-    }
-
-    pub(crate) fn note_body_conn_close(&self) {
-        self.counters
-            .body_conn_closes
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// An idempotent request is replayed after a pre-response reset (`exhausted`:
@@ -2776,6 +2775,21 @@ impl PooledConn {
         self.reusable = true;
     }
 
+    /// Apply the same unread-input check as a reunited connection before
+    /// releasing a socket whose complete response was read without splitting.
+    pub(crate) fn buffered_request_complete(&mut self, carried_body: bool, preread: bool) {
+        if !carried_body
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|s| reusable_after_upload(s, preread, &self.counters))
+        {
+            self.request_complete();
+        } else {
+            self.poison();
+        }
+    }
+
     /// Split this connection into owned read/write halves for full-duplex use,
     /// plus a [`ReturnGuard`] that re-pools the socket once BOTH halves have been
     /// handed back cleanly.
@@ -2991,6 +3005,19 @@ fn unsent_bytes_fd(fd: std::os::fd::RawFd) -> Option<usize> {
     }
 }
 
+fn reusable_after_upload(stream: &UnixStream, preread: bool, counters: &PoolCounters) -> bool {
+    let unread = unix_unsent_bytes(stream) != Some(0);
+    if unread {
+        counters.unread_body_drops.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(target: "hj_lsapi", "lsphp left part of the request body unread");
+    }
+    if !preread || unread {
+        counters.body_conn_closes.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 impl Drop for ReturnGuard {
     fn drop(&mut self) {
         let halves = {
@@ -3016,21 +3043,13 @@ impl Drop for ReturnGuard {
             // the generation has not advanced (worker not restarted). Halves not
             // from the same socket (reunite Err) should be impossible here.
             if let Ok(stream) = read.reunite(write) {
-                let unread =
-                    (carried_body || preread_body) && unix_unsent_bytes(&stream) != Some(0);
-                if carried_body || unread {
-                    if unread {
-                        self.counters
-                            .unread_body_drops
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            target: "hj_lsapi",
-                            "lsphp left part of the request body unread"
-                        );
-                    }
-                    self.counters
-                        .body_conn_closes
-                        .fetch_add(1, Ordering::Relaxed);
+                if (carried_body || preread_body)
+                    && !reusable_after_upload(
+                        &stream,
+                        preread_body && !carried_body,
+                        &self.counters,
+                    )
+                {
                     if let (Some(external), Some(worker)) =
                         (self.external_generation.as_deref(), worker.as_ref())
                     {

@@ -68,8 +68,8 @@ use hj_core::{Body, ReqCtx, Response, ResponseTransform};
 
 pub use dict::{DEFAULT_DICT_LEVEL, PLAIN_GENERATION, PageDict, PageDictRegistry};
 pub use encoding::{
-    AcceptEncoding, DEFAULT_PRIORITY, Encoding, Levels, MAX_DECODE, decode_bytes,
-    decode_bytes_bounded, decode_bytes_sized, decode_bytes_transient, encode_bytes,
+    AcceptEncoding, DEFAULT_PRIORITY, Encoding, Levels, MAX_DECODE, combined_accept_encoding,
+    decode_bytes, decode_bytes_bounded, decode_bytes_sized, decode_bytes_transient, encode_bytes,
     encode_bytes_transient, encode_compact_zstd_short_search, negotiate_with, prewarm_gzip_ctx,
 };
 pub use expires::{ExpiresBase, ExpiresHeaders, ExpiresRule, ExpiresRules};

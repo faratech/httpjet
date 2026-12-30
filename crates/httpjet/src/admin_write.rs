@@ -3,7 +3,7 @@ use crate::{
     admin_protocol::{self, Operation, Request},
     admin_resources::{self, ResourceRoots},
     admin_submission,
-    config_transaction::Coordinator,
+    config_transaction::{Coordinator, PublishError},
     state::ServerState,
 };
 use std::{sync::Arc, time::Duration};
@@ -14,6 +14,7 @@ pub(crate) struct Control {
     pub(crate) roots: Arc<ResourceRoots>,
     pub(crate) no_mtls: bool,
     pub(crate) per_ip_rate: Option<u32>,
+    php_bin: Option<std::path::PathBuf>,
     pub(crate) on_publish: Arc<dyn Fn() + Send + Sync>,
     tcp_replacement: Option<TcpReplacementPolicy>,
     candidates: Arc<Semaphore>,
@@ -39,6 +40,7 @@ impl Control {
             roots,
             no_mtls,
             per_ip_rate,
+            php_bin: None,
             on_publish,
             tcp_replacement: None,
             candidates: Arc::new(Semaphore::new(1)),
@@ -47,6 +49,11 @@ impl Control {
 
     pub(crate) fn with_tcp_replacement(mut self, policy: TcpReplacementPolicy) -> Self {
         self.tcp_replacement = Some(policy);
+        self
+    }
+
+    pub(crate) fn with_php_bin(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.php_bin = path;
         self
     }
 
@@ -82,6 +89,7 @@ impl Control {
         let roots = self.roots.clone();
         let no_mtls = self.no_mtls;
         let per_ip_rate = self.per_ip_rate;
+        let php_bin = self.php_bin.clone();
         let tcp_replacement = self.tcp_replacement.clone();
         let cache_epoch: Arc<str> = Arc::from(expected.as_str());
         let build = tokio::task::spawn_blocking(move || {
@@ -91,6 +99,7 @@ impl Control {
                 let mut cfg = admin_submission::parse(&current.server.server_root, &request.body)
                     .map_err(|_| (400, "invalid_submission"))?;
                 crate::apply_no_mtls(&mut cfg, no_mtls);
+                crate::apply_php_bin(&mut cfg, php_bin.as_deref());
                 if let Some(rate) = per_ip_rate {
                     cfg.tuning.per_ip_rate = rate;
                 }
@@ -146,6 +155,7 @@ impl Control {
             Err(_) => return failure(503, "build_timeout"),
         };
         let resources = if replacement == admin_resources::ReplacementClass::TcpTrust {
+            self.coordinator.reap_retired();
             let policy = self
                 .tcp_replacement
                 .as_ref()
@@ -154,11 +164,11 @@ impl Control {
                 match transaction.prepare_tcp_tls(next.clone(), policy.acme_bootstrap, policy.ktls)
                 {
                     Ok(tls) => tls,
-                    Err(_) => return failure(409, "restart_required"),
+                    Err(error) => return preparation_failure(&error),
                 };
             match transaction.prepare_tcp_workers(next.clone(), tls, policy.admission.clone()) {
                 Ok(resources) => Some(resources),
-                Err(_) => return failure(409, "restart_required"),
+                Err(error) => return preparation_failure(&error),
             }
         } else {
             None
@@ -173,16 +183,7 @@ impl Control {
             transaction.publish(&expected, next)
         };
         if let Err(error) = published {
-            return match error {
-                crate::config_transaction::PublishError::Closed => failure(503, "shutting_down"),
-                crate::config_transaction::PublishError::RetirementBusy => {
-                    failure(503, "retirement_busy")
-                }
-                crate::config_transaction::PublishError::ResourceRequired => {
-                    failure(409, "restart_required")
-                }
-                _ => failure(412, "revision_conflict"),
-            };
+            return publication_failure(&error);
         }
         (self.on_publish)();
         (
@@ -190,6 +191,24 @@ impl Control {
             serde_json::json!({"revision": revision, "published": true, "persistence": "volatile"})
                 .to_string(),
         )
+    }
+}
+
+fn preparation_failure(error: &anyhow::Error) -> (u16, String) {
+    error
+        .downcast_ref::<PublishError>()
+        .map(publication_failure)
+        .unwrap_or_else(|| failure(409, "restart_required"))
+}
+
+fn publication_failure(error: &PublishError) -> (u16, String) {
+    match error {
+        PublishError::Closed => failure(503, "shutting_down"),
+        PublishError::RetirementBusy => failure(503, "retirement_busy"),
+        PublishError::ResourceRequired => failure(409, "restart_required"),
+        PublishError::InvalidGeneration | PublishError::Conflict => {
+            failure(412, "revision_conflict")
+        }
     }
 }
 
@@ -240,5 +259,27 @@ pub(crate) async fn serve(listener: TcpListener, auth: Arc<AuthToken>, control: 
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preparation_preserves_publication_status_through_context() {
+        for (error, status, code) in [
+            (PublishError::Closed, 503, "shutting_down"),
+            (PublishError::RetirementBusy, 503, "retirement_busy"),
+            (PublishError::Conflict, 412, "revision_conflict"),
+            (PublishError::ResourceRequired, 409, "restart_required"),
+        ] {
+            let expected = publication_failure(&error);
+            let e = anyhow::Error::new(error).context("candidate admission");
+            let actual = preparation_failure(&e);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.0, status);
+            assert!(actual.1.contains(code));
+        }
+        assert_eq!(preparation_failure(&anyhow::anyhow!("other error")).0, 409);
     }
 }

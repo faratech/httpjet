@@ -97,3 +97,42 @@ fn not_modified_gets_the_generated_pair() {
         assert!(ok.headers().contains_key(&name));
     }
 }
+
+#[test]
+fn last_modified_only_changes_modification_relative_expiry() {
+    for status in [
+        StatusCode::OK,
+        StatusCode::PARTIAL_CONTENT,
+        StatusCode::NOT_MODIFIED,
+    ] {
+        for (date, modified_age) in [
+            (Some("Thu, 01 Jan 1970 00:00:01 GMT"), 51),
+            (Some("invalid"), 60),
+            (None, 60),
+        ] {
+            for (base, age) in [
+                (ExpiresBase::Access, 60),
+                (ExpiresBase::Modify, modified_age),
+            ] {
+                let mut resp = response_with_content_type();
+                *resp.status_mut() = status;
+                if let Some(value) = date {
+                    resp.headers_mut()
+                        .insert(http::header::LAST_MODIFIED, HeaderValue::from_static(value));
+                }
+                let rule = hj_compress::ExpiresRule { base, age_secs: 60 };
+                apply_selected_expires(Some(rule), 10, &mut resp);
+                assert_eq!(
+                    resp.headers()[http::header::CACHE_CONTROL],
+                    format!("public, max-age={age}")
+                );
+                assert_eq!(
+                    resp.headers()[http::header::EXPIRES],
+                    httpdate::fmt_http_date(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(10 + age)
+                    )
+                );
+            }
+        }
+    }
+}

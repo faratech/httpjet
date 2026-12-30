@@ -310,6 +310,161 @@ async fn route_headers_follow_the_route_that_serves() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+async fn receive_fcgi_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut wire = bytes::BytesMut::new();
+    loop {
+        while let Some(record) = hj_fastcgi::parse_record(&mut wire).unwrap() {
+            if record.kind == hj_fastcgi::RecordType::Stdin && record.content.is_empty() {
+                return stream;
+            }
+        }
+        assert_ne!(stream.read_buf(&mut wire).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fastcgi_timeout_applies_to_normal_and_error_document_dispatch() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    let root = site("fastcgi-timeout", "ErrorDocument 404 /errors/error.php\n");
+    std::fs::create_dir(root.join("errors")).unwrap();
+    std::fs::write(root.join("errors/error.php"), b"<?php SOURCE").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = toml_state(
+        &root,
+        &format!(
+            r#"
+[[vhosts.routes]]
+path = "/"
+timeout_secs = 1
+[[vhosts.routes]]
+path = "/errors/"
+fastcgi = "{}"
+"#,
+            listener.local_addr().unwrap()
+        ),
+    );
+    for (path, status) in [("/errors/error.php", 504), ("/absent", 404)] {
+        let start = std::time::Instant::now();
+        let request = fetch(&state, path, None);
+        let upstream = async {
+            let mut conn = receive_fcgi_request(&listener).await;
+            let mut buf = [0u8; 1];
+            assert_eq!(conn.read(&mut buf).await.unwrap(), 0);
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, upstream)
+        })
+        .await
+        .expect("inherited timeout must stop the FastCGI read");
+        assert_eq!(response.status().as_u16(), status);
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        assert!(!body_text(response).await.contains("SOURCE"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fastcgi_buffering_opt_out_streams_through_compression_and_the_bridge() {
+    use crate::uring::bridge::{BridgeBody, forward_response, reply_channel};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let root = site("fastcgi-immediate", "");
+    std::fs::write(root.join("feed.php"), b"<?php SOURCE").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = toml_state(
+        &root,
+        &format!(
+            "[[vhosts.routes]]\npath = \"/\"\nfastcgi = \"{}\"\n",
+            listener.local_addr().unwrap()
+        ),
+    );
+    let first = "incremental feed\n".repeat(64);
+    let end = "last event\n";
+    for (sized, compressed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut req = get(CANON_HOST, "/feed.php", None);
+        if compressed {
+            req.headers_mut()
+                .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        }
+        let length = if sized {
+            format!("Content-Length: {}\r\n", first.len() + end.len())
+        } else {
+            String::new()
+        };
+        let prefix = format!(
+            "Content-Type: text/plain\r\nX-Accel-Buffering: yes\r\nX-Accel-Buffering:  No \r\n{length}\r\n{first}"
+        );
+        let state = state.clone();
+        let upstream = async {
+            let mut stream = receive_fcgi_request(&listener).await;
+            for record in
+                hj_fastcgi::encode_stream(hj_fastcgi::RecordType::Stdout, 1, prefix.as_bytes())
+                    .unwrap()
+            {
+                stream.write_all(&record).await.unwrap();
+            }
+            stream
+        };
+        let (response, mut stream) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(run(&state, req), upstream)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .extensions()
+                .get::<hj_core::ProxiedBody>()
+                .is_some()
+        );
+        assert_eq!(
+            response.headers().contains_key(header::CONTENT_ENCODING),
+            compressed
+        );
+        let (tx, rx) = reply_channel();
+        let pump = tokio::spawn(forward_response(response, tx, false));
+        let response = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("early response")
+            .unwrap();
+        let BridgeBody::Stream { mut rx, .. } = response.body else {
+            panic!("expected an immediate stream")
+        };
+        let mut wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("early data")
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        assert!(!wire.is_empty());
+        if !compressed {
+            assert_eq!(wire, first.as_bytes());
+        }
+        // Complete only after a downstream read, so buffering until EOF fails the test.
+        for record in
+            hj_fastcgi::encode_stream(hj_fastcgi::RecordType::Stdout, 1, end.as_bytes()).unwrap()
+        {
+            stream.write_all(&record).await.unwrap();
+        }
+        stream
+            .write_all(&hj_fastcgi::end_request(1, 0).unwrap())
+            .await
+            .unwrap();
+        while let Some(chunk) = rx.recv().await {
+            wire.extend_from_slice(&chunk.unwrap());
+        }
+        pump.await.unwrap();
+        if compressed {
+            wire = hj_compress::decode_bytes(hj_compress::Encoding::Gzip, &wire).unwrap();
+        }
+        assert_eq!(wire, format!("{first}{end}").as_bytes());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A FastCGI application that answers every script with `name`.
 async fn spawn_fastcgi_app(name: &'static str) -> SocketAddr {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -723,6 +878,202 @@ async fn a_backend_page_reached_through_a_protected_route_is_not_cached() {
             hop_body(page.into_body()).await;
         }
         assert_eq!(store.stats().entries > 0, cached, "protected: {protected}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sized_http2_proxy_starts_before_eof_and_keeps_late_trailers() {
+    use crate::uring::bridge::{
+        BridgeBody, bridge_resp_to_response, forward_response, reply_channel,
+    };
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::time::Duration;
+    let root = site("early-sized-h2", "");
+    let prefix = Bytes::from(b"response data\n".repeat(128));
+    let suffix = Bytes::from_static(b"last bytes");
+    for (enabled, compressed, trailers) in [
+        (true, false, true),
+        (true, true, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = toml_state(
+            &root,
+            &format!(
+                "[[vhosts.routes]]\npath = \"/data/\"\nproxy = \"h2://{}\"\n",
+                listener.local_addr().unwrap()
+            ),
+        );
+        if enabled {
+            Arc::get_mut(&mut state).unwrap().proxy_first_byte_routes =
+                vec![format!("{VHOST}=/data/").parse().unwrap()].into();
+        }
+        let (mut feed, body) = hj_core::channel::Channel::new(4);
+        let length = prefix.len() + suffix.len();
+        let body: hj_core::StreamBody = body
+            .with_trailers(async move {
+                let mut fields = http::HeaderMap::new();
+                fields.insert("x-result", "finished".parse().unwrap());
+                trailers.then_some(Ok(fields))
+            })
+            .boxed();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let body = std::sync::Mutex::new(Some(body));
+            let app =
+                hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let body = body.lock().unwrap().take().unwrap();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .header("content-length", length)
+                                .body(body)
+                                .unwrap(),
+                        )
+                    }
+                });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), app)
+                .await;
+        });
+        let mut request = get(CANON_HOST, "/data/feed", None);
+        if compressed {
+            request
+                .headers_mut()
+                .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        }
+        feed.send_data(prefix.clone()).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(4), run(&state, request))
+            .await
+            .expect("proxy returned its head");
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .extensions()
+                .get::<hj_core::trailers::ForwardTrailers>()
+                .is_some()
+        );
+        assert_eq!(
+            response
+                .extensions()
+                .get::<hj_compress::SizedProxyStream>()
+                .map(|s| s.0),
+            enabled.then_some(length as u64)
+        );
+        assert_eq!(
+            response.headers().contains_key(header::CONTENT_ENCODING),
+            compressed
+        );
+        let (tx, rx) = reply_channel();
+        let task = tokio::spawn(forward_response(response, tx, false));
+        if !enabled {
+            feed.send_data(suffix.clone()).await.unwrap();
+            drop(feed);
+            let resp = rx.await.unwrap();
+            let BridgeBody::Full(body) = resp.body else {
+                panic!("ordinary response stays buffered")
+            };
+            assert_eq!(body.len(), length);
+        } else {
+            let bridged = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .expect("response stalled behind EOF")
+                .unwrap();
+            assert!(matches!(bridged.body, BridgeBody::Frames { .. }));
+            let Body::Stream(mut body) = bridge_resp_to_response(bridged).into_body() else {
+                panic!()
+            };
+            let start = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("initial data")
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert!(!start.is_empty());
+            if !compressed {
+                assert_eq!(start, prefix);
+            }
+            feed.send_data(suffix.clone()).await.unwrap();
+            drop(feed);
+            let rest = body.collect().await.unwrap();
+            assert_eq!(
+                rest.trailers()
+                    .and_then(|h| h.get("x-result"))
+                    .map(|v| v.as_bytes()),
+                trailers.then_some(b"finished".as_slice())
+            );
+            let mut bytes = [&start[..], &rest.to_bytes()[..]].concat();
+            if compressed {
+                bytes = hj_compress::decode_bytes(hj_compress::Encoding::Gzip, &bytes).unwrap();
+            }
+            assert_eq!(bytes, [&prefix[..], &suffix[..]].concat());
+        }
+        task.await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn xml_and_toml_proxy_processors_build_the_same_transport() {
+    let root = temp_root("proxy-default-ports");
+    let config = root.join("site.toml");
+    for (raw, expected) in [
+        ("backend.example", "backend.example:80"),
+        ("[::1]", "[::1]:80"),
+        ("[::1]:8200", "[::1]:8200"),
+        ("backend.example:8080", "backend.example:8080"),
+        ("http://backend.example", "backend.example:80"),
+        ("https://backend.example", "backend.example:443"),
+        ("unix:/tmp/backend.sock", "localhost"),
+    ] {
+        let xml = format!(
+            "<httpServerConfig><extProcessorList><extProcessor>\
+            <name>app</name><type>proxy</type><address>{raw}</address>\
+            </extProcessor></extProcessorList></httpServerConfig>"
+        );
+        let xml = hj_config::parse_bundle(&root, &xml, &Default::default(), "").unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[[listeners]]
+name = "Default"
+address = "127.0.0.1:0"
+[[vhosts]]
+name = "test"
+root = "{}"
+[[vhosts.routes]]
+path = "/"
+proxy = "{raw}"
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        let toml = hj_config::load_toml(&config).unwrap();
+        for parsed in [xml, toml] {
+            let target =
+                hj_proxy::ProxyTarget::from_ext_processor(parsed.ext_processors.first().unwrap());
+            assert_eq!(target.authority, expected, "{raw}");
+            assert_eq!(target.is_unix_transport(), raw.starts_with("unix:"));
+            assert_eq!(target.is_tls(), raw.starts_with("https:"));
+            if !target.is_unix_transport() {
+                assert!(
+                    target.pool_key().ends_with(expected),
+                    "{}",
+                    target.pool_key()
+                );
+            }
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }

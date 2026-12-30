@@ -38,6 +38,7 @@ pub struct FastCgiScript {
     script: PathBuf,
     script_name: Option<String>,
     path_info: Option<String>,
+    response_timeout: Option<Duration>,
 }
 
 impl FastCgiScript {
@@ -50,11 +51,19 @@ impl FastCgiScript {
             script,
             script_name: None,
             path_info: None,
+            response_timeout: None,
         })
     }
 
     pub fn script_name(mut self, value: impl Into<String>) -> Self {
         self.script_name = Some(value.into());
+        self
+    }
+
+    /// Override the idle budget of each upstream response read for this request.
+    /// Connection acquisition and the STDIN writer retain their own budgets.
+    pub fn response_timeout(mut self, timeout: Duration) -> Self {
+        self.response_timeout = Some(timeout);
         self
     }
 
@@ -132,11 +141,12 @@ impl Handler for FastCgi {
             .get::<FastCgiScript>()
             .cloned()
             .ok_or_else(|| HandlerError::Other("FastCGI script target was not resolved".into()))?;
+        let response_timeout = target.response_timeout.unwrap_or(self.read_timeout);
         let declared = content_length(&req)?;
         if declared.is_some_and(|len| len > self.max_body) {
             return Err(HandlerError::PayloadTooLarge);
         }
-        let (body, lease) = collect_body(req.body_mut(), self.max_body, &self.body_budget).await?;
+        let (mut body, lease) = collect_body(&mut req, self.max_body, &self.body_budget).await?;
         if declared.is_some_and(|len| len != body.len() as u64) {
             return Err(HandlerError::BadGateway(
                 "request body length did not match Content-Length".into(),
@@ -194,7 +204,7 @@ impl Handler for FastCgi {
         let (mut conn, mut record) = if body.len() > STDIN_INLINE_WRITE_MAX {
             write_head(&mut conn, &params, self.read_timeout).await?;
             let mut conn = Conn::split(conn, body, lease, self.read_timeout);
-            let record = next_record(conn.reader(), &mut wire, self.read_timeout).await?;
+            let record = next_record(conn.reader(), &mut wire, response_timeout).await?;
             (conn, record)
         } else {
             let mut replayed = false;
@@ -202,8 +212,11 @@ impl Handler for FastCgi {
             let record = loop {
                 let first = async {
                     write_request(&mut conn, &params, &body, keep_conn, self.read_timeout).await?;
+                    // Only empty requests may be retried. Release the inline
+                    // payload (including any transport lease) before waiting.
+                    body = Bytes::new();
                     lease.take();
-                    next_record(&mut conn, &mut wire, self.read_timeout).await
+                    next_record(&mut conn, &mut wire, response_timeout).await
                 }
                 .await;
                 match first {
@@ -266,7 +279,7 @@ impl Handler for FastCgi {
                     ));
                 }
             }
-            record = next_record(conn.reader(), &mut wire, self.read_timeout).await?;
+            record = next_record(conn.reader(), &mut wire, response_timeout).await?;
         };
 
         let status = parsed.status;
@@ -290,7 +303,7 @@ impl Handler for FastCgi {
                 prefix,
                 None,
                 expected,
-                self.read_timeout,
+                response_timeout,
                 stderr_seen,
                 self.stderr_limit,
                 true,
@@ -304,7 +317,7 @@ impl Handler for FastCgi {
                 prefix,
                 Some(tx),
                 expected,
-                self.read_timeout,
+                response_timeout,
                 stderr_seen,
                 self.stderr_limit,
                 false,
@@ -313,6 +326,14 @@ impl Handler for FastCgi {
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
+        if !body_forbidden
+            && headers
+                .get_all("x-accel-buffering")
+                .iter()
+                .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"no"))
+        {
+            response.extensions_mut().insert(hj_core::ProxiedBody);
+        }
         *response.headers_mut() = headers;
         Ok(response)
     }
@@ -761,23 +782,34 @@ fn response_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, Han
 }
 
 async fn collect_body(
-    body: &mut hj_core::IncomingBody,
+    req: &mut Request,
     max: u64,
     budget: &Arc<BodyBufferBudget>,
 ) -> Result<(Bytes, BodyBufferLease), HandlerError> {
+    let mut upload = req
+        .extensions_mut()
+        .remove::<hj_core::upload::BufferedUpload>();
+    let body = req.body_mut();
     let mut bytes = BytesMut::new();
     let mut lease = BodyBufferLease::new(Arc::clone(budget));
     while let Some(frame) = body.frame().await {
+        let first = upload.take();
         let frame =
             frame.map_err(|error| HandlerError::BadGateway(format!("request body: {error}")))?;
-        if let Some(data) = frame.data_ref() {
+        if let Ok(data) = frame.into_data() {
             if data.len() as u64 > max.saturating_sub(bytes.len() as u64) {
                 return Err(HandlerError::PayloadTooLarge);
+            }
+            if let Some(proof) = first
+                && hj_core::body::is_empty_incoming(body)
+                && proof.covers(&data, budget)
+            {
+                return Ok((data, lease));
             }
             if !lease.reserve(data.len() as u64) {
                 return Err(HandlerError::ServiceUnavailable);
             }
-            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&data);
         }
     }
     Ok((bytes.freeze(), lease))
@@ -811,6 +843,84 @@ mod tests {
         empty_incoming,
     };
     use http_body_util::BodyExt;
+
+    fn transport_upload(budget: &Arc<BodyBufferBudget>, data: Vec<u8>) -> Request {
+        let mut lease = BodyBufferLease::new(budget.clone());
+        assert!(lease.reserve(data.len() as u64));
+        let (data, proof) = hj_core::upload::BufferedUpload::finish(lease, data);
+        let mut req = Request::new(
+            http_body_util::Full::new(data)
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        req.extensions_mut().insert(proof);
+        req
+    }
+
+    #[tokio::test]
+    async fn complete_upload_transfers_its_original_buffer_and_exact_budget() {
+        for size in [1, 1024, 16384, 65536, 262144, 1048576] {
+            let budget = Arc::new(BodyBufferBudget::new(size));
+            let input = vec![0x2a; size as usize];
+            let ptr = input.as_ptr();
+            let mut req = transport_upload(&budget, input);
+            let (data, lease) = collect_body(&mut req, size, &budget).await.unwrap();
+            assert_eq!(data.as_ptr(), ptr);
+            assert_eq!(lease.held(), 0);
+            assert_eq!(budget.rejected(), 0);
+            drop((req, lease));
+            let slice = data.slice(..1);
+            drop(data);
+            assert_eq!(budget.in_flight(), size);
+            drop(slice);
+            assert_eq!(budget.in_flight(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_proof_cannot_exempt_another_allocation_budget_or_size() {
+        let ingress = Arc::new(BodyBufferBudget::new(8));
+        let other = Arc::new(BodyBufferBudget::new(2));
+        let mut req = transport_upload(&ingress, b"four".to_vec());
+        assert!(matches!(
+            collect_body(&mut req, 4, &other).await,
+            Err(HandlerError::ServiceUnavailable)
+        ));
+        assert_eq!(ingress.in_flight(), 0);
+
+        let mut req = transport_upload(&ingress, b"orig".to_vec());
+        *req.body_mut() = http_body_util::Full::new(Bytes::from_static(b"next"))
+            .map_err(|never| match never {})
+            .boxed();
+        assert_eq!(ingress.in_flight(), 0);
+        let (data, lease) = collect_body(&mut req, 4, &ingress).await.unwrap();
+        assert_eq!(&data[..], b"next");
+        assert_eq!(lease.held(), 4);
+        drop(lease);
+
+        let mut req = transport_upload(&ingress, b"four".to_vec());
+        assert!(matches!(
+            collect_body(&mut req, 3, &ingress).await,
+            Err(HandlerError::PayloadTooLarge)
+        ));
+        assert_eq!(ingress.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn wrapped_upload_still_drains_trailers() {
+        let budget = Arc::new(BodyBufferBudget::new(8));
+        let mut req = transport_upload(&budget, b"body".to_vec());
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-end", http::HeaderValue::from_static("yes"));
+        let body = std::mem::replace(req.body_mut(), empty_incoming());
+        *req.body_mut() = hj_core::body::with_incoming_trailers(body, trailers);
+        let (_, lease) = collect_body(&mut req, 4, &budget).await.unwrap();
+        assert_eq!(lease.held(), 4);
+        assert!(req.body_mut().frame().await.is_none());
+        assert_eq!(budget.in_flight(), 4);
+        drop(lease);
+        assert_eq!(budget.in_flight(), 0);
+    }
 
     fn context() -> ReqCtx {
         let server = ServerConfig {
@@ -1207,6 +1317,141 @@ mod tests {
             .await
             .unwrap();
         stream.flush().await.unwrap();
+    }
+
+    async fn pending_response(
+        secs: u64,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<Result<Response, HandlerError>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handler = FastCgi::new(fastcgi_pool(listener.local_addr().unwrap()));
+        let mut req = get_request("/");
+        req.extensions_mut().insert(
+            FastCgiScript::new("/srv/slow.php")
+                .unwrap()
+                .response_timeout(Duration::from_secs(secs)),
+        );
+        let client = tokio::spawn(async move { handler.handle(&mut context(), req).await });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_whole_request(&mut stream, &mut BytesMut::new()).await;
+        (stream, client)
+    }
+
+    async fn skip_idle_seconds(seconds: u64) {
+        // Pause only during an idle gap. Let loopback I/O use the real clock.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn response_idle_override_shortens_and_extends_the_default() {
+        let (_stream, client) = pending_response(1).await;
+        skip_idle_seconds(2).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), client)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(HandlerError::GatewayTimeout)
+        ));
+
+        let (mut stream, client) = pending_response(90).await;
+        skip_idle_seconds(61).await;
+        assert!(!client.is_finished());
+        write_php_response(&mut stream, "Content-Type: text/plain\r\n\r\nlate").await;
+        assert_eq!(
+            streamed_body(client.await.unwrap().unwrap()).await.unwrap(),
+            "late"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_body_idle_is_reset_by_progress_and_aborts_a_stall() {
+        for stall in [true, false] {
+            let (mut stream, client) = pending_response(3).await;
+            for frame in encode_stream(
+                RecordType::Stdout,
+                REQUEST_ID,
+                b"Content-Type: text/plain\r\nContent-Length: 3\r\n\r\na",
+            )
+            .unwrap()
+            {
+                stream.write_all(&frame).await.unwrap();
+            }
+            let response = client.await.unwrap().unwrap();
+            assert!(
+                response
+                    .extensions()
+                    .get::<hj_core::ProxiedBody>()
+                    .is_none()
+            );
+            let Body::Stream(mut incoming) = response.into_body() else {
+                panic!()
+            };
+            assert_eq!(
+                incoming
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap(),
+                "a"
+            );
+            skip_idle_seconds(if stall { 4 } else { 2 }).await;
+            if stall {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), incoming.collect())
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+            } else {
+                for frame in encode_stream(RecordType::Stdout, REQUEST_ID, b"b").unwrap() {
+                    stream.write_all(&frame).await.unwrap();
+                }
+                assert_eq!(
+                    incoming
+                        .frame()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .unwrap(),
+                    "b"
+                );
+                skip_idle_seconds(2).await;
+                write_php_response(&mut stream, "c").await;
+                assert_eq!(incoming.collect().await.unwrap().to_bytes(), "c");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bodyless_responses_never_select_immediate_forwarding() {
+        for (method, status) in [(http::Method::HEAD, 200), (http::Method::GET, 204)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let handler = FastCgi::new(fastcgi_pool(listener.local_addr().unwrap()));
+            let mut req = get_request("/");
+            *req.method_mut() = method;
+            let client =
+                tokio::spawn(async move { handler.handle(&mut context(), req).await.unwrap() });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_whole_request(&mut stream, &mut BytesMut::new()).await;
+            write_php_response(
+                &mut stream,
+                &format!("Status: {status} Test\r\nX-Accel-Buffering: no\r\n\r\n"),
+            )
+            .await;
+            let resp = client.await.unwrap();
+            assert_eq!(resp.status().as_u16(), status);
+            assert!(matches!(resp.body(), Body::Empty));
+            assert!(resp.extensions().get::<hj_core::ProxiedBody>().is_none());
+        }
     }
 
     /// #831: END_REQUEST implicitly ends STDOUT; such a response completes and

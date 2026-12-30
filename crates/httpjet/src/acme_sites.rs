@@ -136,7 +136,8 @@ impl Site {
     }
 
     fn fingerprint(&self) -> anyhow::Result<String> {
-        // Listener bindings and bootstrap permission can change without replacing the account owner.
+        // Listener bindings, bootstrap permission and an order to recover can change without
+        // replacing the account owner.
         Ok(serde_json::to_string(&(
             &self.directory,
             &self.domains,
@@ -146,7 +147,6 @@ impl Site {
             self.test_mode,
             &self.test_ca_root,
             &self.test_issuer_root,
-            &self.reconcile_order,
         ))?)
     }
 }
@@ -296,6 +296,23 @@ impl NamedEnrollment {
         }
         Ok(sites)
     }
+}
+
+/// Give the `VHOST=URL` of `--acme-reconcile-order` to the site of that enrolled vhost.
+/// Only at boot: a later reload may open a new account, which has no order to recover.
+fn reconcile_named(named: &NamedEnrollment, order: &str, sites: &mut [Site]) -> anyhow::Result<()> {
+    let (vhost, url) = named
+        .vhosts
+        .iter()
+        .find_map(|vhost| Some((vhost, order.strip_prefix(vhost)?.strip_prefix('=')?)))
+        .ok_or_else(|| {
+            anyhow::anyhow!("--acme-reconcile-order needs VHOST=URL, with an enrolled vhost")
+        })?;
+    let id = named_storage_key("vhost-", vhost.as_bytes());
+    for site in sites.iter_mut().filter(|site| site.id == id) {
+        site.reconcile_order = Some(url.to_owned());
+    }
+    Ok(())
 }
 
 fn named_storage_key(prefix: &str, input: &[u8]) -> String {
@@ -1180,6 +1197,10 @@ fn select(
                 old.fingerprint == fingerprint,
                 "changing an active account profile requires a distinct private store or a restart"
             );
+            anyhow::ensure!(
+                spec.reconcile_order.is_none() || spec.reconcile_order == old.spec.reconcile_order,
+                "an order is recovered at a restart, not a reload"
+            );
         }
         let slot = match old.filter(|slot| slot.reusable()) {
             Some(slot) => slot.clone(),
@@ -1288,6 +1309,7 @@ fn write_journal(
         // The journal owns ACME recovery only. Redirect policy is read from
         // the current manifest and need not change the journal format.
         site.redirect_https_to = None;
+        site.reconcile_order = None;
         if let Some(previous) = unique.insert(site.store.clone(), site.clone()) {
             anyhow::ensure!(
                 previous.fingerprint()? == site.fingerprint()?,
@@ -1310,6 +1332,10 @@ impl Prepared {
     ) -> anyhow::Result<Option<Self>> {
         if args.acme_sites.is_none() && args.acme_directory.is_none() && args.acme_vhosts.is_empty()
         {
+            anyhow::ensure!(
+                args.acme_reconcile_order.is_none(),
+                "--acme-reconcile-order requires --acme-directory or --acme-vhosts"
+            );
             return Ok(None);
         }
         let plan = launch.plan(&server)?;
@@ -1324,7 +1350,10 @@ impl Prepared {
             )
         } else if !args.acme_vhosts.is_empty() {
             let named = NamedEnrollment::new(args)?;
-            let sites = named.sites(&server, &plan)?;
+            let mut sites = named.sites(&server, &plan)?;
+            if let Some(order) = &args.acme_reconcile_order {
+                reconcile_named(&named, order, &mut sites)?;
+            }
             let state_store = named.store.clone();
             let store = hj_acme::PrivateStore::open_or_create_directory(&state_store)?;
             (
@@ -1911,6 +1940,85 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #1531: an enrolled vhost whose newOrder answer was lost had no way to be given the
+    /// order's URL, and a site given one could not start again without it.
+    #[test]
+    fn an_enrolled_vhost_recovers_an_uncertain_order_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hj-acme-recover-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/litespeed");
+        let mut server = hj_config::load(&examples).unwrap();
+        server.listeners[0].vhost_map[0].domains = vec!["example.test".into()];
+        let mut tls = server.listeners[0].clone();
+        tls.name = "TLS".into();
+        tls.secure = true;
+        tls.address = "127.0.0.1:8443".into();
+        server.listeners.push(tls);
+        let server = Arc::new(server);
+        let launch = TcpLaunchPolicy {
+            mode: crate::listener_plan::ListenerMode::Xml,
+            http: "127.0.0.1:0".parse().unwrap(),
+            https: None,
+        };
+        let args = |reconcile: Option<&str>| AcmeArgs {
+            acme_directory: Some("http://127.0.0.1:1/dir".into()),
+            acme_vhosts: vec!["example.test".into()],
+            acme_enroll_store: Some(root.join("enrolled")),
+            acme_accept_terms: true,
+            acme_test_mode: true,
+            acme_reconcile_order: reconcile.map(str::to_owned),
+            ..Default::default()
+        };
+        let open =
+            |reconcile: Option<&str>| Prepared::open(&args(reconcile), server.clone(), launch);
+        // A process another test forks holds a store's lock until it executes its program.
+        fn settled<T, E: std::fmt::Debug>(mut open: impl FnMut() -> Result<T, E>) -> T {
+            for _ in 0..200 {
+                if let Ok(opened) = open() {
+                    return opened;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            open().unwrap()
+        }
+        let account = {
+            let prepared = settled(|| open(None)).unwrap();
+            let state = prepared.control.0.state.lock();
+            state.selected.sites.values().next().unwrap().store.clone()
+        };
+        let order_url = || {
+            let store = settled(|| hj_acme::PrivateStore::open_directory(&account));
+            let state: serde_json::Value =
+                serde_json::from_slice(&store.read().unwrap().unwrap()).unwrap();
+            state["order"]["url"].as_str().map(str::to_owned)
+        };
+        {
+            let mut store = settled(|| hj_acme::PrivateStore::open_directory(&account));
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&store.read().unwrap().unwrap()).unwrap();
+            state["order"] = serde_json::json!({"url": null, "private_key": "k", "csr": []});
+            store.replace(&serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let url = "http://127.0.0.1:1/order/1";
+        for refused in [url, "other.test=http://127.0.0.1:1/order/1"] {
+            assert!(
+                open(Some(refused)).is_err(),
+                "{refused}: names no enrolled vhost"
+            );
+        }
+        assert_eq!(order_url(), None);
+        // Given again before the order has completed, it changes nothing.
+        let named = format!("example.test={url}");
+        for _ in 0..2 {
+            assert!(settled(|| open(Some(&named))).is_some());
+            assert_eq!(order_url().as_deref(), Some(url));
+        }
+        assert!(settled(|| open(None)).is_some(), "and starts without it");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// #1520: a site went on serving its copy of another profile's certificate after that
     /// one was renewed, and after the copy had expired.
     #[test]
@@ -2000,6 +2108,7 @@ mod tests {
         let mut rebound = a.clone();
         rebound.tls_listeners = vec!["other".into()];
         rebound.bootstrap = false;
+        rebound.reconcile_order = Some("https://a.example/order/1".into());
         assert_eq!(a.fingerprint().unwrap(), rebound.fingerprint().unwrap());
         rebound.domains = b.domains;
         assert_ne!(a.fingerprint().unwrap(), rebound.fingerprint().unwrap());

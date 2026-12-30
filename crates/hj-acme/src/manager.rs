@@ -539,8 +539,9 @@ impl AcmeManager {
             return Err(ManagerError::State);
         }
         let pending = self.state.order.as_mut().ok_or(ManagerError::State)?;
-        if pending.url.is_some() {
-            return Err(ManagerError::State);
+        if let Some(known) = &pending.url {
+            // Given again before the order has completed.
+            return (known == url).then_some(()).ok_or(ManagerError::State);
         }
         pending.url = Some(url.to_owned());
         self.persist()

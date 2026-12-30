@@ -26,7 +26,7 @@ impl Session {
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (sender, driver) = client::Builder::new()
+        let (sender, mut driver) = client::Builder::new()
             .enable_push(false)
             .initial_max_send_streams(0)
             .initial_connection_window_size(4 * 1024 * 1024)
@@ -34,15 +34,30 @@ impl Session {
             .handshake(io)
             .await
             .map_err(|error| ProxyError::Handshake(error.to_string()))?;
+        // The client handshake can finish after just writing the local preface.
+        // A cloned sender can also be ready before the peer has answered.
+        let mut peer = driver
+            .ping_pong()
+            .ok_or_else(|| ProxyError::Handshake("HTTP/2 ping unavailable".into()))?;
         let task = tokio::spawn(async move {
             if let Err(error) = driver.await {
                 tracing::debug!(%error, "shared gRPC upstream connection closed");
             }
         });
-        Ok(Self {
+        // Own the driver before awaiting the peer. Cancellation or expiry of
+        // the enclosing dial timeout must stop an unpublished connection too.
+        let session = Self {
             sender,
             driver: task.abort_handle(),
-        })
+        };
+        peer.ping(h2::Ping::opaque())
+            .await
+            .map_err(|error| ProxyError::Handshake(error.to_string()))?;
+        Ok(session)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.driver.is_finished()
     }
 }
 

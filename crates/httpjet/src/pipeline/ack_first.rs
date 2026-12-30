@@ -16,6 +16,9 @@ struct Config {
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static LOCAL_INFLIGHT: std::rc::Rc<std::cell::Cell<usize>> = std::rc::Rc::default();
+}
 
 /// The matcher list for `--ack-first-paths`; a bare `/` (every POST) is refused.
 pub(crate) fn parse(spec: &str) -> Result<Vec<SharedPathMatcher>, String> {
@@ -41,10 +44,11 @@ pub(crate) fn configure(paths: Vec<SharedPathMatcher>, max_inflight: usize) {
 
 /// One acknowledged request's place under the in-flight cap, held until its script's
 /// response has been read.
-pub(crate) struct Slot(());
+pub(crate) struct Slot(std::rc::Rc<std::cell::Cell<usize>>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
         INFLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -53,6 +57,12 @@ impl Drop for Slot {
 /// since their scripts may still send purges.
 pub(crate) fn in_flight() -> usize {
     INFLIGHT.load(Ordering::Acquire)
+}
+
+/// A retiring runtime owns only its local acknowledgements. New generations
+/// continue taking slots under the same process-wide admission limit.
+pub(crate) fn local_in_flight() -> usize {
+    LOCAL_INFLIGHT.with(|count| count.get())
 }
 
 /// Whether `path?query` is on the list (no slot taken, nothing counted).
@@ -82,7 +92,10 @@ fn try_take(max: usize) -> Option<Slot> {
         return None;
     }
     // Built only once counted: dropping a `Slot` gives its place back.
-    Some(Slot(()))
+    Some(LOCAL_INFLIGHT.with(|count| {
+        count.set(count.get() + 1);
+        Slot(count.clone())
+    }))
 }
 
 pub(crate) struct Counters {
@@ -188,11 +201,24 @@ mod tests {
         let base = INFLIGHT.load(Ordering::Acquire);
         let max = base + 2;
         let a = try_take(max).expect("first");
+        assert_eq!(local_in_flight(), 1);
+        std::thread::spawn(move || {
+            assert_eq!(local_in_flight(), 0);
+            let other = try_take(max).unwrap();
+            assert_eq!(local_in_flight(), 1);
+            assert_eq!(in_flight(), max);
+            drop(other);
+            assert_eq!(local_in_flight(), 0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(local_in_flight(), 1);
         let b = try_take(max).expect("second");
         assert!(try_take(max).is_none(), "cap reached");
         drop(a);
         let c = try_take(max).expect("a freed slot is reusable");
         drop((b, c));
+        assert_eq!(local_in_flight(), 0);
         assert_eq!(INFLIGHT.load(Ordering::Acquire), base);
     }
 }

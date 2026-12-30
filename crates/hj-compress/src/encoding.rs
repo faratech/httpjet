@@ -8,6 +8,23 @@
 
 use bytes::Bytes;
 
+/// Keep the common single field borrowed. Wildcards and explicit exclusions
+/// have to be resolved over the full list, before selecting any encoding.
+pub fn combined_accept_encoding(headers: &http::HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let mut fields = headers.get_all(http::header::ACCEPT_ENCODING).iter();
+    let first = fields.next()?.to_str().ok()?;
+    let Some(next) = fields.next() else {
+        return Some(Cow::Borrowed(first));
+    };
+    let mut joined = first.to_owned();
+    for field in std::iter::once(next).chain(fields) {
+        joined.push_str(", ");
+        joined.push_str(field.to_str().ok()?);
+    }
+    Some(Cow::Owned(joined))
+}
+
 /// A response content-coding this crate can produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {

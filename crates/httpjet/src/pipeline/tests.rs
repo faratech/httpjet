@@ -2114,3 +2114,102 @@ fn shared_page_hit_headers_never_follow_a_freed_entry_address() {
         "a hit without its entry handle is not shared"
     );
 }
+
+#[test]
+fn busy_pipeline_workers_send_sparse_records_before_writer_shutdown() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("hj-busy-log-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let make = |name| {
+        Arc::new(hj_log::AccessLogger::spawn(
+            dir.join(name),
+            hj_log::LogFormat::Common,
+            0,
+            0,
+            false,
+        ))
+    };
+    let sparse = make("sparse.log");
+    let busy = make("busy.log");
+    let logs = PipelineLogs::new(3);
+    let workers = logs.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .on_thread_start(move || workers.attach())
+        .on_thread_stop(flush_access_chunks)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ticker = rt.spawn(logs.clone().run());
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::new();
+    // Pin two workers in one poll each. The third runs the common timer.
+    for worker in 0..2 {
+        let sparse = sparse.clone();
+        let busy = busy.clone();
+        let tx = tx.clone();
+        let (release, held) = mpsc::channel();
+        let task = rt.spawn(async move {
+            chunk_access_line(&sparse, |buf, _| {
+                buf.extend_from_slice(format!("sparse-{worker}\n").as_bytes())
+            });
+            for id in 0..256 {
+                chunk_access_line(&busy, |buf, _| {
+                    buf.extend_from_slice(format!("busy-{worker}-{id}\n").as_bytes())
+                });
+            }
+            assert!(!ACCESS_CHUNKS.with(|c| c.borrow().iter().any(|(_, e)| e.lines > 0)));
+            tx.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        handles.push((task, release));
+    }
+    drop(tx);
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    let start = std::time::Instant::now();
+    while !std::fs::read_to_string(dir.join("sparse.log")).is_ok_and(|s| s.lines().count() == 2) {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "a busy thread kept the sparse record"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ticker.abort();
+    rt.block_on(async {
+        let _ = ticker.await;
+        // No timer or park hook will publish this final line.
+        let final_log = sparse.clone();
+        rt.spawn(async move {
+            pipeline_access_line(&final_log, std::time::Instant::now(), |buf, _| {
+                buf.extend_from_slice(b"last\n")
+            });
+        })
+        .await
+        .unwrap();
+        logs.close();
+        for logger in [&sparse, &busy] {
+            (**logger).clone().shutdown().await;
+        }
+        for (task, release) in handles {
+            release.send(()).unwrap();
+            task.await.unwrap();
+        }
+    });
+    drop(rt);
+    for (log, name, expected) in [(sparse, "sparse", 3), (busy, "busy", 512)] {
+        assert_eq!(log.dropped_lines(), 0);
+        let lines = std::fs::read_to_string(dir.join(format!("{name}.log"))).unwrap();
+        assert_eq!(lines.lines().count(), expected);
+        assert_eq!(
+            lines
+                .lines()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            expected
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

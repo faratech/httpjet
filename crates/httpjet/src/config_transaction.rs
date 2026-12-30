@@ -1,6 +1,7 @@
 //! Shared publication boundary for configuration writers; serving stays lock-free.
 use crate::resource_generation::{QuicResources, ResourceSlots, TransportResources};
 use crate::state::ServerState;
+use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use std::{io::Read, sync::Arc};
 use tokio::sync::{Mutex, MutexGuard};
@@ -29,7 +30,8 @@ pub(crate) struct Coordinator {
     publication: std::sync::Mutex<Publication>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{self:?}")]
 pub(crate) enum PublishError {
     Conflict,
     InvalidGeneration,
@@ -319,10 +321,8 @@ impl Transaction<'_> {
         ktls: bool,
     ) -> anyhow::Result<Vec<crate::tcp_candidate::TcpTlsPolicy>> {
         self.candidate_view(next.clone())
-            .map_err(|error| anyhow::anyhow!("candidate admission: {error:?}"))?;
-        let plan = self
-            .tcp_plan(&next.server)
-            .map_err(|error| anyhow::anyhow!("candidate plan: {error:?}"))?;
+            .context("candidate admission")?;
+        let plan = self.tcp_plan(&next.server).context("candidate plan")?;
         #[cfg(feature = "ocsp")]
         if self
             .owner
@@ -398,16 +398,14 @@ impl Transaction<'_> {
         }
         let view = self
             .candidate_view(next.clone())
-            .map_err(|e| anyhow::anyhow!("candidate admission: {e:?}"))?;
-        let plan = self
-            .tcp_plan(&next.server)
-            .map_err(|e| anyhow::anyhow!("candidate plan: {e:?}"))?;
+            .context("candidate admission")?;
+        let plan = self.tcp_plan(&next.server).context("candidate plan")?;
         let acquired = self
             .acquire_tcp_transitions(&next.server, new_workers)
-            .map_err(|e| anyhow::anyhow!("candidate sockets: {e:?}"))?;
+            .context("candidate sockets")?;
         let uds = self
             .acquire_uds(&next.server, new_workers.is_some())
-            .map_err(|e| anyhow::anyhow!("candidate UDS socket: {e:?}"))?;
+            .context("candidate UDS socket")?;
         crate::tcp_candidate::prepare(acquired, plan, uds, view, tls, admission)
     }
 

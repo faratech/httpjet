@@ -1901,7 +1901,18 @@ async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
     let (status, _) = echoed(run(&state, get(CANON_HOST, "/run.php", None)).await).await;
     assert_eq!(status, http::StatusCode::OK);
 
-    for n in 0..3 {
+    let count = |label: &str| {
+        state
+            .metrics
+            .fast_bridge
+            .snapshot()
+            .find(|(name, _)| *name == label)
+            .unwrap()
+            .1
+    };
+    let acquire = Duration::from_millis(2);
+    let ttfb = Duration::from_millis(5);
+    for n in 0..4 {
         let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 20 + n));
         let req = get("Canon.Test:443", "/run.php", None);
         let (mut prep, mut prefix) = (None, None);
@@ -1936,6 +1947,10 @@ async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
         assert_eq!(prep.checked_route, Some(hj_core::RouteMatch::Exact));
         let dispatched = if n == 1 {
             InlineDispatch::NotSent
+        } else if n == 3 {
+            InlineDispatch::PoolTimeout {
+                elapsed: Duration::from_secs(1),
+            }
         } else {
             let response = http::Response::builder()
                 .status(302)
@@ -1944,11 +1959,13 @@ async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
                 .unwrap();
             InlineDispatch::Response(
                 response,
-                std::time::Instant::now(),
-                Duration::ZERO,
-                Duration::ZERO,
+                std::time::Instant::now() - Duration::from_millis(20),
+                acquire,
+                ttfb,
             )
         };
+        let executed = count("script_executed");
+        let timed_out = count("script_pool_timeout");
         let (mut resume, mut out) = (None, None);
         assert!(
             settle_inline_dispatch(
@@ -1963,7 +1980,34 @@ async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
             )
             .is_none()
         );
-        assert_eq!(resume.is_some(), n == 2);
+        assert_eq!(count("script_pool_timeout") - timed_out, u64::from(n == 3));
+        assert_eq!(count("script_executed") - executed, u64::from(n == 2));
+        match resume.as_ref().and_then(hj_lsapi::LsapiResume::take) {
+            None if n == 1 => {}
+            Some(hj_lsapi::LsapiOutcome::Done {
+                response, elapsed, ..
+            }) if n == 2 => {
+                let times = response
+                    .extensions()
+                    .get::<hj_lsapi::LsapiTiming>()
+                    .unwrap();
+                assert_eq!((times.acquire, times.ttfb), (acquire, ttfb));
+                assert!(elapsed > ttfb);
+            }
+            Some(hj_lsapi::LsapiOutcome::Failed {
+                err: hj_core::HandlerError::ServiceUnavailable,
+                elapsed,
+            }) if n == 3 => {
+                assert_eq!(elapsed, Duration::from_secs(1));
+            }
+            _ => panic!("unexpected resume for {n}"),
+        }
+        assert!(
+            resume
+                .as_ref()
+                .and_then(hj_lsapi::LsapiResume::take)
+                .is_none()
+        );
         let Some(PreparedPrefix::Checked(checked)) = out.as_deref() else {
             panic!("missing fallback context")
         };

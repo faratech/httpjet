@@ -1,3 +1,52 @@
+httpjet (0.4.1-1) stable; urgency=medium
+
+  * Containers: start again after a kill that left the readiness marker.
+  * Listeners: a Unix socket path removed from the configuration can be
+    added again while the old listener still finishes its connections.
+  * Page cache: a logout during the boot scan no longer misses the pages
+    the scan has just indexed.
+  * Rewrites: apply the access rules of a DirectoryIndex that lies in a
+    subdirectory.
+  * ACME: --acme-reconcile-order takes VHOST=URL with --acme-vhosts, and
+    the server also starts without the option once the order is recovered.
+  * Uninstall: reload systemd once the unit file is gone.
+  * Update tokio to 1.55.1.
+
+ -- httpjet <mjfara@gmail.com>  Wed, 30 Dec 2026 04:52:19 +0000
+
+httpjet (0.4.0-1) stable; urgency=medium
+
+  * Static files and pages: honour split Accept-Encoding fields on every
+    replay path, re-read directory indexes when they expire and keep the
+    original response date on replayed and queued responses.
+  * Proxying: keep the page age sent by the upstream, respect zero stale
+    limits, normalize upstream endpoints, keep failover totals across
+    reloads and confirm a shared gRPC connection before using it. Stream
+    gRPC POSTs on rewrite-only and reloaded HTTP/2 routes.
+  * FastCGI: apply the request time limit to upstream reads, flush
+    incremental output when the application asks for it and reuse complete
+    uploads without a second copy.
+  * PHP: use one permit budget per pool, keep queue and first-byte timings
+    across a handoff and keep the connection after a buffered upload.
+  * Charge bandwidth limits before the first byte of each file range,
+    while retaining sendfile and kernel TLS.
+  * Start sized HTTP/2 responses early when requested without dropping
+    trailers. Allocate less memory for each HTTP/2 frame and each
+    HTTP/1.1 file or streaming header.
+  * HTTP/3: hand a completion wakeup to a sender that is still waiting.
+  * Reloads: apply launch overrides, report the published configuration
+    status correctly, tie acknowledgements to the retiring worker and pass
+    a connection accepted during a reload to the new listeners.
+  * Shutdown: write out queued access records, error logs and the last
+    telemetry within the shutdown window.
+  * Page cache: skip tag scans and tag lookups that cannot match, and carry
+    the freshness policy from parsing to storage.
+  * Compile MIME headers and trusted PROXY networks once per configuration,
+    reuse compiled rewrite patterns and drop the unused TOML writer.
+  * Limit stack use when a traced WebSocket connection is set up.
+
+ -- httpjet <mjfara@gmail.com>  Wed, 30 Dec 2026 03:46:29 +0000
+
 httpjet (0.3.9-1) stable; urgency=medium
 
   * Build with Rust 1.101.0 and refresh the Rust dependency graph,

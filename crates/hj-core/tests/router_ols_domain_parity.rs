@@ -111,3 +111,45 @@ fn suffix_wildcard_duplicate_keeps_first_mapping() {
     assert_eq!(resolved(&r, "a.example.test"), "first");
     assert!(r.resolve("missing", Some("a.example.test")).is_none());
 }
+
+#[test]
+fn compiled_sender_ranges_follow_their_own_listener_generation() {
+    let source = router(&[("app", &["example.test", "*.example.test"])]);
+    let mut listener = source.server().listeners[0].clone();
+    listener.proxy_protocol = true;
+    listener.proxy_protocol_peers = vec![
+        "192.0.2.10".into(),
+        "2001:db8::/48".into(),
+        "::ffff:198.51.100.0/120".into(),
+    ];
+    let build = |listeners| Router::build(make_server(listeners, BTreeMap::new()));
+    let first = build(vec![listener.clone()]);
+    let mut replacement = listener.clone();
+    replacement.proxy_protocol_peers = vec!["203.0.113.90".into()];
+    let second = build(vec![replacement.clone()]);
+    let duplicate = build(vec![listener.clone(), replacement.clone()]);
+    for ip in [
+        "192.0.2.10",
+        "::ffff:192.0.2.10",
+        "2001:db8::7",
+        "2001:db8:1::",
+        "198.51.100.201",
+        "203.0.113.90",
+    ] {
+        let peer = ip.parse().unwrap();
+        assert_eq!(
+            first.proxy_sender_allowed("l", peer),
+            listener.proxy_sender_allowed(peer)
+        );
+        assert_eq!(
+            duplicate.proxy_sender_allowed("l", peer),
+            listener.proxy_sender_allowed(peer)
+        );
+        assert_eq!(
+            second.proxy_sender_allowed("l", peer),
+            replacement.proxy_sender_allowed(peer)
+        );
+        assert!(!first.proxy_sender_allowed("other", peer));
+        assert!(!source.proxy_sender_allowed("l", peer));
+    }
+}

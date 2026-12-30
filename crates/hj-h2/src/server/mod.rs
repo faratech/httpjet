@@ -51,7 +51,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::frame::{self, FrameHeader, error_code, flags, kind, settings};
 use recv::{FrameOutcome, process_frame_with_ready};
 use send::{
-    Pulls, SendSchedule, apply_pull, begin_ready_response, begin_response, cancel_outstream,
+    SendSchedule, apply_pull, begin_ready_response, begin_response, cancel_outstream, new_pulls,
     pump_streams_merged, reset_drain_idle_streams, reset_stalled_streams,
 };
 use state::{OutStream, PeerSettings, Recv, StreamState};
@@ -530,7 +530,8 @@ impl std::fmt::Debug for BorrowedMemoBatchCommit {
 
 pub(super) enum ReadyResponse {
     Ordinary(Response),
-    SharedFull(SharedFullResponse),
+    // Keep sampled replays in shared form so the per-hit Date is retained.
+    SharedFull(SharedFullResponse, Option<hj_core::ResponseCompletion>),
 }
 
 /// Decides from its head whether a body-carrying request is refused outright. A
@@ -1004,7 +1005,7 @@ where
     let mut outstreams: FxHashMap<u32, OutStream> = FxHashMap::default();
     let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
     let mut send_schedule = SendSchedule::default();
-    let mut pulls: Pulls = Pulls::new();
+    let mut pulls = new_pulls();
     let mut send_conn: i64 = 65535;
     // Per-stream send-window credit that arrived (WINDOW_UPDATE) before the response was
     // generated — clients optimistically grant window right after HEADERS, well before a
@@ -3224,7 +3225,7 @@ where
     let mut outstreams: FxHashMap<u32, OutStream> = FxHashMap::default();
     let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
     let mut send_schedule = SendSchedule::default();
-    let mut pulls: Pulls = Pulls::new();
+    let mut pulls = new_pulls();
     let mut send_conn: i64 = 65535;
     let mut pending_window: FxHashMap<u32, i64> = FxHashMap::default();
     let mut cancelled: FxHashSet<u32> = FxHashSet::default();
@@ -5805,7 +5806,10 @@ mod tests {
             );
             assert!(matches!(result, FrameOutcome::Continue));
             assert_eq!(ready.len(), 1);
-            assert_eq!(matches!(ready[0].2, ReadyResponse::SharedFull(_)), sid >= 5);
+            assert_eq!(
+                matches!(ready[0].2, ReadyResponse::SharedFull(..)),
+                sid >= 5
+            );
             ready.clear();
             assert!(inflight.is_empty() && streams.is_empty());
             assert_eq!(recv.pending_header_bytes, 0);

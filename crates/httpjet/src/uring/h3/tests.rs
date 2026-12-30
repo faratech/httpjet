@@ -1,5 +1,153 @@
 use super::*;
 
+mod local_completions {
+    use super::*;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn watcher() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count::default());
+        (count.clone(), Waker::from(count))
+    }
+
+    fn item(epoch: u64) -> Completion {
+        Completion {
+            conn: ConnectionHandle(1),
+            stream: StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0),
+            epoch,
+            kind: CompletionKind::Full(Bytes::new(), None, None),
+        }
+    }
+
+    #[test]
+    fn cancelled_sender_passes_the_next_slot_to_a_live_request() {
+        for after_wake in [false, true] {
+            let (tx, rx) = local_comp_channel(1);
+            let (first, w1) = watcher();
+            let (second, w2) = watcher();
+            let mut cx1 = Context::from_waker(&w1);
+            let mut cx2 = Context::from_waker(&w2);
+            assert!(
+                std::pin::pin!(tx.send_async(item(0)))
+                    .poll(&mut cx1)
+                    .is_ready()
+            );
+            let mut a = Box::pin(tx.send_async(item(1)));
+            let mut b = std::pin::pin!(tx.send_async(item(2)));
+            assert!(a.as_mut().poll(&mut cx1).is_pending());
+            assert!(b.as_mut().poll(&mut cx2).is_pending());
+            if after_wake {
+                assert_eq!(rx.try_recv().unwrap().epoch, 0);
+                assert_eq!(first.0.load(Ordering::Relaxed), 1);
+                drop(a);
+            } else {
+                drop(a);
+                assert_eq!(rx.try_recv().unwrap().epoch, 0);
+            }
+            assert_eq!(
+                second.0.load(Ordering::Relaxed),
+                1,
+                "after_wake={after_wake}"
+            );
+            assert!(b.as_mut().poll(&mut cx2).is_ready());
+            assert_eq!(rx.try_recv().unwrap().epoch, 2);
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn simultaneous_sends_share_a_task_but_keep_independent_slots() {
+        let (tx, rx) = local_comp_channel(1);
+        let (task, waker) = watcher();
+        let mut cx = Context::from_waker(&waker);
+        let mut first = Box::pin(tx.send_async(item(1)));
+        let mut second = std::pin::pin!(tx.send_async(item(2)));
+        assert!(
+            std::pin::pin!(tx.send_async(item(0)))
+                .poll(&mut cx)
+                .is_ready()
+        );
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(rx.try_recv().unwrap().epoch, 0);
+        // Another completion arrived before the selected task ran.
+        assert!(
+            std::pin::pin!(tx.send_async(item(3)))
+                .poll(&mut cx)
+                .is_ready()
+        );
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert_eq!(rx.try_recv().unwrap().epoch, 3);
+        assert_eq!(task.0.load(Ordering::Relaxed), 2);
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(rx.try_recv().unwrap().epoch, 2);
+        assert!(tx.0.borrow().tx_wakers.is_empty());
+    }
+
+    #[test]
+    fn receiver_replacement_wakes_only_the_active_task() {
+        let (tx, rx) = local_comp_channel(1);
+        let (old, w1) = watcher();
+        let (current, w2) = watcher();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        let mut recv = std::pin::pin!(rx.recv_async());
+        assert!(recv.as_mut().poll(&mut cx1).is_pending());
+        assert!(recv.as_mut().poll(&mut cx2).is_pending());
+        assert!(
+            std::pin::pin!(tx.send_async(item(5)))
+                .poll(&mut cx1)
+                .is_ready()
+        );
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(current.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            recv.poll(&mut cx2),
+            std::task::Poll::Ready(Ok(Completion { epoch: 5, .. }))
+        ));
+    }
+
+    #[test]
+    fn a_queued_send_tracks_its_current_waker_and_observes_receiver_close() {
+        let (tx, rx) = local_comp_channel(1);
+        let (old, w1) = watcher();
+        let (new, w2) = watcher();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        assert!(
+            std::pin::pin!(tx.send_async(item(0)))
+                .poll(&mut cx1)
+                .is_ready()
+        );
+        let mut a = std::pin::pin!(tx.send_async(item(1)));
+        assert!(a.as_mut().poll(&mut cx1).is_pending());
+        assert!(a.as_mut().poll(&mut cx2).is_pending());
+        assert!(std::pin::pin!(rx.recv_async()).poll(&mut cx2).is_ready());
+        assert_eq!(new.0.load(Ordering::Relaxed), 1);
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert!(a.as_mut().poll(&mut cx2).is_ready());
+        let mut b = std::pin::pin!(tx.send_async(item(2)));
+        let mut c = std::pin::pin!(tx.send_async(item(3)));
+        assert!(b.as_mut().poll(&mut cx1).is_pending());
+        assert!(c.as_mut().poll(&mut cx2).is_pending());
+        drop(rx);
+        assert_eq!(old.0.load(Ordering::Relaxed), 1);
+        assert_eq!(new.0.load(Ordering::Relaxed), 2);
+        assert!(matches!(b.poll(&mut cx1), std::task::Poll::Ready(Err(()))));
+        assert!(matches!(c.poll(&mut cx2), std::task::Poll::Ready(Err(()))));
+    }
+}
+
 #[test]
 fn page_scheduling_tracks_overlapping_handlers_on_this_connection() {
     let mut first = H3State::default();
@@ -1029,6 +1177,12 @@ mod h3_codec_tests {
 
     #[test]
     fn reuseport_server_disables_connection_migration() {
+        // Socket initialization in another test can update the same process-wide flag.
+        if crate::uring::tests::ran_in_child(
+            "uring::h3::tests::h3_codec_tests::reuseport_server_disables_connection_migration",
+        ) {
+            return;
+        }
         let prev = H3_DCID_CBPF_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst);
         let config_off = server_config(self_signed_config().unwrap()).unwrap();
         assert!(
@@ -6634,4 +6788,41 @@ fn offset0_stalled_send_rolls_back_qpack_stream_ric_and_advances_floor() {
         st.qpack_dyn.dropped_count() > 0,
         "dynamic table must evict entry 0 once offset-0 stalled stream rolled back"
     );
+}
+
+#[test]
+fn shared_qpack_date_tick_preserves_original_and_unpatchable_headers() {
+    let next = b"Mon, 01 Jan 2024 00:00:01 GMT";
+    for date in [
+        Some("Mon, 01 Jan 2024 00:00:00 GMT"),
+        Some("app-date"),
+        None,
+    ] {
+        let mut headers = http::HeaderMap::new();
+        if let Some(value) = date {
+            headers.insert(http::header::DATE, http::HeaderValue::from_static(value));
+        }
+        let original = encode_h3_headers_frame(http::StatusCode::OK, &headers);
+        let shared = Arc::new(headers.clone());
+        let old = encode_cached_h3_shared_headers_bytes(&shared);
+        headers.insert(
+            http::header::DATE,
+            http::HeaderValue::from_bytes(next).unwrap(),
+        );
+        let expected = encode_h3_headers_frame(http::StatusCode::OK, &headers);
+        for _ in 0..2 {
+            let patched =
+                with_cached_h3_shared_headers_bytes_with_date(&shared, Some(next), Bytes::clone);
+            assert_eq!(patched.as_ref(), expected.as_slice());
+            assert_eq!(
+                encode_cached_h3_shared_headers_with_meta(&shared, 20, Some(next)).0,
+                expected
+            );
+            assert_eq!(
+                encode_cached_h3_shared_headers_bytes(&shared).as_ref(),
+                original.as_slice()
+            );
+            assert_eq!(old.as_ref(), original.as_slice());
+        }
+    }
 }

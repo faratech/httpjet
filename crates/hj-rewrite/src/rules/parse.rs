@@ -619,24 +619,21 @@ impl RuleSet {
             }
         }
 
-        // Build the multi-pattern prefilter over the "simple" rules: non-negated,
-        // non-fancy (compiles as a plain `regex`), matched against the stripped
-        // target. A prefilter miss is a guaranteed non-match (identical semantics
-        // to the per-rule `fancy_regex`), so the per-rule regex can be skipped.
-        let mut prefilter_pats: Vec<String> = Vec::new();
+        // Only the linear engine shares syntax with the DFA. Reuse its exact
+        // source, including case flags and translated PCRE literal escapes.
+        let mut prefilter_pats = Vec::new();
         for rule in &mut set.rules {
-            if rule.negate || pattern_expects_leading_slash(&rule.pattern_src) {
+            let CompiledRegex::Fast(pattern) = &rule.pattern else {
+                continue;
+            };
+            if rule.negate
+                || rule.match_total.is_some()
+                || pattern_expects_leading_slash(&rule.pattern_src)
+            {
                 continue;
             }
-            let prepared = if rule.flags.nocase {
-                format!("(?i){}", rule.pattern_src)
-            } else {
-                rule.pattern_src.clone()
-            };
-            if regex::Regex::new(&prepared).is_ok() {
-                rule.prefilter_idx = Some(prefilter_pats.len());
-                prefilter_pats.push(prepared);
-            }
+            rule.prefilter_idx = Some(prefilter_pats.len());
+            prefilter_pats.push(pattern.src.to_string());
         }
         if !prefilter_pats.is_empty() {
             if set.rules.len() >= 32 {

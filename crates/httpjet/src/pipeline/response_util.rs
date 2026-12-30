@@ -434,6 +434,9 @@ async fn run_script_error_document(
         if !path_info.is_empty() {
             script = script.path_info(path_info.to_string());
         }
+        if let Some(secs) = super::effective_response_timeout(ctx, script_rel) {
+            script = script.response_timeout(std::time::Duration::from_secs(secs));
+        }
         subreq.extensions_mut().insert(script);
         run_handler(handler.as_ref(), ctx, subreq).await
     } else {

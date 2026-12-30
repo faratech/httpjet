@@ -102,6 +102,13 @@ impl Delivery {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SplitEncodings {
+    pub(crate) replay: AtomicU64,
+    pub(crate) on_core: AtomicU64,
+    pub(crate) dispatch: AtomicU64,
+}
+
 #[inline]
 fn by_protocol<T>(items: &[T; 3], proto: Proto) -> &T {
     let [h1, h2, h3] = items;
@@ -237,6 +244,10 @@ impl Telemetry {
         .attach(response.extensions_mut());
     }
 
+    pub(crate) fn split_encodings(&self, proto: Proto) -> &SplitEncodings {
+        by_protocol(&self.shard().split_encodings, proto)
+    }
+
     pub(super) fn render_delivery(&self, out: &mut String) {
         self.render_paths(out);
         let lsapi = &self.delivery.lsapi;
@@ -258,6 +269,26 @@ impl Telemetry {
             (Proto::Http2, "h2"),
             (Proto::Http3, "h3"),
         ];
+        out.push_str("# HELP httpjet_split_accept_encoding_total Requests with multiple valid Accept-Encoding fields by handling path.\n# TYPE httpjet_split_accept_encoding_total counter\n");
+        for (proto, label) in PROTO {
+            let (mut replay, mut on_core, mut dispatch) = (0, 0, 0);
+            for shard in self.shards.iter() {
+                let counts = by_protocol(&shard.0.split_encodings, proto);
+                replay += counts.replay.load(Relaxed);
+                on_core += counts.on_core.load(Relaxed);
+                dispatch += counts.dispatch.load(Relaxed);
+            }
+            for (path, count) in [
+                ("replay", replay),
+                ("on_core", on_core),
+                ("dispatch", dispatch),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "httpjet_split_accept_encoding_total{{proto=\"{label}\",path=\"{path}\"}} {count}"
+                );
+            }
+        }
         out.push_str("# HELP httpjet_delivery_eligible_total Materialized handler responses eligible for delivery sampling.\n# TYPE httpjet_delivery_eligible_total counter\n# HELP httpjet_delivery_aborted_total Sampled transport failures and cancellations.\n# TYPE httpjet_delivery_aborted_total counter\n");
         for (protocol, proto) in PROTO {
             let n: u64 = self

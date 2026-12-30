@@ -26,6 +26,7 @@ struct H2MemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    stamp_date: bool,
     date_override: Option<[u8; HTTP_DATE_BYTES]>,
     expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
@@ -163,7 +164,9 @@ fn refresh_page_age_in_place(
 /// `Arc::make_mut`, keeping all connections' `Weak<HeaderMap>` HPACK/QPACK
 /// wire caches alive across second boundaries.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn refresh_hint_headers_on_tick(
+    stamp_date: bool,
     headers: &mut Arc<http::HeaderMap>,
     page: Option<&mut fast_memo::PageMemoServe>,
     date_override: &mut Option<[u8; HTTP_DATE_BYTES]>,
@@ -172,6 +175,15 @@ fn refresh_hint_headers_on_tick(
     expires_delta_secs: Option<u64>,
     now: std::time::Instant,
 ) -> bool {
+    // A supplied Date and its associated Expires belong to the response.
+    // Page age and the access-log timestamp still advance independently.
+    if !stamp_date {
+        if let Some(page) = page {
+            refresh_page_age_in_place(page, headers, now);
+        }
+        *date_override = None;
+        return true;
+    }
     if headers.contains_key(http::header::EXPIRES) {
         if !refresh_date_and_expires_in_place(headers, date_sec, new_date, expires_delta_secs) {
             return false;
@@ -309,6 +321,7 @@ pub(crate) fn probe_borrowed_h2_memo(
                         return false;
                     }
                     if !refresh_hint_headers_on_tick(
+                        hint.stamp_date,
                         &mut hint.headers,
                         hint.page.as_mut(),
                         &mut hint.date_override,
@@ -500,6 +513,7 @@ pub(crate) struct H1MemoHint {
     peer_is_loopback: bool,
     client_ip: IpAddr,
     date_sec: u64,
+    stamp_date: bool,
     date_override: Option<http::HeaderValue>,
     expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
@@ -603,7 +617,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
             }
             if !ts_ok {
                 false
-            } else if hint.headers.contains_key(http::header::EXPIRES) {
+            } else if hint.stamp_date && hint.headers.contains_key(http::header::EXPIRES) {
                 if refresh_date_and_expires_in_place(
                     &mut hint.headers,
                     date_sec,
@@ -624,7 +638,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
                     refresh_page_age_in_place(page, &mut hint.headers, now);
                 }
                 hint.date_sec = date_sec;
-                hint.date_override = Some(new_date);
+                hint.date_override = hint.stamp_date.then_some(new_date);
                 true
             }
         } else {
@@ -756,6 +770,7 @@ struct H3RawMemoHint {
     vhost_idx: usize,
     client_ip: IpAddr,
     date_sec: u64,
+    stamp_date: bool,
     date_override: Option<[u8; HTTP_DATE_BYTES]>,
     expires_delta_secs: Option<u64>,
     expires: std::time::Instant,
@@ -881,6 +896,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                 }
             }
             if !refresh_hint_headers_on_tick(
+                hint.stamp_date,
                 &mut hint.headers,
                 hint.page.as_mut(),
                 &mut hint.date_override,
@@ -1304,6 +1320,7 @@ fn probe_borrowed_memo_inner(
             peer_is_loopback: peer_ip.is_loopback(),
             client_ip,
             date_sec,
+            stamp_date: hit.stamp_date,
             date_override: None,
             expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
             expires: hit.expires,
@@ -1356,6 +1373,7 @@ fn probe_borrowed_memo_inner(
                     vhost_idx,
                     client_ip,
                     date_sec,
+                    stamp_date: hit.stamp_date,
                     date_override: None,
                     expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                     expires: hit.expires,
@@ -1417,6 +1435,7 @@ fn probe_borrowed_memo_inner(
                         vhost_idx,
                         client_ip,
                         date_sec,
+                        stamp_date: hit.stamp_date,
                         date_override: None,
                         expires_delta_secs: compute_expires_delta_secs(&hit.headers, date_sec),
                         expires: hit.expires,
@@ -1477,6 +1496,54 @@ pub(crate) async fn reclaim_idle_memos() {
 #[cfg(test)]
 mod hint_tests {
     use super::*;
+
+    #[test]
+    fn borrowed_date_tick_only_restamps_generated_headers() {
+        use http::header::{DATE, EXPIRES};
+        let first = "Mon, 01 Jan 2024 00:00:00 GMT";
+        let next = "Mon, 01 Jan 2024 00:00:01 GMT";
+        for generated in [false, true] {
+            for expires in [false, true] {
+                let mut h = http::HeaderMap::new();
+                h.insert(DATE, http::HeaderValue::from_static(first));
+                if expires {
+                    h.insert(
+                        EXPIRES,
+                        http::HeaderValue::from_static("Mon, 01 Jan 2024 00:01:00 GMT"),
+                    );
+                }
+                let mut shared = Arc::new(h);
+                let original = shared.clone();
+                let mut tick = None;
+                assert!(refresh_hint_headers_on_tick(
+                    generated,
+                    &mut shared,
+                    None,
+                    &mut tick,
+                    1704067201,
+                    http::HeaderValue::from_static(next),
+                    Some(60),
+                    std::time::Instant::now()
+                ));
+                let date = tick
+                    .as_ref()
+                    .map_or_else(|| shared[DATE].as_bytes(), |d| d.as_slice());
+                assert_eq!(date, if generated { next } else { first }.as_bytes());
+                assert_eq!(original[DATE], first);
+                if expires {
+                    assert_eq!(
+                        shared[EXPIRES],
+                        if generated {
+                            "Mon, 01 Jan 2024 00:01:01 GMT"
+                        } else {
+                            "Mon, 01 Jan 2024 00:01:00 GMT"
+                        }
+                    );
+                }
+                assert_eq!(tick.is_some(), generated && !expires);
+            }
+        }
+    }
 
     #[test]
     fn direct_index_ignores_stale_and_unresolvable_collisions() {

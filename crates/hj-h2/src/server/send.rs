@@ -26,11 +26,38 @@ pub(super) type PullResult = (
     Option<Result<http_body::Frame<Bytes>, hj_core::BoxError>>,
 );
 
-/// In-flight next-chunk pulls for active streaming bodies, multiplexed on the connection
-/// task alongside the request reads and handler futures.
-pub(super) type Pulls = futures_util::stream::FuturesUnordered<
-    std::pin::Pin<Box<dyn Future<Output = PullResult> + Send>>,
->;
+/// Keep the concrete pull future inside the ready queue's own pinned node.
+/// The constructor carries its opaque type through both connection drivers.
+pub(super) struct Pulls<F> {
+    pending: futures_util::stream::FuturesUnordered<F>,
+    start: fn(u32, hj_core::StreamBody, tokio_util::sync::CancellationToken) -> F,
+}
+
+pub(super) fn new_pulls() -> Pulls<impl Future<Output = PullResult> + Send> {
+    Pulls {
+        pending: futures_util::stream::FuturesUnordered::new(),
+        start: pull_next,
+    }
+}
+
+impl<F: Future<Output = PullResult>> Pulls<F> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(super) fn next(&mut self) -> impl Future<Output = Option<PullResult>> + '_ {
+        futures_util::StreamExt::next(&mut self.pending)
+    }
+
+    fn push(
+        &self,
+        sid: u32,
+        body: hj_core::StreamBody,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        self.pending.push((self.start)(sid, body, cancel));
+    }
+}
 
 /// Pull a data or trailer frame, yielding periodically over empty DATA frames.
 async fn pull_next(
@@ -257,7 +284,7 @@ pub(super) fn begin_ready_response(
     // header maps (with the 103 Early Hints block they were sent with, if any).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let response = match response {
-        super::ReadyResponse::SharedFull(shared) if !is_head => {
+        super::ReadyResponse::SharedFull(shared, None) if !is_head => {
             if let Some((hints, wire)) = enc.replay_shared_response_with_hints_and_date(
                 &shared.headers,
                 shared.date_override.as_ref(),
@@ -321,7 +348,7 @@ pub(super) fn begin_ready_response(
                 send_schedule.ready.push_back(stream_id);
                 return;
             }
-            super::ReadyResponse::SharedFull(shared)
+            super::ReadyResponse::SharedFull(shared, None)
         }
         super::ReadyResponse::Ordinary(resp)
             if !is_head
@@ -407,12 +434,13 @@ pub(super) fn begin_ready_response(
         other => other,
     };
 
-    let (mut head, body, shared_override, shared_date_override) = match response {
+    let (mut head, body, shared_override, shared_date_override, shared_completion) = match response
+    {
         super::ReadyResponse::Ordinary(response) => {
             let (head, body) = response.into_parts();
-            (head, body, None, None)
+            (head, body, None, None, None)
         }
-        super::ReadyResponse::SharedFull(response) => {
+        super::ReadyResponse::SharedFull(response, done) => {
             // A plain Response creates empty stack parts; no extension map is
             // allocated. All remaining sender logic is the existing path.
             let (head, body) = Response::new(Body::Full(response.body)).into_parts();
@@ -421,6 +449,7 @@ pub(super) fn begin_ready_response(
                 body,
                 Some(hj_core::SharedHeaders(response.headers)),
                 response.date_override,
+                done,
             )
         }
     };
@@ -437,7 +466,7 @@ pub(super) fn begin_ready_response(
     // production response has no extensions, so avoid a TypeId/hash-table
     // lookup on every H2 response.
     let (mut completion, shared_headers) = if let Some(shared) = shared_override {
-        (None, Some(shared))
+        (shared_completion, Some(shared))
     } else if head.extensions.is_empty() {
         (None, None)
     } else {
@@ -1162,7 +1191,7 @@ pub(super) fn pump_streams(
     send_schedule: &mut SendSchedule,
     out: &mut OutQueue,
     send_conn: &mut i64,
-    pulls: &mut Pulls,
+    pulls: &mut Pulls<impl Future<Output = PullResult>>,
     peer: &PeerSettings,
 ) -> bool {
     if *send_conn > 0 && !send_schedule.connection_wait.is_empty() {
@@ -1217,7 +1246,7 @@ pub(super) fn pump_streams(
                         .cancel
                         .get_or_insert_with(tokio_util::sync::CancellationToken::new)
                         .clone();
-                    pulls.push(Box::pin(pull_next(sid, body, cancel)));
+                    pulls.push(sid, body, cancel);
                 }
             }
             if !st.done {
@@ -1391,20 +1420,20 @@ pub(super) fn pump_streams_merged(
     send_schedule: &mut SendSchedule,
     out: &mut OutQueue,
     send_conn: &mut i64,
-    pulls: &mut Pulls,
+    pulls: &mut Pulls<impl Future<Output = PullResult>>,
     drain_idle: &mut FxHashMap<u32, std::time::Instant>,
     peer: &PeerSettings,
     enc: &mut Encoder,
 ) -> bool {
-    let before = pulls.len();
+    let before = pulls.pending.len();
     let mut again = pump_streams(outstreams, send_schedule, out, send_conn, pulls, peer);
-    if pulls.len() <= before || !headers_merge_enabled() {
+    if pulls.pending.len() <= before || !headers_merge_enabled() {
         return again;
     }
     for _ in 0..MERGE_PASSES {
         let mut applied = false;
         while let Some((sid, body, res)) =
-            futures_util::FutureExt::now_or_never(futures_util::StreamExt::next(pulls)).flatten()
+            futures_util::FutureExt::now_or_never(pulls.next()).flatten()
         {
             if !drain_idle.is_empty() {
                 drain_idle.remove(&sid);
@@ -1794,7 +1823,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = OutQueue::default();
-        let mut pulls = Pulls::new();
+        let mut pulls = new_pulls();
         let peer = PeerSettings {
             max_frame_size: 4,
             initial_window: 64,
@@ -1865,7 +1894,7 @@ mod tests {
             };
             let mut out = OutQueue::default();
             let mut credit = (frames * FRAME) as i64;
-            let mut pulls = Pulls::new();
+            let mut pulls = new_pulls();
             pump_streams(
                 &mut streams,
                 &mut schedule,
@@ -1919,7 +1948,7 @@ mod tests {
         };
         let mut out = OutQueue::default();
         let mut credit = 8;
-        let mut pulls = Pulls::new();
+        let mut pulls = new_pulls();
         let peer = PeerSettings::default();
         assert!(!pump_streams(
             &mut streams,
@@ -1981,7 +2010,7 @@ mod tests {
             ..Default::default()
         };
         let mut conn_window = 10;
-        let mut pulls = Pulls::new();
+        let mut pulls = new_pulls();
         let peer = PeerSettings::default();
         assert!(pump_streams(
             &mut streams,
@@ -2144,7 +2173,6 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_outstream_drops_body_without_disturbing_other_pulls() {
-        use futures_util::StreamExt;
         use http_body_util::BodyExt;
         use std::pin::Pin;
         use std::sync::Arc;
@@ -2177,13 +2205,9 @@ mod tests {
         )]);
         let other_body = BodyExt::boxed(http_body_util::StreamBody::new(other_source));
         let other_token = tokio_util::sync::CancellationToken::new();
-        let mut pulls = Pulls::new();
-        pulls.push(Box::pin(pull_next(
-            1,
-            cancelled_body,
-            cancelled_token.clone(),
-        )));
-        pulls.push(Box::pin(pull_next(3, other_body, other_token.clone())));
+        let mut pulls = new_pulls();
+        pulls.push(1, cancelled_body, cancelled_token.clone());
+        pulls.push(3, other_body, other_token.clone());
 
         let mut outstreams = FxHashMap::default();
         for (sid, cancel) in [(1, cancelled_token), (3, other_token)] {
@@ -2256,7 +2280,6 @@ mod tests {
     /// that pull; an in-memory body is sent without one.
     #[tokio::test]
     async fn pull_cancel_token_exists_only_for_pulled_bodies() {
-        use futures_util::StreamExt;
         use http_body_util::BodyExt;
 
         let pending = BodyExt::boxed(http_body_util::StreamBody::new(
@@ -2288,7 +2311,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = OutQueue::default();
-        let mut pulls = Pulls::new();
+        let mut pulls = new_pulls();
         let mut connection_window = 65_535;
         pump_streams(
             &mut outstreams,
@@ -2301,7 +2324,7 @@ mod tests {
         assert!(!outstreams.contains_key(&1), "the in-memory body finished");
         let streaming = outstreams.get(&3).expect("streaming body stays registered");
         assert!(streaming.pulling && streaming.cancel.is_some());
-        assert_eq!(pulls.len(), 1);
+        assert_eq!(pulls.pending.len(), 1);
 
         cancel_outstream(&mut outstreams, 3);
         let (sid, _, result) =

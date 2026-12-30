@@ -576,7 +576,7 @@ fn validate_header_name(config_path: &Path, directive: &'static str, name: &str)
 
 fn validate_jwks_uri(config_path: &Path, uri: &str) -> Result<()> {
     let u = uri.trim();
-    if u.starts_with("https://") || u.starts_with("unix:") {
+    if u.starts_with("https://") || u.strip_prefix("unix:").is_some_and(|path| !path.is_empty()) {
         return Ok(());
     }
     if let Some(rest) = u.strip_prefix("http://") {
@@ -1718,6 +1718,38 @@ key = "secret-key"
         assert_eq!(vh.jwt_auth[0].static_keys.len(), 1);
         assert!(vh.jwt_auth[0].matches_path("/api/v1/users"));
         assert!(!vh.jwt_auth[0].matches_path("/public/index.html"));
+    }
+
+    #[test]
+    fn jwks_unix_uri_requires_a_socket_name() {
+        for (uri, valid) in [
+            ("unix:", false),
+            ("unix:    ", false),
+            ("unix:/tmp/issuer.sock", true),
+        ] {
+            let doc = format!(
+                r#"
+[[vhosts]]
+name = "site"
+root = "/var/www"
+[[vhosts.jwt_auth]]
+path_prefix = "/api/"
+jwks_uri = "{uri}"
+"#
+            );
+            let result = parse_toml_config(Path::new("/test"), Path::new("httpjet.toml"), &doc);
+            if valid {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ConfigError::InvalidValue {
+                        directive: "jwt_auth.jwks_uri",
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]

@@ -517,3 +517,25 @@ fn parallel_boot_scan_loads_full_population() {
         "one .pc file per surviving key; duplicates and rejects unlinked"
     );
 }
+
+#[test]
+fn corrected_origin_age_survives_disk_recovery_without_a_new_ttl() {
+    let td = tempfile::tempdir().unwrap();
+    let path = "/upstream";
+    {
+        let s = PageStore::new(cfg(td.path()));
+        let mut cached = entry(path, b"old", &[], Duration::from_secs(60));
+        cached.stored_at -= Duration::from_secs(55);
+        assert!(s.store(key(path), cached));
+        s.run_pending();
+    }
+    let s = PageStore::new(cfg(td.path()));
+    assert_eq!(s.load_from_disk(|_| {}).loaded, 1);
+    let now = Instant::now();
+    let got = s.lookup(&key(path), &identity(path), now).unwrap();
+    assert!((55..60).contains(&got.age_secs(now)));
+    assert!(
+        s.lookup(&key(path), &identity(path), now + Duration::from_secs(10))
+            .is_none()
+    );
+}

@@ -164,12 +164,16 @@ pub(crate) struct UdsHandoffSource {
 
 pub(crate) struct UdsAcceptRetirement {
     stopped: CancellationToken,
+    path_owner: Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
     listener: Option<std::sync::Arc<std::os::unix::net::UnixListener>>,
 }
 
 impl UdsAcceptRetirement {
     pub(crate) fn cancel(&mut self) {
         self.listener.take();
+        if let Some(owner) = self.path_owner.take() {
+            owner.acceptor_stopped();
+        }
         self.stopped.cancel();
     }
 }
@@ -415,9 +419,13 @@ impl WorkerGroup {
         let stopped = CancellationToken::new();
         self.uds_listener = Some(std::sync::Arc::downgrade(&listener));
         self.uds_stop_ack = Some(stopped.clone());
-        self.uds_path_owner = path_owner;
+        if let Some(owner) = &path_owner {
+            owner.acceptor_started();
+        }
+        self.uds_path_owner = path_owner.clone();
         Ok(UdsAcceptRetirement {
             stopped: stopped.clone(),
+            path_owner,
             listener: Some(listener),
         })
     }
@@ -673,6 +681,35 @@ mod tests {
         drop(next);
         assert!(!path.exists(), "last generation removes its owned pathname");
         assert!(!parent.is_cancelled());
+    }
+
+    /// #1531: a socket path removed from the configuration and added again while the old
+    /// listener still finishes its connections.
+    #[test]
+    fn uds_path_can_be_added_again_while_the_old_listener_drains() {
+        use super::super::unix_path::OwnedUnixPath;
+        let fixture = UdsFixture::new();
+        let path = fixture.socket();
+        let parent = CancellationToken::new();
+        let start = |(listener, owner)| {
+            let mut group = WorkerGroup::for_uds_epoch(&parent, Arc::new(()), path.clone());
+            let retirement = group
+                .register_uds_acceptor(Arc::new(listener), Some(Arc::new(owner)))
+                .unwrap();
+            group.activate();
+            (group, retirement)
+        };
+        let (draining, mut stopped) = start(OwnedUnixPath::bind(&path).unwrap());
+        assert!(OwnedUnixPath::bind(&path).is_err(), "still accepting");
+        draining.stop();
+        stopped.cancel();
+        let (next, mut next_stopped) = start(OwnedUnixPath::bind(&path).unwrap());
+        drop((draining, stopped));
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        next.stop();
+        next_stopped.cancel();
+        drop(next);
+        assert!(!path.exists());
     }
 
     fn waiting_worker(token: CancellationToken, exited: Arc<AtomicUsize>) {

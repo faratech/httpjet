@@ -286,6 +286,15 @@ pub(super) fn tokio_h3_fast_lsapi_eligible(
             .is_some_and(|seg| seg.contains('.'))
 }
 
+fn response_times(response: &Response, elapsed: Duration) -> (Duration, Duration) {
+    response
+        .extensions()
+        .get::<hj_lsapi::LsapiTiming>()
+        .map_or((Duration::ZERO, elapsed), |timing| {
+            (timing.acquire, timing.ttfb)
+        })
+}
+
 /// Tokio-pool fast-LSAPI shortcut for bridged `Proto::Http3` bodyless GET/HEAD
 /// PHP requests: runs `prepare_fast_lsapi` -> `Lsapi::handle_retaining_head`
 /// -> `finish_fast_lsapi` on the Tokio worker (never blocking H3 UDP cores) so
@@ -350,27 +359,22 @@ pub(super) async fn try_handle_tokio_h3_fast_lsapi(
     parts.extensions.remove::<LsapiScript>();
     *req = Request::from_parts(parts, hj_core::body::empty_incoming());
     match res {
-        Ok(resp) => match finish_fast_lsapi(
-            state,
-            prep.into_inner(),
-            req,
-            resp,
-            sent_at,
-            std::time::Duration::ZERO,
-            elapsed,
-        ) {
-            Ok(done) => Some(done),
-            Err(response) => {
-                req.extensions_mut().insert(hj_lsapi::LsapiResume::new(
-                    hj_lsapi::LsapiOutcome::Done {
-                        response,
-                        elapsed,
-                        acquire: std::time::Duration::ZERO,
-                    },
-                ));
-                None
+        Ok(resp) => {
+            let (acquire, ttfb) = response_times(&resp, elapsed);
+            match finish_fast_lsapi(state, prep.into_inner(), req, resp, sent_at, acquire, ttfb) {
+                Ok(done) => Some(done),
+                Err(response) => {
+                    req.extensions_mut().insert(hj_lsapi::LsapiResume::new(
+                        hj_lsapi::LsapiOutcome::Done {
+                            response,
+                            elapsed,
+                            acquire,
+                        },
+                    ));
+                    None
+                }
             }
-        },
+        }
         Err(err) => {
             req.extensions_mut().insert(hj_lsapi::LsapiResume::new(
                 hj_lsapi::LsapiOutcome::Failed { err, elapsed },
@@ -497,6 +501,13 @@ pub(super) fn settle_inline_dispatch(
                     *prepared_prefix = fallback_prefix(state, prep, req, prefix)
                 }
             }
+            // Dispatch consumes this response without another PHP request.
+            // Its elapsed interval includes the body and cannot stand in for TTFB.
+            response.extensions_mut().insert(hj_lsapi::LsapiTiming {
+                acquire,
+                ttfb,
+                resumed: None,
+            });
             *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Done {
                 response,
                 elapsed,
@@ -511,13 +522,13 @@ pub(super) fn settle_inline_dispatch(
             bridge(state, FastBridge::ScriptExecuted)
         }
         InlineDispatch::PoolTimeout { elapsed } => {
-            note_handback(req.method(), 8);
+            note_handback(req.method(), HANDBACK_POOL_TIMEOUT);
             *prepared_prefix = fallback_prefix(state, prep, req, prefix);
             *resume = Some(hj_lsapi::LsapiResume::new(hj_lsapi::LsapiOutcome::Failed {
                 err: hj_core::HandlerError::ServiceUnavailable,
                 elapsed,
             }));
-            bridge(state, FastBridge::ScriptExecuted)
+            bridge(state, FastBridge::ScriptPoolTimeout)
         }
         InlineDispatch::NotSent => {
             *prepared_prefix = fallback_prefix(state, prep, req, prefix);
@@ -1433,7 +1444,7 @@ pub(super) fn forget_script_memo(
 /// the script already ran for it, so the bridged dispatch finishes that response
 /// instead of sending the request again. Every `Err` exit is therefore above the
 /// first transform and the first counter.
-const HANDBACK_REASONS: [&str; 11] = [
+const HANDBACK_REASONS: [&str; 12] = [
     "redirect",
     "client_error",
     "server_error",
@@ -1445,8 +1456,10 @@ const HANDBACK_REASONS: [&str; 11] = [
     "live",
     "login_cookie",
     "large_body",
+    "pool_timeout",
 ];
 const HANDBACK_LARGE_BODY: usize = 10;
+const HANDBACK_POOL_TIMEOUT: usize = 11;
 const HANDBACK_METHODS: [&str; 3] = ["get", "post", "other"];
 /// On-core PHP responses finished by dispatch instead, by method and reason
 /// (`httpjet_oncore_handback_total`).
@@ -1953,4 +1966,22 @@ fn finish_approved(
         prep.vhost_idx,
         resp,
     )
+}
+
+#[test]
+fn bridged_php_timing_uses_measurements_and_falls_back_only_if_absent() {
+    let elapsed = Duration::from_millis(300);
+    let mut response = Response::new(Body::Empty);
+    assert_eq!(
+        response_times(&response, elapsed),
+        (Duration::ZERO, elapsed)
+    );
+    let acquire = Duration::from_millis(8);
+    let ttfb = Duration::from_millis(21);
+    response.extensions_mut().insert(hj_lsapi::LsapiTiming {
+        acquire,
+        ttfb,
+        resumed: None,
+    });
+    assert_eq!(response_times(&response, elapsed), (acquire, ttfb));
 }

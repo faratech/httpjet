@@ -834,10 +834,13 @@ impl Upstream {
         let mut slot = tokio::time::timeout(self.dial_timeout(), slot.lock())
             .await
             .map_err(|_| ProxyError::ConnectTimeout)?;
-        if let Some(current) = slot.as_ref()
-            && stale.is_none_or(|failed| !Arc::ptr_eq(failed, current))
-        {
-            return Ok(current.clone());
+        if let Some(current) = slot.as_ref() {
+            if !current.is_closed() && stale.is_none_or(|failed| !Arc::ptr_eq(failed, current)) {
+                return Ok(current.clone());
+            }
+            // Another call may still own a draining connection. An individual
+            // RPC timeout never marks the connection stale.
+            slot.take();
         }
         let _permit = dial_permit()?;
         if matches!(self.breaker_gate(), BreakerGate::Open) {
@@ -1113,7 +1116,7 @@ pub struct UpstreamPool {
     /// 64-bit `PoolKeyRef` hash so the hot read path takes 1 read lock and 0 allocs.
     pools: RwLock<HashMap<u64, Vec<(PoolKey, PoolEntry)>>>,
     /// (Tier 1.2) Requests served by a failover peer because the primary was marked.
-    failovers: AtomicU64,
+    failovers: Arc<AtomicU64>,
 }
 
 const MAX_DYNAMIC_POOLS: usize = 256;
@@ -1420,7 +1423,7 @@ impl UpstreamPool {
             published_groups: Arc::new(Mutex::new(None)),
             groups: Mutex::new(hashbrown::HashMap::new()),
             pools: RwLock::new(HashMap::new()),
-            failovers: AtomicU64::new(0),
+            failovers: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1734,7 +1737,8 @@ impl UpstreamPool {
             health_tasks: Mutex::new(Vec::new()),
             published_groups: self.published_groups.clone(),
             groups: Mutex::new(groups),
-            failovers: AtomicU64::new(0),
+            // Workers using the older generation can still select a fallback.
+            failovers: Arc::clone(&self.failovers),
         }
     }
 }
@@ -1743,6 +1747,132 @@ impl UpstreamPool {
 mod tests {
     use super::*;
     use crate::Proxy;
+
+    async fn accept_shared_rpc(listener: Arc<tokio::net::TcpListener>) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        // PING establishes readiness without opening an RPC.
+        if let Some(Ok(_)) = connection.accept().await {
+            panic!("a connection check opened an RPC");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_rpc_requires_a_peer_before_success_and_fails_over() {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let healthy = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let mut target =
+                ProxyTarget::parse_url(&format!("h2://{}", silent.local_addr().unwrap())).unwrap();
+            target.name = Some("rpc".into());
+            target.failover.push(TargetTransport::Tcp(
+                healthy.local_addr().unwrap().to_string(),
+            ));
+            let pool = UpstreamPool::new();
+            let select = || {
+                pool.get_or_create(
+                    &target,
+                    4,
+                    Duration::from_secs(3),
+                    Duration::from_millis(180),
+                )
+                .unwrap()
+            };
+            let primary = select();
+            for attempt in 1..=CB_THRESHOLD {
+                let peer = async {
+                    let (mut socket, _) = silent.accept().await.unwrap();
+                    if attempt == 2 {
+                        return;
+                    }
+                    let mut received = Vec::new();
+                    socket.read_to_end(&mut received).await.unwrap();
+                    assert!(received.starts_with(b"PRI * HTTP/2.0"));
+                };
+                let (result, ()) = tokio::join!(primary.shared_rpc_session(None), peer);
+                if attempt == 2 {
+                    assert!(result.is_err());
+                } else {
+                    assert!(matches!(result, Err(ProxyError::ConnectTimeout)));
+                }
+                assert_eq!(primary.fail_count.load(Ordering::Relaxed), attempt);
+                assert!(primary.rpc_session.get().unwrap().lock().await.is_none());
+            }
+            assert!(primary.breaker_open());
+            let peer = tokio::spawn(accept_shared_rpc(healthy.clone()));
+            let fallback = select();
+            assert_eq!(
+                fallback.authority,
+                healthy.local_addr().unwrap().to_string()
+            );
+            let session = fallback.shared_rpc_session(None).await.unwrap();
+            assert!(!session.is_closed());
+            assert_eq!(pool.failovers_total(), 1);
+            drop(session);
+            drop(fallback);
+            drop(pool);
+            peer.await.unwrap();
+        })
+        .await
+        .expect("readiness and driver cleanup must be bounded");
+    }
+
+    #[tokio::test]
+    async fn shared_rpc_cancellation_closes_the_unpublished_driver() {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let opening = tokio::spawn(crate::grpc_shared::Session::open(client));
+            let mut preface = [0u8; 24];
+            server.read_exact(&mut preface).await.unwrap();
+            // Wait for the first PING so the client driver is running.
+            loop {
+                let mut frame = [0u8; 9];
+                server.read_exact(&mut frame).await.unwrap();
+                let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+                server.read_exact(&mut vec![0; length]).await.unwrap();
+                if frame[3] == 6 {
+                    break;
+                }
+            }
+            opening.abort();
+            assert!(opening.await.is_err_and(|e| e.is_cancelled()));
+            server.read_to_end(&mut Vec::new()).await.unwrap();
+        })
+        .await
+        .expect("no detached driver after the caller leaves");
+    }
+
+    #[tokio::test]
+    async fn late_rpc_failure_cannot_replace_the_current_session() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let target =
+                ProxyTarget::parse_url(&format!("h2://{}", listener.local_addr().unwrap()))
+                    .unwrap();
+            let pool = UpstreamPool::new();
+            let upstream = pool
+                .get_or_create(&target, 4, Duration::from_secs(5), Duration::from_secs(1))
+                .unwrap();
+            let peer = tokio::spawn(accept_shared_rpc(listener.clone()));
+            let old = upstream.shared_rpc_session(None).await.unwrap();
+            peer.abort();
+            let _ = peer.await;
+            while !old.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            let peer = tokio::spawn(accept_shared_rpc(listener));
+            let current = upstream.shared_rpc_session(None).await.unwrap();
+            assert!(!Arc::ptr_eq(&old, &current));
+            let again = upstream.shared_rpc_session(Some(&old)).await.unwrap();
+            assert!(Arc::ptr_eq(&current, &again));
+            drop((upstream, pool, current, again));
+            peer.await.unwrap();
+        })
+        .await
+        .expect("lost RPC session should be replaced once");
+    }
 
     /// Request-built upstreams draw their dials from their vhost's share: one
     /// vhost holding all of its own leaves another's untouched.
@@ -1792,16 +1922,26 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(30),
         );
+        // Its own budget: tests that run at the same time dial too.
+        let budget = Arc::new(Semaphore::new(MAX_DIALS));
         let mut dials = Vec::new();
         for _ in 0..MAX_DIALS_PER_UPSTREAM {
             let up = upstream.clone();
-            dials.push(tokio::spawn(async move { up.dial_tracked().await.is_ok() }));
+            dials.push(tokio::spawn(TEST_DIAL_BUDGET.scope(
+                budget.clone(),
+                async move { up.dial_tracked().await.is_ok() },
+            )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = std::time::Instant::now();
         for _ in 0..CB_THRESHOLD + 1 {
             assert!(
-                matches!(upstream.dial_tracked().await, Err(ProxyError::DialBusy)),
+                matches!(
+                    TEST_DIAL_BUDGET
+                        .scope(budget.clone(), upstream.dial_tracked())
+                        .await,
+                    Err(ProxyError::DialBusy)
+                ),
                 "past its share the upstream is refused at once"
             );
         }
@@ -1810,8 +1950,9 @@ mod tests {
             matches!(upstream.breaker_gate(), BreakerGate::Closed),
             "a busy dial share says nothing about the upstream's health"
         );
-        assert!(
-            dial_budget().available_permits() >= MAX_DIALS - MAX_DIALS_PER_UPSTREAM,
+        assert_eq!(
+            budget.available_permits(),
+            MAX_DIALS - MAX_DIALS_PER_UPSTREAM,
             "the rest of the global budget is free"
         );
         for d in dials {
@@ -2271,6 +2412,12 @@ mod tests {
         for _ in 0..3 {
             primary.note_dial_failure();
         }
+        let select = |p: &UpstreamPool| {
+            p.get_or_create(&target, 10, Duration::from_secs(5), Duration::from_secs(1))
+                .unwrap()
+        };
+        assert_eq!(select(&pool).authority, "127.0.0.1:29002");
+        assert_eq!(pool.failovers_total(), 1);
         // Reload: retain the named target into a new generation.
         let next = pool.retained_generation(
             [target.clone()],
@@ -2278,6 +2425,12 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(1),
         );
+        assert_eq!(next.failovers_total(), 1);
+        let abandoned =
+            pool.retained_generation([], 10, Duration::from_secs(5), Duration::from_secs(1));
+        drop(abandoned);
+        assert_eq!(select(&pool).authority, "127.0.0.1:29002");
+        assert_eq!(next.failovers_total(), 2);
         let selected = next
             .get_or_create(&target, 10, Duration::from_secs(5), Duration::from_secs(1))
             .unwrap();
@@ -2299,6 +2452,10 @@ mod tests {
             .get_or_create(&target, 10, Duration::from_secs(5), Duration::from_secs(1))
             .unwrap();
         assert_eq!(selected2.authority, "127.0.0.1:29002");
+        assert_eq!(next.failovers_total(), 4);
+        assert_eq!(select(&pool).authority, "127.0.0.1:29002");
+        assert_eq!(next.failovers_total(), 5);
+        assert_eq!(pool.failovers_total(), 5);
     }
 
     #[test]

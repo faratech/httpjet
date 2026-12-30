@@ -60,23 +60,58 @@ pub fn classify_response(
     cfg: &StoreConfig,
     honor_standard_cc: bool,
 ) -> Disposition {
+    classify_with_freshness(
+        method,
+        status,
+        headers,
+        no_cache_env,
+        cfg,
+        honor_standard_cc,
+    )
+    .disposition
+}
+
+/// Result of classifying one response, including the source of its freshness
+/// lifetime. Explicit LSCache policy keeps its own origin even on a host that
+/// also accepts standard Cache-Control.
+pub struct Classification {
+    pub disposition: Disposition,
+    /// Only an admitted public response relying on standard Cache-Control
+    /// needs correction for upstream Age, Date and response delay.
+    pub standard_freshness: bool,
+}
+
+/// Like [`classify_response`], preserving the freshness decision from the same
+/// pass over all header fields.
+pub fn classify_with_freshness(
+    method: &Method,
+    status: u16,
+    headers: &HeaderMap,
+    no_cache_env: bool,
+    cfg: &StoreConfig,
+    honor_standard_cc: bool,
+) -> Classification {
+    let local = |disposition| Classification {
+        disposition,
+        standard_freshness: false,
+    };
     // Method gate: only idempotent reads (POST only if explicitly enabled).
     let method_ok = method == Method::GET
         || method == Method::HEAD
         || (cfg.cache_post && method == Method::POST);
     if !method_ok {
-        return Disposition::Bypass("method");
+        return local(Disposition::Bypass("method"));
     }
 
     // Per-request no-cache from the rewrite env (logged-in / AJAX / api / 5xx).
     if no_cache_env {
-        return Disposition::Bypass("env-no-cache");
+        return local(Disposition::Bypass("env-no-cache"));
     }
 
     // Status gate (LiteSpeed default: 200, 301), plus the explicit-opt-in-only statuses.
     let opt_in_only = !cfg.cacheable_status.contains(&status);
     if opt_in_only && !cfg.opt_in_status.contains(&status) {
-        return Disposition::Bypass("status");
+        return local(Disposition::Bypass("status"));
     }
 
     // Application opt-in: LSCache is opt-IN. A backend may emit MORE THAN ONE
@@ -93,7 +128,7 @@ pub fn classify_response(
     for v in headers.get_all(&HN_LS_CACHE_CONTROL) {
         // A value this parser cannot read may carry a veto; never treat it as absent.
         let Ok(v) = v.to_str() else {
-            return Disposition::Bypass(NON_TEXT_CACHE_CONTROL);
+            return local(Disposition::Bypass(NON_TEXT_CACHE_CONTROL));
         };
         match parse_lscache_control(v) {
             LsCacheControl::NoStore => forbid = forbid.or(Some("no-store")),
@@ -133,7 +168,7 @@ pub fn classify_response(
     }
 
     if let Some(reason) = forbid {
-        return Disposition::Bypass(reason);
+        return local(Disposition::Bypass(reason));
     }
 
     // Parse the STANDARD `Cache-Control` once (folding repeated lines): it is the
@@ -141,7 +176,7 @@ pub fn classify_response(
     let mut std = crate::proto::StdCacheControl::default();
     for cc in headers.get_all(http::header::CACHE_CONTROL) {
         let Ok(cc) = cc.to_str() else {
-            return Disposition::Bypass(NON_TEXT_CACHE_CONTROL);
+            return local(Disposition::Bypass(NON_TEXT_CACHE_CONTROL));
         };
         let one = parse_std_cache_control(cc);
         std.public |= one.public;
@@ -165,10 +200,14 @@ pub fn classify_response(
     // the standard `stale-if-error` to its CDN. Merging both kept every XenForo page on tmpfs for
     // ttl + 24 h (the app's Cloudflare `stale-if-error=86400`) — 255k entries for a 2% hit ratio
     // on 2026-10-04. With an LSCache opt-in the configured defaults apply instead.
-    if ls_public_ttl.is_none() {
-        decl_stale = decl_stale.max(std.stale_while_revalidate.unwrap_or(0));
-        decl_sie = decl_sie.max(std.stale_if_error.unwrap_or(0));
-    }
+    let (decl_stale, decl_sie) = if ls_public_ttl.is_none() {
+        (std.stale_while_revalidate, std.stale_if_error)
+    } else {
+        (
+            (decl_stale > 0).then_some(decl_stale),
+            (decl_sie > 0).then_some(decl_sie),
+        )
+    };
 
     // Standard HTTP backstop: an explicit no-store/no-cache/private on ANY standard
     // `Cache-Control` vetoes caching even if `X-LiteSpeed-Cache-Control` said public.
@@ -179,28 +218,28 @@ pub fn classify_response(
     // the LSWS private-cache contract (X-LiteSpeed always wins). no-store/no-cache
     // still veto everything.
     if std.no_store || std.no_cache || (std.private && ls_private_ttl.is_none()) {
-        return Disposition::Bypass("cache-control");
+        return local(Disposition::Bypass("cache-control"));
     }
 
     // An opt-in-only status needs an explicit public X-LiteSpeed opt-in: no standards-mode
     // Cache-Control, no private tier. It stores with a capped TTL and NO stale windows — a
     // cached 404 must never stand in for a 5xx, and a redirect is re-rendered, not served stale.
     if opt_in_only {
-        return match (ls_public_ttl, ls_private_ttl) {
+        return local(match (ls_public_ttl, ls_private_ttl) {
             (Some(ttl), None) => Disposition::StorePublic {
                 ttl_secs: ttl.min(OPT_IN_STATUS_TTL_CAP_SECS),
                 stale_secs: 0,
                 stale_if_error_secs: 0,
             },
             _ => Disposition::Bypass("status"),
-        };
+        });
     }
 
     // Private wins over public if the app declared both (more restrictive scope).
     if let Some(t) = ls_private_ttl {
-        return Disposition::StorePrivate {
+        return local(Disposition::StorePrivate {
             ttl_secs: t.clamp(1, PRIVATE_TTL_CAP_SECS),
-        };
+        });
     }
 
     // Resolve the opt-in + TTL. `X-LiteSpeed-Cache-Control` wins; otherwise — and
@@ -216,11 +255,11 @@ pub fn classify_response(
             // stale" — caching it for the DEFAULT TTL would over-serve a page the app
             // marked must-revalidate. Bypass (NOT the X-LiteSpeed convention where
             // max-age=0 means "use the default"). This only affects the standard-CC path.
-            Some(0) => return Disposition::Bypass("cc-max-age-zero"),
+            Some(0) => return local(Disposition::Bypass("cc-max-age-zero")),
             Some(t) => t,
         }
     } else {
-        return Disposition::Bypass("not-opted-in");
+        return local(Disposition::Bypass("not-opted-in"));
     };
 
     // NOTE: `X-LiteSpeed-Vary` and `Set-Cookie` are NOT bypassed here. The glue keys the
@@ -242,19 +281,18 @@ pub fn classify_response(
     } else {
         cfg.default_sie_secs
     };
-    let stale = if decl_stale > 0 {
-        decl_stale
-    } else {
-        default_stale
-    };
+    let stale = decl_stale.unwrap_or(default_stale);
     let stale_secs = stale.min(cfg.max_stale_secs);
-    let sie = if decl_sie > 0 { decl_sie } else { default_sie };
+    let sie = decl_sie.unwrap_or(default_sie);
     let stale_if_error_secs = sie.min(cfg.max_stale_if_error_secs);
 
-    Disposition::StorePublic {
-        ttl_secs: ttl,
-        stale_secs,
-        stale_if_error_secs,
+    Classification {
+        disposition: Disposition::StorePublic {
+            ttl_secs: ttl,
+            stale_secs,
+            stale_if_error_secs,
+        },
+        standard_freshness: ls_public_ttl.is_none(),
     }
 }
 
@@ -301,6 +339,50 @@ mod tests {
             );
         }
         h
+    }
+
+    #[test]
+    fn standard_freshness_only_applies_to_public_standard_opt_in() {
+        let cfg = StoreConfig {
+            private_enabled: true,
+            ..cfg()
+        };
+        let standard = ("cache-control", "public, max-age=90");
+        let ls = "x-litespeed-cache-control";
+        for (status, fields, standards, expected) in [
+            (200, vec![standard], true, true),
+            (200, vec![standard, (ls, "unknown")], true, true),
+            (
+                200,
+                vec![standard, (ls, "unknown"), (ls, "public,max-age=90")],
+                true,
+                false,
+            ),
+            (200, vec![standard, (ls, "private,max-age=12")], true, false),
+            (200, vec![standard, (ls, "no-store")], true, false),
+            (200, vec![standard], false, false),
+            (404, vec![standard, (ls, "public")], true, false),
+            (
+                200,
+                vec![("cache-control", "public,max-age=0")],
+                true,
+                false,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            for &(name, value) in &fields {
+                headers.append(name, HeaderValue::from_str(value).unwrap());
+            }
+            let decision =
+                classify_with_freshness(&Method::GET, status, &headers, false, &cfg, standards);
+            assert_eq!(decision.standard_freshness, expected, "{fields:?}");
+            if expected {
+                assert!(matches!(
+                    decision.disposition,
+                    Disposition::StorePublic { ttl_secs: 90, .. }
+                ));
+            }
+        }
     }
 
     /// A public store with no stale windows (the common X-LiteSpeed-only case).
@@ -407,6 +489,38 @@ mod tests {
                 stale_if_error_secs: c.max_stale_if_error_secs,
             }
         );
+    }
+
+    #[test]
+    fn explicit_standard_zero_windows_override_nonzero_defaults() {
+        let mut c = cfg();
+        c.default_stale_secs = 300;
+        c.default_sie_secs = 400;
+        c.max_stale_secs = 600;
+        c.max_stale_if_error_secs = 700;
+        for (extra, swr, sie) in [
+            ("", 300, 400),
+            ("stale-while-revalidate=0", 0, 400),
+            ("stale-if-error=0", 300, 0),
+            ("stale-while-revalidate=0, stale-if-error=0", 0, 0),
+            ("stale-while-revalidate=10, stale-if-error=9", 10, 9),
+            ("stale-while-revalidate=900, stale-if-error=900", 600, 700),
+            ("must-revalidate", 0, 0),
+        ] {
+            let mut h = hdrs(&[("cache-control", "public,max-age=60")]);
+            if !extra.is_empty() {
+                h.append(http::header::CACHE_CONTROL, HeaderValue::from_static(extra));
+            }
+            assert_eq!(
+                classify_response(&Method::GET, 200, &h, false, &c, true),
+                Disposition::StorePublic {
+                    ttl_secs: 60,
+                    stale_secs: swr,
+                    stale_if_error_secs: sie
+                },
+                "{extra}"
+            );
+        }
     }
 
     #[test]

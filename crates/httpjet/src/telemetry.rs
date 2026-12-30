@@ -203,6 +203,7 @@ pub struct VhostMetrics {
 #[derive(Default)]
 pub struct TelemetryShard {
     delivery_eligible: [AtomicU64; 3],
+    split_encodings: [delivery::SplitEncodings; 3],
     // --- outcome counters (every request, ~free) ---
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
@@ -1586,7 +1587,7 @@ impl TelemetrySampler {
 }
 
 /// Background task: append a cumulative telemetry snapshot to `path` every
-/// `interval` until shutdown. The final row is the caller's [`flush_once`] after the
+/// `interval` until shutdown. The final row is the caller's [`finish_flush`] after the
 /// connection drain: a second shutdown flush from here raced the runtime teardown
 /// and failed its write. Once-per-interval, so plain async file I/O (never on a
 /// request hot path). Writes the TSV header when the file is new; a reader diffs two
@@ -1633,6 +1634,17 @@ async fn rotate_stale_schema(path: &std::path::Path) {
             tracing::info!(path = %path.display(), "telemetry: snapshot schema changed; rotated old file to .tsv.1");
         }
     }
+}
+
+pub(crate) async fn finish_flush(
+    task: tokio::task::JoinHandle<()>,
+    sampler: &std::sync::Arc<TelemetrySampler>,
+    path: &std::path::Path,
+) {
+    if let Err(error) = task.await {
+        tracing::warn!(%error,"periodic telemetry task failed");
+    }
+    flush_once(sampler, path).await;
 }
 
 pub async fn flush_once(sampler: &std::sync::Arc<TelemetrySampler>, path: &std::path::Path) {
@@ -2270,10 +2282,37 @@ mod tests {
         state.metrics.purges_received.store(4, Relaxed);
         let sampler = std::sync::Arc::new(TelemetrySampler::new(state));
         let path = temp_path("sampler");
-        flush_once(&sampler, &path).await;
+        let first = sampler.clone();
+        let target = path.clone();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            held.await.unwrap();
+            flush_once(&first, &target).await;
+            first
+                .telemetry()
+                .record_requests_batch_200(hj_core::Proto::Http3, 0, 3);
+            first.telemetry().record_cache_hit(false, "");
+        });
+        let mut final_flush = std::pin::pin!(finish_flush(writer, &sampler, &path));
+        tokio::select! {
+            biased;
+            _ = &mut final_flush => panic!("final append raced the periodic writer"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!path.exists());
+        release.send(()).unwrap();
+        final_flush.await;
         let body = std::fs::read_to_string(&path).unwrap();
         let header = body.lines().next().unwrap();
         let row = body.lines().nth(1).unwrap();
+        assert_eq!(body.lines().count(), 3);
+        assert_eq!(cell(header, row, "proto_h3"), "0");
+        assert_eq!(cell(header, body.lines().last().unwrap(), "proto_h3"), "3");
+        assert_eq!(cell(header, row, "cache_hits"), "0");
+        assert_eq!(
+            cell(header, body.lines().last().unwrap(), "cache_hits"),
+            "1"
+        );
         assert_eq!(header.split('\t').count(), row.split('\t').count());
         assert_eq!(cell(header, row, "active_connections"), "7");
         assert_eq!(cell(header, row, "active_requests"), "3");
@@ -2304,7 +2343,41 @@ mod tests {
         }
         assert_ne!(cell(header, row, "rss_anon_bytes"), "0");
         assert_ne!(cell(header, row, "minflt_total"), "0");
-        let _ = std::fs::remove_file(path);
+        // Force the next periodic append to rotate a sparse file. The final
+        // row must follow it under a single fresh header, with no lost batch.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        let writer = tokio::spawn({
+            let sampler = sampler.clone();
+            let path = path.clone();
+            async move {
+                flush_once(&sampler, &path).await;
+                sampler
+                    .telemetry()
+                    .record_requests_batch_200(hj_core::Proto::Http3, 0, 2);
+                sampler.telemetry().record_cache_hits_batch_idx(false, 0, 2);
+            }
+        });
+        finish_flush(writer, &sampler, &path).await;
+        let rotated = path.with_extension("tsv.1");
+        assert_eq!(
+            std::fs::metadata(&rotated).unwrap().len(),
+            32 * 1024 * 1024 + 1
+        );
+        let new = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(new.lines().count(), 3);
+        assert_eq!(new.lines().next().unwrap(), header);
+        for (line, (requests, hits)) in new.lines().skip(1).zip([("3", "1"), ("5", "3")]) {
+            assert_eq!(line.split('\t').count(), header.split('\t').count());
+            assert_eq!(cell(header, line, "proto_h3"), requests);
+            assert_eq!(cell(header, line, "cache_hits"), hits);
+        }
+        std::fs::remove_file(rotated).unwrap();
+        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(server_root);
     }
 }

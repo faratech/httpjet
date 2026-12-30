@@ -406,7 +406,7 @@ pub(crate) async fn dispatch_bodyless(
     ctx: &ReqCtx,
     script: &LsapiScript,
 ) -> InlineDispatch {
-    dispatch_inline(target, req, ctx, script, None, None).await
+    dispatch_inline(target, req, ctx, script, None, None, None).await
 }
 
 /// The same for a small POST whose whole body PHP reads before the script starts
@@ -422,7 +422,7 @@ pub(crate) async fn dispatch_preread_post(
     script: &LsapiScript,
     body: &bytes::Bytes,
 ) -> InlineDispatch {
-    dispatch_inline(target, req, ctx, script, Some(body), None).await
+    dispatch_inline(target, req, ctx, script, Some(body), None, None).await
 }
 
 /// [`dispatch_preread_post`] for a request whose client was already answered: a request
@@ -441,7 +441,8 @@ pub(crate) async fn dispatch_preread_post_until_sent(
     let give_up = Instant::now() + window;
     let mut resent = 0u32;
     loop {
-        let dispatched = dispatch_preread_post(target, req, ctx, script, body).await;
+        let dispatched =
+            dispatch_inline(target, req, ctx, script, Some(body), None, Some(give_up)).await;
         if !matches!(
             dispatched,
             InlineDispatch::NotSent | InlineDispatch::PoolTimeout { .. }
@@ -449,8 +450,11 @@ pub(crate) async fn dispatch_preread_post_until_sent(
         {
             return (dispatched, resent);
         }
+        monoio::time::sleep(pause.min(give_up.saturating_duration_since(Instant::now()))).await;
+        if Instant::now() >= give_up {
+            return (dispatched, resent);
+        }
         resent += 1;
-        monoio::time::sleep(pause).await;
     }
 }
 
@@ -464,7 +468,7 @@ pub(crate) async fn dispatch_preread_post_reporting_sent(
     body: &bytes::Bytes,
     sent: tokio::sync::oneshot::Sender<()>,
 ) -> InlineDispatch {
-    dispatch_inline(target, req, ctx, script, Some(body), Some(sent)).await
+    dispatch_inline(target, req, ctx, script, Some(body), Some(sent), None).await
 }
 
 async fn connect_with_eagain_retry(path: &std::path::Path) -> std::io::Result<UnixStream> {
@@ -739,6 +743,7 @@ async fn dispatch_inline(
     script: &LsapiScript,
     body: Option<&bytes::Bytes>,
     mut sent: Option<tokio::sync::oneshot::Sender<()>>,
+    retry_deadline: Option<Instant>,
 ) -> InlineDispatch {
     if !target.handler.is_admitted_fast() {
         return InlineDispatch::NotSent;
@@ -783,10 +788,21 @@ async fn dispatch_inline(
         }
         None => {
             let acq_start = Instant::now();
-            let permit_window = read_timeout.min(Duration::from_secs(5));
+            let permit_window = retry_deadline.map_or(target.pool.init_timeout(), |deadline| {
+                target
+                    .pool
+                    .init_timeout()
+                    .min(deadline.saturating_duration_since(acq_start))
+            });
+            let Some(deadline) = acq_start.checked_add(permit_window) else {
+                return_begin_buf(begin);
+                return InlineDispatch::PoolTimeout {
+                    elapsed: acq_start.elapsed(),
+                };
+            };
             let p = match with_slot(
                 pooled_slot.as_mut(),
-                super::write_watch::coarse_now() + permit_window,
+                deadline,
                 queue_for_permit(&target.pool, &share),
             )
             .await
@@ -1418,6 +1434,10 @@ async fn run_once(
             }
         }
     };
+    #[cfg(test)]
+    if let Some(ready) = tests::HEADER_PARSED.take() {
+        let _ = ready.send(());
+    }
     // Hand the socket, the raw head and the body parsed so far to the Tokio handler,
     // which streams the rest exactly like its own large responses.
     let live = |acc: &[u8],
@@ -1664,6 +1684,12 @@ mod tests {
     use std::sync::Arc;
 
     const TEST_READ_TIMEOUT: Duration = Duration::from_millis(400);
+
+    thread_local! {
+        // Only the runtime thread of the delayed-body fixture signals its mock.
+        pub(super) static HEADER_PARSED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn tmp_sock(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2157,6 +2183,67 @@ mod tests {
             }
         }
         rest
+    }
+
+    #[test]
+    fn saturated_pool_uses_init_timeout_and_releases_waiters() {
+        let mut runtime = super::super::build_core_runtime().unwrap();
+        let exercise = async {
+            let path = tmp_sock("permit-budget");
+            let make_target = |init, read| {
+                let pool = Arc::new(hj_lsapi::LsapiPool::new(&path, 1, init));
+                MonoioPoolTarget {
+                    socket_path: path.clone(),
+                    handler: Arc::new(hj_lsapi::Lsapi::new(pool.clone()).read_timeout(read)),
+                    pool,
+                }
+            };
+            let short = make_target(Duration::from_millis(100), Duration::from_secs(60));
+            let held = short.pool.try_acquire_monoio_permit().unwrap();
+            for method in ["GET", "POST"] {
+                let outcome = monoio::time::timeout(Duration::from_secs(2), async {
+                    if method == "GET" {
+                        dispatch(&short, method).await
+                    } else {
+                        post(&short, POST_BODY).await
+                    }
+                })
+                .await
+                .expect("the configured permit timeout must win");
+                let InlineDispatch::PoolTimeout { elapsed } = outcome else {
+                    panic!("expected a terminal timeout")
+                };
+                assert!(elapsed >= Duration::from_millis(100));
+                assert_eq!(short.pool.waiting_cores().load(Ordering::Relaxed), 0);
+            }
+            drop(held);
+            assert!(short.pool.try_acquire_monoio_permit().is_some());
+            let long = make_target(Duration::from_secs(8), TEST_READ_TIMEOUT);
+            let held = long.pool.try_acquire_monoio_permit().unwrap();
+            let mut pending = pin!(post(&long, POST_BODY));
+            monoio::select! {
+                _ = monoio::time::sleep(Duration::from_millis(5200)) => {},
+                _ = pending.as_mut() => panic!("read timeout or a fixed queue cap fired before init timeout"),
+            }
+            let backend = mock_post_lsphp_at(path.clone(), vec![PostStep::AnswerThenClose]);
+            drop(held);
+            let outcome = pending.await;
+            assert!(
+                matches!(&outcome,InlineDispatch::Response(resp,..) if resp.status()==200),
+                "{}",
+                describe(&outcome)
+            );
+            assert_eq!(
+                backend
+                    .report
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .1,
+                1
+            );
+            let _ = std::fs::remove_file(path);
+        };
+        runtime.block_on(exercise);
     }
 
     /// The request ran once: a non-200 read on-core comes back as that response.
@@ -3152,14 +3239,24 @@ mod tests {
     fn inline_response_records_ttfb_before_delayed_body() {
         let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
         runtime.block_on(async {
-            let backend = mock_lsphp("ttfb-before-body", |_n, conn| {
+            let (ready, parsed) = std::sync::mpsc::channel();
+            let (window, observed) = std::sync::mpsc::channel();
+            HEADER_PARSED.set(Some(ready));
+            let backend = mock_lsphp("ttfb-before-body", move |_n, conn| {
                 let mut hdr = Vec::new();
                 put_packet(
                     &mut hdr,
                     PacketType::RespHeader,
                     &resp_header_body(200, &[("Content-Type", "text/plain")]),
                 );
+                let before = Instant::now();
                 conn.send(&hdr);
+                // Wait until the reader actually parsed the header. Scheduler
+                // delays before that point are part of TTFB, not body time.
+                parsed
+                    .recv_timeout(TEST_READ_TIMEOUT)
+                    .expect("header parsed");
+                window.send((before, Instant::now())).unwrap();
                 std::thread::sleep(Duration::from_millis(35));
                 let mut tail = Vec::new();
                 put_packet(&mut tail, PacketType::RespStream, b"delayed");
@@ -3173,14 +3270,16 @@ mod tests {
             };
             let total = sent_at.elapsed();
             assert_eq!(response.status(), 200);
+            let (before, after) = observed.try_recv().expect("mock header window");
             assert!(
-                total >= Duration::from_millis(30),
-                "total elapsed {total:?} should include delayed body"
+                (before..=after).contains(&(sent_at + ttfb)),
+                "header timestamp outside the mock send and parse window: {ttfb:?} of {total:?}"
             );
             assert!(
-                ttfb < total && ttfb < Duration::from_millis(25),
-                "ttfb {ttfb:?} must reflect RespHeader arrival, not full body {total:?}"
+                total.saturating_sub(ttfb) >= Duration::from_millis(30),
+                "body delay missing after the header: {ttfb:?} of {total:?}"
             );
+            assert!(matches!(response.body(), Body::Full(b) if b.as_ref() == b"delayed"));
             let _ = std::fs::remove_file(&backend.path);
         });
     }

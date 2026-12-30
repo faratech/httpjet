@@ -12,9 +12,59 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
+/// A socket file this process created and has not removed yet.
+struct Claim {
+    id: u64,
+    device: u64,
+    inode: u64,
+    acceptors: usize,
+    /// It had acceptors and the last one has stopped: only connections remain.
+    retired: bool,
+}
+
+struct Claims {
+    next: u64,
+    owned: Vec<Claim>,
+}
+
+// Held while a socket file is created or removed, so an owner and the one that takes
+// its path over cannot act on each other's file.
+static CLAIMS: Mutex<Claims> = Mutex::new(Claims {
+    next: 0,
+    owned: Vec::new(),
+});
+
+fn claims() -> MutexGuard<'static, Claims> {
+    CLAIMS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Claims {
+    /// Remove the entry at `path` if it is the socket of a retired listener of this
+    /// process, whose owner then no longer removes anything.
+    fn take_over(&mut self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let retired = self.owned.iter().position(|claim| {
+            claim.retired && (claim.device, claim.inode) == (metadata.dev(), metadata.ino())
+        });
+        match retired {
+            Some(index)
+                if metadata.file_type().is_socket() && std::fs::remove_file(path).is_ok() =>
+            {
+                self.owned.swap_remove(index);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(crate) struct OwnedUnixPath {
+    id: u64,
     // Pin the directory across renames and symlink changes in ancestor paths.
     _directory: File,
     pinned_path: PathBuf,
@@ -57,14 +107,35 @@ impl OwnedUnixPath {
             PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name);
         // Never probe-and-unlink an existing entry: connect failure does not
         // prove ownership, and may mean permission failure rather than staleness.
-        let listener = UnixListener::bind(&pinned_path)?;
+        // The one entry replaced is a socket this process created for a listener
+        // that has stopped accepting.
+        let mut claims = claims();
+        let listener = match UnixListener::bind(&pinned_path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse && claims.take_over(&pinned_path) =>
+            {
+                UnixListener::bind(&pinned_path)?
+            }
+            bound => bound?,
+        };
         let metadata = std::fs::symlink_metadata(&pinned_path)?;
         if !metadata.file_type().is_socket() {
             return Err(io::Error::other(
                 "unix listener pathname changed during bind",
             ));
         }
+        claims.next += 1;
+        let id = claims.next;
+        claims.owned.push(Claim {
+            id,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            acceptors: 0,
+            retired: false,
+        });
+        drop(claims);
         let owned = Self {
+            id,
             _directory: directory,
             pinned_path,
             requested_path: path.to_path_buf(),
@@ -76,6 +147,20 @@ impl OwnedUnixPath {
         Ok((listener, owned))
     }
 
+    pub(crate) fn acceptor_started(&self) {
+        if let Some(claim) = claims().owned.iter_mut().find(|claim| claim.id == self.id) {
+            claim.acceptors += 1;
+            claim.retired = false;
+        }
+    }
+
+    pub(crate) fn acceptor_stopped(&self) {
+        if let Some(claim) = claims().owned.iter_mut().find(|claim| claim.id == self.id) {
+            claim.acceptors = claim.acceptors.saturating_sub(1);
+            claim.retired = claim.acceptors == 0;
+        }
+    }
+
     pub(crate) fn matches_requested_path(&self, path: &Path) -> bool {
         self.requested_path == path
     }
@@ -83,6 +168,11 @@ impl OwnedUnixPath {
 
 impl Drop for OwnedUnixPath {
     fn drop(&mut self) {
+        let mut claims = claims();
+        let Some(index) = claims.owned.iter().position(|claim| claim.id == self.id) else {
+            return; // taken over: the file there now is its successor's
+        };
+        claims.owned.swap_remove(index);
         let Ok(metadata) = std::fs::symlink_metadata(&self.pinned_path) else {
             return;
         };
@@ -153,6 +243,47 @@ mod tests {
         assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
         std::fs::remove_file(&path).unwrap();
         drop(UnixListener::bind(&path).unwrap());
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        assert!(OwnedUnixPath::bind(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn a_retired_listener_gives_up_its_path() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let (old_listener, old) = OwnedUnixPath::bind(&path).unwrap();
+        assert!(OwnedUnixPath::bind(&path).is_err(), "prepared, not retired");
+        old.acceptor_started();
+        assert!(OwnedUnixPath::bind(&path).is_err(), "still accepting");
+        // A handoff: the successor's acceptor starts before the predecessor's stops.
+        old.acceptor_started();
+        old.acceptor_stopped();
+        assert!(OwnedUnixPath::bind(&path).is_err(), "successor accepting");
+        old.acceptor_stopped();
+
+        let (listener, new) = OwnedUnixPath::bind(&path).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        assert!(OwnedUnixPath::bind(&path).is_err(), "the new owner is live");
+        drop(old_listener);
+        drop(old);
+        let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        listener.accept().unwrap();
+        drop((client, listener, new));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_retired_path_that_someone_else_replaced_is_refused() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let (_listener, old) = OwnedUnixPath::bind(&path).unwrap();
+        old.acceptor_started();
+        old.acceptor_stopped();
+        std::fs::remove_file(&path).unwrap();
+        let _foreign = UnixListener::bind(&path).unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
         assert!(OwnedUnixPath::bind(&path).is_err());
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);

@@ -82,6 +82,14 @@ async fn uncertain_creation_never_reissues_on_restart() {
     manager
         .reconcile_order("http://127.0.0.1:1/order/1")
         .unwrap();
+    // The same URL again changes nothing; another one is refused.
+    manager
+        .reconcile_order("http://127.0.0.1:1/order/1")
+        .unwrap();
+    assert_eq!(
+        manager.reconcile_order("http://127.0.0.1:1/order/2"),
+        Err(ManagerError::State)
+    );
     assert_eq!(
         manager.state.order.as_ref().unwrap().url.as_deref(),
         Some("http://127.0.0.1:1/order/1")

@@ -493,6 +493,19 @@ impl Listener {
         }
         Ok(())
     }
+    /// Freeze the validated sender ranges for this listener's routing generation.
+    pub fn compile_proxy_senders(&self) -> ProxySenders {
+        if !self.proxy_protocol {
+            return ProxySenders::default();
+        }
+        ProxySenders(
+            self.proxy_protocol_peers
+                .iter()
+                .filter_map(|s| proxy_sender_net(s))
+                .collect(),
+        )
+    }
+
     pub fn proxy_sender_allowed(&self, peer: std::net::IpAddr) -> bool {
         self.proxy_protocol
             && self
@@ -502,6 +515,17 @@ impl Listener {
                 .any(|net| net.contains(&peer.to_canonical()))
     }
 }
+/// Empty for disabled listeners. No address parsing is required at accept time.
+#[derive(Default)]
+pub struct ProxySenders(Box<[ipnet::IpNet]>);
+
+impl ProxySenders {
+    pub fn contains(&self, peer: std::net::IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.0.iter().any(|net| net.contains(&peer))
+    }
+}
+
 fn proxy_sender_net(text: &str) -> Option<ipnet::IpNet> {
     let net = text.parse::<ipnet::IpNet>().ok().or_else(|| {
         text.parse::<std::net::IpAddr>()

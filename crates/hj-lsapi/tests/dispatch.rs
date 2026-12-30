@@ -3035,10 +3035,22 @@ async fn request_with_body_drain(
     drain: bool,
     declare_length: bool,
 ) -> Arc<LsapiPool> {
+    request_with_body_tail(method, content_type, tag, drain, declare_length, false).await
+}
+
+async fn request_with_body_tail(
+    method: &str,
+    content_type: Option<&str>,
+    tag: &str,
+    drain: bool,
+    declare_length: bool,
+    delay_end: bool,
+) -> Arc<LsapiPool> {
     const BODY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
     let path = tmp_sock(tag);
     let listener = UnixListener::bind(&path).unwrap();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (ptype, _) = read_packet(&mut stream).await.unwrap();
@@ -3055,6 +3067,17 @@ async fn request_with_body_drain(
             &resp_header_body(200, &[("Content-Length", "2")]),
         );
         put_packet(&mut out, PacketType::RespStream, b"ok");
+        if delay_end {
+            assert!(
+                stream.write_all(&out).await.is_ok(),
+                "failed to send the response body"
+            );
+            out.clear();
+            assert!(
+                end_rx.await.is_ok(),
+                "client dropped the response before RESP_END"
+            );
+        }
         put_packet(&mut out, PacketType::RespEnd, b"");
         stream.write_all(&out).await.unwrap();
         stream.flush().await.unwrap();
@@ -3080,6 +3103,15 @@ async fn request_with_body_drain(
         .handle(&mut ctx("/web/test"), request)
         .await
         .expect("response");
+    if delay_end {
+        assert_eq!(pool.idle_count(), 0, "{tag}");
+        assert_eq!(pool.inflight(), 1, "{tag}");
+        assert_eq!(pool.stats().inline_tail_drains, 1, "{tag}");
+        assert!(
+            end_tx.send(()).is_ok(),
+            "{tag}: worker closed before RESP_END"
+        );
+    }
     let body = match response.into_body() {
         hj_core::Body::Full(bytes) => bytes,
         hj_core::Body::Stream(stream) => stream.collect().await.unwrap().to_bytes(),
@@ -3096,6 +3128,24 @@ async fn request_with_body_drain(
     server_task.await.unwrap();
     let _ = std::fs::remove_file(path);
     pool
+}
+
+/// Finishing a buffered write does not make its socket reusable. The same
+/// input-drain and POST rules apply when RESP_END arrives after the body.
+#[tokio::test]
+async fn buffered_upload_tail_rechecks_the_socket_before_reuse() {
+    for (tag, method, drained, reusable) in [
+        ("tail-drained-post", "POST", true, true),
+        ("tail-unread-post", "POST", false, false),
+        ("tail-buffered-put", "PUT", true, false),
+    ] {
+        let pool =
+            request_with_body_tail(method, Some("text/plain"), tag, drained, false, true).await;
+        assert_eq!(pool.idle_count(), usize::from(reusable), "{tag}");
+        assert_eq!(pool.stats().body_conn_closes, u64::from(!reusable), "{tag}");
+        assert_eq!(pool.stats().unread_body_drops, u64::from(!drained), "{tag}");
+        assert_eq!(pool.inflight(), 0, "{tag}");
+    }
 }
 
 /// Regression (#596): keep-alive must not depend on PHP draining php://input.
@@ -5330,12 +5380,17 @@ async fn resumed_done_response_is_returned_as_is() {
     let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(1)));
     let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(1));
     let body = Bytes::from_static(b"not found page");
-    let response = http::Response::builder()
+    let mut response = http::Response::builder()
         .status(404)
         .header("Content-Type", "text/html")
         .header("X-App", "kept")
         .body(hj_core::Body::Full(body.clone()))
         .unwrap();
+    response.extensions_mut().insert(hj_lsapi::LsapiTiming {
+        acquire: Duration::from_millis(2),
+        ttfb: Duration::from_millis(3),
+        resumed: None,
+    });
     let mut request = http::Request::builder()
         .method("GET")
         .uri("/index.php")
@@ -5353,6 +5408,13 @@ async fn resumed_done_response_is_returned_as_is() {
         .handle_retaining_head(&mut ctx("/web/test"), request)
         .await;
     let response = result.expect("a finished response is not an error");
+    let timing = response
+        .extensions()
+        .get::<hj_lsapi::LsapiTiming>()
+        .unwrap();
+    assert_eq!(timing.acquire, Duration::from_millis(2));
+    assert_eq!(timing.ttfb, Duration::from_millis(3));
+    assert_eq!(timing.resumed, Some(Duration::from_millis(7)));
     assert_eq!(response.status(), 404);
     assert_eq!(response.headers()["x-app"], "kept");
     assert_eq!(collect_body(response).await, body);

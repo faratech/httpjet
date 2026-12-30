@@ -159,24 +159,22 @@ async fn same_address_tls_candidate_requires_new_client_auth_while_old_response_
     http_candidate_replacement(true, true, true, false).await;
 }
 
+// Set only in this test's private child. Leave the previous acceptor
+// waiting for its shutdown task until the first post-publication request
+// completes. The listener generation must determine socket ownership.
+pub(super) static HOLD_RETIREMENT: std::sync::OnceLock<CancellationToken> =
+    std::sync::OnceLock::new();
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_address_single_shot_handoff() {
-    const CHILD: &str = "HTTPJET_TEST_SINGLE_HANDOFF";
-    if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "uring::generation_test::same_address_single_shot_handoff",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if super::tests::ran_in_child("uring::generation_test::same_address_single_shot_handoff") {
         return;
     }
     // Process isolation keeps this global runtime option from racing other tests.
     MULTISHOT_ACCEPT.store(false, std::sync::atomic::Ordering::Relaxed);
+    http_candidate_replacement(true, false, false, false).await;
+    // Repeat with the retirement relay held back, even on an idle host.
+    assert!(HOLD_RETIREMENT.set(CancellationToken::new()).is_ok());
     http_candidate_replacement(true, false, false, false).await;
 }
 
@@ -187,6 +185,13 @@ async fn renamed_http_listener_hands_off_old_identity_and_drains_old_requests() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
+    // A fork in a parallel test can briefly inherit both descriptors even
+    // with CLOEXEC. Keep the immediate rebind assertions in their own process.
+    if super::tests::ran_in_child(
+        "uring::generation_test::planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together",
+    ) {
+        return;
+    }
     hj_tls::install_crypto_provider().unwrap();
     use crate::config_transaction::Coordinator;
     use crate::resource_generation::TransportResources;
@@ -201,8 +206,10 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     std::fs::create_dir(&root).unwrap();
     let state = crate::pipeline::e2e::build_state(root.clone());
     let server_root = state.server.server_root.clone();
-    let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let https = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Other fixtures allocate ephemeral ports on 127.0.0.1. They must not
+    // take either endpoint between dropping its owner and rebinding it.
+    let http = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+    let https = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
     http.set_nonblocking(true).unwrap();
     https.set_nonblocking(true).unwrap();
     let http_addr = http.local_addr().unwrap();
@@ -833,7 +840,14 @@ async fn http_candidate_replacement(
             .unwrap();
     }
     let mut new_response = Vec::new();
-    new_client.read_to_end(&mut new_response).unwrap();
+    let received = new_client.read_to_end(&mut new_response);
+    if let Some(gate) = HOLD_RETIREMENT.get() {
+        gate.cancel();
+    }
+    assert!(
+        received.is_ok(),
+        "connection after publication: {received:?}"
+    );
     assert!(new_response.starts_with(b"HTTP/1.1 200"));
     assert!(new_response.ends_with(b"new resource generation"));
     if require_client {

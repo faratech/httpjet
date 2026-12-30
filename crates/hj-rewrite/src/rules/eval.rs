@@ -929,10 +929,8 @@ fn apply_rule(
     hits: Option<&PatternSet>,
 ) -> Option<RuleApply> {
     // Prefilter fast-reject: if the multi-pattern set says this rule's pattern
-    // did not match the (initial) target, skip the per-rule regex entirely. Skipped
-    // for total-match rules (they match every target, so the lookup is pure waste).
+    // did not match the (initial) target, skip the per-rule regex entirely.
     if state.prefilter_valid
-        && rule.match_total.is_none()
         && let (Some(idx), Some(h), Some(pf)) = (rule.prefilter_idx, hits, rs.prefilter.get())
         && !pf.contains(h, idx)
     {

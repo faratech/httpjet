@@ -247,8 +247,6 @@ pub struct ServerState {
     /// Reverse-proxy engine for this config generation. Reload retains unchanged
     /// upstream Arcs while obsolete named definitions drain with the old state.
     pub proxy: Arc<Proxy>,
-    /// True iff at least one configured proxy target supports HTTP/2 (gRPC).
-    pub has_grpc_proxy: bool,
     /// `.htaccess` parse cache (per-directory, mtime-invalidated).
     pub rewrite_cache: Arc<HtaccessCache>,
     /// Pre-parsed inline `<rewrite><rules>` per vhost (by vhost name).
@@ -1104,7 +1102,9 @@ fn build_config_derived(
     Ok(ConfigDerived {
         router,
         serve_config,
-        static_handler: StaticFiles::with_egress_conditions().with_cf_send_zstd(cf_send_zstd),
+        static_handler: StaticFiles::with_egress_conditions()
+            .with_mime_types(server)
+            .with_cf_send_zstd(cf_send_zstd),
         inline_rules,
         ext_by_name,
         proxy_targets,
@@ -1476,7 +1476,6 @@ impl ServerState {
             server.vhosts.keys().cloned(),
         ));
         let proxy_targets = configured_proxy_targets(&server);
-        let has_grpc_proxy = proxy_targets.iter().any(|t| t.http2);
         let proxy = Arc::new(Proxy::with_targets(proxy_targets));
         let geo = Arc::new(build_geo_rules(&server)?);
         let body_budget = lsapi.as_ref().map(|r| r.body_budget()).unwrap_or_else(|| {
@@ -1524,7 +1523,6 @@ impl ServerState {
             fastcgi,
             has_cgi_script_routes: cd.has_cgi_script_routes,
             proxy,
-            has_grpc_proxy,
             rewrite_cache: Arc::new(HtaccessCache::new()),
             inline_rules: cd.inline_rules,
             ext_by_name: cd.ext_by_name,
@@ -1636,7 +1634,6 @@ impl ServerState {
             &vhost_expires_enabled,
         );
         let proxy_targets = configured_proxy_targets(&server);
-        let has_grpc_proxy = proxy_targets.iter().any(|t| t.http2);
         let proxy = Arc::new(old.proxy.next_generation(proxy_targets));
         // (#234) The PageStore freezes its `StoreConfig` at BOOT (main.rs builds it
         // exactly once and this reload carries the same Arc forward), so a SIGHUP
@@ -1727,7 +1724,6 @@ impl ServerState {
             fastcgi,
             has_cgi_script_routes: cd.has_cgi_script_routes,
             proxy,
-            has_grpc_proxy,
             // Candidate construction must not clear live caches. Separate generations
             // also prevent an in-flight old request repopulating the new rule memo.
             // The new cache starts from the files the old one parsed (each re-stat'd
@@ -2369,6 +2365,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_write_keeps_php_launch_override_through_validation_and_publish() {
+        use crate::{
+            admin_protocol::{Operation, Request},
+            admin_resources::ResourceRoots,
+            admin_write::Control,
+            config_transaction::Coordinator,
+        };
+        let root = temp_root("admin-php-bin");
+        let xml = "<httpServerConfig><phpConfig>\
+            <phpHandler><id>php</id><command>/fixture/xml/php</command></phpHandler>\
+            <maxConns>6</maxConns></phpConfig></httpServerConfig>";
+        let mut cfg = hj_config::parse_bundle(&root, xml, &Default::default(), "").unwrap();
+        let override_path = root.join("launch-php");
+        crate::apply_php_bin(&mut cfg, Some(&override_path));
+        let holder = Arc::new(arc_swap::ArcSwap::from(state(Arc::new(cfg))));
+        let coordinator = Arc::new(Coordinator::new(holder.clone()).unwrap());
+        let control = Control::new(
+            coordinator.clone(),
+            Arc::new(ResourceRoots::new(std::slice::from_ref(&root)).unwrap()),
+            false,
+            None,
+            Arc::new(|| {}),
+        )
+        .with_php_bin(Some(override_path.clone()));
+        let request = |operation, xml: &str| Request {
+            operation,
+            revision: Some(coordinator.revision()),
+            body: serde_json::to_vec(&serde_json::json!({"server_xml":xml,"vhosts":[],"mime":""}))
+                .unwrap(),
+        };
+        let rev = coordinator.revision();
+        assert_eq!(
+            control.execute(request(Operation::Validate, xml)).await.0,
+            200
+        );
+        assert_eq!(coordinator.revision(), rev);
+        assert_eq!(
+            control.execute(request(Operation::Publish, xml)).await.0,
+            200
+        );
+        assert_ne!(coordinator.revision(), rev);
+        assert_eq!(
+            holder.load().server.php_config.as_ref().unwrap().command,
+            override_path
+        );
+        let rejected = control
+            .execute(request(Operation::Publish, &xml.replace(">6<", ">8<")))
+            .await;
+        assert_eq!(rejected.0, 409);
+        assert!(rejected.1.contains("restart_required"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admin_write_publishes_prepared_tcp_trust_generation() {
         use crate::{
             admin_protocol::{Operation, Request},
@@ -2520,7 +2570,35 @@ mod tests {
         .unwrap();
         assert!(uds_response.starts_with(b"HTTP/1.1 "));
 
+        // No periodic reaper runs here. Publishing more than the number of
+        // retirement slots must still succeed once old workers have exited.
+        for name in ["third-http", "fourth-http", "fifth-http"] {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut update = request(Operation::Publish);
+                update.body = serde_json::to_vec(&serde_json::json!({
+                    "server_xml":xml(name),"vhosts":[],"mime":""
+                }))
+                .unwrap();
+                let result = control.execute(update).await;
+                if result.0 == 200 {
+                    break;
+                }
+                assert_eq!(result.0, 503, "{result:?}");
+                assert!(result.1.contains("retirement_busy"), "{result:?}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "finished slots were not reclaimed"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let last = coordinator.revision();
         coordinator.close();
+        let closed = control.execute(request(Operation::Validate)).await;
+        assert_eq!(closed.0, 503, "{closed:?}");
+        assert!(closed.1.contains("shutting_down"));
+        assert_eq!(coordinator.revision(), last);
         initial.shutdown.cancel();
         coordinator.finish_shutdown();
         std::fs::remove_dir_all(root).unwrap();
@@ -2617,6 +2695,49 @@ mod tests {
         let third = ServerState::reload(&next, Arc::new(changed)).unwrap();
         assert_eq!(third.client_throttle.allowed_total(), 2);
         assert_eq!(third.client_throttle.rejected_total(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_ranges_remain_with_their_accepted_connection_generation() {
+        use crate::serving_generation::ServingView;
+        let root = temp_root("peer-ranges");
+        let mut cfg = (*config(&root, Vec::new(), Vec::new())).clone();
+        cfg.listeners.push(hj_core::config::Listener {
+            name: "edge".into(),
+            address: "127.0.0.1:2080".into(),
+            secure: false,
+            proxy_protocol: true,
+            proxy_protocol_peers: vec!["192.0.2.0/24".into()],
+            uds_path: None,
+            tls: None,
+            vhost_map: vec![],
+        });
+        let initial = state(Arc::new(cfg.clone()));
+        let holder = Arc::new(arc_swap::ArcSwap::from(initial.clone()));
+        let old = ServingView::new(holder.clone()).pin_connection();
+        cfg.listeners[0].proxy_protocol_peers = vec!["2001:db8::/48".into()];
+        let mut replacement = ServerState::reload(&initial, Arc::new(cfg.clone())).unwrap();
+        Arc::get_mut(&mut replacement).unwrap().trust_epoch = Arc::new(());
+        holder.store(replacement);
+        let new = ServingView::new(holder.clone()).pin_connection();
+        for (ip, before, after) in [
+            ("192.0.2.1", true, false),
+            ("::ffff:192.0.2.1", true, false),
+            ("2001:db8::1", false, true),
+            ("198.51.100.1", false, false),
+        ] {
+            let ip = ip.parse().unwrap();
+            assert_eq!(old.load().router.proxy_sender_allowed("edge", ip), before);
+            assert_eq!(new.load().router.proxy_sender_allowed("edge", ip), after);
+        }
+        cfg.listeners[0].proxy_protocol_peers.clear();
+        assert!(ServerState::reload(&holder.load(), Arc::new(cfg)).is_err());
+        assert!(
+            new.load()
+                .router
+                .proxy_sender_allowed("edge", "2001:db8::1".parse().unwrap())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

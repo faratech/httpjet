@@ -124,6 +124,28 @@ class GenericStateTests(unittest.TestCase):
         self.assertTrue(binary.exists())
         self.assertIsNone(self.manager.load()["current"])
 
+    def test_uninstall_makes_systemd_forget_the_removed_unit(self):
+        self.install("1.0.0-1")
+        unit = self.manager.path("/usr/local/lib/systemd/system/httpjet.service")
+        reloads = []
+        def run(command, **options):
+            if [str(part) for part in command] == ["systemctl", "daemon-reload"]:
+                reloads.append(unit.exists())
+            return subprocess.CompletedProcess(command, 1, "", "")
+        with patch.object(generic, "run", side_effect=run):
+            state = self.manager.load()
+            state.update(init="systemd", activated=True)
+            self.manager.save(state)
+            self.manager.active = True
+            self.manager.running = lambda state: self.manager.active
+            self.manager.service = lambda action, state: None
+            self.manager.install(self.payload("1.1.0-1"), "1.1.0-1", "amd64", "systemd",
+                                 "https://example.invalid/releases", self.key, "A" * 40)
+            self.assertTrue(unit.exists())
+            reloads.clear()
+            self.manager.uninstall(self.manager.load())
+        self.assertEqual(reloads, [False])
+
     def test_private_state_modes_and_uid_cutoff_not_used(self):
         self.install("1.0.0-1")
         self.assertEqual(self.manager.load()["uid"], 12345)

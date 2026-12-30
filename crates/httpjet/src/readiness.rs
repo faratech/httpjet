@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -58,7 +58,9 @@ impl ReadyFile {
         }
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         let destination = pinned.join(name);
-        if std::fs::symlink_metadata(&destination).is_ok() {
+        if std::fs::symlink_metadata(&destination).is_ok()
+            && !remove_abandoned(&destination, uid).unwrap_or(false)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "refusing to replace an existing readiness marker",
@@ -79,6 +81,9 @@ impl ReadyFile {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&staged)?;
+        // Held for as long as this server runs: see `remove_abandoned`. On a filesystem
+        // without locks a marker left behind is simply never replaced.
+        let _ = file.try_lock();
         let metadata = file.metadata()?;
         let mut marker = Self {
             _directory: directory,
@@ -108,6 +113,54 @@ impl ReadyFile {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Remove the marker of a server that was killed before it could, as after a container
+/// that keeps its `/run` is killed and started again. The file must be one this server
+/// writes, no process may hold its lock, and the PID in it must be ours (container PIDs
+/// repeat) or gone: releases before 0.4.1 took no lock.
+fn remove_abandoned(marker: &Path, uid: u32) -> io::Result<bool> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(marker)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.len() > 16
+        || file.try_lock().is_err()
+    {
+        return Ok(false);
+    }
+    let mut body = String::new();
+    file.read_to_string(&mut body)?;
+    let Some(pid) = body
+        .strip_suffix('\n')
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0)
+    else {
+        return Ok(false);
+    };
+    let gone = || {
+        // SAFETY: signal 0 only asks whether the process exists.
+        let answer = unsafe { libc::kill(pid, 0) };
+        answer == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    if u32::try_from(pid) != Ok(std::process::id()) && !gone() {
+        return Ok(false);
+    }
+    // Another server may have replaced the marker before this one took the lock.
+    let current = std::fs::symlink_metadata(marker)?;
+    if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+        return Ok(false);
+    }
+    std::fs::remove_file(marker)?;
+    tracing::info!(
+        pid,
+        "removed the readiness marker of a server that was killed"
+    );
+    Ok(true)
 }
 
 impl Drop for ReadyFile {
@@ -174,6 +227,47 @@ mod tests {
         std::os::unix::fs::symlink(&target, fixture.marker()).unwrap();
         assert!(ReadyFile::prepare(&fixture.marker()).is_err());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "target");
+    }
+
+    fn leave_marker(fixture: &Fixture, pid: u32, mode: u32) {
+        let _ = std::fs::remove_file(fixture.marker());
+        std::fs::write(fixture.marker(), format!("{pid}\n")).unwrap();
+        std::fs::set_permissions(fixture.marker(), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A killed container starts again with the same marker path, and often the same PID.
+    #[test]
+    fn a_marker_left_by_a_killed_server_is_replaced() {
+        let fixture = Fixture::new();
+        // Above every PID the kernel hands out (at most 2^22).
+        let ended = i32::MAX as u32;
+        for pid in [std::process::id(), ended] {
+            leave_marker(&fixture, pid, 0o600);
+            let mut marker = ReadyFile::prepare(&fixture.marker()).unwrap();
+            assert!(!fixture.marker().exists(), "not ready before publication");
+            marker.publish().unwrap();
+            drop(marker);
+            assert!(!fixture.marker().exists());
+        }
+    }
+
+    #[test]
+    fn a_marker_that_may_belong_to_a_live_server_is_kept() {
+        let fixture = Fixture::new();
+        // Another live process, as an older release (which holds no lock) would leave it.
+        leave_marker(&fixture, std::os::unix::process::parent_id(), 0o600);
+        assert!(ReadyFile::prepare(&fixture.marker()).is_err());
+        assert!(fixture.marker().exists());
+        // Not a file this server writes.
+        leave_marker(&fixture, std::process::id(), 0o644);
+        assert!(ReadyFile::prepare(&fixture.marker()).is_err());
+        assert!(fixture.marker().exists());
+        std::fs::remove_file(fixture.marker()).unwrap();
+        // Two containers sharing the directory both run as the same PID.
+        let mut live = ReadyFile::prepare(&fixture.marker()).unwrap();
+        live.publish().unwrap();
+        assert!(ReadyFile::prepare(&fixture.marker()).is_err());
+        assert!(fixture.marker().exists());
     }
 
     #[test]

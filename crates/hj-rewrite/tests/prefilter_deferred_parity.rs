@@ -3,7 +3,7 @@
 //! thread. A rule set must give the same outcomes eagerly built, before its deferred
 //! build, and after it; and deferring must not change how the set is classified.
 
-use hj_rewrite::{Htaccess, RewriteInput, RuleSet, evaluate};
+use hj_rewrite::{Htaccess, RewriteInput, RewriteOutcome, RuleSet, evaluate};
 
 /// Prefilter-eligible rules (plain patterns), ineligible ones (negated, lookahead),
 /// conditions, case-insensitive matching and an internal rewrite that changes the URI.
@@ -90,4 +90,63 @@ fn a_rule_set_without_prefilter_patterns_has_nothing_to_build() {
         .unwrap();
     assert!(!rules.prefilter_pending());
     rules.build_prefilter();
+}
+
+#[test]
+fn total_matches_need_no_prefilter_and_still_capture() {
+    let rules = RuleSet::parse_deferred(
+        "RewriteEngine On\nRewriteRule ^(.*)$ /all/$1 [NC,R=302,L]\nRewriteRule .* - [L]\n",
+    )
+    .unwrap();
+    assert!(!rules.prefilter_pending());
+    let result = evaluate(&rules, &RewriteInput::new("/Case/Path", "/var/www"));
+    assert!(
+        matches!(result, RewriteOutcome::Redirect { code: 302, location, .. } if location.ends_with("/all/Case/Path"))
+    );
+}
+
+#[test]
+fn ordered_prefilter_preserves_unfiltered_outcomes_at_jump_boundaries() {
+    for count in [31, 32, 63, 64, 65, 80] {
+        let mut text = String::from("RewriteEngine On\n");
+        for n in 0..count - 7 {
+            if count == 80 {
+                // Force candidate-buffer overflow even after the prefilter drops total patterns.
+                text.push_str("RewriteRule ^.*$ -\n");
+            } else {
+                text.push_str(&format!("RewriteRule ^miss-{n}$ - [G]\n"));
+            }
+        }
+        text.push_str(
+            r#"RewriteRule ^start$ - [C]
+RewriteRule ^(.*)$ /chained/$1 [R=302,L]
+RewriteRule ^/slash$ /absolute [R=302,L]
+RewriteRule ^\<literal\>$ /brackets [R=301,L]
+RewriteRule ^(?!keep/)gone/ - [G]
+RewriteRule ^API/(.*)$ /found/$1 [NC,R=302,L]
+RewriteRule !^keep/ /fallback [R=301,L]
+"#,
+        );
+        let deferred = RuleSet::parse_deferred(&text).unwrap();
+        let eager = RuleSet::parse(&text).unwrap();
+        assert!(deferred.prefilter_pending());
+        let compare = |rs: &RuleSet| {
+            [
+                "/start",
+                "/slash",
+                "/<literal>",
+                "/api/Case",
+                "/keep/ok",
+                "/gone/path",
+                "/missing",
+                "/miss-0",
+                "/api/a\nb",
+            ]
+            .map(|uri| evaluate(rs, &RewriteInput::new(uri, "/var/www")))
+        };
+        let plain = compare(&deferred);
+        assert_eq!(compare(&eager), plain, "{count} eager rules");
+        deferred.build_prefilter();
+        assert_eq!(compare(&deferred), plain, "{count} deferred rules");
+    }
 }

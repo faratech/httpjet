@@ -382,3 +382,69 @@ async fn multiplexed_cancellation_resets_one_flow_blocked_stream() {
     .await
     .expect("one socket must carry all three calls and observe one reset");
 }
+
+#[tokio::test]
+async fn shared_rpc_deadline_leaves_a_healthy_sibling_on_the_same_connection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            // Only a single TCP connection is accepted for all three calls.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(socket).await.unwrap();
+            let mut started = Some(started);
+            let mut held = None;
+            while let Some(Ok((request, mut reply))) = conn.accept().await {
+                if request.uri().path() == "/slow" {
+                    held = Some((request, reply));
+                    started.take().unwrap().send(()).unwrap();
+                } else {
+                    let response = http::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .unwrap();
+                    reply.send_response(response, true).unwrap();
+                }
+            }
+            drop(held);
+        });
+        let mut proxy = Proxy::new();
+        proxy.set_shared_grpc(true);
+        let proxy = Arc::new(proxy);
+        let mut target = ProxyTarget::parse_url(&format!("h2://{address}")).unwrap();
+        target.max_conns = Some(2);
+        let slow = tokio::spawn({
+            let proxy = proxy.clone();
+            let target = target.clone();
+            async move {
+                let mut context = crate::tests::ctx("192.0.2.1", false);
+                context.protocol = hj_core::Proto::Http2;
+                let mut request = rpc("/slow", crate::empty_stream_body());
+                request
+                    .headers_mut()
+                    .insert("grpc-timeout", "350m".parse().unwrap());
+                proxy.forward(&context, request, &target, None).await
+            }
+        });
+        ready.await.unwrap();
+        let fast = || {
+            forward(
+                proxy.clone(),
+                target.clone(),
+                rpc("/fast", crate::empty_stream_body()),
+            )
+        };
+        assert_eq!(fast().await.headers()["grpc-status"], "0");
+        assert!(matches!(
+            slow.await.unwrap(),
+            Err(crate::HandlerError::GatewayTimeout)
+        ));
+        assert_eq!(fast().await.headers()["grpc-status"], "0");
+        server.abort();
+        let _ = server.await;
+    })
+    .await
+    .expect("a timed out RPC must not replace a healthy shared session");
+}

@@ -1577,6 +1577,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn unix_jwks_endpoint_uses_the_socket_filename_and_root_path() {
+        let socket = std::env::temp_dir().join(format!("hj-endpoint-{}.sock", std::process::id()));
+        let url = format!("unix:{}", socket.display());
+        assert_eq!(
+            parse_http_base(&url).unwrap().uds_path.as_ref(),
+            Some(&socket)
+        );
+        assert!(parse_http_base("unix:").is_err());
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len() < 4096);
+            }
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            request
+        });
+        assert!(fetch_jwks(&url, 60, 60, false).await.is_err());
+        let request = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+        std::fs::remove_file(socket).unwrap();
+    }
+
     fn make_hs256_jwt(secret: &str, payload: &serde_json::Value) -> String {
         let hdr = B64_URL.encode(r#"{"alg":"HS256","typ":"JWT","kid":"k1"}"#);
         let pay = B64_URL.encode(serde_json::to_vec(payload).unwrap());

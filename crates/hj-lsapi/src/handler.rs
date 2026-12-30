@@ -1457,11 +1457,12 @@ impl Lsapi {
                 elapsed,
                 acquire,
             } => {
-                response.extensions_mut().insert(LsapiTiming {
+                let timing = response.extensions_mut().get_or_insert(LsapiTiming {
                     acquire,
                     ttfb: elapsed,
-                    resumed: Some(elapsed),
+                    resumed: None,
                 });
+                timing.resumed = Some(elapsed);
                 return Ok(response);
             }
             LsapiOutcome::Failed { err, .. } => return Err(err),
@@ -1663,7 +1664,7 @@ impl Lsapi {
         }
         monitor.request_restart();
         // Briefly await a transition to Good (the monitor publishes state).
-        let wait = self.pool_init_timeout().min(RECOVERY_WAIT_CAP);
+        let wait = self.pool.init_timeout().min(RECOVERY_WAIT_CAP);
         let mut rx = monitor.subscribe();
         let recovered = tokio::time::timeout(wait, async {
             loop {
@@ -1687,13 +1688,6 @@ impl Lsapi {
         // retry dials fresh; a still-dead worker simply fails the retry too.
         self.pool.clear();
         true
-    }
-
-    /// The pool's effective init timeout (used to bound the recovery wait). We do
-    /// not expose it on the pool, so mirror the handler's read timeout as a sane
-    /// upper bound; the `RECOVERY_WAIT_CAP` is the real ceiling.
-    fn pool_init_timeout(&self) -> Duration {
-        RECOVERY_WAIT_CAP
     }
 
     /// Decide whether to proceed with a retry given the failure kind and how many
@@ -2209,24 +2203,17 @@ impl Lsapi {
         }
 
         let sent_at = Instant::now();
-        let read_result = if body.is_empty() {
-            self.read_response_unsplit(conn, body_preread, false, acquire, sent_at, is_head, None)
-                .await
-        } else {
-            let (read_half, write_half, guard) = conn.into_split();
-            if body_preread {
-                guard.mark_preread_body();
-            } else {
-                guard.mark_carried_body();
-            }
-            guard.deposit_write(write_half);
-            let guard = Arc::new(guard);
-            let cancel = Arc::new(tokio::sync::Notify::new());
-            self.read_response(
-                read_half, guard, cancel, None, inflight, acquire, sent_at, is_head,
+        let read_result = self
+            .read_response_unsplit(
+                conn,
+                body_preread,
+                !body.is_empty(),
+                acquire,
+                sent_at,
+                is_head,
+                None,
             )
-            .await
-        };
+            .await;
         match read_result {
             Ok(resp) => Attempt::Done(Ok(resp)),
             Err(fail) => {
@@ -2250,7 +2237,7 @@ impl Lsapi {
     /// Fast-path response reader for buffered requests (`dispatch_buffered`): reads
     /// directly off the unsplit [`PooledConn`] without `into_split()`, `ReturnGuard`,
     /// `Arc<Notify>`, `Mutex` locks, or `reunite()`. Only splits the socket if the
-    /// response requires async streaming or a post-body `RESP_END` drain task.
+    /// response requires async streaming.
     #[allow(clippy::too_many_arguments)]
     async fn read_response_unsplit(
         &self,
@@ -2468,26 +2455,12 @@ impl Lsapi {
                 enforced_len.map_or(prelude_len, |len| len as usize),
             );
             let path = match end {
-                InlineEnd::Repool
-                    if !over_delivered
-                        && !reader.has_buffered()
-                        && (!carried_body || body_preread) =>
-                {
-                    // Clean inline completion: dropping `conn` returns the unsplit
-                    // UnixStream straight to the idle pool — zero split/Arc/Mutex.
-                    conn.request_complete();
+                InlineEnd::Repool if !over_delivered && !reader.has_buffered() => {
+                    conn.buffered_request_complete(carried_body, body_preread);
                     drop(conn);
                     ResponseBodyPath::Inline
                 }
                 InlineEnd::Repool | InlineEnd::Poison => {
-                    if carried_body
-                        && !body_preread
-                        && !over_delivered
-                        && !reader.has_buffered()
-                        && matches!(end, InlineEnd::Repool)
-                    {
-                        self.pool.note_body_conn_close();
-                    }
                     conn.poison();
                     drop(conn);
                     ResponseBodyPath::Inline
@@ -2496,7 +2469,6 @@ impl Lsapi {
                     tokio::spawn(drain_unsplit_tail(
                         conn,
                         reader,
-                        Arc::clone(&self.pool),
                         over_delivered,
                         carried_body,
                         body_preread,
@@ -3209,7 +3181,6 @@ struct ResponseTail {
 async fn drain_unsplit_tail(
     mut conn: crate::pool::PooledConn,
     mut reader: PacketReader,
-    pool: Arc<LsapiPool>,
     mut over_delivered: bool,
     carried_body: bool,
     body_preread: bool,
@@ -3237,12 +3208,9 @@ async fn drain_unsplit_tail(
             }
         }
     }
-    if !over_delivered && !reader.has_buffered() && (!carried_body || body_preread) {
-        conn.request_complete();
+    if !over_delivered && !reader.has_buffered() {
+        conn.buffered_request_complete(carried_body, body_preread);
     } else {
-        if carried_body && !body_preread && !over_delivered && !reader.has_buffered() {
-            pool.note_body_conn_close();
-        }
         conn.poison();
     }
 }

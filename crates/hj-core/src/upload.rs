@@ -4,9 +4,9 @@
 //! the maximum retained capacity below 8 MiB.
 //! No declared length can allocate a slot. Only bytes already received
 //! drive growth, and no borrower waits for a competing worker.
-use crate::budget::BodyBufferLease;
+use crate::budget::{BodyBufferBudget, BodyBufferLease};
 use bytes::Bytes;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 const FIRST: usize = 64 * 1024;
 const CLASSES: usize = 6;
@@ -110,7 +110,7 @@ pub fn append(data: &mut Vec<u8>, input: &[u8]) {
 struct Upload {
     data: Vec<u8>,
     slot: &'static Pool,
-    _lease: BodyBufferLease,
+    lease: BodyBufferLease,
 }
 
 impl AsRef<[u8]> for Upload {
@@ -125,6 +125,41 @@ impl Drop for Upload {
     }
 }
 
+/// Proof that a complete input frame already owns a transport reservation.
+/// A request extension must neither pin a replaced body nor match a later
+/// allocation reusing its address.
+#[derive(Clone)]
+pub struct BufferedUpload(Weak<Upload>);
+
+impl BufferedUpload {
+    pub fn finish(lease: BodyBufferLease, data: Vec<u8>) -> (Bytes, Self) {
+        struct Shared(Arc<Upload>);
+        impl AsRef<[u8]> for Shared {
+            fn as_ref(&self) -> &[u8] {
+                self.0.data.as_slice()
+            }
+        }
+        let owner = Arc::new(Upload {
+            data,
+            slot: &POOL,
+            lease,
+        });
+        let proof = Self(Arc::downgrade(&owner));
+        (Bytes::from_owner(Shared(owner)), proof)
+    }
+
+    /// A length hint cannot establish ownership. Check the live allocation,
+    /// its full extent and the budget that will cover the backend write.
+    pub fn covers(&self, frame: &Bytes, budget: &Arc<BodyBufferBudget>) -> bool {
+        self.0.upgrade().is_some_and(|owner| {
+            !frame.is_empty()
+                && std::ptr::eq(owner.data.as_slice(), frame.as_ref())
+                && Arc::ptr_eq(owner.lease.budget(), budget)
+                && owner.lease.held() >= frame.len() as u64
+        })
+    }
+}
+
 /// Preserve the transport reservation and allocation until the last
 /// Bytes slice goes away, including after an asynchronous handoff.
 pub fn finish(lease: BodyBufferLease, data: Vec<u8>) -> Bytes {
@@ -135,7 +170,7 @@ pub fn finish(lease: BodyBufferLease, data: Vec<u8>) -> Bytes {
     Bytes::from_owner(Upload {
         data,
         slot: &POOL,
-        _lease: lease,
+        lease,
     })
 }
 
@@ -156,7 +191,7 @@ mod tests {
         let bytes = Bytes::from_owner(Upload {
             data,
             slot: &OWN,
-            _lease: lease,
+            lease,
         });
         let last = bytes.slice(5..11);
         drop(bytes);

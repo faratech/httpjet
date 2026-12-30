@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use hj_core::config::{MimeMap, ServerConfig, Tuning, VHostConfig};
 use hj_core::{Body, HandlerError, Proto, ReqCtx};
+use http::header::ACCEPT_ENCODING;
 use http::{Method, StatusCode};
 
 async fn head_snapshot(
@@ -2959,7 +2960,7 @@ async fn symlinked_docroot_and_tree_symlinks_report_canonical_targets() {
 /// (#991) A full header cache is cleared and keeps admitting new file versions
 /// instead of rebuilding their headers on every request for the generation.
 #[test]
-fn full_header_caches_clear_and_keep_admitting() {
+fn full_metadata_cache_keeps_admitting() {
     let handler = StaticFiles::new();
     let file = ResolvedFile {
         path: PathBuf::from("/x").into(),
@@ -2990,14 +2991,53 @@ fn full_header_caches_clear_and_keep_admitting() {
         handler.hdr.meta_count.load(Ordering::Relaxed),
         expected_meta
     );
+}
 
-    let ctx = make_ctx(Arc::new(make_server()), Arc::new(VHostConfig::default()));
-    for n in 0..CT_CACHE_CAP {
-        handler.content_type_for(&ctx, &format!("x{n}"), None);
+#[test]
+fn compiled_mime_headers_follow_their_generation() {
+    let mut server = make_server();
+    server.mime.default_type = Some("text/plain".into());
+    server
+        .mime
+        .by_suffix
+        .insert("bad".into(), "bad\nvalue".into());
+    let server = Arc::new(server);
+    let handler = StaticFiles::new().with_mime_types(&server);
+    let vhost = Arc::new(VHostConfig::default());
+    let old = make_ctx(server.clone(), vhost.clone());
+    let unbound = StaticFiles::new();
+    for ext in ["css", "CsS", "", "BAD", "missing", "js"] {
+        for charset in [None, Some("UTF-8")] {
+            assert_eq!(
+                handler.content_type_for(&old, ext, charset),
+                unbound.content_type_for(&old, ext, charset)
+            );
+        }
     }
-    assert_eq!(handler.content_type_for(&ctx, "css", None), "text/css");
-    assert!(handler.hdr.ct.contains_key("css"));
-    assert_eq!(handler.hdr.ct.len(), CT_CACHE_CAP - (CT_CACHE_CAP / 4) + 1);
+    assert_eq!(handler.content_type_for(&old, "CsS", None), "text/css");
+    assert_eq!(
+        handler.content_type_for(&old, "BAD", None),
+        DEFAULT_CONTENT_TYPE
+    );
+    for i in 0..2048 {
+        assert_eq!(
+            handler.content_type_for(&old, &format!("unknown{i}"), None),
+            "text/plain"
+        );
+    }
+    assert_eq!(
+        handler.mime.as_ref().unwrap().by_suffix.len(),
+        server.mime.by_suffix.len()
+    );
+
+    let mut next = make_server();
+    next.mime.by_suffix.insert("css".into(), "text/new".into());
+    let next = make_ctx(Arc::new(next), vhost);
+    let reloaded = StaticFiles::new().with_mime_types(&next.server);
+    for h in [&handler, &reloaded] {
+        assert_eq!(h.content_type_for(&old, "css", None), "text/css");
+        assert_eq!(h.content_type_for(&next, "css", None), "text/new");
+    }
 }
 
 /// (#991) A full resolve memo drops its expired entries (or everything, when
@@ -3196,7 +3236,6 @@ async fn mime_default_type_is_the_fallback() {
         ("/a.unknownext", "text/plain"),
         ("/a.css", "text/css"),
     ] {
-        // A fresh handler: the Content-Type cache is keyed by extension only.
         let mut ctx = make_ctx(server.clone(), vhost.clone());
         let resp = serve(&mut ctx, req(Method::GET, uri)).await.unwrap();
         assert_eq!(resp.headers()[CONTENT_TYPE], ct, "{uri}");
@@ -3382,4 +3421,126 @@ async fn zst_precompressed_sibling_honors_accept_encoding_and_cf_send_zstd() {
     assert!(f_gz.path.ends_with("app.js.gz"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn expired_directory_resolution_reconsiders_earlier_indexes() {
+    let root = temp_root("directory-preference");
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/fallback.txt"), b"old").unwrap();
+    let vhost = Arc::new(VHostConfig {
+        doc_root: root.clone(),
+        index_files: vec!["preferred.txt".into(), "fallback.txt".into()],
+        ..Default::default()
+    });
+    let mut ctx = make_ctx(Arc::new(make_server()), vhost);
+    let handler = StaticFiles::new();
+    let first = handler
+        .handle(&mut ctx, req(Method::GET, "/dir/"))
+        .await
+        .unwrap();
+    assert_eq!(read_file_body(first.body()), b"old");
+    fs::write(root.join("dir/preferred.txt"), b"preferred").unwrap();
+    for entry in handler.hdr.resolve.iter() {
+        entry.expires_ns.store(0, Ordering::Release);
+    }
+    let head = handler
+        .handle(&mut ctx, req(Method::HEAD, "/dir/"))
+        .await
+        .unwrap();
+    assert_eq!(head.headers()[CONTENT_LENGTH], "9");
+    assert_ne!(head.headers()[ETAG], first.headers()[ETAG]);
+    for _ in 0..2 {
+        let get = handler
+            .handle(&mut ctx, req(Method::GET, "/dir/"))
+            .await
+            .unwrap();
+        assert_eq!(get.headers()[ETAG], head.headers()[ETAG]);
+        assert_eq!(read_file_body(get.body()), b"preferred");
+    }
+    let direct = handler
+        .handle(&mut ctx, req(Method::GET, "/dir/fallback.txt"))
+        .await
+        .unwrap();
+    assert_eq!(direct.headers()[ETAG], first.headers()[ETAG]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn sidecar_selection_uses_all_fields_and_effective_coding_policy() {
+    let root = temp_root("sidecar-policy");
+    for ext in ["", ".gz", ".br"] {
+        fs::write(root.join(format!("app.js{ext}")), b"fixture").unwrap();
+    }
+    let vhost = Arc::new(VHostConfig {
+        doc_root: root.clone(),
+        ..Default::default()
+    });
+    let handler = StaticFiles::new().with_cf_send_zstd(true);
+    let mut ctx = make_ctx(Arc::new(make_server()), vhost);
+    async fn coding(h: &StaticFiles, ctx: &mut ReqCtx, lines: &[&str]) -> Option<String> {
+        let mut result = None;
+        for method in [Method::GET, Method::HEAD] {
+            let mut r = req(method.clone(), "/app.js");
+            for value in lines {
+                r.headers_mut()
+                    .append(ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+            }
+            let resp = h.handle(ctx, r).await.unwrap();
+            let enc = resp
+                .headers()
+                .get(CONTENT_ENCODING)
+                .map(|v| v.to_str().unwrap().to_string());
+            if method == Method::GET {
+                result = enc;
+            } else {
+                assert_eq!(result, enc);
+            }
+        }
+        result
+    }
+    for values in [&["*", "gzip;q=0"][..], &["gzip;q=0", "*"], &["*, gzip;q=0"]] {
+        assert_eq!(coding(&handler, &mut ctx, values).await, None);
+    }
+    assert_eq!(
+        coding(&handler, &mut ctx, &["*"]).await.as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(
+        coding(&handler, &mut ctx, &["gzip", "br"]).await.as_deref(),
+        Some("br")
+    );
+    ctx.trusted_proxy = true;
+    assert_eq!(coding(&handler, &mut ctx, &["gzip, br"]).await, None);
+    fs::write(root.join("app.js.zst"), b"compressed").unwrap();
+    // Simulate expiry of the negative probe for the newly added sibling.
+    for sibling in handler.hdr.siblings.iter() {
+        sibling.expires_ns.store(0, Ordering::Release);
+    }
+    assert_eq!(
+        coding(&handler, &mut ctx, &["gzip"]).await.as_deref(),
+        Some("zstd")
+    );
+    Arc::make_mut(&mut ctx.server).tuning.enable_zstd = false;
+    assert_eq!(coding(&handler, &mut ctx, &["gzip,zstd"]).await, None);
+    ctx.trusted_proxy = false;
+    assert_eq!(
+        coding(&handler, &mut ctx, &["gzip,zstd"]).await.as_deref(),
+        Some("gzip")
+    );
+    Arc::make_mut(&mut ctx.server).tuning.enable_brotli = false;
+    assert_eq!(
+        coding(&handler, &mut ctx, &["br,gzip,zstd"])
+            .await
+            .as_deref(),
+        Some("gzip")
+    );
+    Arc::make_mut(&mut ctx.server).tuning.enable_gzip = false;
+    assert_eq!(coding(&handler, &mut ctx, &["br,gzip,zstd"]).await, None);
+    let direct = handler
+        .handle(&mut ctx, req(Method::GET, "/app.js.zst"))
+        .await
+        .unwrap();
+    assert_eq!(read_file_body(direct.body()), b"compressed");
+    fs::remove_dir_all(root).unwrap();
 }

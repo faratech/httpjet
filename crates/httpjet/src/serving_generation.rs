@@ -85,20 +85,22 @@ impl ServingView {
         self.pinned.trust_epoch.clone()
     }
 
-    /// True only while this view's accept-time trust policy matches the
-    /// published generation. QUIC uses this to reject, rather than admit under
-    /// a stale policy, during the brief cross-core ArcSwap propagation window.
+    /// An acceptor must stop admitting work as soon as its listener
+    /// generation is replaced, even if its shutdown task has not yet run.
+    #[inline]
+    pub(crate) fn load_for_accept(&self) -> Option<Guard<Arc<ServerState>>> {
+        let current = self.live.load();
+        Arc::ptr_eq(&current.trust_epoch, &self.pinned.trust_epoch).then_some(current)
+    }
+
     pub(crate) fn is_current_trust_epoch(&self) -> bool {
-        Arc::ptr_eq(&self.live.load().trust_epoch, &self.pinned.trust_epoch)
+        self.load_for_accept().is_some()
     }
 
     pub(crate) fn load(&self) -> Guard<Arc<ServerState>> {
-        let current = self.live.load();
-        if Arc::ptr_eq(&current.trust_epoch, &self.pinned.trust_epoch) {
-            current
-        } else {
-            Guard::from_inner(self.pinned.clone())
-        }
+        // An established connection still belongs to its original listener.
+        self.load_for_accept()
+            .unwrap_or_else(|| Guard::from_inner(self.pinned.clone()))
     }
 
     pub(crate) fn load_full(&self) -> Arc<ServerState> {

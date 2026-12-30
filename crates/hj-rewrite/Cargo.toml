@@ -12,7 +12,6 @@ documentation.workspace = true
 [dependencies]
 fancy-regex = { workspace = true }
 http = { workspace = true }
-regex = { workspace = true }
 regex-automata = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -69,10 +69,12 @@ fn mark_sized_stream(resp: &mut Response) {
     let h = resp.headers();
     if resp.status() != StatusCode::OK
         || !matches!(resp.body(), hj_core::Body::Stream(_))
-        || resp
+        // All H2 responses can carry trailing HEADERS. The bridge keeps
+        // that capability when it switches a sized body to framed output.
+        || (resp.version() != http::Version::HTTP_2 && resp
             .extensions()
             .get::<hj_core::trailers::ForwardTrailers>()
-            .is_some()
+            .is_some())
         || h.contains_key("x-accel-buffering")
         || h.contains_key(http::header::CONTENT_RANGE)
         || h.contains_key(http::header::TRAILER)
@@ -135,6 +137,13 @@ impl Handler for ProxyHandler {
         .await
         {
             Ok(mut resp) => {
+                if method == http::Method::GET
+                    && (resp.headers().contains_key(http::header::CACHE_CONTROL)
+                        || resp.headers().contains_key(http::header::AGE))
+                {
+                    resp.extensions_mut()
+                        .insert(crate::lscache::ProxyRequestStart(upstream_t0));
+                }
                 hj_core::timing::Trace::with_current(|t| t.upstream_stream(&mut resp));
                 if self.early_delivery {
                     mark_sized_stream(&mut resp);
@@ -178,7 +187,9 @@ pub(super) fn proxy_websocket<'a>(
                 if target.name.is_some() {
                     crate::otel::inject(req.headers_mut());
                 }
-                Ok(proxy_websocket_inner(state, ctx, req, target).await)
+                // Do not carry the nested dial and TLS state inline through
+                // every tracing wrapper on the pipeline worker's stack.
+                Ok(Box::pin(proxy_websocket_inner(state, ctx, req, target)).await)
             })
             .await
             .unwrap_or_else(|e| error_page(e.status()));
@@ -589,6 +600,48 @@ pub(super) fn resolve_proxy_target(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn first_byte_eligibility_preserves_http2_trailer_capability() {
+        use hj_core::trailers::ForwardTrailers;
+        use http_body_util::BodyExt;
+        for (h2, field, value, eligible) in [
+            (true, "content-type", "text/plain", true),
+            (false, "content-type", "text/plain", false),
+            (
+                true,
+                "content-type",
+                "Text/Event-Stream; charset=utf-8",
+                false,
+            ),
+            (true, "trailer", "x-result", false),
+            (true, "content-range", "bytes 1-5/8", false),
+            (true, "x-accel-buffering", "no", false),
+            (true, "x-accel-buffering", "yes", false),
+            (true, "content-length", "0", false),
+        ] {
+            let (_, body) = hj_core::channel::Channel::new(1);
+            let mut response = Response::new(hj_core::Body::Stream(body.boxed()));
+            if h2 {
+                *response.version_mut() = http::Version::HTTP_2;
+            }
+            response
+                .headers_mut()
+                .insert(http::header::CONTENT_LENGTH, "5".parse().unwrap());
+            response.headers_mut().insert(field, value.parse().unwrap());
+            response.extensions_mut().insert(ForwardTrailers);
+            mark_sized_stream(&mut response);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<hj_compress::SizedProxyStream>()
+                    .is_some(),
+                eligible,
+                "{field}={value}"
+            );
+            assert!(response.extensions().get::<ForwardTrailers>().is_some());
+        }
+    }
 
     fn context(uri: &str, handler: Option<&str>, enabled: bool) -> hj_core::config::Context {
         hj_core::config::Context {

@@ -1,5 +1,27 @@
 use super::*;
 
+/// Run a test with its own descriptor table and process-global state. A stale
+/// exact filter exits successfully with zero tests, so check the count as well.
+pub(super) fn ran_in_child(name: &str) -> bool {
+    const CHILD: &str = "HTTPJET_ISOLATED_URING_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "isolated test {name} exited with {}\n{stdout}\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+    true
+}
+
 #[cfg(test)]
 mod chunked_tests {
     use super::codec::*;
@@ -1077,6 +1099,18 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     fn memo_test_core(
         max_keep_alive_req: u32,
     ) -> (tokio::runtime::Runtime, CoreHandler, std::path::PathBuf) {
+        let (runtime, core, root, _) = reloadable_test_core(max_keep_alive_req);
+        (runtime, core, root)
+    }
+
+    fn reloadable_test_core(
+        max_keep_alive_req: u32,
+    ) -> (
+        tokio::runtime::Runtime,
+        CoreHandler,
+        std::path::PathBuf,
+        Arc<arc_swap::ArcSwap<ServerState>>,
+    ) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1167,12 +1201,11 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             )
             .unwrap()
         });
-        let holder = crate::serving_generation::ServingView::new(Arc::new(arc_swap::ArcSwap::new(
-            state.clone(),
-        )));
-        let state_for_bridge = state;
+        let live = Arc::new(arc_swap::ArcSwap::new(state));
+        let holder = crate::serving_generation::ServingView::new(live.clone());
+        let state_for_bridge = holder.clone();
         let bridge = bridge::spawn_bridge(1, move |req: hj_core::Request, ctx: BridgeCtx| {
-            let st = state_for_bridge.clone();
+            let st = state_for_bridge.load_full();
             async move {
                 crate::pipeline::handle(
                     st,
@@ -1197,7 +1230,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             bridge,
             listener_name: Arc::from("Default"),
         };
-        (runtime, core, root)
+        (runtime, core, root, live)
     }
 
     #[test]
@@ -1652,6 +1685,95 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             "the selected range must traverse sendfile"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rate_limited_file_paces_the_last_byte_before_socket_close() {
+        for direct in [true, false] {
+            check_paced_range(direct);
+        }
+    }
+
+    fn check_paced_range(direct: bool) {
+        use std::sync::atomic::Ordering;
+        let before = H1_SENDFILE_BYTES.load(Ordering::Relaxed);
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        let path = std::env::temp_dir().join(format!("paced-file-{}", std::process::id()));
+        const SIZE: usize = 64 * 1024;
+        const RATE: u64 = 32 * 1024;
+        std::fs::write(&path, vec![17u8; SIZE + 128]).unwrap();
+        let response = bridge::BridgeResp {
+            status: http::StatusCode::PARTIAL_CONTENT,
+            headers: http::HeaderMap::new(),
+            shared_headers: None,
+            completion: None,
+            suppress_h2_hints: false,
+            bw_rate: Some(RATE),
+            body: bridge::BridgeBody::File(hj_core::FileBody {
+                path: path.clone(),
+                file: Some(std::fs::File::open(&path).unwrap()),
+                len: (SIZE + 128) as u64,
+                range: Some((32, (SIZE + 31) as u64)),
+                cached: None,
+            }),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                socket.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let started = Instant::now();
+            let mut body = vec![0; SIZE];
+            socket.read_exact(&mut body[..RATE as usize]).unwrap();
+            let first = started.elapsed();
+            socket.read_exact(&mut body[RATE as usize..]).unwrap();
+            let received = started.elapsed();
+            assert!(body.iter().all(|b| *b == 17));
+            (first, received)
+        });
+        let mut rt = build_core_runtime().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::from_std(listener).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let fd = socket.as_raw_fd();
+            let result = write_h1_response(
+                &mut socket,
+                response,
+                false,
+                true,
+                false,
+                &mut hj_http::BandwidthThrottle::new(RATE),
+                direct.then_some(fd),
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(!result.failed);
+        });
+        let (first, elapsed) = reader.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            elapsed.saturating_sub(first) >= Duration::from_millis(650),
+            "direct={direct}, first={first:?}, last={elapsed:?}"
+        );
+        if direct {
+            assert!(
+                H1_SENDFILE_BYTES
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before)
+                    >= SIZE as u64
+            );
+        }
     }
 
     #[test]
@@ -4500,6 +4622,187 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
         local
     }
 
+    #[test]
+    fn h2_grpc_dispatch_tracks_rewrite_only_and_reloaded_routes() {
+        use bytes::Bytes;
+        use http_body_util::BodyExt;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::time::Duration;
+
+        type Client = hyper::client::conn::http2::SendRequest<hj_core::StreamBody>;
+        async fn connect(core: CoreHandler) -> Client {
+            let socket = tokio::net::TcpStream::connect(serve_h2c_once_from(core, None))
+                .await
+                .unwrap();
+            let (client, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            client
+        }
+        fn post(path: &str, ty: &str) -> (hj_core::channel::Sender, hj_core::Request) {
+            let (send, body) = hj_core::channel::Channel::new(4);
+            let request = http::Request::builder()
+                .method("POST")
+                .version(http::Version::HTTP_2)
+                .uri(format!("http://a.test{path}"))
+                .header("content-type", ty)
+                .header("te", "trailers")
+                .body(body.boxed())
+                .unwrap();
+            (send, request)
+        }
+        async fn exchange(client: &mut Client, path: &str) {
+            let (mut send, request) = post(path, "application/grpc+proto");
+            let message = Bytes::from_static(b"\0\0\0\0\x02{}");
+            send.send_data(message.clone()).await.unwrap();
+            let response =
+                tokio::time::timeout(Duration::from_secs(3), client.send_request(request))
+                    .await
+                    .expect("head before upload EOF")
+                    .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            let mut body = response.into_body();
+            let echoed = tokio::time::timeout(Duration::from_secs(3), body.frame())
+                .await
+                .expect("response DATA before upload EOF")
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed.into_data().unwrap(), message);
+            drop(send);
+            assert_eq!(
+                body.collect().await.unwrap().trailers().unwrap()["grpc-status"],
+                "0"
+            );
+        }
+
+        let (runtime, core, root, live) = reloadable_test_core(100);
+        let exercise = async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let echo = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(
+                            |request: hyper::Request<hyper::body::Incoming>| async move {
+                                let body = request.into_body().with_trailers(async {
+                                    let mut h = http::HeaderMap::new();
+                                    h.insert("grpc-status", "0".parse().unwrap());
+                                    Some(Ok(h))
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .header("content-type", "application/grpc+proto")
+                                        .body(body)
+                                        .unwrap(),
+                                )
+                            },
+                        );
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await;
+                    });
+                }
+            });
+            let mut old = connect(core.clone()).await;
+            // Force connection setup before the first application reload. Ordinary
+            // POSTs still wait for END_STREAM.
+            let (mut send, request) = post("/a.txt", "text/plain");
+            send.send_data(Bytes::from_static(b"ordinary"))
+                .await
+                .unwrap();
+            let mut response = Box::pin(old.send_request(request));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), &mut response)
+                    .await
+                    .is_err()
+            );
+            drop(send);
+            let _ = response.await.unwrap().into_body().collect().await.unwrap();
+
+            let doc = root.join("vhosts/a");
+            std::fs::write(
+                doc.join(".htaccess"),
+                format!(
+                    "RewriteEngine On\n\
+            RewriteRule ^rpc$ h2://{addr}/echo [P,L]\n\
+            RewriteRule ^legacy$ http://{addr}/ [P,L]\n"
+                ),
+            )
+            .unwrap();
+            let mut config = (*live.load().server).clone();
+            // Declare the local test address as a plain TCP processor.
+            // Only the rewrite supplies the HTTP/2 scheme.
+            crate::pipeline::e2e::register_upstream(&mut config, addr);
+            Arc::make_mut(
+                config
+                    .vhosts
+                    .get_mut("a.test")
+                    .unwrap()
+                    .config
+                    .as_mut()
+                    .unwrap(),
+            )
+            .allow_override = 1;
+            let rewrite = ServerState::reload(&live.load_full(), Arc::new(config.clone())).unwrap();
+            assert!(rewrite.proxy_targets.values().all(|target| !target.http2));
+            live.store(rewrite);
+            exchange(&mut old, "/rpc").await;
+            let mut rewrite_only = connect(core.clone()).await;
+            exchange(&mut rewrite_only, "/rpc").await;
+            for (path, status) in [("/legacy", 502), ("/a.txt", 415)] {
+                let (_open, request) = post(path, "application/grpc");
+                let response = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    rewrite_only.send_request(request),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(response.status().as_u16(), status);
+            }
+
+            let file = root.join("route.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    r#"
+[[listeners]]
+name = "Default"
+address = "127.0.0.1:0"
+[[vhosts]]
+name = "a.test"
+root = "{}"
+[[vhosts.routes]]
+path = "/named/"
+proxy = "h2://{addr}"
+"#,
+                    doc.display()
+                ),
+            )
+            .unwrap();
+            let mut parsed = hj_config::load_toml(&file).unwrap();
+            config.ext_processors = parsed.ext_processors;
+            config.vhosts.get_mut("a.test").unwrap().config =
+                parsed.vhosts.remove("a.test").unwrap().config;
+            let named = ServerState::reload(&live.load_full(), Arc::new(config)).unwrap();
+            live.store(named);
+            exchange(&mut old, "/named/echo").await;
+            exchange(&mut connect(core).await, "/named/echo").await;
+            echo.abort();
+            let _ = echo.await;
+        };
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(20), exercise).await })
+            .expect("bounded local RPC test");
+        drop(live);
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Request HEADERS (without END_STREAM) for a 5-byte POST to `host`/upload-len.
     fn h2c_upload_head(
         encoder: &mut hj_h2::hpack::Encoder,
@@ -5019,7 +5322,7 @@ fn a_pipeline_workers_slice_is_between_the_serving_threads_and_phps() {
 
     let slice = || thread_slice_attr().unwrap().unwrap().sched_runtime;
     let kernel = slice();
-    let runtime = crate::pipeline_runtime(1).unwrap();
+    let (runtime, _logs) = crate::pipeline_runtime(1).unwrap();
     let (worker, blocking) = runtime.block_on(async {
         // The first task can run before the worker has parked.
         tokio::spawn(async {}).await.unwrap();
@@ -5045,7 +5348,7 @@ fn a_blocking_thread_does_not_inherit_the_serving_threads_placement() {
             thread_slice_attr().unwrap().unwrap().sched_runtime,
         )
     };
-    let runtime = crate::pipeline_runtime(1).unwrap();
+    let (runtime, _logs) = crate::pipeline_runtime(1).unwrap();
     let handle = runtime.handle().clone();
     let default = placement();
     let serving = std::thread::spawn(move || {

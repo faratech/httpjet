@@ -891,6 +891,9 @@ class Manager:
                 shutil.rmtree(directory)
             elif directory.exists():
                 print("httpjet: preserved modified release " + str(directory))
+        if state["init"] == "systemd":
+            # Else systemd keeps offering a unit whose file is gone.
+            run(["systemctl", "daemon-reload"], check=False)
         state["current"] = None
         self.save(state)
         print("httpjet: programs removed; configuration, website, logs, account and ownership record retained")

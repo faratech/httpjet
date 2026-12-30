@@ -1094,11 +1094,14 @@ where
                                 ready.push((
                                     sid,
                                     false,
-                                    super::ReadyResponse::SharedFull(super::SharedFullResponse {
-                                        headers: std::sync::Arc::clone(headers),
-                                        body: body.clone(),
-                                        date_override: date_override.copied(),
-                                    }),
+                                    super::ReadyResponse::SharedFull(
+                                        super::SharedFullResponse {
+                                            headers: std::sync::Arc::clone(headers),
+                                            body: body.clone(),
+                                            date_override: date_override.copied(),
+                                        },
+                                        None,
+                                    ),
                                 ));
                                 false
                             },
@@ -1107,16 +1110,10 @@ where
                             if let Some(done) = out.replay_completion(started, response_len) {
                                 if let Some((id, _, response)) = ready.last_mut()
                                     && *id == sid
-                                    && let super::ReadyResponse::SharedFull(shared) = response
+                                    && let super::ReadyResponse::SharedFull(_, completion) =
+                                        response
                                 {
-                                    let mut sampled = hj_core::Response::new(hj_core::Body::Full(
-                                        shared.body.clone(),
-                                    ));
-                                    sampled
-                                        .extensions_mut()
-                                        .insert(hj_core::SharedHeaders(shared.headers.clone()));
-                                    done.attach(sampled.extensions_mut());
-                                    *response = super::ReadyResponse::Ordinary(sampled);
+                                    *completion = Some(done);
                                 } else {
                                     out.replay_ready(
                                         done,

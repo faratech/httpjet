@@ -35,8 +35,9 @@ pub(crate) struct AcmeArgs {
     pub(super) acme_test_ca_root: Option<PathBuf>,
     #[arg(long, requires = "acme_test_mode")]
     pub(super) acme_test_issuer_root: Option<PathBuf>,
-    /// Recover an uncertain newOrder URL from the same account's CA records.
-    #[arg(long, requires = "acme_directory")]
+    /// Recover an uncertain newOrder URL from the same account's CA records
+    /// (VHOST=URL with --acme-vhosts).
+    #[arg(long, conflicts_with = "acme_sites")]
     pub(super) acme_reconcile_order: Option<String>,
     /// Provider-neutral authenticated DNS controller endpoint (selects DNS-01).
     #[arg(long, requires_all = ["acme_directory", "acme_dns_zones"])]
@@ -52,7 +53,7 @@ pub(crate) struct AcmeArgs {
     pub(crate) acme_sites: Option<PathBuf>,
     /// Enroll exact hostnames mapped to these named vhosts, using HTTP-01.
     #[arg(long, env = "HTTPJET_ACME_VHOSTS", value_delimiter = ',', requires = "acme_accept_terms",
-        conflicts_with_all = ["acme_sites", "acme_domains", "acme_store", "acme_dns_webhook", "acme_bootstrap", "acme_reconcile_order"])]
+        conflicts_with_all = ["acme_sites", "acme_domains", "acme_store", "acme_dns_webhook", "acme_bootstrap"])]
     pub(super) acme_vhosts: Vec<String>,
     /// Private registry directory for --acme-vhosts (default /var/lib/httpjet/acme-managed).
     #[arg(long, env = "HTTPJET_ACME_ENROLL_STORE", requires = "acme_vhosts")]

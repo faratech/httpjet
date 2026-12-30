@@ -1289,17 +1289,21 @@ pub(crate) const RUNTIME_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// The runtime the request pipeline and its blocking work run on. Built before any serving
 /// thread is placed.
-pub(crate) fn pipeline_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+pub(crate) fn pipeline_runtime(
+    workers: usize,
+) -> std::io::Result<(tokio::runtime::Runtime, Arc<pipeline::PipelineLogs>)> {
+    let logs = pipeline::PipelineLogs::new(workers);
+    let worker_logs = logs.clone();
     let defaults = Arc::new(uring::ThreadDefaults::of_this_thread());
     // Every lsphp is forked from the spawner thread, which a runtime worker starts.
     let spawner = Arc::clone(&defaults);
     hj_lsapi::supervisor::on_spawner_start(move || spawner.restore());
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .thread_stack_size(RUNTIME_THREAD_STACK_BYTES)
         .on_thread_start(move || {
             defaults.restore();
-            pipeline::enable_pipeline_worker_access_chunks();
+            worker_logs.attach();
         })
         .on_thread_park(|| {
             pipeline::flush_access_chunks();
@@ -1311,7 +1315,8 @@ pub(crate) fn pipeline_runtime(workers: usize) -> std::io::Result<tokio::runtime
             memtrim::force_collect();
         })
         .enable_all()
-        .build()
+        .build()?;
+    Ok((runtime, logs))
 }
 
 /// Resolve the file-tier root from the CLI value. Empty/`none`/`off`/`ram` keep the
@@ -1422,7 +1427,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     }
     let bridge_workers = args.bridge_workers.unwrap_or(workers).max(1);
     uring::set_h2_header_table_size(args.h2_header_table_size);
-    let rt = pipeline_runtime(bridge_workers)?;
+    let (rt, pipeline_logs) = pipeline_runtime(bridge_workers)?;
     let signals = {
         let _enter = rt.enter();
         ControlSignals::install()?
@@ -2257,7 +2262,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         let bridge_admission = uring::pipeline_admission(holder.clone());
         let mut transport_workers = Vec::new();
         let mut quic_resources = Vec::new();
-        let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut handles: Vec<tokio::task::JoinHandle<()>> = vec![tokio::spawn(pipeline_logs.clone().run())];
         for target in &tcp_plan.targets {
             let inherited_tcp = inherited.as_mut().map(|fds| fds.tcp.remove(&target.identity)
                 .ok_or_else(|| anyhow::anyhow!("socket activation omitted listener {}", target.identity.name))).transpose()?;
@@ -2336,6 +2341,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 transactions.clone(), roots, args.no_mtls, args.per_ip_rate,
                 Arc::new(move || admission.limit_changed()),
             )
+            .with_php_bin(args.php_bin.clone())
             .with_tcp_replacement(admin_write::TcpReplacementPolicy {
                 #[cfg(feature = "acme")]
                 acme_bootstrap: args.acme.acme_bootstrap,
@@ -2380,14 +2386,14 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         let telemetry_file =
             state::redirect_log_path(std::path::Path::new(args.telemetry_file.trim()));
         let telemetry_sampler = Arc::new(telemetry::TelemetrySampler::new(state.clone()));
-        if !args.telemetry_file.trim().is_empty() && args.telemetry_flush_secs > 0 {
-            handles.push(tokio::spawn(telemetry::run_flush(
+        let periodic_flush = (!args.telemetry_file.trim().is_empty() && args.telemetry_flush_secs > 0).then(|| {
+            tokio::spawn(telemetry::run_flush(
                 telemetry_sampler.clone(),
                 telemetry_file.clone(),
                 std::time::Duration::from_secs(args.telemetry_flush_secs),
                 state.shutdown.clone(),
-            )));
-        }
+            ))
+        });
 
         tracing::info!(workers, vhosts = state.server.vhosts.len(), "httpjet serving. Ctrl-C to stop.");
         #[cfg(feature = "acme")]
@@ -2667,9 +2673,6 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         if !state.publications.close_and_drain(std::time::Duration::from_secs(2)).await {
             tracing::warn!("timed out draining bounded public cache writes");
         }
-        if !args.telemetry_file.trim().is_empty() && args.telemetry_flush_secs > 0 {
-            telemetry::flush_once(&telemetry_sampler, &telemetry_file).await;
-        }
         #[cfg(feature = "acme")]
         if let Some(mut handle) = acme_handle {
             // Give the ACME task a bounded window to complete cooperative DNS-01 TXT
@@ -2686,6 +2689,15 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             h.abort();
         }
         transactions.finish_shutdown();
+        pipeline_logs.close();
+        // Workers publish pending replay counts as they exit. A periodic append
+        // already in progress must finish before the final sample can rotate.
+        if let Some(writer) = periodic_flush
+            && tokio::time::timeout(writer_drain_budget(drain_start.elapsed()),
+                telemetry::finish_flush(writer, &telemetry_sampler, &telemetry_file)).await.is_err()
+        {
+            tracing::warn!("final telemetry drain timed out");
+        }
         // Drain every started lsphp pool. drain_all preserves the Phase-3
         // cancel-before-drain semantics per pool: it cancels each monitor ticker
         // (so the monitor does not fight the intentional stop with a restart),
@@ -2712,17 +2724,45 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         {
             log_drains.spawn(logger.clone().shutdown());
         }
-        if tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while log_drains.join_next().await.is_some() {}
+        if tokio::time::timeout(writer_drain_budget(drain_start.elapsed()), async {
+            while let Some(result) = log_drains.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "log writer drain failed");
+                }
+            }
         })
         .await
         .is_err()
         {
             tracing::warn!("log drain timed out");
         }
-        php_drain?;
+        finish_error_log(err_logger, php_drain,writer_drain_budget(drain_start.elapsed())).await?;
         Ok::<_, anyhow::Error>(())
     })
+}
+
+// The shortest web service stop window is 20s. Account for time already
+// spent on connections, PHP, and the preceding writers, leaving a second
+// for runtime teardown. Each individual writer phase remains bounded at 2s.
+fn writer_drain_budget(elapsed: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(19)
+        .saturating_sub(elapsed)
+        .min(std::time::Duration::from_secs(2))
+}
+
+// The global tracing subscriber keeps its own handle past the end of serve().
+async fn finish_error_log(
+    logger: hj_log::ErrorLogger,
+    php_drain: std::io::Result<()>,
+    wait: std::time::Duration,
+) -> std::io::Result<()> {
+    if let Err(error) = &php_drain {
+        tracing::error!(%error, "lsphp pool drain failed");
+    }
+    if tokio::time::timeout(wait, logger.shutdown()).await.is_err() {
+        eprintln!("httpjet: final error-log drain timed out");
+    }
+    php_drain
 }
 
 /// Detect systemd socket activation for the standalone lsphp pool. If
@@ -4814,6 +4854,65 @@ fn lint_topology_with_mode(
 mod tests {
     use super::*;
 
+    #[test]
+    fn final_writer_wait_is_bounded_by_the_remaining_stop_window() {
+        use std::time::Duration;
+        assert_eq!(writer_drain_budget(Duration::ZERO), Duration::from_secs(2));
+        assert_eq!(
+            writer_drain_budget(Duration::from_millis(18500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(writer_drain_budget(Duration::from_secs(21)), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_the_main_log_even_on_php_drain_failure() {
+        use std::io::Read;
+        use tracing_subscriber::prelude::*;
+        for failed in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("hj-shutdown-log-{}-{failed}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let logger = hj_log::ErrorLogger::spawn(dir.join("server.log"), 64, 0, true);
+            let subscriber =
+                tracing_subscriber::registry().with(hj_log::ErrorLogLayer::new(logger.clone()));
+            let _keep = tracing::subscriber::set_default(subscriber);
+            tracing::warn!(padding = %"x".repeat(128),"final warning before exit");
+            let drain = if failed {
+                Err(std::io::Error::other("fixture-drain-error"))
+            } else {
+                Ok(())
+            };
+            let result = finish_error_log(
+                logger,
+                drain,
+                writer_drain_budget(std::time::Duration::ZERO),
+            )
+            .await;
+            assert_eq!(result.is_err(), failed);
+            let mut archive = false;
+            let mut text = String::new();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "gz") {
+                    archive = true;
+                    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+                        .read_to_string(&mut text)
+                        .unwrap();
+                } else {
+                    text.push_str(&std::fs::read_to_string(path).unwrap());
+                }
+            }
+            assert!(archive);
+            assert_eq!(text.matches("final warning before exit").count(), 1);
+            assert_eq!(
+                text.matches("fixture-drain-error").count(),
+                usize::from(failed)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// (#857) prod-safety: on the live host, every vhost's inline rules and
     /// docroot `.htaccess` stay page-cache keyed, so the unkeyed-input bypass
     /// never withdraws a live site from the cache.
@@ -5039,6 +5138,16 @@ mod tests {
         assert_eq!(parsed_ktls_mode(&["--ktls=off"]), KtlsMode::Off);
         assert_eq!(parsed_ktls_mode(&["--ktls"]), KtlsMode::On);
         assert!(Cli::try_parse_from(["httpjet", "serve", "--ktls=invalid"]).is_err());
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn an_order_can_be_recovered_for_an_enrolled_vhost() {
+        let base = ["httpjet", "serve", "--acme-reconcile-order"];
+        let enrolled = ["a=https://ca/1", "--acme-vhosts=a", "--acme-accept-terms"];
+        assert!(Cli::try_parse_from(base.into_iter().chain(enrolled)).is_ok());
+        let manifest = ["https://ca/1", "--acme-sites=/sites.json"];
+        assert!(Cli::try_parse_from(base.into_iter().chain(manifest)).is_err());
     }
 
     #[test]

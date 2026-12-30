@@ -145,11 +145,14 @@ fn borrowed_h2_sender_matches_ordinary_settings_hints_and_window_pressure() {
         send::begin_ready_response(
             sid,
             false,
-            ReadyResponse::SharedFull(SharedFullResponse {
-                headers: headers.clone(),
-                body: Bytes::from_static(b"ok"),
-                date_override: None,
-            }),
+            ReadyResponse::SharedFull(
+                SharedFullResponse {
+                    headers: headers.clone(),
+                    body: Bytes::from_static(b"ok"),
+                    date_override: None,
+                },
+                None,
+            ),
             &mut borrowed_encoder,
             &mut borrowed_out,
             &mut borrowed_streams,
@@ -336,7 +339,7 @@ async fn flow_control_retains_completion_until_final_flush() {
         &mut schedule,
         &mut out,
         &mut credit,
-        &mut send::Pulls::new(),
+        &mut send::new_pulls(),
         &PeerSettings::default(),
     );
     flush(&mut tokio::io::sink(), &mut out).await.unwrap();
@@ -352,7 +355,7 @@ async fn flow_control_retains_completion_until_final_flush() {
         &mut schedule,
         &mut out,
         &mut credit,
-        &mut send::Pulls::new(),
+        &mut send::new_pulls(),
         &PeerSettings::default(),
     );
     assert!(streams.is_empty());
@@ -387,7 +390,6 @@ fn reset_and_connection_drop_report_cancellation() {
 
 #[tokio::test]
 async fn uncached_file_retains_completion_until_eof_and_flush() {
-    use futures_util::StreamExt;
     let path = std::env::temp_dir().join(format!(
         "hj-h2-completion-{}-{}",
         std::process::id(),
@@ -406,7 +408,7 @@ async fn uncached_file_retains_completion_until_eof_and_flush() {
     });
     let (mut out, mut streams, mut schedule, events) = prepare(body);
     let mut credit = 100;
-    let mut pulls = send::Pulls::new();
+    let mut pulls = send::new_pulls();
     while !streams.is_empty() {
         send::pump_streams(
             &mut streams,
@@ -838,8 +840,8 @@ mod borrowed_h2_wire_regressions {
     use super::*;
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[test]
-    fn borrowed_h2_no_hint_replay_tracks_date_and_peer_table_changes() {
+    #[tokio::test]
+    async fn borrowed_h2_no_hint_replay_tracks_date_and_peer_table_changes() {
         let mut encoder = Encoder::new();
         let mut decoder = Decoder::new(4096, 65536);
         let mut headers = http::HeaderMap::new();
@@ -876,14 +878,23 @@ mod borrowed_h2_wire_regressions {
             let mut out = OutQueue::default();
             let mut streams = FxHashMap::default();
             let mut window = 65535;
+            let events = Events::default();
+            let copy = events.clone();
+            let sampled = index == 5;
+            let done =
+                sampled.then(|| ResponseCompletion::new(move |end| copy.lock().unwrap().push(end)));
             send::begin_ready_response(
                 sid,
                 false,
-                ReadyResponse::SharedFull(SharedFullResponse {
-                    headers: shared.clone(),
-                    body: Bytes::new(),
-                    date_override: None,
-                }),
+                ReadyResponse::SharedFull(
+                    SharedFullResponse {
+                        headers: shared.clone(),
+                        body: Bytes::new(),
+                        date_override: matches!(index, 4 | 5)
+                            .then_some(*b"Wed, 25 Nov 2026 00:00:02 GMT"),
+                    },
+                    done,
+                ),
                 &mut encoder,
                 &mut out,
                 &mut streams,
@@ -939,13 +950,22 @@ mod borrowed_h2_wire_regressions {
             );
             assert_eq!(
                 fields.iter().find(|(n, _)| n == "date").unwrap().1,
-                if index < 3 {
+                if matches!(index, 4 | 5) {
+                    "Wed, 25 Nov 2026 00:00:02 GMT"
+                } else if index < 3 {
                     "Wed, 25 Nov 2026 00:00:00 GMT"
                 } else {
                     "Wed, 25 Nov 2026 00:00:01 GMT"
                 }
             );
             assert!(!fields.iter().any(|(n, _)| n == "link"));
+            assert!(events.lock().unwrap().is_empty());
+            flush(&mut tokio::io::sink(), &mut out).await.unwrap();
+            if sampled {
+                assert_eq!(*events.lock().unwrap(), vec![ResponseEnd::Complete]);
+            } else {
+                assert!(events.lock().unwrap().is_empty());
+            }
             if index == 2 || index == 8 {
                 assert_eq!(
                     encoder.replay_shared_response(&shared).is_some(),
@@ -1564,11 +1584,14 @@ fn an_empty_replayed_response_takes_its_early_window_credit() {
         for index in 0..4u32 {
             let sid = 1 + 2 * index;
             let response = if shared_full {
-                ReadyResponse::SharedFull(SharedFullResponse {
-                    headers: headers.clone(),
-                    body: Bytes::new(),
-                    date_override: None,
-                })
+                ReadyResponse::SharedFull(
+                    SharedFullResponse {
+                        headers: headers.clone(),
+                        body: Bytes::new(),
+                        date_override: None,
+                    },
+                    None,
+                )
             } else {
                 let mut response = Response::new(Body::Empty);
                 response

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use hj_config::model::{ServerConfig, VHostConfig};
+use hj_config::model::{ProxySenders, ServerConfig, VHostConfig};
 
 use crate::net::host_without_port_cow;
 
@@ -35,7 +35,9 @@ impl RouteMatch {
 
 type RouteTarget = (String, Option<Arc<VHostConfig>>);
 
+#[derive(Default)]
 struct ListenerRoutes {
+    proxy_senders: ProxySenders,
     /// lowercased exact domain -> (vhost name, pre-resolved VHostConfig)
     exact: FxHashMap<String, RouteTarget>,
     wildcard: Vec<(String, RouteTarget)>,
@@ -79,16 +81,25 @@ impl Router {
                 exact.entry(r.literal).or_insert(target);
             }
             wildcard.sort_by_key(|(pattern, _)| std::cmp::Reverse(pattern.len()));
-            listeners.insert(
-                l.name.clone(),
-                ListenerRoutes {
-                    exact,
-                    wildcard,
-                    default,
-                },
-            );
+            // Preserve the original listener scan's first match for peers
+            // and the router's last mapping for domains on duplicate names.
+            let routes = listeners
+                .entry(l.name.clone())
+                .or_insert_with(|| ListenerRoutes {
+                    proxy_senders: l.compile_proxy_senders(),
+                    ..Default::default()
+                });
+            routes.exact = exact;
+            routes.wildcard = wildcard;
+            routes.default = default;
         }
         Router { server, listeners }
+    }
+
+    pub fn proxy_sender_allowed(&self, listener: &str, peer: std::net::IpAddr) -> bool {
+        self.listeners
+            .get(listener)
+            .is_some_and(|routes| routes.proxy_senders.contains(peer))
     }
 
     pub fn server(&self) -> &Arc<ServerConfig> {

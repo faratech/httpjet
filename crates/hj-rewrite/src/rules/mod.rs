@@ -270,7 +270,7 @@ pub(crate) struct Rule {
     /// Parsed rule flags.
     pub(crate) flags: RuleFlags,
     /// Index of this rule's pattern in [`RuleSet::prefilter`], if it is eligible
-    /// (simple pattern, not negated, matched against the stripped target). When
+    /// (non-total linear pattern, not negated, matching the stripped target). When
     /// the prefilter says this index did not match, the full regex is skipped.
     pub(crate) prefilter_idx: Option<usize>,
     /// Precomputed at parse time: does anything (`subst`, `[E=...]`, or a cond's
@@ -649,16 +649,8 @@ impl RewriteOutcome {
     }
 }
 
-/// A compiled rewrite pattern. Uses the **linear-time `regex` engine** whenever
-/// the pattern compiles there, and falls back to the backtracking **`fancy_regex`**
-/// only for patterns `regex` cannot handle (lookaround `(?=…)`/`(?!…)`/`(?<…)`,
-/// in-pattern backreferences `\1`).
-///
-/// This is safe because `fancy_regex` itself delegates to the `regex` crate for
-/// any pattern that uses no backtracking-only features — so a pattern that
-/// `regex::Regex::new` accepts has *identical* match semantics under both engines.
-/// `regex` is SIMD-accelerated and avoids `fancy_regex`'s per-call backtracking,
-/// which profiling identified as httpjet's #1 CPU cost (per-rule, per-request).
+/// Rewrite patterns use the linear engine whenever possible. Lookarounds
+/// and backreferences can require the backtracking fallback.
 #[derive(Debug, Clone)]
 pub enum CompiledRegex {
     Fast(FastRegex),
@@ -1022,7 +1014,7 @@ impl PrefilterJumps {
             if rule.prefilter_idx.is_some() {
                 pattern_rules.push(idx);
             }
-            if rule.prefilter_idx.is_none() || rule.flags.chain || rule.match_total.is_some() {
+            if rule.prefilter_idx.is_none() || rule.flags.chain {
                 always.push(idx);
             }
         }

@@ -283,6 +283,7 @@ pub(super) async fn fast_serve_inner(
     let MemoRequestFacts {
         host_hdr,
         seen_ae,
+        multi_ae,
         ae_bytes,
         cookie_hdr,
         multi_cookie,
@@ -418,17 +419,48 @@ pub(super) async fn fast_serve_inner(
     // the probe entirely. Its keyable vars become vary items at the store site.
     let memo_inline = state.inline_rules.get(vhost_name);
     let memo_inline_ok = memo_inline.is_none_or(|rs| rs.path_cacheable);
+    let split_key;
+    let memo_ae = if multi_ae {
+        // Restrict split fields to the ordinary GET replay path. The
+        // borrowed, script and routed-prefix shortcuts have different keys.
+        if !memo_eligible_req
+            || !memo_inline_ok
+            || !route_exact
+            || has_cookie
+            || has_cc_or_pragma
+            || looks_like_route(req.uri().path())
+            || suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, req.uri().path())
+            || req.headers().contains_key(http::header::CONTENT_LENGTH)
+            || req.headers().contains_key(http::header::CONTENT_ENCODING)
+            || req.headers().contains_key(http::header::TRANSFER_ENCODING)
+            || req
+                .headers()
+                .contains_key(http::header::PROXY_AUTHORIZATION)
+        {
+            return bridge(state, FastBridge::SpecialHeaders);
+        }
+        let Some(encoded) = fast_memo::split_encoding_key(req.headers()) else {
+            return bridge(state, FastBridge::SpecialHeaders);
+        };
+        lsapi_out = None;
+        prefix_out = None;
+        split_key = encoded;
+        split_key.as_slice()
+    } else {
+        ae_bytes
+    };
     let stream_peak = match file_io {
         PageFiles::OnCore(_, peak) => peak,
         PageFiles::Forward => 0,
     };
     let allow_file_replay = fast_memo::allow_file_replay(proto, stream_peak);
-    let allow_page_responses = state
-        .page_cache
-        .as_ref()
-        .is_some_and(|store| store.config().response_memo)
+    let allow_page_responses = !multi_ae
+        && state
+            .page_cache
+            .as_ref()
+            .is_some_and(|store| store.config().response_memo)
         && !has_cc_or_pragma;
-    if !skip_memo_probe
+    if (!skip_memo_probe || multi_ae)
         && (memo_eligible_req || memo_inm_probe_req.is_some())
         && memo_inline_ok
         && (state.page_cache.is_some()
@@ -449,7 +481,7 @@ pub(super) async fn fast_serve_inner(
             host: route_key.unwrap_or("").as_bytes(),
             path: req.uri().path(),
             query: req.uri().query().unwrap_or(""),
-            ae: ae_bytes,
+            ae: memo_ae,
             has_cookie,
             cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
         };
@@ -500,6 +532,13 @@ pub(super) async fn fast_serve_inner(
                 return bridge(state, FastBridge::Throttle); // over the per-IP rate: dispatch() renders the 429
             }
             // Counted only once admitted; refusals are counted by handle().
+            if multi_ae {
+                state
+                    .telemetry
+                    .split_encodings(proto)
+                    .replay
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let vhost_idx = record_fast_memo_hit(state, vhost_name, peer_ip, page_serve);
             return Some(record_fast_memo_serve(
                 state, vhost_name, vhost_idx, client_ip, peer_unix, proto, req, req_start,
@@ -507,6 +546,18 @@ pub(super) async fn fast_serve_inner(
             ));
         }
     }
+    // Keep field boundaries only in the cache identity. Negotiation and
+    // environment values must use the same joined list as full dispatch.
+    let joined_ae;
+    let ae_bytes = if multi_ae {
+        let Some(joined) = hj_compress::combined_accept_encoding(req.headers()) else {
+            return bridge(state, FastBridge::SpecialHeaders);
+        };
+        joined_ae = joined;
+        joined_ae.as_bytes()
+    } else {
+        ae_bytes
+    };
     // Wave 2: Per-thread routed-prefix memo for cookied page-cache hits.
     // Skips `.htaccess` chain load, non-cookie SetEnvIf, 128-rule rewrite eval,
     // target_policy, post-rewrite checks, and BTreeSet header_vary on repeated
@@ -1253,6 +1304,9 @@ pub(super) async fn fast_serve_inner(
             }
             rw
         };
+        if multi_ae && (!memo_chain_ok || !matches!(rw, RwResult::Unchanged { .. })) {
+            return bridge(state, FastBridge::SpecialHeaders);
+        }
         if range_request && !matches!(rw, RwResult::Unchanged { .. }) {
             return bridge(state, FastBridge::Range);
         }
@@ -1400,7 +1454,7 @@ pub(super) async fn fast_serve_inner(
                             host: route_key.as_deref().unwrap_or("").as_bytes(),
                             path: req.uri().path(),
                             query: req.uri().query().unwrap_or(""),
-                            ae: ae_bytes,
+                            ae: memo_ae,
                             has_cookie: false,
                             cookie_vary: "",
                         },
@@ -1953,7 +2007,7 @@ pub(super) async fn fast_serve_inner(
                             host: route_key.as_deref().unwrap_or("").as_bytes(),
                             path: req.uri().path(),
                             query: req.uri().query().unwrap_or(""),
-                            ae: ae_bytes,
+                            ae: memo_ae,
                             has_cookie,
                             cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
                         },
@@ -2513,11 +2567,7 @@ pub(super) async fn fast_serve_inner(
                             host: route_key.as_deref().unwrap_or("").as_bytes(),
                             path: req.uri().path(),
                             query: req.uri().query().unwrap_or(""),
-                            ae: req
-                                .headers()
-                                .get(http::header::ACCEPT_ENCODING)
-                                .map(|v| v.as_bytes())
-                                .unwrap_or(b""),
+                            ae: memo_ae,
                             has_cookie: false,
                             cookie_vary: "",
                         },
@@ -2569,6 +2619,13 @@ pub(super) async fn fast_serve_inner(
         Some(resp)
     })()
     .await;
+    if multi_ae && res.is_some() {
+        state
+            .telemetry
+            .split_encodings(proto)
+            .on_core
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if res.is_none()
         && let Some(slot) = prefix_out
     {
@@ -2702,17 +2759,15 @@ pub(super) fn rewritten_target_unaliased(
     }
     if !plain && ended_on_dir {
         for idx_name in index_files {
-            if idx_name.is_empty() || idx_name.contains('/') {
-                continue;
+            if !hj_static::safe_index_name(idx_name) {
+                continue; // never served
             }
-            let candidate = cur.join(idx_name);
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(meta) if meta.file_type().is_symlink() => break,
-                Ok(meta) if meta.is_file() => {
-                    plain = true;
+            match std::fs::symlink_metadata(cur.join(idx_name)) {
+                // A file in a subdirectory has that directory's access rules too.
+                Ok(meta) => {
+                    plain = meta.is_file() && !idx_name.contains('/');
                     break;
                 }
-                Ok(_) => break,
                 Err(_) => continue,
             }
         }

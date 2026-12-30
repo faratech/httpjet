@@ -76,9 +76,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use http::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED,
-    LOCATION, RANGE, VARY,
+    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION,
+    RANGE, VARY,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 
@@ -101,7 +101,6 @@ const ETAG_ALL: u32 = ETAG_INODE | ETAG_MTIME | ETAG_SIZE;
 /// the next insert (see [`admit`]), so memory stays bounded without a per-entry
 /// eviction policy and new file versions keep being cached.
 const META_CACHE_CAP: usize = 16_384;
-const CT_CACHE_CAP: usize = 1_024;
 
 /// How long a docroot that failed the symlink-free open keeps opening with a plain
 /// (symlink-following) `open`, and how many such docroots are remembered.
@@ -176,9 +175,6 @@ struct HdrCache {
     base: Instant,
     /// File-version -> (ETag, Last-Modified, Content-Length).
     meta: DashMap<MetaKey, Arc<CachedMeta>, rustc_hash::FxBuildHasher>,
-    /// Extension -> Content-Type (only used on the charset-off path, where the
-    /// value depends solely on the extension; `mime` is server-global).
-    ct: DashMap<Box<str>, HeaderValue, rustc_hash::FxBuildHasher>,
     /// (doc_root, rel, wants_dir) hash -> the resolved file, TTL-coalesced.
     /// Keyed by a hash with the originating (root, rel, wants_dir) stored in the
     /// entry for a collision guard (a hash clash degrades to a re-resolve, never
@@ -199,7 +195,6 @@ struct HdrCache {
     /// new-key insert and reset when a full map is cleared, so they are exact up
     /// to insert races.
     meta_count: AtomicUsize,
-    ct_count: AtomicUsize,
     resolve_count: AtomicUsize,
     symlinked_roots_count: AtomicUsize,
     siblings_count: AtomicUsize,
@@ -213,13 +208,11 @@ impl Default for HdrCache {
         Self {
             base: Instant::now(),
             meta: DashMap::with_hasher(rustc_hash::FxBuildHasher),
-            ct: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             resolve: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             symlinked_roots: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             siblings: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             root_dirs: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             meta_count: AtomicUsize::new(0),
-            ct_count: AtomicUsize::new(0),
             resolve_count: AtomicUsize::new(0),
             symlinked_roots_count: AtomicUsize::new(0),
             siblings_count: AtomicUsize::new(0),
@@ -324,19 +317,20 @@ struct ResolveEntry {
     expires_ns: AtomicU64,
 }
 
-/// Static-file handler with a small bounded per-file header cache. Construct
-/// with [`StaticFiles::new`].
-///
-/// Reads `doc_root`, `index_files` and `allow_symbol_link` from `ctx.vhost`
-/// (falling back to `ctx.server.index_files`) per request, so a single shared
-/// instance serves all virtual hosts. The header cache is shared across vhosts —
-/// safe because the cached values depend only on file identity / extension, not
-/// on the vhost.
+struct MimeHeaders {
+    server: Arc<hj_core::config::ServerConfig>,
+    by_suffix: rustc_hash::FxHashMap<Box<str>, HeaderValue>,
+    fallback: HeaderValue,
+}
+
+/// The file caches are shared across virtual hosts. Each server generation
+/// can also provide its immutable, charset-independent MIME headers.
 #[derive(Clone, Default)]
 pub struct StaticFiles {
     egress_conditions: bool,
     cf_send_zstd: bool,
     hdr: Arc<HdrCache>,
+    mime: Option<Arc<MimeHeaders>>,
 }
 
 impl StaticFiles {
@@ -353,6 +347,21 @@ impl StaticFiles {
             egress_conditions: true,
             ..Self::default()
         }
+    }
+
+    /// Prepare the MIME headers shared by this configuration generation.
+    pub fn with_mime_types(mut self, server: &Arc<hj_core::config::ServerConfig>) -> Self {
+        let map = &server.mime;
+        self.mime = Some(Arc::new(MimeHeaders {
+            server: Arc::clone(server),
+            by_suffix: map
+                .by_suffix
+                .iter()
+                .map(|(suffix, mime)| (Box::from(suffix.as_str()), content_type_value(mime, None)))
+                .collect(),
+            fallback: content_type_value(map.default_type(), None),
+        }));
+        self
     }
 
     /// Enable preferring `.zst` precompressed siblings for trusted-proxy peers
@@ -416,43 +425,36 @@ impl StaticFiles {
         built
     }
 
-    /// Content-Type `HeaderValue` for `ext`. On the charset-off path (the
-    /// deployed default) the value depends only on the extension and is cached;
-    /// when a default charset is configured the value is rebuilt per request
-    /// (it then depends on more than the extension).
     fn content_type_for(
         &self,
         ctx: &ReqCtx,
         ext: &str,
         default_charset: Option<&str>,
     ) -> HeaderValue {
-        let charset_off = default_charset.is_none();
-        if charset_off {
-            if let Some(v) = self.hdr.ct.get(ext) {
-                return v.clone();
-            }
+        if default_charset.is_none()
+            && let Some(mime) = &self.mime
+            && Arc::ptr_eq(&mime.server, &ctx.server)
+        {
+            let lower;
+            let suffix = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower = ext.to_ascii_lowercase();
+                &*lower
+            } else {
+                ext
+            };
+            return mime.by_suffix.get(suffix).unwrap_or(&mime.fallback).clone();
         }
         let map = &ctx.server.mime;
-        let mime = map.content_type(ext).unwrap_or(map.default_type());
-        let hv = content_type_value(mime, default_charset);
-        if charset_off {
-            admit(
-                &self.hdr.ct,
-                &self.hdr.ct_count,
-                &self.hdr.evicting,
-                &self.hdr.evict_cursor,
-                CT_CACHE_CAP,
-                ext.into(),
-                hv.clone(),
-            );
-        }
-        hv
+        content_type_value(
+            map.content_type(ext).unwrap_or(map.default_type()),
+            default_charset,
+        )
     }
 
     /// [`resolve_file`] with a short TTL memo on success, so a file requested
     /// repeatedly within [`RESOLVE_TTL`] re-opens the memoized final target and
     /// skips directory/index discovery after a descriptor identity check. A
-    /// changed identity or expired entry re-runs the safe resolver. Only `File` outcomes are cached;
+    /// changed identity or expired directory selection re-runs the resolver. Only `File` outcomes are cached;
     /// `DirectorySlash` (a redirect) and errors fall through.
     #[allow(clippy::too_many_arguments)]
     fn resolve_cached(
@@ -483,13 +485,15 @@ impl StaticFiles {
                 && e.rel == rel)
                 .then(|| Arc::clone(e.value()))
         });
-        if let Some(entry) = cached_entry {
-            let fresh = entry.expires_ns.load(Ordering::Acquire) > now_ns;
+        // A matching index inode says nothing about newly added earlier candidates.
+        if let Some(entry) = cached_entry
+            && (!wants_dir || entry.expires_ns.load(Ordering::Acquire) > now_ns)
+        {
             let mut resolved = entry.file.clone();
             if let Some((file, resolved_path)) =
                 resolved.reopen_matching(root, doc_root, allow_symlink)
             {
-                if !fresh {
+                if !wants_dir && entry.expires_ns.load(Ordering::Acquire) <= now_ns {
                     // File identity still matches after TTL expiry: refresh deadline
                     // atomically in place without taking a DashMap write lock or
                     // reallocating `ResolveEntry`/`PathBuf`.
@@ -1164,7 +1168,7 @@ impl StaticFiles {
         };
 
         // (Tier 2) Precompressed sibling serving (nginx gzip_static/brotli_static
-        // parity): when the client accepts br/gzip and a `<file>.br`/`.gz`
+        // parity): when the client accepts zstd/br/gzip and a `.zst`/`.br`/`.gz`
         // sibling exists, serve it with Content-Encoding instead of letting the
         // compress transform re-encode per request. Resolve the sibling through
         // the same confined/nonblocking opener as the primary, and carry that
@@ -1177,17 +1181,19 @@ impl StaticFiles {
         if (is_head || overrides.ignore_range || !req.headers().contains_key(RANGE))
             && !overrides.no_precompressed_sibling
         {
-            let mut accepts_zstd = self.cf_send_zstd && ctx.trusted_proxy;
-            let mut accepts_br = false;
-            let mut accepts_gz = false;
-            for val in req.headers().get_all(ACCEPT_ENCODING) {
-                if let Ok(s) = val.to_str() {
-                    let parsed = AcceptEncoding::parse(s);
-                    accepts_zstd |= parsed.accepts(Encoding::Zstd);
-                    accepts_br |= parsed.accepts(Encoding::Brotli);
-                    accepts_gz |= parsed.accepts(Encoding::Gzip);
-                }
-            }
+            let accepted = if self.cf_send_zstd && ctx.trusted_proxy {
+                AcceptEncoding::parse("zstd")
+            } else {
+                AcceptEncoding::parse(
+                    hj_compress::combined_accept_encoding(req.headers())
+                        .as_deref()
+                        .unwrap_or_default(),
+                )
+            };
+            let tuning = &ctx.server.tuning;
+            let accepts_zstd = tuning.enable_zstd && accepted.accepts(Encoding::Zstd);
+            let accepts_br = tuning.enable_brotli && accepted.accepts(Encoding::Brotli);
+            let accepts_gz = tuning.enable_gzip && accepted.accepts(Encoding::Gzip);
             if accepts_zstd || accepts_br || accepts_gz {
                 let now = Instant::now();
                 let now_ns = self.hdr.now_ns(now);

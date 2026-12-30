@@ -76,10 +76,12 @@ pub(crate) enum FastBridge {
     /// A script request the on-core LSAPI path already sent: the pipeline finishes that
     /// response instead of dispatching the request again.
     ScriptExecuted,
+    /// The permit budget expired before the script received any request.
+    ScriptPoolTimeout,
 }
 
 impl FastBridge {
-    pub(crate) const ALL: [FastBridge; 40] = [
+    pub(crate) const ALL: [FastBridge; 41] = [
         FastBridge::Waf,
         FastBridge::PreHandler,
         FastBridge::Range,
@@ -120,6 +122,7 @@ impl FastBridge {
         FastBridge::EarlyCacheAbsent,
         FastBridge::MemoChanged,
         FastBridge::ScriptExecuted,
+        FastBridge::ScriptPoolTimeout,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -164,6 +167,7 @@ impl FastBridge {
             FastBridge::EarlyCacheAbsent => "early_cache_absent",
             FastBridge::MemoChanged => "memo_changed",
             FastBridge::ScriptExecuted => "script_executed",
+            FastBridge::ScriptPoolTimeout => "script_pool_timeout",
         }
     }
 }
@@ -223,7 +227,7 @@ mod tests {
             assert_eq!(*r as usize, i, "{r:?} out of order");
         }
         assert_eq!(
-            FastBridge::ScriptExecuted as usize + 1,
+            FastBridge::ScriptPoolTimeout as usize + 1,
             FastBridge::ALL.len()
         );
     }

@@ -34,6 +34,7 @@ use hj_compress::{
 };
 use hj_core::budget::{BodyBufferBudget, BodyBufferLease};
 use hj_core::{Body, FileBody, ReqCtx, Request, Response};
+use hj_pagecache::classify::{Classification, classify_with_freshness};
 use hj_pagecache::{
     CachedResponse, Disposition, PageBody, PageScope, Purge, QsStrip, classify_response,
     compute_vary_value_with_defaults, normalize_query, parse_std_cache_control, parse_tags,
@@ -478,9 +479,15 @@ pub(crate) fn tag_header_lines<'a>(
 fn end_session(store: &hj_pagecache::PageStore, owner: u64) {
     note_session_ended(owner);
     let tag = owner_tag(owner);
-    if store.tag_entry_count(&tag) > 0 || !store.is_warm() {
+    if may_hold_pages(|| store.is_warm(), || store.tag_entry_count(&tag)) {
         store.purge_tags(&[&tag]);
     }
+}
+
+/// Ask about the scan first: it may end between the two questions, and the pages it has
+/// indexed by then are counted.
+fn may_hold_pages(is_warm: impl FnOnce() -> bool, indexed: impl FnOnce() -> usize) -> bool {
+    !is_warm() || indexed() > 0
 }
 
 /// Execute every `X-LiteSpeed-Purge` directive a response of `vhost_name` carries.
@@ -1583,52 +1590,32 @@ fn lookup(
     // entry, kick off ONE bounded background task to compute + re-insert the variant (preserving
     // the original stored_at/TTL); later hits serve it. Fires at most once per entry (the
     // re-insert sets `variants_filled`) and only when a variant could actually help.
-    let capsule_shell = capsule_entry_shell_capable(&entry);
-    if !entry.variants_filled
-        && !hj_compress::no_gzip(ctx)
-        && hit::eligible_for_variants(
+    if !entry.variants_filled {
+        maybe_spawn_variant_fill(
             state,
-            &entry.headers,
-            variant_eligibility_len(&entry),
-            accept_encoding,
-            capsule_shell,
-            plain_skips_zstd_fill(state, key_hash, &entry),
-        )
-    {
-        spawn_variant_fill(
-            state,
-            key_ref.to_owned(),
+            ctx,
+            &key_ref,
             key_hash,
-            entry.clone(),
+            &entry,
             accept_encoding,
-            capsule_shell,
+            false,
         );
-    }
-    if method == Method::GET
-        && entry.variants_filled
+    } else if method == Method::GET
         && hit::compact_zstd_enabled()
         && accept_encoding.accepts(Encoding::Zstd)
         && matches!(entry.scope, hj_pagecache::PageScope::Public)
         && entry.status == 200
-        && !capsule_shell
         && !entry.compact_zstd_attempted()
         && !hj_compress::no_gzip(ctx)
         && state.page_cache_admission.estimate(key_hash) >= COMPACT_ZSTD_MIN_SIGHTINGS
         && state.compress.stored_encodable(&entry.headers)
-    {
-        if let Some((_, frame)) = entry
+        && let Some((_, frame)) = entry
             .variants
             .iter()
             .find(|(codec, body)| codec == "zstd" && body.len() <= 256 * 1024)
-        {
-            spawn_compact_zstd(
-                state,
-                key_ref.to_owned(),
-                key_hash,
-                entry.clone(),
-                frame.clone(),
-            );
-        }
+        && !capsule_entry_shell_capable(&entry)
+    {
+        spawn_compact_zstd(state, &key_ref, key_hash, &entry, frame);
     }
     match build_hit_response_with_successor_retry(
         state,
@@ -2288,26 +2275,39 @@ fn submit_codec_job(
 
 static ORDINARY_VARIANT_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn spawn_variant_fill(
+fn maybe_spawn_variant_fill(
     state: &Arc<ServerState>,
-    key: hj_pagecache::PageCacheKey,
+    ctx: &ReqCtx,
+    key: &impl AsKeyRef,
     key_hash: u64,
-    entry: Arc<CachedResponse>,
+    entry: &Arc<CachedResponse>,
     accept_encoding: AcceptEncoding,
-    capsule_shell: bool,
+    known_shell: bool,
 ) {
-    let at_rest_zstd = plain_skips_zstd_fill(state, key_hash, &entry);
-    let registry = state.page_cache_variant_fill.clone();
-    let state = state.clone();
+    if hj_compress::no_gzip(ctx) {
+        return;
+    }
+    let capsule_shell = known_shell || capsule_entry_shell_capable(entry);
+    let at_rest_zstd = plain_skips_zstd_fill(state, key_hash, entry);
+    if !hit::eligible_for_variants(
+        state,
+        &entry.headers,
+        variant_eligibility_len(entry),
+        accept_encoding,
+        capsule_shell,
+        at_rest_zstd,
+    ) {
+        return;
+    }
     let admitted = submit_codec_job(
-        &registry,
+        &state.page_cache_variant_fill,
         key_hash,
         &cache_codec_pool().variant_tx,
-        move |_guard| CodecJob::VariantFill {
+        |_guard| CodecJob::VariantFill {
             _guard,
-            state,
-            key,
-            entry,
+            state: state.clone(),
+            key: key.as_key_ref().to_owned(),
+            entry: entry.clone(),
             accept_encoding,
             capsule_shell,
             at_rest_zstd,
@@ -2323,13 +2323,16 @@ const COMPACT_ZSTD_MIN_SIGHTINGS: u8 = 8;
 
 fn spawn_compact_zstd(
     state: &Arc<ServerState>,
-    key: hj_pagecache::PageCacheKey,
+    key: &hj_pagecache::PageCacheKeyRef<'_>,
     key_hash: u64,
-    entry: Arc<CachedResponse>,
-    frame: Bytes,
+    entry: &Arc<CachedResponse>,
+    frame: &Bytes,
 ) {
     static UPGRADE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let Ok(permit) = UPGRADE.try_acquire() else {
+        return;
+    };
+    let Some(handle) = pipeline_handle() else {
         return;
     };
     let Some(store) = state.page_cache.clone() else {
@@ -2337,9 +2340,9 @@ fn spawn_compact_zstd(
     };
     let state = state.clone();
     let registry = state.page_cache_variant_fill.clone();
-    let Some(handle) = pipeline_handle() else {
-        return;
-    };
+    let key = (*key).to_owned();
+    let entry = entry.clone();
+    let frame = frame.clone();
     let started = ORDINARY_VARIANT_FILLS.load(std::sync::atomic::Ordering::Relaxed);
     handle.spawn(async move {
         // Let ordinary fills claim the shared budget before spending CPU on
@@ -3853,26 +3856,8 @@ fn capsule_public_fallback_lookup(
     // re-store a fresh entry with variants, so filling the soon-to-be-superseded stale body is
     // wasted CPU (the fill's `stored_at` guard would no-op it anyway). Mirrors `cache_lookup`,
     // which only fills on the Fresh arm.
-    if !stale
-        && !entry.variants_filled
-        && !hj_compress::no_gzip(ctx)
-        && hit::eligible_for_variants(
-            state,
-            &entry.headers,
-            variant_eligibility_len(&entry),
-            accept_encoding,
-            true,
-            plain_skips_zstd_fill(state, key_hash, &entry),
-        )
-    {
-        spawn_variant_fill(
-            state,
-            key.clone(),
-            key_hash,
-            entry.clone(),
-            accept_encoding,
-            true,
-        );
+    if !stale && !entry.variants_filled {
+        maybe_spawn_variant_fill(state, ctx, &key, key_hash, &entry, accept_encoding, true);
     }
 
     match build_hit_response_with_successor_retry(
@@ -4148,26 +4133,8 @@ pub fn capsule_lookup(
         return CacheOutcome::Hit(resp);
     }
     let accept_encoding = AcceptEncoding::parse(egress_ae(state, ctx));
-    let capsule_shell = capsule_entry_shell_capable(&entry);
-    if !entry.variants_filled
-        && !hj_compress::no_gzip(ctx)
-        && hit::eligible_for_variants(
-            state,
-            &entry.headers,
-            variant_eligibility_len(&entry),
-            accept_encoding,
-            capsule_shell,
-            plain_skips_zstd_fill(state, key_hash, &entry),
-        )
-    {
-        spawn_variant_fill(
-            state,
-            key.clone(),
-            key_hash,
-            entry.clone(),
-            accept_encoding,
-            capsule_shell,
-        );
+    if !entry.variants_filled {
+        maybe_spawn_variant_fill(state, ctx, &key, key_hash, &entry, accept_encoding, false);
     }
     match build_hit_response_with_successor_retry(
         state,
@@ -4266,18 +4233,17 @@ fn stale_if_error_fallback(
         | hj_pagecache::EntryState::ErrorOnly(e) => e,
         hj_pagecache::EntryState::Miss => return None,
     };
-    if !matches!(entry.scope, hj_pagecache::PageScope::Public) {
-        return None;
-    }
-    // A fresh opt-in 404/410 stored while this render failed must never stand in
-    // for the 5xx (#783).
-    if entry.status >= 400 {
-        return None;
-    }
-    if entry.dict_gen != 0 && matching_dict(state, entry.dict_gen).is_none() {
-        return None;
-    }
-    if entry_is_self_redirect(&entry, ctx.is_tls, host, req_path, req_query) {
+    // Retention covers the longer stale window. Only the error window
+    // authorizes a synchronous fallback once a response is stale.
+    let usable = |candidate: &CachedResponse| {
+        matches!(candidate.scope, PageScope::Public)
+            && candidate.status < 400
+            && now.saturating_duration_since(candidate.stored_at)
+                < candidate.ttl.saturating_add(candidate.sie)
+            && (candidate.dict_gen == 0 || matching_dict(state, candidate.dict_gen).is_some())
+            && !entry_is_self_redirect(candidate, ctx.is_tls, host, req_path, req_query)
+    };
+    if !usable(&entry) {
         return None;
     }
     let mut resp = build_hit_response_with_successor_retry(
@@ -4289,12 +4255,7 @@ fn stale_if_error_fallback(
         now,
         AcceptEncoding::parse(egress_ae(state, ctx)),
         method == Method::HEAD,
-        |candidate| {
-            matches!(candidate.scope, hj_pagecache::PageScope::Public)
-                && candidate.status < 400
-                && (candidate.dict_gen == 0 || matching_dict(state, candidate.dict_gen).is_some())
-                && !entry_is_self_redirect(candidate, ctx.is_tls, host, req_path, req_query)
-        },
+        usable,
     )?;
     note_variant_serve(state, &resp);
     // Short-public egress (with Age reset + CDN/Expires strip) so CF never pins the
@@ -4752,6 +4713,44 @@ pub async fn cache_store_leading(
     store_reply(state, ctx, cc, resp, leader, true).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ProxyRequestStart(pub Instant);
+
+/// RFC 9111 section 4.2.3. Use one monotonic origin for Age, all freshness
+/// decisions and the file tier, including the time spent collecting the body.
+fn standard_freshness_origin(
+    headers: &HeaderMap,
+    request: Option<ProxyRequestStart>,
+    now: Instant,
+    wall: std::time::SystemTime,
+    ttl: Duration,
+) -> Option<Instant> {
+    let mut ages = headers.get_all(http::header::AGE).iter();
+    let age = match ages.next() {
+        Some(value) => {
+            let raw = value.to_str().ok()?.trim();
+            if ages.next().is_some() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Duration::from_secs(raw.parse().ok()?)
+        }
+        None => Duration::ZERO,
+    };
+    let delay = request.map_or(Duration::ZERO, |started| {
+        now.saturating_duration_since(started.0)
+    });
+    let apparent = headers
+        .get(DATE)
+        .and_then(|v| httpdate::parse_http_date(v.to_str().ok()?).ok())
+        .and_then(|date| wall.duration_since(date).ok())
+        .unwrap_or_default();
+    let corrected = apparent.max(age.saturating_add(delay));
+    if corrected >= ttl {
+        return None;
+    }
+    now.checked_sub(corrected)
+}
+
 async fn store_reply(
     state: &Arc<ServerState>,
     ctx: &ReqCtx,
@@ -4819,13 +4818,17 @@ async fn store_reply(
     //    gates that classify deliberately leaves to us.
     let status = parts.status.as_u16();
     let cfg = store.config();
-    let disposition = classify_response(
+    let standards = cfg.is_standards_vhost(&ctx.vhost_name);
+    let Classification {
+        disposition,
+        standard_freshness,
+    } = classify_with_freshness(
         method,
         status,
         &parts.headers,
         no_cache_env(ctx),
         cfg,
-        cfg.is_standards_vhost(&ctx.vhost_name),
+        standards,
     );
     // (telemetry) Count the response-level disposition so :9090 shows the
     // cacheable-vs-why-bypassed mix (decides the private-cache go/no-go).
@@ -4875,7 +4878,7 @@ async fn store_reply(
         // own page for legitimate visitors. The control headers are still stripped below.
         && !host_foreign
         && *method == Method::GET
-        && chain_cacheable_for_default(chain, req_path, cfg.is_standards_vhost(&ctx.vhost_name))
+        && chain_cacheable_for_default(chain, req_path, standards)
         && !is_sse
         // Never cache a self-redirect: a 3xx whose Location is the request's own URL is an
         // infinite loop if replayed. Caching one (a transient backend mis-render) is what
@@ -4968,6 +4971,21 @@ async fn store_reply(
             strip_control_headers(&mut parts.headers);
             return Response::from_parts(parts, body);
         }
+    };
+    let freshness_origin = if matches!(scope, PageScope::Public) && standard_freshness {
+        let Some(origin) = standard_freshness_origin(
+            &parts.headers,
+            parts.extensions.get::<ProxyRequestStart>().copied(),
+            Instant::now(),
+            std::time::SystemTime::now(),
+            Duration::from_secs(ttl_secs.into()),
+        ) else {
+            strip_control_headers(&mut parts.headers);
+            return Response::from_parts(parts, body);
+        };
+        Some(origin)
+    } else {
+        None
     };
     // The filling miss of a private entry gets the same shared-cache lockout as
     // its hits, or the first render reaches the CDN with the app's public
@@ -5146,6 +5164,7 @@ async fn store_reply(
         let commit = FillCommit {
             state: state.clone(),
             entry: PendingEntry {
+                freshness_origin,
                 admit_base,
                 key_hash,
                 key,
@@ -5624,6 +5643,7 @@ async fn store_reply(
                  identity,
                  url_vary,
              }| PendingEntry {
+                freshness_origin,
                 admit_base: state.page_cache_admit_base,
                 key_hash,
                 key,
@@ -5813,6 +5833,7 @@ fn is_xf_error_body(status: u16, content_type: &str, body: &[u8]) -> bool {
 
 /// A fully received miss, keyed and classified, ready for the admission check and store.
 struct PendingEntry {
+    freshness_origin: Option<Instant>,
     admit_base: u8,
     key: hj_pagecache::PageCacheKey,
     key_hash: u64,
@@ -5959,6 +5980,11 @@ fn store_admitted(
                 >= admission_threshold(entry.admit_base, bytes.len() as u64)
         }
     };
+    // A streamed body can take the entire remaining lifetime to arrive.
+    let admitted = admitted
+        && entry
+            .freshness_origin
+            .is_none_or(|origin| origin.elapsed() < entry.ttl);
     let mut decision = match &handoff {
         Handoff::Queue(offer) if admitted => offer.demand(state, &entry),
         _ => None,
@@ -6034,7 +6060,7 @@ fn store_admitted(
         vary_cookie_name: String::new(),
         vary_value: String::new(),
         scope: entry.scope,
-        stored_at: Instant::now(),
+        stored_at: entry.freshness_origin.unwrap_or_else(Instant::now),
         ttl: entry.ttl,
         swr: entry.swr,
         sie: entry.sie,

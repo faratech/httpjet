@@ -5153,9 +5153,71 @@ fn refuse_request_stream(
 struct LocalCompInner {
     queue: std::collections::VecDeque<Completion>,
     rx_waker: Option<std::task::Waker>,
-    tx_wakers: std::collections::VecDeque<std::task::Waker>,
+    tx_wakers: std::collections::VecDeque<SenderSlot>,
     capacity: usize,
     rx_closed: bool,
+}
+
+// One slot per blocked send, allocated only when the queue fills. Different
+// futures can share a task waker, and one future can be polled by a new task.
+// Taking the waker marks a slot selected before the task is woken.
+type SenderSlot = std::rc::Rc<std::cell::Cell<Option<std::task::Waker>>>;
+
+impl LocalCompInner {
+    fn next_sender(&mut self) -> Option<std::task::Waker> {
+        self.tx_wakers.pop_front().and_then(|slot| slot.take())
+    }
+}
+
+struct SendWait<'a> {
+    tx: &'a LocalCompTx,
+    slot: Option<SenderSlot>,
+}
+
+impl SendWait<'_> {
+    fn register(&mut self, inner: &mut LocalCompInner, waker: &std::task::Waker) {
+        let slot = self.slot.get_or_insert_with(SenderSlot::default);
+        if slot.replace(Some(waker.clone())).is_none() {
+            inner.tx_wakers.push_back(slot.clone());
+        }
+    }
+
+    // A spurious poll may win a slot before this sender's wake. Unlink its
+    // registration in that case as well as on cancellation.
+    fn unlink(&mut self, inner: &mut LocalCompInner) -> bool {
+        let Some(slot) = self.slot.take() else {
+            return false;
+        };
+        if slot.take().is_some() {
+            inner
+                .tx_wakers
+                .retain(|other| !std::rc::Rc::ptr_eq(other, &slot));
+            false
+        } else {
+            true
+        }
+    }
+}
+
+impl Drop for SendWait<'_> {
+    fn drop(&mut self) {
+        if self.slot.is_none() {
+            return;
+        }
+        let wake = {
+            let mut inner = self.tx.0.borrow_mut();
+            // A selected sender may be cancelled before being polled. Pass
+            // that notification on if the space is still available.
+            if !inner.rx_closed && self.unlink(&mut inner) && inner.queue.len() < inner.capacity {
+                inner.next_sender()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -5180,6 +5242,10 @@ impl LocalCompTx {
         item: Completion,
     ) -> impl std::future::Future<Output = Result<(), ()>> + '_ {
         let mut item = Some(item);
+        let mut wait = SendWait {
+            tx: self,
+            slot: None,
+        };
         std::future::poll_fn(move |cx| {
             let wake_rx = {
                 let mut inner = self.0.borrow_mut();
@@ -5187,14 +5253,13 @@ impl LocalCompTx {
                     return std::task::Poll::Ready(Err(()));
                 }
                 if inner.queue.len() < inner.capacity {
+                    wait.unlink(&mut inner);
                     if let Some(val) = item.take() {
                         inner.queue.push_back(val);
                     }
                     inner.rx_waker.take()
                 } else {
-                    if !inner.tx_wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                        inner.tx_wakers.push_back(cx.waker().clone());
-                    }
+                    wait.register(&mut inner, cx.waker());
                     return std::task::Poll::Pending;
                 }
             };
@@ -5217,7 +5282,7 @@ impl LocalCompRx {
         let (item, wake_tx) = {
             let mut inner = self.0.borrow_mut();
             match inner.queue.pop_front() {
-                Some(c) => (Some(c), inner.tx_wakers.pop_front()),
+                Some(c) => (Some(c), inner.next_sender()),
                 None => (None, None),
             }
         };
@@ -5232,7 +5297,7 @@ impl LocalCompRx {
             let (item, wake_tx) = {
                 let mut inner = self.0.borrow_mut();
                 if let Some(c) = inner.queue.pop_front() {
-                    (Some(c), inner.tx_wakers.pop_front())
+                    (Some(c), inner.next_sender())
                 } else {
                     inner.rx_waker = Some(cx.waker().clone());
                     return std::task::Poll::Pending;
@@ -5248,13 +5313,15 @@ impl LocalCompRx {
 
 impl Drop for LocalCompRx {
     fn drop(&mut self) {
-        let wakers: Vec<std::task::Waker> = {
+        let waiters = {
             let mut inner = self.0.borrow_mut();
             inner.rx_closed = true;
-            inner.tx_wakers.drain(..).collect()
+            std::mem::take(&mut inner.tx_wakers)
         };
-        for w in wakers {
-            w.wake();
+        for slot in waiters {
+            if let Some(waker) = slot.take() {
+                waker.wake();
+            }
         }
     }
 }
@@ -7038,12 +7105,27 @@ fn populate_cached_h3_shared_headers(
     let (mut raw, date_offset, original_date) =
         encode_h3_headers_frame_with_date_offset(http::StatusCode::OK, shared.as_ref(), 0);
     let mut applied_date = original_date;
-    if let Some(d) = date_override
-        && let Some(off) = date_offset
-        && let Some(dst) = raw.get_mut(usize::from(off)..usize::from(off) + 29)
-    {
-        dst.copy_from_slice(d);
-        applied_date = *d;
+    if let Some(d) = date_override {
+        if let Some(off) = date_offset
+            && let Some(dst) = raw.get_mut(usize::from(off)..usize::from(off) + 29)
+        {
+            dst.copy_from_slice(d);
+            applied_date = *d;
+        } else if let Ok(value) = http::HeaderValue::from_bytes(d) {
+            // No in-place slot. Encode this hit separately so it can neither
+            // lose its Date nor change the next hit on the original map.
+            let mut patched = (**shared).clone();
+            patched.insert(http::header::DATE, value);
+            let size = h3_field_section_size(http::StatusCode::OK, &patched);
+            let (wire, off, date) =
+                encode_h3_headers_frame_with_date_offset(http::StatusCode::OK, &patched, 0);
+            let out = (extra_cap != usize::MAX).then(|| {
+                let mut buf = Vec::with_capacity(wire.len() + extra_cap);
+                buf.extend_from_slice(&wire);
+                (buf, off, date, date)
+            });
+            return (size, Bytes::from(wire), out);
+        }
     }
     let template: Box<[u8]> = raw.as_slice().into();
     let wire = Bytes::from(raw);

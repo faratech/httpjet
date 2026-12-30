@@ -264,49 +264,41 @@ impl ProxyTarget {
 
     /// Build a target from an `ExtProcessor` of kind `Proxy`.
     pub fn from_ext_processor(ep: &ExtProcessor) -> ProxyTarget {
-        let parsed = match &ep.address {
-            ExtAddress::HostPort(address) if address.contains("://") => {
-                Self::parse_url(address).ok()
-            }
-            _ => None,
+        // Primary, fallback and health-check peers all use the same endpoint.
+        let endpoint = |address: &ExtAddress| -> (String, bool, String, TargetTransport) {
+            let (authority, transport) = match address {
+                ExtAddress::Tcp(sa) => (sa.to_string(), TargetTransport::Tcp(sa.to_string())),
+                ExtAddress::HostPort(hp) => {
+                    if hp.contains("://")
+                        && let Ok(parsed) = Self::parse_url(hp)
+                    {
+                        return (
+                            parsed.scheme,
+                            parsed.http2,
+                            parsed.authority,
+                            parsed.transport,
+                        );
+                    }
+                    let authority =
+                        authority_raw_with_port(hp.trim_start_matches("UDS://"), "http");
+                    (authority.clone(), TargetTransport::Tcp(authority))
+                }
+                ExtAddress::Uds(p) => (
+                    "localhost".to_owned(),
+                    TargetTransport::Uds(p.to_string_lossy().into_owned()),
+                ),
+            };
+            ("http".into(), false, authority, transport)
         };
-        let (authority, transport) = match &ep.address {
-            ExtAddress::Tcp(sa) => (sa.to_string(), TargetTransport::Tcp(sa.to_string())),
-            ExtAddress::HostPort(hp) => {
-                let hp = hp.trim_start_matches("UDS://"); // defensive
-                (hp.to_string(), TargetTransport::Tcp(hp.to_string()))
-            }
-            ExtAddress::Uds(p) => (
-                "localhost".to_string(),
-                TargetTransport::Uds(p.to_string_lossy().into_owned()),
-            ),
-        };
-        let failover = ep
-            .extra_addresses
-            .iter()
-            .map(|a| match a {
-                ExtAddress::Tcp(sa) => TargetTransport::Tcp(sa.to_string()),
-                ExtAddress::HostPort(hp) => Self::parse_url(hp)
-                    .map(|p| p.transport)
-                    .unwrap_or_else(|_| {
-                        TargetTransport::Tcp(hp.trim_start_matches("UDS://").to_string())
-                    }),
-                ExtAddress::Uds(p) => TargetTransport::Uds(p.to_string_lossy().into_owned()),
-            })
-            .collect();
+        let (scheme, http2, authority, transport) = endpoint(&ep.address);
+        let failover = ep.extra_addresses.iter().map(|a| endpoint(a).3).collect();
         ProxyTarget {
-            scheme: parsed
-                .as_ref()
-                .map(|p| p.scheme.clone())
-                .unwrap_or_else(|| "http".into()),
+            scheme,
             scope: Some("server".into()),
             load_balance: ep.load_balance.clone(),
-            http2: parsed.as_ref().is_some_and(|p| p.http2),
-            authority: parsed
-                .as_ref()
-                .map(|p| p.authority.clone())
-                .unwrap_or(authority),
-            transport: parsed.map(|p| p.transport).unwrap_or(transport),
+            http2,
+            authority,
+            transport,
             failover,
             path_and_query: String::new(),
             name: Some(ep.name.clone()),
@@ -541,6 +533,43 @@ mod tests {
         assert_eq!(t.max_conns, Some(100));
         assert_eq!(t.keep_alive, Some(Duration::from_secs(60)));
         assert_eq!(t.connect_timeout, Some(Duration::from_secs(60)));
+        let mut group = ep;
+        group.extra_addresses = vec![
+            ExtAddress::HostPort("[::1]".into()),
+            ExtAddress::HostPort("secondary.test:8080".into()),
+            ExtAddress::HostPort("http://fallback.test".into()),
+            ExtAddress::Uds("/tmp/backend.sock".into()),
+        ];
+        for (raw, expected) in [
+            ("origin.test", "origin.test:80"),
+            ("[::1]", "[::1]:80"),
+            ("[::1]:9090", "[::1]:9090"),
+            ("http://origin.test", "origin.test:80"),
+        ] {
+            group.address = ExtAddress::HostPort(raw.into());
+            let target = ProxyTarget::from_ext_processor(&group);
+            let peers = target.peers();
+            for (peer, authority) in peers.iter().zip([
+                expected,
+                "[::1]:80",
+                "secondary.test:8080",
+                "fallback.test:80",
+            ]) {
+                assert_eq!(peer.authority, authority);
+                assert_eq!(peer.transport, TargetTransport::Tcp(authority.into()));
+                assert!(peer.pool_key().ends_with(authority));
+            }
+            assert_eq!(
+                peers[4].transport,
+                TargetTransport::Uds("/tmp/backend.sock".into())
+            );
+        }
+        group.address = ExtAddress::HostPort("https://origin.test".into());
+        group.extra_addresses = vec![ExtAddress::HostPort("https://[::1]".into())];
+        let tls = ProxyTarget::from_ext_processor(&group);
+        assert!(tls.is_tls());
+        assert_eq!(tls.authority, "origin.test:443");
+        assert_eq!(tls.failover[0], TargetTransport::Tcp("[::1]:443".into()));
     }
 
     #[test]

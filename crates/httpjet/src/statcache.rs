@@ -276,13 +276,29 @@ impl StatCache {
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("hj-statcache-{}", hj_core::reqid::next()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn caches_existence_and_nonexistence() {
-        let dir = std::env::temp_dir().join("httpjet_statcache_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join("present.txt");
+        let dir = TestDir::new();
+        let file = dir.0.join("present.txt");
         std::fs::write(&file, b"hi").unwrap();
-        let missing = dir.join("missing.txt");
+        let missing = dir.0.join("missing.txt");
 
         let c = StatCache::new(Duration::from_secs(60));
         let t = c.tests(&file).expect("file exists");
@@ -292,8 +308,6 @@ mod tests {
         // Second lookups are served from cache (still correct).
         assert!(c.tests(&file).unwrap().is_file);
         assert!(c.tests(&missing).is_none());
-
-        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -416,17 +430,14 @@ mod tests {
 
     #[test]
     fn zero_ttl_always_stats() {
-        let dir = std::env::temp_dir().join("httpjet_statcache_zero");
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join("toggle.txt");
-        let _ = std::fs::remove_file(&file);
+        let dir = TestDir::new();
+        let file = dir.0.join("toggle.txt");
 
         let c = StatCache::new(Duration::ZERO);
         assert!(c.tests(&file).is_none());
         std::fs::write(&file, b"x").unwrap();
         // No TTL window → the very next call sees the new state.
         assert!(c.tests(&file).unwrap().is_file);
-        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

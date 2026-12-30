@@ -134,6 +134,34 @@ impl ResponseBuffers {
         });
     }
 
+    // Non-replayable responses may use an idle allocation but must leave a
+    // shared response and its date patch intact on alternating requests.
+    fn spare_head(&mut self) -> Option<&mut Vec<u8>> {
+        if self.shared_head.is_none() {
+            Some(&mut self.head)
+        } else if self.shared_wire.is_none() {
+            Some(&mut self.wire)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_stream_head(&mut self) -> Vec<u8> {
+        let mut head = self.spare_head().map(std::mem::take).unwrap_or_default();
+        head.clear();
+        head
+    }
+
+    // Only called with the owned allocation returned by a completed write.
+    pub(super) fn recycle_stream_head(&mut self, mut head: Vec<u8>) {
+        if head.capacity() <= RETAIN_HEAD_CAPACITY
+            && let Some(slot) = self.spare_head()
+        {
+            head.clear();
+            *slot = head;
+        }
+    }
+
     pub(super) fn take_head(&mut self) -> Vec<u8> {
         self.shared_head = None;
         self.shared_wire = None;
@@ -829,6 +857,99 @@ mod tests {
                 hj_core::ResponseEnd::Complete,
             ]
         );
+    }
+
+    #[test]
+    fn stream_writes_only_reuse_completed_heads_and_keep_early_hints_separate() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        super::super::build_core_runtime().unwrap().block_on(async {
+            let mut cache = ResponseBuffers {
+                head: Vec::with_capacity(2048),
+                ..Default::default()
+            };
+            let ptr = cache.head.as_ptr();
+            for (name, early, fail) in [
+                ("first", true, false),
+                ("next", false, false),
+                ("fail", false, true),
+            ] {
+                let mut resp = response(b"", http::StatusCode::OK, name, events.clone());
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.try_send(Ok(Bytes::from_static(b"test"))).unwrap();
+                drop(tx);
+                resp.body = super::super::bridge::BridgeBody::Stream { rx, len: None };
+                if early {
+                    resp.headers.insert(
+                        http::header::LINK,
+                        http::HeaderValue::from_static("</style.css>; rel=preload"),
+                    );
+                }
+                let mut writer = PartialWriter {
+                    fail,
+                    ..Default::default()
+                };
+                let outcome = super::super::write_h1_response_reusing(
+                    &mut writer,
+                    resp,
+                    false,
+                    true,
+                    false,
+                    &mut None,
+                    None,
+                    None,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut cache,
+                )
+                .await;
+                assert_eq!(outcome.failed, fail);
+                if fail {
+                    assert_eq!(cache.head.capacity(), 0);
+                } else {
+                    assert_eq!(cache.head.as_ptr(), ptr);
+                    assert!(cache.head.is_empty());
+                    let wire = std::str::from_utf8(&writer.wire).unwrap();
+                    assert_eq!(wire.starts_with("HTTP/1.1 103 Early Hints\r\n"), early);
+                    assert_eq!(wire.matches("HTTP/1.1 200 OK\r\n").count(), 1);
+                    assert!(wire.contains(&format!("x-test: {name}\r\n")));
+                    assert!(wire.ends_with("\r\n\r\n4\r\ntest\r\n0\r\n\r\n"));
+                }
+            }
+        });
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                hj_core::ResponseEnd::Complete,
+                hj_core::ResponseEnd::Complete,
+                hj_core::ResponseEnd::Error
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_scratch_preserves_shared_wire_and_discards_oversize_storage() {
+        let mut cache = ResponseBuffers::default();
+        let headers = Arc::new(http::HeaderMap::new());
+        let body = Bytes::from_static(b"body");
+        cache.recycle_shared_wire(b"headbody".to_vec(), 4, &headers, &body);
+        let mut head = cache.take_stream_head();
+        head.extend_from_slice(b"other");
+        cache.recycle_stream_head(head);
+        assert_eq!(
+            cache.take_shared_wire(&headers, &body).unwrap(),
+            b"headbody"
+        );
+        cache.invalidate_after_wire_error();
+        cache.recycle_shared_head(b"head".to_vec(), 4, &headers, body.len());
+        let mut head = cache.take_stream_head();
+        head.extend_from_slice(b"another");
+        cache.recycle_stream_head(head);
+        assert_eq!(
+            cache.take_shared_head(&headers, body.len()).unwrap(),
+            b"head"
+        );
+        cache.invalidate_after_wire_error();
+        cache.recycle_stream_head(Vec::with_capacity(RETAIN_HEAD_CAPACITY + 1));
+        assert_eq!(cache.head.capacity(), 0);
     }
 
     #[test]
