@@ -35,8 +35,8 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use parking_lot::{Mutex, RwLock};
 
-use crate::key::PageCacheKey;
-use crate::store::{CachedResponse, FileId, PageScope};
+use crate::key::{PageCacheKey, PageCacheKeyRef};
+use crate::store::{CachedResponse, PageScope};
 
 const MAGIC: [u8; 4] = *b"HJPC";
 
@@ -98,7 +98,7 @@ const VERSION: u16 = 3;
 const SCAN_MAX_THREADS: usize = 8;
 /// Fixed header: magic, version, flags, meta_len, body_len, status, reserved,
 /// dict_gen, stored_unix_ms, ttl_ms, swr_ms, sie_ms, private_owner.
-/// ALL containers (page AND static) carry an 80-byte header: the historical 64
+/// Every container carries an 80-byte header: the historical 64
 /// bytes PLUS a 16-byte integrity tag (security #260): HMAC-SHA256(key,
 /// header-fields || meta), truncated. The tag authenticates the identity-bearing
 /// metadata so a same-uid writer cannot forge or relocate entries; body bytes are
@@ -110,7 +110,6 @@ const HEADER_LEN: u64 = 80;
 const SINGLE_READ_BODY_LIMIT: u64 = 512 * 1024;
 const TAG_LEN: usize = 16;
 const FLAG_PRIVATE: u16 = 1 << 0;
-const FLAG_STATIC: u16 = 1 << 1;
 /// Parse-time sanity bounds (the real caps are the store's max_obj_bytes; these
 /// only stop a corrupt length prefix from driving a huge allocation).
 const MAX_META_LEN: u32 = 4 << 20;
@@ -148,35 +147,18 @@ impl From<io::Error> for ReadError {
 pub struct ScannedEntry {
     pub key: PageCacheKey,
     pub status: u16,
-    pub identity: String,
-    pub headers: Vec<(HeaderName, HeaderValue)>,
     pub dict_gen: u32,
     pub tags: Vec<Arc<str>>,
-    pub vary_cookie_name: String,
-    pub vary_value: String,
     pub scope: PageScope,
     pub stored_unix_ms: u64,
     pub ttl: Duration,
     pub swr: Duration,
     pub sie: Duration,
     pub body_len: u32,
-    pub meta_len: u32,
+    /// The metadata block, decoded once to verify it. `key` and `tags` come from it.
+    pub meta: Bytes,
     pub disk_total: u32,
     pub version_seq: u64,
-    pub path: PathBuf,
-}
-
-pub struct ScannedStaticEntry {
-    pub vhost_id: u32,
-    pub cache_path: String,
-    pub source_path: PathBuf,
-    pub file_id: FileId,
-    pub content_type: Arc<str>,
-    pub etag: String,
-    pub last_modified: String,
-    pub body_len: u32,
-    pub meta_len: u32,
-    pub disk_total: u32,
     pub path: PathBuf,
 }
 
@@ -202,6 +184,17 @@ pub struct StoredBodyFile {
     pub body_len: u32,
 }
 
+/// What a page container's header records about the entry, next to the lengths and the tag.
+pub(crate) struct EntryHead {
+    pub status: u16,
+    pub scope: PageScope,
+    pub dict_gen: u32,
+    pub stored_unix_ms: u64,
+    pub ttl: Duration,
+    pub swr: Duration,
+    pub sie: Duration,
+}
+
 pub(crate) struct PreparedEntry {
     leaf: Arc<fs::File>,
     tmp_name: String,
@@ -209,7 +202,6 @@ pub(crate) struct PreparedEntry {
     tmp_unlinked: bool,
     dir: PathBuf,
     hex: String,
-    final_ext: &'static str,
     disk_total: u32,
 }
 
@@ -769,14 +761,13 @@ impl DiskStore {
     fn prepare_container(
         &self,
         hex: String,
-        final_ext: &'static str,
         logical_total: u64,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<PreparedEntry> {
         let mut leaf = self.open_leaf_for_write(&hex)?;
         let dir = self.display_dir(&hex);
         let first_seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("{hex}-{first_seq}{final_ext}.tmp");
+        let tmp_name = format!("{hex}-{first_seq}.pc.tmp");
         let (mut tmp_file, boot_registration) = if self.boot_scan_pending.load(Ordering::Acquire) {
             let mut live_tmp_files = self.live_tmp_files.lock();
             let tmp_file = self.create_tmp(&hex, &mut leaf, &tmp_name)?;
@@ -804,7 +795,6 @@ impl DiskStore {
             tmp_unlinked: false,
             dir,
             hex,
-            final_ext,
             disk_total: 0,
         };
         write(&mut tmp_file)?;
@@ -913,106 +903,30 @@ impl DiskStore {
         body: &[u8],
         stored_unix_ms: u64,
     ) -> io::Result<(PathBuf, u32)> {
-        let prepared = self.prepare_entry(key, entry, dict_gen, body, stored_unix_ms)?;
+        let meta = encode_meta(key, entry)?;
+        let head = EntryHead {
+            status: entry.status,
+            scope: entry.scope,
+            dict_gen,
+            stored_unix_ms,
+            ttl: entry.ttl,
+            swr: entry.swr,
+            sie: entry.sie,
+        };
+        let prepared = self.prepare_entry(key, &meta, &head, body)?;
         self.publish_entry(prepared)
     }
 
     /// Write an entry's complete container under a temporary name without
     /// publishing a boot-scannable final file. The page store uses this split
     /// form so its final purge check and tag membership are established before
-    /// publication.
+    /// publication. `meta` is the block [`encode_meta`] made for `key`.
     pub(crate) fn prepare_entry(
         &self,
         key: &PageCacheKey,
-        entry: &CachedResponse,
-        dict_gen: u32,
+        meta: &[u8],
+        head: &EntryHead,
         body: &[u8],
-        stored_unix_ms: u64,
-    ) -> io::Result<PreparedEntry> {
-        self.prepare_entry_with_meta(
-            key,
-            entry.scope,
-            entry.status,
-            entry.ttl,
-            entry.swr,
-            entry.sie,
-            dict_gen,
-            body,
-            stored_unix_ms,
-            |buf| {
-                encode_meta_fields_into(
-                    buf,
-                    key,
-                    &entry.identity,
-                    &entry.vary_cookie_name,
-                    &entry.vary_value,
-                    &entry.tags,
-                    entry.headers.len(),
-                    entry
-                        .headers
-                        .iter()
-                        .map(|(n, v)| (n.as_str(), v.as_bytes())),
-                )
-            },
-        )
-    }
-
-    /// Variant of [`Self::prepare_entry`] that encodes straight from a
-    /// [`crate::metablob::DecodedMeta`] without constructing an intermediate
-    /// `CachedResponse` / 45-slot `http::HeaderMap`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_decoded_entry(
-        &self,
-        key: &PageCacheKey,
-        decoded: &crate::metablob::DecodedMeta,
-        ttl: Duration,
-        swr: Duration,
-        sie: Duration,
-        dict_gen: u32,
-        body: &[u8],
-        stored_unix_ms: u64,
-    ) -> io::Result<PreparedEntry> {
-        self.prepare_entry_with_meta(
-            key,
-            decoded.scope,
-            decoded.status,
-            ttl,
-            swr,
-            sie,
-            dict_gen,
-            body,
-            stored_unix_ms,
-            |buf| {
-                encode_meta_fields_into(
-                    buf,
-                    key,
-                    &decoded.identity,
-                    &decoded.vary_cookie_name,
-                    &decoded.vary_value,
-                    &decoded.tags,
-                    decoded.headers.len(),
-                    decoded
-                        .headers
-                        .iter()
-                        .map(|(n, v)| (n.as_str(), v.as_bytes())),
-                )
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_entry_with_meta(
-        &self,
-        key: &PageCacheKey,
-        scope: PageScope,
-        status: u16,
-        ttl: Duration,
-        swr: Duration,
-        sie: Duration,
-        dict_gen: u32,
-        body: &[u8],
-        stored_unix_ms: u64,
-        encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<PreparedEntry> {
         if body.len() as u64 > MAX_BODY_LEN as u64 {
             return Err(io::Error::new(
@@ -1020,38 +934,34 @@ impl DiskStore {
                 "body over format bound",
             ));
         }
-        with_meta_scratch(|meta| {
-            encode(meta)?;
+        let hash = key_hash(key);
+        let hex = format!("{hash:016x}");
 
-            let hash = key_hash(key);
-            let hex = format!("{hash:016x}");
+        let mut header = [0u8; HEADER_LEN as usize];
+        header[0..4].copy_from_slice(&MAGIC);
+        header[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        let flags = match head.scope {
+            PageScope::Public => 0u16,
+            PageScope::Private { .. } => FLAG_PRIVATE,
+        };
+        header[6..8].copy_from_slice(&flags.to_le_bytes());
+        header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        header[16..18].copy_from_slice(&head.status.to_le_bytes());
+        // 18..20 reserved = 0
+        header[20..24].copy_from_slice(&head.dict_gen.to_le_bytes());
+        header[24..32].copy_from_slice(&head.stored_unix_ms.to_le_bytes());
+        header[32..40].copy_from_slice(&ms_u64(head.ttl).to_le_bytes());
+        header[40..48].copy_from_slice(&ms_u64(head.swr).to_le_bytes());
+        header[48..56].copy_from_slice(&ms_u64(head.sie).to_le_bytes());
+        header[56..64].copy_from_slice(&key.private_owner.to_le_bytes());
+        // (security #260) Integrity tag over the identity-bearing fields + meta.
+        let tag = integrity_tag(&header[..64], meta);
+        header[64..80].copy_from_slice(&tag);
 
-            let mut header = [0u8; HEADER_LEN as usize];
-            header[0..4].copy_from_slice(&MAGIC);
-            header[4..6].copy_from_slice(&VERSION.to_le_bytes());
-            let flags = match scope {
-                PageScope::Public => 0u16,
-                PageScope::Private { .. } => FLAG_PRIVATE,
-            };
-            header[6..8].copy_from_slice(&flags.to_le_bytes());
-            header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
-            header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
-            header[16..18].copy_from_slice(&status.to_le_bytes());
-            // 18..20 reserved = 0
-            header[20..24].copy_from_slice(&dict_gen.to_le_bytes());
-            header[24..32].copy_from_slice(&stored_unix_ms.to_le_bytes());
-            header[32..40].copy_from_slice(&ms_u64(ttl).to_le_bytes());
-            header[40..48].copy_from_slice(&ms_u64(swr).to_le_bytes());
-            header[48..56].copy_from_slice(&ms_u64(sie).to_le_bytes());
-            header[56..64].copy_from_slice(&key.private_owner.to_le_bytes());
-            // (security #260) Integrity tag over the identity-bearing fields + meta.
-            let tag = integrity_tag(&header[..64], meta);
-            header[64..80].copy_from_slice(&tag);
-
-            let logical_total = HEADER_LEN + meta.len() as u64 + body.len() as u64;
-            self.prepare_container(hex, ".pc", logical_total, |f| {
-                write_all_vectored3(f, &header, meta, body)
-            })
+        let logical_total = HEADER_LEN + meta.len() as u64 + body.len() as u64;
+        self.prepare_container(hex, logical_total, |f| {
+            write_all_vectored3(f, &header, meta, body)
         })
     }
 
@@ -1096,10 +1006,7 @@ impl DiskStore {
                 Err(rustix::io::Errno::EXIST) => {
                     path.pop();
                     let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                    name = std::borrow::Cow::Owned(format!(
-                        "{}-{seq}{}",
-                        prepared.hex, prepared.final_ext
-                    ));
+                    name = std::borrow::Cow::Owned(format!("{}-{seq}.pc", prepared.hex));
                 }
                 Err(e) => return Err(rustix_io(e)),
             }
@@ -1120,10 +1027,6 @@ impl DiskStore {
         if u16::from_le_bytes([bytes[4], bytes[5]]) != VERSION {
             return Err(corrupt("HJPC version mismatch"));
         }
-        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-        if flags & FLAG_STATIC != 0 {
-            return Err(corrupt("static record is not page-adoptable"));
-        }
         let meta_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let body_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         if meta_len > MAX_META_LEN || body_len > MAX_BODY_LEN {
@@ -1143,7 +1046,7 @@ impl DiskStore {
         }
 
         let hex = format!("{key_hash:016x}");
-        self.prepare_container(hex, ".pc", bytes.len() as u64, |f| {
+        self.prepare_container(hex, bytes.len() as u64, |f| {
             f.write_all(bytes)?;
             Ok(())
         })
@@ -1166,64 +1069,6 @@ impl DiskStore {
         file.seek(SeekFrom::End(0))?;
         let clone = file.try_clone()?;
         read_meta_file(clone, &display)
-    }
-
-    /// Persist one static-file cache entry. Static records use the same immutable
-    /// HJPC container and body reader, but carry static metadata and a `.sc`
-    /// extension so the page boot scan never treats them as LSCache pages.
-    pub fn write_static_entry(
-        &self,
-        vhost_id: u32,
-        cache_path: &str,
-        source_path: &Path,
-        file_id: FileId,
-        content_type: &str,
-        etag: &str,
-        last_modified: &str,
-        body: &[u8],
-    ) -> io::Result<(PathBuf, u32)> {
-        if body.len() as u64 > MAX_BODY_LEN as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "body over format bound",
-            ));
-        }
-        let meta = encode_static_meta(
-            vhost_id,
-            cache_path,
-            source_path,
-            file_id,
-            content_type,
-            etag,
-            last_modified,
-        )?;
-
-        let hash = static_key_hash(vhost_id, cache_path);
-        let hex = format!("{hash:016x}");
-
-        let mut header = [0u8; HEADER_LEN as usize];
-        header[0..4].copy_from_slice(&MAGIC);
-        header[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        header[6..8].copy_from_slice(&FLAG_STATIC.to_le_bytes());
-        header[8..12].copy_from_slice(&(meta.len() as u32).to_le_bytes());
-        header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        // Static records have no expiry fields. Keep the extra identity in
-        // that authenticated space so existing readers retain their layout.
-        if let Some(change) = file_id.change {
-            header[16..20].copy_from_slice(b"FID1");
-            header[20..28].copy_from_slice(&change.device.to_le_bytes());
-            header[28..36].copy_from_slice(&change.seconds.to_le_bytes());
-            header[36..40].copy_from_slice(&change.nanos.to_le_bytes());
-        }
-        // (security #260) Same integrity treatment + uniform tag slot as pages.
-        let tag = integrity_tag(&header[..64], &meta);
-        header[64..80].copy_from_slice(&tag);
-
-        let logical_total = HEADER_LEN + meta.len() as u64 + body.len() as u64;
-        let prepared = self.prepare_container(hex, ".sc", logical_total, |f| {
-            write_all_vectored3(f, &header, &meta, body)
-        })?;
-        self.publish_entry(prepared)
     }
 
     /// Read the body bytes back. Re-validates the header (magic/version/length
@@ -1401,6 +1246,12 @@ impl DiskStore {
                 }
                 return;
             }
+            if name.ends_with(".sc") {
+                // A static file persisted by an earlier version. Nothing reads or counts it.
+                let _ = Self::unlink_at(leaf, name_os);
+                sum.rejected += 1;
+                return;
+            }
             if !name.ends_with(".pc") {
                 return;
             }
@@ -1414,61 +1265,6 @@ impl DiskStore {
                 .map_err(ReadError::Io)
                 .and_then(|(opened, metadata)| {
                     read_meta_file_with_metadata(opened, file, metadata)
-                });
-            match opened {
-                Ok(entry) => {
-                    if keep(entry) {
-                        sum.loaded += 1;
-                    } else {
-                        let _ = Self::unlink_at(leaf, name_os);
-                        sum.rejected += 1;
-                    }
-                }
-                Err(_) => {
-                    let _ = Self::unlink_at(leaf, name_os);
-                    sum.corrupt_removed += 1;
-                }
-            }
-        })
-    }
-
-    pub fn scan_static(
-        &self,
-        keep: impl Fn(ScannedStaticEntry) -> bool + Send + Sync,
-    ) -> ScanSummary {
-        let scan_start = SystemTime::now();
-        self.walk_parallel(|leaf, name_os, file, sum, max_seq| {
-            let name = name_os.to_str().unwrap_or("");
-            if name.ends_with(".sc.tmp") {
-                let live_tmp_files = self.live_tmp_files.lock();
-                if live_tmp_files.contains(file) {
-                    return;
-                }
-                // See `scan`: spare in-flight writes, reap only crash debris.
-                let stale = open_owned_file_at_with_metadata(leaf, name_os, file, true)
-                    .ok()
-                    .map(|(_, metadata)| metadata)
-                    .and_then(|metadata| metadata.modified().ok())
-                    .is_none_or(|modified| modified < scan_start);
-                if stale {
-                    let _ = Self::unlink_at(leaf, name_os);
-                    sum.tmp_removed += 1;
-                }
-                return;
-            }
-            if !name.ends_with(".sc") {
-                return;
-            }
-            if self.live_files.lock().contains(file) {
-                return;
-            }
-            if let Some(seq) = parse_seq_ext(name, ".sc") {
-                *max_seq = (*max_seq).max(seq.saturating_add(1));
-            }
-            let opened = open_owned_file_at_with_metadata(leaf, name_os, file, true)
-                .map_err(ReadError::Io)
-                .and_then(|(opened, metadata)| {
-                    read_static_meta_file_with_metadata(opened, file, metadata)
                 });
             match opened {
                 Ok(entry) => {
@@ -1569,7 +1365,7 @@ impl DiskStore {
         sum
     }
 
-    /// Drop the transient current-process publication set after both boot scans finish.
+    /// Drop the transient current-process publication set after the boot scan finishes.
     /// No scanner runs again in this process, so later writes need no tracking.
     pub fn finish_boot_scan(&self) {
         let mut live_files = self.live_files.lock();
@@ -1581,6 +1377,11 @@ impl DiskStore {
     /// written with this sequence or an older one.
     pub(crate) fn newest_version_seq(&self) -> u64 {
         self.seq.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_version_seq(&self, seq: u64) {
+        self.seq.store(seq, Ordering::Relaxed);
     }
 
     /// Unlink published versions of `key` through `max_version_seq`. A newer
@@ -1608,7 +1409,8 @@ impl DiskStore {
 
     /// Visit a leaf only once even when a tag spans thousands of keys. The
     /// data being sorted consists of locators and references, never copies of
-    /// the (often long) URLs or cookie values. Caller holds the commit gate.
+    /// the (often long) URLs or cookie values. Caller holds the purge gate; stores go on,
+    /// which is what `live` is for.
     /// Return the number of leaf scans requested, including missing leaves.
     pub(crate) fn sweep_tag_versions(
         &self,
@@ -1940,21 +1742,17 @@ fn read_meta_file_with_metadata(
     f.read_exact(&mut meta)?;
     let decoded = decode_container(&header, &meta)?;
     Ok(ScannedEntry {
-        key: decoded.key,
+        key: decoded.meta.key,
         status: decoded.status,
-        identity: decoded.identity,
-        headers: decoded.headers,
         dict_gen: decoded.dict_gen,
-        tags: decoded.tags,
-        vary_cookie_name: decoded.vary_cookie_name,
-        vary_value: decoded.vary_value,
+        tags: decoded.meta.tags,
         scope: decoded.scope,
         stored_unix_ms: decoded.stored_unix_ms,
         ttl: decoded.ttl,
         swr: decoded.swr,
         sie: decoded.sie,
         body_len,
-        meta_len,
+        meta: Bytes::from(meta),
         disk_total,
         version_seq: page_file_seq(path).unwrap_or(0),
         path: path.to_path_buf(),
@@ -1962,18 +1760,13 @@ fn read_meta_file_with_metadata(
 }
 
 /// A page container's header fields and metadata block, decoded. A [`ScannedEntry`]
-/// adds the two lengths [`validate_header`] returns and what only the file knows: its
-/// path, version and allocated size.
+/// adds the body length and what only the file knows: its path, version and allocated
+/// size.
 #[derive(Debug, PartialEq)]
 struct DecodedContainer {
-    key: PageCacheKey,
+    meta: PageMeta,
     status: u16,
-    identity: String,
-    headers: Vec<(HeaderName, HeaderValue)>,
     dict_gen: u32,
-    tags: Vec<Arc<str>>,
-    vary_cookie_name: String,
-    vary_value: String,
     scope: PageScope,
     stored_unix_ms: u64,
     ttl: Duration,
@@ -2001,34 +1794,7 @@ fn decode_container(
     if !verify_integrity(&header[64..80], &header[..64], meta) {
         return Err(ReadError::Corrupt("integrity tag mismatch"));
     }
-    let mut c = Cursor { buf: meta, pos: 0 };
-
-    let vhost_id = c.u32()?;
-    let secure = c.u8()? != 0;
-    let host = c.string()?;
-    let path_field = c.string()?;
-    let normalized_query = c.string()?;
-    let key_vary_value = c.string()?;
-    let identity = c.string()?;
-    let vary_cookie_name = c.string()?;
-    let vary_value = c.string()?;
-    let tag_count = c.u16()?;
-    let mut tags = Vec::with_capacity(tag_count as usize);
-    for _ in 0..tag_count {
-        tags.push(Arc::<str>::from(c.string()?));
-    }
-    let header_count = c.u16()?;
-    let mut headers = Vec::with_capacity(header_count as usize);
-    for _ in 0..header_count {
-        let name =
-            HeaderName::from_bytes(c.lp()?).map_err(|_| ReadError::Corrupt("bad header name"))?;
-        let value =
-            HeaderValue::from_bytes(c.lp()?).map_err(|_| ReadError::Corrupt("bad header value"))?;
-        headers.push((name, value));
-    }
-    if c.pos != meta.len() {
-        return Err(ReadError::Corrupt("trailing bytes in meta block"));
-    }
+    let meta = decode_meta(meta, private_owner)?;
 
     let scope = if flags & FLAG_PRIVATE != 0 {
         PageScope::Private {
@@ -2037,24 +1803,10 @@ fn decode_container(
     } else {
         PageScope::Public
     };
-    let key = PageCacheKey {
-        vhost_id,
-        secure,
-        host,
-        path: path_field,
-        normalized_query,
-        vary_value: key_vary_value,
-        private_owner,
-    };
     Ok(DecodedContainer {
-        key,
+        meta,
         status,
-        identity,
-        headers,
         dict_gen,
-        tags,
-        vary_cookie_name,
-        vary_value,
         scope,
         stored_unix_ms,
         ttl,
@@ -2079,26 +1831,26 @@ fn decode_container_file(file: &[u8]) -> Result<(DecodedContainer, u32, u32), Re
 #[cfg(any(test, fuzzing))]
 impl DecodedContainer {
     /// The metadata block the store writes for an entry with this key and these fields.
-    fn encode_meta(&self) -> io::Result<Vec<u8>> {
+    fn encode_meta(&self) -> io::Result<Bytes> {
         let entry = CachedResponse {
             status: self.status,
-            identity: self.identity.clone(),
-            headers: self.headers.clone(),
+            identity: self.meta.identity.clone(),
+            headers: self.meta.headers.clone(),
             prebuilt_headers: None,
             body: crate::store::PageBody::InMem(Bytes::new()),
             variants: Vec::new(),
             variants_filled: false,
             dict_gen: self.dict_gen,
-            tags: self.tags.clone(),
-            vary_cookie_name: self.vary_cookie_name.clone(),
-            vary_value: self.vary_value.clone(),
+            tags: self.meta.tags.clone(),
+            vary_cookie_name: self.meta.vary_cookie_name.clone(),
+            vary_value: self.meta.vary_value.clone(),
             scope: self.scope,
             stored_at: std::time::Instant::now(),
             ttl: self.ttl,
             swr: self.swr,
             sie: self.sie,
         };
-        encode_meta(&self.key, &entry)
+        encode_meta(&self.meta.key, &entry)
     }
 }
 
@@ -2135,78 +1887,10 @@ pub mod fuzzing {
             self.body_len
         }
 
-        pub fn encode_meta(&self) -> std::io::Result<Vec<u8>> {
+        pub fn encode_meta(&self) -> std::io::Result<bytes::Bytes> {
             self.decoded.encode_meta()
         }
     }
-}
-
-fn read_static_meta_file_with_metadata(
-    mut f: fs::File,
-    path: &Path,
-    md: fs::Metadata,
-) -> Result<ScannedStaticEntry, ReadError> {
-    // Static metadata is only parsed from freshly opened descriptors.
-    let file_len = md.len();
-    let mut header = [0u8; HEADER_LEN as usize];
-    f.read_exact(&mut header)?;
-    let (meta_len, body_len) = validate_header(&header, HEADER_LEN, file_len)?;
-    let disk_total = allocated_bytes_from_metadata(&md, file_len);
-    let flags = u16::from_le_bytes([header[6], header[7]]);
-    if flags & FLAG_STATIC == 0 {
-        return Err(ReadError::Corrupt("not a static entry"));
-    }
-
-    let mut meta = vec![0u8; meta_len as usize];
-    f.read_exact(&mut meta)?;
-    // (security #260) Uniform tag location: header[64..80] over [0..64] || meta.
-    if !verify_integrity(&header[64..80], &header[..64], &meta) {
-        return Err(ReadError::Corrupt("integrity tag mismatch"));
-    }
-    let mut c = Cursor { buf: &meta, pos: 0 };
-
-    let vhost_id = c.u32()?;
-    let cache_path = c.string()?;
-    let source_path = PathBuf::from(c.string()?);
-    let file_id = FileId {
-        size: c.u64()?,
-        mtime_secs: c.u64()?,
-        mtime_nanos: c.u32()?,
-        inode: c.u64()?,
-        change: if &header[16..20] == b"FID1" {
-            let mut stamp = Cursor {
-                buf: &header[20..40],
-                pos: 0,
-            };
-            Some(crate::store::FileChange {
-                device: stamp.u64()?,
-                seconds: stamp.u64()? as i64,
-                nanos: stamp.u32()?,
-            })
-        } else {
-            None
-        },
-    };
-    let content_type = Arc::<str>::from(c.string()?);
-    let etag = c.string()?;
-    let last_modified = c.string()?;
-    if c.pos != meta.len() {
-        return Err(ReadError::Corrupt("trailing bytes in static meta block"));
-    }
-
-    Ok(ScannedStaticEntry {
-        vhost_id,
-        cache_path,
-        source_path,
-        file_id,
-        content_type,
-        etag,
-        last_modified,
-        body_len,
-        meta_len,
-        disk_total,
-        path: path.to_path_buf(),
-    })
 }
 
 /// FNV-1a-64 over the canonical key fields (house style — same family as
@@ -2271,160 +1955,143 @@ pub fn key_hash_ref_with_prefix(key: &crate::key::PageCacheKeyRef<'_>, prefix: u
     if h == u64::MAX { 0 } else { h }
 }
 
-pub fn static_key_hash(vhost_id: u32, path: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-        h ^= 0xFF;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    };
-    eat(&vhost_id.to_le_bytes());
-    eat(path.as_bytes());
-    if h == u64::MAX {
-        h = 0;
-    }
-    h
-}
-
-fn with_meta_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    const MAX_DISK_META_SCRATCH: usize = 64 * 1024;
-    thread_local! {
-        static DISK_META_SCRATCH: std::cell::RefCell<Vec<u8>> =
-            std::cell::RefCell::new(Vec::with_capacity(4096));
-    }
-    DISK_META_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut buf) => {
-            buf.clear();
-            let res = f(&mut buf);
-            if buf.capacity() > MAX_DISK_META_SCRATCH {
-                *buf = Vec::new();
-            }
-            res
-        }
-        Err(_) => {
-            let mut buf = Vec::with_capacity(4096);
-            f(&mut buf)
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_meta_fields_into<'a>(
-    m: &mut Vec<u8>,
-    key: &PageCacheKey,
-    identity: &str,
-    vary_cookie_name: &str,
-    vary_value: &str,
-    tags: &[Arc<str>],
-    header_count: usize,
-    headers: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
-) -> io::Result<()> {
-    if tags.len() > u16::MAX as usize || header_count > u16::MAX as usize {
+/// Serialize a page entry's metadata block: its key, identity, vary discriminant, tags and
+/// headers, in one exact-size allocation. The index keeps these bytes in RAM and the file
+/// tier writes the same bytes behind the container header, which carries the private owner
+/// of the key along with the status, scope and lifetimes.
+pub(crate) fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Bytes> {
+    let (tags, headers) = (&entry.tags, &entry.headers);
+    if tags.len() > u16::MAX as usize || headers.len() > u16::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "tag/header count over format bound",
         ));
     }
-    // Compute the exact encoded length before copying. This also rejects an
-    // oversized entry without growing a multi-megabyte scratch allocation.
-    let fixed = 4 + 1 + 2 + 2;
-    let fields = [
-        key.host.len(),
-        key.path.len(),
-        key.normalized_query.len(),
-        key.vary_value.len(),
-        identity.len(),
-        vary_cookie_name.len(),
-        vary_value.len(),
+    let strings = [
+        &key.host,
+        &key.path,
+        &key.normalized_query,
+        &key.vary_value,
+        &entry.identity,
+        &entry.vary_cookie_name,
+        &entry.vary_value,
     ];
-    let length = fields
-        .into_iter()
+    // Compute the exact encoded length before copying. This also rejects an
+    // oversized entry without a multi-megabyte allocation.
+    let fixed = 4 + 1 + 2 + 2usize;
+    let length = strings
+        .iter()
+        .map(|s| s.len())
         .chain(tags.iter().map(|s| s.len()))
-        .chain(headers.clone().flat_map(|(n, v)| [n.len(), v.len()]))
-        .fold(fixed as usize, |sum, n| {
-            sum.saturating_add(4).saturating_add(n)
-        });
+        .chain(
+            headers
+                .iter()
+                .flat_map(|(n, v)| [n.as_str().len(), v.len()]),
+        )
+        .fold(fixed, |sum, n| sum.saturating_add(4).saturating_add(n));
     if length > MAX_META_LEN as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "meta block over format bound",
         ));
     }
-    m.clear();
-    if m.capacity() < length {
-        m.reserve(length - m.len());
-    }
+    let mut m = Vec::with_capacity(length);
     m.extend_from_slice(&key.vhost_id.to_le_bytes());
     m.push(key.secure as u8);
-    push_lp(m, key.host.as_bytes());
-    push_lp(m, key.path.as_bytes());
-    push_lp(m, key.normalized_query.as_bytes());
-    push_lp(m, key.vary_value.as_bytes());
-    push_lp(m, identity.as_bytes());
-    push_lp(m, vary_cookie_name.as_bytes());
-    push_lp(m, vary_value.as_bytes());
+    for s in strings {
+        push_lp(&mut m, s.as_bytes());
+    }
     m.extend_from_slice(&(tags.len() as u16).to_le_bytes());
     for t in tags {
-        push_lp(m, t.as_bytes());
+        push_lp(&mut m, t.as_bytes());
     }
-    m.extend_from_slice(&(header_count as u16).to_le_bytes());
+    m.extend_from_slice(&(headers.len() as u16).to_le_bytes());
     for (n, v) in headers {
-        push_lp(m, n.as_bytes());
-        push_lp(m, v);
+        push_lp(&mut m, n.as_str().as_bytes());
+        push_lp(&mut m, v.as_bytes());
     }
     debug_assert_eq!(m.len(), length);
-    Ok(())
+    Ok(Bytes::from(m))
 }
 
-#[cfg(test)]
-fn encode_meta(key: &PageCacheKey, entry: &CachedResponse) -> io::Result<Vec<u8>> {
-    let mut m = Vec::new();
-    encode_meta_fields_into(
-        &mut m,
-        key,
-        &entry.identity,
-        &entry.vary_cookie_name,
-        &entry.vary_value,
-        &entry.tags,
-        entry.headers.len(),
-        entry
-            .headers
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_bytes())),
-    )?;
-    Ok(m)
+/// A page entry's metadata block, decoded.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PageMeta {
+    pub key: PageCacheKey,
+    pub identity: String,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub tags: Vec<Arc<str>>,
+    pub vary_cookie_name: String,
+    pub vary_value: String,
 }
 
-fn encode_static_meta(
-    vhost_id: u32,
-    cache_path: &str,
-    source_path: &Path,
-    file_id: FileId,
-    content_type: &str,
-    etag: &str,
-    last_modified: &str,
-) -> io::Result<Vec<u8>> {
-    let mut m = Vec::with_capacity(256);
-    m.extend_from_slice(&vhost_id.to_le_bytes());
-    push_lp(&mut m, cache_path.as_bytes());
-    push_lp(&mut m, source_path.to_string_lossy().as_bytes());
-    m.extend_from_slice(&file_id.size.to_le_bytes());
-    m.extend_from_slice(&file_id.mtime_secs.to_le_bytes());
-    m.extend_from_slice(&file_id.mtime_nanos.to_le_bytes());
-    m.extend_from_slice(&file_id.inode.to_le_bytes());
-    push_lp(&mut m, content_type.as_bytes());
-    push_lp(&mut m, etag.as_bytes());
-    push_lp(&mut m, last_modified.as_bytes());
-    if m.len() as u64 > MAX_META_LEN as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "static meta block over format bound",
-        ));
+/// Decode a whole block. `private_owner` is the one field of the key it does not hold.
+pub(crate) fn decode_meta(meta: &[u8], private_owner: u64) -> Result<PageMeta, ReadError> {
+    let mut c = Cursor { buf: meta, pos: 0 };
+    let (key, identity) = c.key_and_identity(private_owner)?;
+    let (key, identity) = (key.to_owned(), identity.to_owned());
+    let vary_cookie_name = c.string()?;
+    let vary_value = c.string()?;
+    let tag_count = c.u16()?;
+    let mut tags = Vec::with_capacity(tag_count as usize);
+    for _ in 0..tag_count {
+        tags.push(Arc::<str>::from(c.text()?));
     }
-    Ok(m)
+    let header_count = c.u16()?;
+    let mut headers = Vec::with_capacity(header_count as usize);
+    for _ in 0..header_count {
+        let name =
+            HeaderName::from_bytes(c.lp()?).map_err(|_| ReadError::Corrupt("bad header name"))?;
+        let value =
+            HeaderValue::from_bytes(c.lp()?).map_err(|_| ReadError::Corrupt("bad header value"))?;
+        headers.push((name, value));
+    }
+    if c.pos != meta.len() {
+        return Err(ReadError::Corrupt("trailing bytes in meta block"));
+    }
+    Ok(PageMeta {
+        key,
+        identity,
+        headers,
+        tags,
+        vary_cookie_name,
+        vary_value,
+    })
+}
+
+/// The key and identity at the front of a block, borrowed from it. What follows them is not
+/// checked, so this is only for the block of a resident entry, which was encoded here or
+/// decoded in full by the boot scan.
+pub(crate) fn meta_identity(
+    meta: &[u8],
+    private_owner: u64,
+) -> Result<(PageCacheKeyRef<'_>, &str), ReadError> {
+    Cursor { buf: meta, pos: 0 }.key_and_identity(private_owner)
+}
+
+/// A valid block cut into what precedes its headers and the header lines, each a name and a
+/// value with their lengths.
+pub(crate) fn header_lines(meta: &[u8]) -> Result<(&[u8], Vec<&[u8]>), ReadError> {
+    let mut c = Cursor { buf: meta, pos: 0 };
+    c.key_and_identity(0)?;
+    // The vary cookie's name and value, then the tags.
+    c.lp()?;
+    c.lp()?;
+    for _ in 0..c.u16()? {
+        c.lp()?;
+    }
+    let count = c.u16()?;
+    let (front, mut rest) = meta.split_at(c.pos);
+    let mut lines = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut c = Cursor { buf: rest, pos: 0 };
+        c.lp()?;
+        c.lp()?;
+        let (line, after) = rest.split_at(c.pos);
+        lines.push(line);
+        rest = after;
+    }
+    Ok((front, lines))
 }
 
 /// The validation invariant: magic + version + `file size == 64 + meta + body`.
@@ -2559,15 +2226,11 @@ fn ms_u64(d: Duration) -> u64 {
 }
 
 fn parse_seq(name: &str) -> Option<u64> {
-    parse_seq_ext(name, ".pc")
+    name.strip_suffix(".pc")?.split_once('-')?.1.parse().ok()
 }
 
 pub fn page_file_seq(path: &Path) -> Option<u64> {
     parse_seq(path.file_name()?.to_str()?)
-}
-
-fn parse_seq_ext(name: &str, suffix: &str) -> Option<u64> {
-    name.strip_suffix(suffix)?.split_once('-')?.1.parse().ok()
 }
 
 #[cfg(test)]
@@ -2623,17 +2286,30 @@ impl<'a> Cursor<'a> {
     fn u32(&mut self) -> Result<u32, ReadError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64, ReadError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
     fn lp(&mut self) -> Result<&'a [u8], ReadError> {
         let len = self.u32()? as usize;
         self.take(len)
     }
+    fn text(&mut self) -> Result<&'a str, ReadError> {
+        std::str::from_utf8(self.lp()?).map_err(|_| ReadError::Corrupt("non-utf8 string field"))
+    }
     fn string(&mut self) -> Result<String, ReadError> {
-        std::str::from_utf8(self.lp()?)
-            .map(str::to_owned)
-            .map_err(|_| ReadError::Corrupt("non-utf8 string field"))
+        self.text().map(str::to_owned)
+    }
+    fn key_and_identity(
+        &mut self,
+        private_owner: u64,
+    ) -> Result<(PageCacheKeyRef<'a>, &'a str), ReadError> {
+        let key = PageCacheKeyRef {
+            vhost_id: self.u32()?,
+            secure: self.u8()? != 0,
+            host: self.text()?,
+            path: self.text()?,
+            normalized_query: self.text()?,
+            vary_value: self.text()?,
+            private_owner,
+        };
+        Ok((key, self.text()?))
     }
 }
 
@@ -2703,6 +2379,21 @@ mod tests {
         }
     }
 
+    fn prepare(ds: &DiskStore, body: &[u8]) -> PreparedEntry {
+        let e = entry(PageScope::Public);
+        let head = EntryHead {
+            status: e.status,
+            scope: e.scope,
+            dict_gen: 0,
+            stored_unix_ms: 100,
+            ttl: e.ttl,
+            swr: e.swr,
+            sie: e.sie,
+        };
+        let meta = encode_meta(&key(), &e).unwrap();
+        ds.prepare_entry(&key(), &meta, &head, body).unwrap()
+    }
+
     fn store() -> (tempfile::TempDir, DiskStore) {
         let td = tempfile::tempdir().unwrap();
         let ds = DiskStore::open(td.path()).unwrap();
@@ -2721,27 +2412,24 @@ mod tests {
     #[test]
     fn boot_scans_preserve_old_but_live_prepared_files() {
         let (_td, store) = store();
-        for ext in [".pc", ".sc"] {
-            let prepared = store
-                .prepare_container(format!("{:016x}", key_hash(&key())), ext, 4, |file| {
-                    file.write_all(b"live")
-                })
-                .unwrap();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&prepared.boot_registration.as_ref().unwrap().path)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH)
-                .unwrap();
-            assert_eq!(store.scan(|_| true).tmp_removed, 0);
-            assert_eq!(store.scan_static(|_| true).tmp_removed, 0);
-            let temporary = prepared.boot_registration.as_ref().unwrap().path.clone();
-            assert!(temporary.exists());
-            let (published, _) = store.publish_entry(prepared).unwrap();
-            assert!(published.exists());
-            assert!(!temporary.exists());
-            assert!(store.live_tmp_files.lock().is_empty());
-        }
+        let prepared = store
+            .prepare_container(format!("{:016x}", key_hash(&key())), 4, |file| {
+                file.write_all(b"live")
+            })
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&prepared.boot_registration.as_ref().unwrap().path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(store.scan(|_| true).tmp_removed, 0);
+        let temporary = prepared.boot_registration.as_ref().unwrap().path.clone();
+        assert!(temporary.exists());
+        let (published, _) = store.publish_entry(prepared).unwrap();
+        assert!(published.exists());
+        assert!(!temporary.exists());
+        assert!(store.live_tmp_files.lock().is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -2813,26 +2501,6 @@ mod tests {
             }
             directory = path.parent();
         }
-
-        let source = root.join("source.css");
-        fs::write(&source, b"body").unwrap();
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-        let (static_path, _) = ds
-            .write_static_entry(
-                1,
-                "/style.css",
-                &source,
-                FileId::stat(&source).unwrap(),
-                "text/css",
-                "etag",
-                "date",
-                b"body",
-            )
-            .unwrap();
-        assert_eq!(
-            fs::metadata(static_path).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
 
         ds.write_purge_stamp(2).unwrap();
         ds.append_tag_purge_stamp(3, 4).unwrap();
@@ -3019,7 +2687,7 @@ mod tests {
     }
 
     #[test]
-    fn page_and_static_scans_repeat_without_shared_directory_offsets() {
+    fn scans_repeat_without_shared_directory_offsets() {
         let td = tempfile::tempdir().unwrap();
         {
             let store = DiskStore::open(td.path()).unwrap();
@@ -3032,79 +2700,33 @@ mod tests {
                     1_750_000_000_123,
                 )
                 .unwrap();
-            let source = td.path().join("source.css");
-            fs::write(&source, b"persisted static").unwrap();
-            store
-                .write_static_entry(
-                    1,
-                    "/style.css",
-                    &source,
-                    FileId::stat(&source).unwrap(),
-                    "text/css",
-                    "etag",
-                    "date",
-                    b"persisted static",
-                )
-                .unwrap();
         }
 
         let restarted = DiskStore::open(td.path()).unwrap();
         for _ in 0..2 {
             assert_eq!(restarted.scan(|_| true).loaded, 1);
-            assert_eq!(
-                restarted
-                    .scan_static(|e| {
-                        assert_eq!(e.file_id, FileId::stat(&e.source_path).unwrap());
-                        true
-                    })
-                    .loaded,
-                1
-            );
         }
     }
 
     #[test]
-    fn legacy_static_record_without_change_time_is_stale_on_scan() {
-        let (td, disk) = store();
-        let source = td.path().join("legacy.css");
-        fs::write(&source, b"current").unwrap();
-        let mut old = FileId::stat(&source).unwrap();
-        old.change = None;
-        disk.write_static_entry(
-            1,
-            "/legacy.css",
-            &source,
-            old,
-            "text/css",
-            "etag",
-            "date",
-            b"earlier",
-        )
-        .unwrap();
-        drop(disk);
-        let restarted = DiskStore::open(td.path()).unwrap();
-        let scanned = restarted.scan_static(|entry| {
-            assert!(entry.file_id.change.is_none());
-            entry.file_id == FileId::stat(&entry.source_path).unwrap()
-        });
-        assert_eq!(scanned.loaded, 0);
-        assert_eq!(scanned.rejected, 1);
-        assert_eq!(scanned.corrupt_removed, 0);
+    fn a_scan_removes_static_files_of_an_earlier_version() {
+        let (td, ds) = store();
+        let (page, _) = ds
+            .write_entry(&key(), &entry(PageScope::Public), 0, b"page", 100)
+            .unwrap();
+        let old = page.with_extension("sc");
+        fs::write(&old, b"HJPC").unwrap();
+        drop(ds);
+        let sum = DiskStore::open(td.path()).unwrap().scan(|_| true);
+        assert_eq!((sum.loaded, sum.rejected, sum.corrupt_removed), (1, 1, 0));
+        assert!(page.exists() && !old.exists());
     }
 
     #[test]
     fn prepared_entry_clone_is_rewound_before_metadata_parse() {
         let _probe_guard = META_REWIND_PROBE_LOCK.lock();
         let (td, store) = store();
-        let prepared = store
-            .prepare_entry(
-                &key(),
-                &entry(PageScope::Public),
-                0,
-                b"prepared body",
-                1_750_000_000_123,
-            )
-            .unwrap();
+        let prepared = prepare(&store, b"prepared body");
 
         *META_REWIND_PROBE_ROOT.lock() = Some(td.path().to_path_buf());
         META_REWIND_CALLS.store(0, Ordering::Relaxed);
@@ -3227,11 +2849,12 @@ mod tests {
         let got = read_meta(&path).expect("read_meta");
         assert_eq!(got.key, k);
         assert_eq!(got.status, 200);
-        assert_eq!(got.identity, e.identity);
-        assert_eq!(got.headers, e.headers);
         assert_eq!(got.dict_gen, 42);
         assert_eq!(got.tags, e.tags);
-        assert_eq!(got.vary_cookie_name, "xf_style_id");
+        let meta = decode_meta(&got.meta, 0).unwrap();
+        assert_eq!(meta.identity, e.identity);
+        assert_eq!(meta.headers, e.headers);
+        assert_eq!(meta.vary_cookie_name, "xf_style_id");
         assert_eq!(got.scope, PageScope::Public);
         assert_eq!(got.stored_unix_ms, 1_750_000_000_123);
         assert_eq!(got.ttl, Duration::from_secs(900));
@@ -3541,9 +3164,7 @@ mod tests {
         ds.finish_boot_scan();
         let write = |bytes: &[u8]| {
             ds.seq.store(100, Ordering::Relaxed);
-            let prepared = ds
-                .prepare_entry(&key(), &entry(PageScope::Public), 0, bytes, 10)
-                .unwrap();
+            let prepared = prepare(&ds, bytes);
             assert!(prepared.boot_registration.is_none());
             let tmp = prepared.dir.join(&prepared.tmp_name);
             let (path, _) = ds.publish_using(prepared, false).unwrap();
@@ -3560,15 +3181,7 @@ mod tests {
     #[test]
     fn uncommitted_prepared_entry_cannot_resurrect_after_restart() {
         let (td, ds) = store();
-        let prepared = ds
-            .prepare_entry(
-                &key(),
-                &entry(PageScope::Public),
-                0,
-                b"pre-purge-render",
-                100,
-            )
-            .unwrap();
+        let prepared = prepare(&ds, b"pre-purge-render");
         let tmp = prepared.dir.join(&prepared.tmp_name);
         assert!(tmp.exists());
         assert_eq!(
@@ -3609,6 +3222,112 @@ mod tests {
             }
         );
         assert_eq!(got.key.private_owner, 0xDEAD_BEEF_CAFE_F00D);
+    }
+
+    /// The container byte for byte. A file written by any earlier build of this version has
+    /// to load, and an earlier build has to load what this one writes.
+    #[test]
+    fn container_bytes_are_stable() {
+        let golden: Vec<u8> = [
+            // magic, version, private flag
+            &b"HJPC\x03\x00\x01\x00"[..],
+            // metadata and body length
+            b"\xf5\x00\x00\x00\x0b\x00\x00\x00",
+            // status, reserved, dictionary generation
+            b"\xc8\x00\x00\x00*\x00\x00\x00",
+            // stored, ttl, swr, sie in ms
+            b"{\xdc t\x97\x01\x00\x00\xa0\xbb\x0d\x00\x00\x00\x00\x00`\xea\x00\x00\x00\x00\x00\x00\x80\xee6\x00\x00\x00\x00\x00",
+            // private owner
+            b"c\x00\x00\x00\x00\x00\x00\x00",
+            // tag: no key is installed
+            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            // vhost, secure
+            b"\x07\x00\x00\x00\x01",
+            // host
+            b"\x0d\x00\x00\x00forum.example",
+            // path
+            b"\x13\x00\x00\x00/threads/example.1/",
+            // query
+            b"\x06\x00\x00\x00page=2",
+            // vary value of the key
+            b"\x0d\x00\x00\x00xf_style_id=3",
+            // identity
+            b"'\x00\x00\x00https\nforum.example\n/threads/example.1/",
+            // vary cookie
+            b"\x0b\x00\x00\x00xf_style_id",
+            // vary value
+            b"\x0d\x00\x00\x00xf_style_id=3",
+            // tags
+            b"\x02\x00\x04\x00\x00\x00T123\x05\x00\x00\x00forum",
+            // headers
+            b"\x02\x00",
+            b"\x0c\x00\x00\x00content-type\x18\x00\x00\x00text/html; charset=utf-8",
+            b"\x0f\x00\x00\x00x-frame-options\n\x00\x00\x00SAMEORIGIN",
+            // body
+            b"golden body",
+        ]
+        .concat();
+        let (td, ds) = store();
+        let mut k = key();
+        k.private_owner = 99;
+        let e = entry(PageScope::Private { owner_hash: 99 });
+        let (written, _) = ds
+            .write_entry(&k, &e, 42, b"golden body", 1_750_000_000_123)
+            .unwrap();
+        assert_eq!(fs::read(&written).unwrap(), golden);
+
+        let inherited = td.path().join("0000000000000000-9.pc");
+        fs::write(&inherited, &golden).unwrap();
+        let got = read_meta(&inherited).unwrap();
+        let meta = decode_meta(&got.meta, 99).unwrap();
+        assert_eq!((&got.key, &got.tags), (&meta.key, &meta.tags));
+        assert_eq!((got.key, meta.identity), (k, e.identity));
+        assert_eq!((meta.headers, got.tags), (e.headers, e.tags));
+        assert_eq!(
+            (meta.vary_cookie_name, meta.vary_value),
+            (e.vary_cookie_name, e.vary_value)
+        );
+        assert_eq!((got.status, got.scope), (200, e.scope));
+        assert_eq!((got.dict_gen, got.stored_unix_ms), (42, 1_750_000_000_123));
+        assert_eq!((got.ttl, got.swr, got.sie), (e.ttl, e.swr, e.sie));
+        assert_eq!(got.body_len, 11);
+    }
+
+    /// An owner whose hash is 0 is still an owner: the scope is a flag of its own.
+    #[test]
+    fn a_private_entry_with_owner_zero_stays_private() {
+        let (_td, ds) = store();
+        let scope = PageScope::Private { owner_hash: 0 };
+        let (path, _) = ds
+            .write_entry(&key(), &entry(scope), 0, b"private", 1)
+            .unwrap();
+        assert_eq!(read_meta(&path).unwrap().scope, scope);
+    }
+
+    #[test]
+    fn a_block_yields_its_key_and_identity_and_fails_closed_when_damaged() {
+        let k = PageCacheKey {
+            vhost_id: 193,
+            secure: false,
+            host: "alias.example".into(),
+            path: "/a/b/".into(),
+            normalized_query: "a=b".into(),
+            vary_value: "lang=es".into(),
+            private_owner: 42,
+        };
+        let e = entry(PageScope::Private { owner_hash: 42 });
+        let meta = encode_meta(&k, &e).unwrap();
+        assert_eq!(
+            meta_identity(&meta, 42).unwrap(),
+            (k.as_ref(), e.identity.as_str())
+        );
+        assert_eq!(decode_meta(&meta, 42).unwrap().key, k);
+
+        for len in 0..meta.len() {
+            assert!(decode_meta(&meta[..len], 42).is_err(), "cut at {len}");
+        }
+        assert!(meta_identity(&meta[..40], 42).is_err());
+        assert!(decode_meta(&[&meta[..], b"x"].concat(), 42).is_err());
     }
 
     #[test]
@@ -3752,7 +3471,6 @@ mod tests {
             "the entry that is not a directory is counted, the missing one is not"
         );
         assert_eq!(sum.loaded, 1, "the walk carries on past it");
-        assert_eq!(restarted.scan_static(|_| true).dir_errors, 1);
     }
 
     #[test]
@@ -3769,40 +3487,12 @@ mod tests {
                 100,
             )
             .unwrap();
-        let old_source = td.path().join("old-static-source");
-        fs::write(&old_source, b"old-static").unwrap();
-        let (old_static, _) = inherited
-            .write_static_entry(
-                1,
-                "/old.css",
-                &old_source,
-                FileId::stat(&old_source).unwrap(),
-                "text/css",
-                "old-etag",
-                "old-date",
-                b"old-static",
-            )
-            .unwrap();
 
         let current = store_with_seq(td.path(), 100, 100);
         let mut live_key = key();
         live_key.path = "/live/".into();
         let (live_page, _) = current
             .write_entry(&live_key, &entry(PageScope::Public), 0, b"live-page", 200)
-            .unwrap();
-        let live_source = td.path().join("live-static-source");
-        fs::write(&live_source, b"live-static").unwrap();
-        let (live_static, _) = current
-            .write_static_entry(
-                1,
-                "/live.css",
-                &live_source,
-                FileId::stat(&live_source).unwrap(),
-                "text/css",
-                "live-etag",
-                "live-date",
-                b"live-static",
-            )
             .unwrap();
 
         let page_keys = Mutex::new(Vec::new());
@@ -3813,16 +3503,7 @@ mod tests {
         assert_eq!(page_sum.loaded, 1);
         assert_eq!(*page_keys.lock(), vec![inherited_key]);
 
-        let static_paths = Mutex::new(Vec::new());
-        let static_sum = current.scan_static(|e| {
-            static_paths.lock().push(e.cache_path.clone());
-            true
-        });
-        assert_eq!(static_sum.loaded, 1);
-        assert_eq!(*static_paths.lock(), vec!["/old.css"]);
-
-        assert!(old_page.exists() && old_static.exists());
-        assert!(live_page.exists() && live_static.exists());
+        assert!(old_page.exists() && live_page.exists());
     }
 
     #[test]
@@ -4108,20 +3789,22 @@ mod tests {
             fs::write(path, &bytes).unwrap();
             match (read_meta(path), decode_container_file(&bytes)) {
                 (Ok(scanned), Ok((decoded, meta_len, body_len))) => {
-                    prop_assert_eq!((scanned.meta_len, scanned.body_len), (meta_len, body_len));
+                    prop_assert_eq!(scanned.body_len, body_len);
                     prop_assert_eq!(
                         HEADER_LEN + u64::from(meta_len) + u64::from(body_len),
                         bytes.len() as u64
                     );
+                    let start = HEADER_LEN as usize;
+                    let block = start..start + meta_len as usize;
+                    prop_assert_eq!(&scanned.meta[..], &bytes[block.clone()]);
+                    let meta = decode_meta(&scanned.meta, scanned.key.private_owner)
+                        .map_err(reason)
+                        .unwrap();
+                    prop_assert_eq!((&scanned.key, &scanned.tags), (&meta.key, &meta.tags));
                     let from_file = DecodedContainer {
-                        key: scanned.key,
+                        meta,
                         status: scanned.status,
-                        identity: scanned.identity,
-                        headers: scanned.headers,
                         dict_gen: scanned.dict_gen,
-                        tags: scanned.tags,
-                        vary_cookie_name: scanned.vary_cookie_name,
-                        vary_value: scanned.vary_value,
                         scope: scanned.scope,
                         stored_unix_ms: scanned.stored_unix_ms,
                         ttl: scanned.ttl,
@@ -4132,8 +3815,7 @@ mod tests {
 
                     let meta = decoded.encode_meta().unwrap();
                     prop_assert_eq!(meta.len(), meta_len as usize);
-                    let start = HEADER_LEN as usize;
-                    bytes[start..start + meta.len()].copy_from_slice(&meta);
+                    bytes[block].copy_from_slice(&meta);
                     let (again, ..) = decode_container_file(&bytes).map_err(reason).unwrap();
                     prop_assert_eq!(&again, &decoded);
                     prop_assert_eq!(again.encode_meta().unwrap(), meta);

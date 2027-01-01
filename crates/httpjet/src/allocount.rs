@@ -13,15 +13,18 @@ use std::sync::atomic::AtomicU64;
 #[cfg(feature = "allocount")]
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "allocount")]
+pub(crate) mod ownership;
+
 /// Total `alloc`/`alloc_zeroed`/`realloc` calls since process start (or last
 /// `/__alloc-count?reset`). Only advances when [`Counting`] is the active global
 /// allocator (i.e. under `--features allocount`); inert otherwise. Frees aren't
 /// counted — the campaign metric is allocation *calls per request*.
 pub static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// mimalloc, instrumented to count allocation calls. A zero-cost passthrough to
-/// `mimalloc::MiMalloc` plus one `Relaxed` atomic increment on each allocating call.
-/// Only compiled when wired as the global allocator (`--features allocount`).
+/// Measurement-only mimalloc wrapper. Each allocating call increments the
+/// counter. Ownership sampling remains inactive until explicitly started
+/// through the authenticated diagnostic in this feature build.
 #[cfg(feature = "allocount")]
 pub struct Counting;
 
@@ -30,20 +33,30 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        unsafe { mimalloc::MiMalloc.alloc(layout) }
+        let ptr = unsafe { mimalloc::MiMalloc.alloc(layout) };
+        ownership::allocated(ptr, layout.size());
+        ptr
     }
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        ownership::released(ptr);
         unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
     }
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        let ptr = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+        ownership::allocated(ptr, layout.size());
+        ptr
     }
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+        // End the old observation before an address can be reused. This measures
+        // time to the realloc attempt, including when it grows in place.
+        ownership::released(ptr);
+        let next = unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) };
+        ownership::allocated(next, new_size);
+        next
     }
 }

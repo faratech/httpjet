@@ -31,7 +31,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use memmap2::{MmapOptions, MmapRaw};
@@ -1185,93 +1185,138 @@ impl DialBreaker {
     }
 }
 
-/// One idle, re-poolable connection: the socket, when it became idle, and the
+/// The socket of a parked connection. One that a Tokio request parked stays registered with
+/// the reactor, so the next Tokio request needs no `epoll_ctl`.
+enum IdleSocket {
+    Tokio(UnixStream),
+    Plain(StdUnixStream),
+}
+
+impl IdleSocket {
+    fn into_std(self) -> io::Result<StdUnixStream> {
+        match self {
+            Self::Tokio(stream) => stream.into_std(),
+            Self::Plain(stream) => Ok(stream),
+        }
+    }
+
+    fn into_tokio(self) -> io::Result<UnixStream> {
+        match self {
+            Self::Tokio(stream) => Ok(stream),
+            Self::Plain(stream) => {
+                stream.set_nonblocking(true)?;
+                UnixStream::from_std(stream)
+            }
+        }
+    }
+}
+
+impl AsRawFd for IdleSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::Tokio(stream) => stream.as_raw_fd(),
+            Self::Plain(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+/// One idle, re-poolable connection: the socket, its worker, when it became idle, and the
 /// pool generation it was pooled against.
 struct IdleEntry {
-    stream: UnixStream,
-    worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
-    since: Instant,
-    generation: u64,
-}
-
-/// One parked on-core connection; its socket is outside the Tokio reactor.
-struct MonoioIdleEntry {
-    stream: StdUnixStream,
+    socket: IdleSocket,
     worker: MonoioWorker,
-    worker_pid_hint: Option<u32>,
     since: Instant,
     generation: u64,
 }
 
-/// Shared Tokio idle queue paired with an atomic length + park epoch so
-/// `pop_any_idle` can skip locking all 17 idle mutexes when the pool is empty.
-struct TokioIdleQueue {
-    queue: Mutex<VecDeque<IdleEntry>>,
-    count: AtomicUsize,
-    park_epoch: AtomicU64,
+/// Idle lists of the serving cores. Each core parks on its own list and cache line.
+const CORE_LISTS: usize = 16;
+/// The idle list of Tokio requests.
+const TOKIO_LIST: usize = CORE_LISTS;
+
+#[repr(align(64))]
+struct IdleList(Mutex<VecDeque<IdleEntry>>);
+
+/// All parked connections of a pool, each list newest last. Every request can take one from
+/// any list, so that no side keeps lsphp children the other one waits for (#896).
+struct IdleSet {
+    lists: [IdleList; CORE_LISTS + 1],
+    /// Bit `i` is set while list `i` holds a connection. It changes only under that list's
+    /// lock, before the unlock.
+    mask: AtomicU32,
 }
 
-impl TokioIdleQueue {
-    fn new() -> Self {
+impl IdleSet {
+    fn new(max_conns: usize) -> Self {
+        let capacity = (max_conns / CORE_LISTS).max(2);
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            count: AtomicUsize::new(0),
-            park_epoch: AtomicU64::new(0),
+            lists: std::array::from_fn(|_| IdleList(Mutex::new(VecDeque::with_capacity(capacity)))),
+            mask: AtomicU32::new(0),
         }
     }
 
-    fn lock(&self) -> TokioIdleGuard<'_> {
-        TokioIdleGuard {
-            guard: self.queue.lock(),
-            count: &self.count,
-            park_epoch: &self.park_epoch,
-            before_len: None,
+    fn lock(&self, list: usize) -> IdleGuard<'_> {
+        let entries = self.lists[list].0.lock();
+        IdleGuard {
+            occupied: !entries.is_empty(),
+            entries,
+            mask: &self.mask,
+            bit: 1 << list,
         }
     }
 
-    #[inline]
-    fn len_relaxed(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+    /// Take out every connection for which `unwanted` is true.
+    fn remove(&self, mut unwanted: impl FnMut(&IdleEntry) -> bool) -> Vec<IdleEntry> {
+        let mut removed = Vec::new();
+        let mask = self.mask.load(Ordering::Acquire);
+        for list in (0..self.lists.len()).filter(|list| mask & (1 << list) != 0) {
+            let mut idle = self.lock(list);
+            for _ in 0..idle.len() {
+                match idle.pop_front() {
+                    Some(entry) if unwanted(&entry) => removed.push(entry),
+                    Some(entry) => idle.push_back(entry),
+                    None => break,
+                }
+            }
+        }
+        removed
     }
 }
 
-struct TokioIdleGuard<'a> {
-    guard: parking_lot::MutexGuard<'a, VecDeque<IdleEntry>>,
-    count: &'a AtomicUsize,
-    park_epoch: &'a AtomicU64,
-    before_len: Option<usize>,
+/// A locked idle list; dropping it brings the list's mask bit up to date and unlocks it.
+struct IdleGuard<'a> {
+    entries: parking_lot::MutexGuard<'a, VecDeque<IdleEntry>>,
+    mask: &'a AtomicU32,
+    bit: u32,
+    occupied: bool,
 }
 
-impl std::ops::Deref for TokioIdleGuard<'_> {
+impl std::ops::Deref for IdleGuard<'_> {
     type Target = VecDeque<IdleEntry>;
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        &self.entries
     }
 }
 
-impl std::ops::DerefMut for TokioIdleGuard<'_> {
+impl std::ops::DerefMut for IdleGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        if self.before_len.is_none() {
-            self.before_len = Some(self.guard.len());
-        }
-        &mut self.guard
+        &mut self.entries
     }
 }
 
-impl Drop for TokioIdleGuard<'_> {
+impl Drop for IdleGuard<'_> {
     fn drop(&mut self) {
-        let len = self.guard.len();
-        self.count.store(len, Ordering::Release);
-        if self.before_len.is_some_and(|before| len > before) {
-            self.park_epoch.fetch_add(1, Ordering::Release);
-        }
+        match (self.occupied, !self.entries.is_empty()) {
+            (false, true) => self.mask.fetch_or(self.bit, Ordering::Release),
+            (true, false) => self.mask.fetch_and(!self.bit, Ordering::Release),
+            _ => return,
+        };
     }
 }
 
-/// The lsphp worker behind an on-core connection, once a family replacement made it
-/// necessary to know, plus its `\0PID` hint from Request #1 so keep-alive Request #2+
-/// never loses fast reload attribution. It stays with the socket, as a [`PooledConn`]'s does.
+/// The lsphp worker behind a connection, once a family replacement made it necessary to
+/// know, plus its `\0PID` hint from Request #1 so keep-alive Request #2+ never loses fast
+/// reload attribution. It stays with the socket.
 #[derive(Default)]
 pub struct MonoioWorker {
     retirement: Option<WorkerRetirement>,
@@ -1290,6 +1335,29 @@ impl MonoioWorker {
     /// Return the preserved worker PID hint, if any.
     pub fn pid_hint(&self) -> Option<u32> {
         self.pid_hint
+    }
+
+    /// Take `pid` as the connection's worker, or refuse it (`false`) when the connection is
+    /// already known to belong to another one.
+    fn note_pid(&mut self, pid: u32) -> bool {
+        let known = self.retirement.as_ref().map(|worker| worker.pid);
+        let same = known == Some(pid) || self.pid_hint == Some(pid);
+        if !same && (known.is_some() || self.pid_hint.is_some()) {
+            tracing::warn!(
+                worker_pid = pid,
+                "LSAPI keep-alive connection changed worker hint"
+            );
+            return false;
+        }
+        self.pid_hint = Some(pid);
+        record_known_lsphp_pid(pid);
+        true
+    }
+
+    fn attribute(&mut self, stream: &impl AsRawFd, counters: &PoolCounters) {
+        if self.retirement.is_none() {
+            self.retirement = attempt_worker_attribution(stream, self.pid_hint, counters);
+        }
     }
 }
 
@@ -1312,9 +1380,6 @@ impl MonoioPermit<'_> {
 pub struct MonoioRelease {
     pub stream: StdUnixStream,
     pub worker: MonoioWorker,
-    /// Worker PID hint parsed from lsphp's initial `STDERR` `PID:` frame so
-    /// retirement attribution avoids scanning `/proc` while holding a pool permit.
-    pub worker_pid_hint: Option<u32>,
     /// The generation snapshotted when the connection was taken.
     pub generation: u64,
     /// The serving core's idle shard.
@@ -1332,18 +1397,14 @@ pub struct LsapiPool {
     path: PathBuf,
     listener_uid: Option<u32>,
     sem: Arc<Semaphore>,
-    idle: Arc<TokioIdleQueue>,
-    /// Number of concurrent `repool_monoio` calls actively parking a socket.
-    /// Combined with `idle.park_epoch` to let `pop_any_idle` skip locking all 17
-    /// mutexes when no idle sockets exist and no park is in progress.
-    parking_active: AtomicUsize,
+    idle: IdleSet,
     init_timeout: Duration,
     max_conns: usize,
     /// Max time an idle socket may sit in the pool before it is discarded on the
     /// next acquire (lsphp PC keep-alive timeout; default 30s).
     idle_ttl: Duration,
     /// Monotonic generation; advanced by [`bump_generation`] on a master restart.
-    generation: Arc<AtomicU64>,
+    generation: AtomicU64,
     /// Cross-process generation source used by external-mode web pools. The
     /// standalone supervisor publishes only after candidate promotion; every
     /// acquire/re-pool observes it without a syscall.
@@ -1359,15 +1420,6 @@ pub struct LsapiPool {
     breaker: Option<Arc<DialBreaker>>,
     /// Peak checked-out connections since the last [`Self::take_inflight_max`].
     inflight_max: AtomicU64,
-    /// Cache-line-sharded LIFO idle UDS connections for on-core monoio LSAPI
-    /// dispatch, governed by the same `sem` (`max_conns`) permit cap so each
-    /// worker core pops/pushes its own cache line without cross-core mutex
-    /// ping-pong while remaining stealable by other workers and Tokio (#896).
-    monoio_idle: [MonoioIdleShard; MONOIO_IDLE_SHARDS],
-    /// Non-empty shard bitmap for `monoio_idle` (bit `i` = shard `i` has >= 1
-    /// parked socket), letting both monoio workers and Tokio skip empty shards
-    /// in one `Acquire` load without touching 16 mutexes.
-    monoio_idle_mask: std::sync::atomic::AtomicU16,
     /// Serving cores on which at least one request waits for a slot.
     waiting_cores: AtomicUsize,
     /// Optional handoffs for workers with no slot of their own. A sender
@@ -1375,14 +1427,7 @@ pub struct LsapiPool {
     turns: Mutex<VecDeque<tokio::sync::oneshot::Sender<PoolPermit>>>,
     turns_pending: AtomicBool,
     backlogged_cores: AtomicUsize,
-    /// The last generation the on-core shards were swept for.
-    monoio_swept: AtomicU64,
 }
-
-const MONOIO_IDLE_SHARDS: usize = 16;
-
-#[repr(align(64))]
-struct MonoioIdleShard(Mutex<Vec<MonoioIdleEntry>>);
 
 /// Default idle TTL when the config carries no `pc_keep_alive_timeout`.
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -1411,28 +1456,20 @@ impl LsapiPool {
             path: socket_path.into(),
             listener_uid: None,
             sem: Arc::new(Semaphore::new(max_conns)),
-            idle: Arc::new(TokioIdleQueue::new()),
-            parking_active: AtomicUsize::new(0),
+            idle: IdleSet::new(max_conns),
             init_timeout,
             max_conns,
             idle_ttl: DEFAULT_IDLE_TTL,
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: AtomicU64::new(0),
             external_generation: None,
             counters: Arc::new(PoolCounters::default()),
             retry_timeout: Duration::ZERO,
             breaker: None,
             inflight_max: AtomicU64::new(0),
-            monoio_idle: std::array::from_fn(|_| {
-                MonoioIdleShard(Mutex::new(Vec::with_capacity(
-                    (max_conns / MONOIO_IDLE_SHARDS).max(2),
-                )))
-            }),
-            monoio_idle_mask: std::sync::atomic::AtomicU16::new(0),
             waiting_cores: AtomicUsize::new(0),
             turns: Mutex::default(),
             turns_pending: AtomicBool::new(false),
             backlogged_cores: AtomicUsize::new(0),
-            monoio_swept: AtomicU64::new(0),
         }
     }
 
@@ -1468,7 +1505,7 @@ impl LsapiPool {
     /// standalone lsphp service.
     pub fn external_generation(mut self, source: Arc<ExternalGeneration>) -> Self {
         self.external_generation = Some(source);
-        self.refresh_external_generation();
+        self.generation();
         self
     }
 
@@ -1617,7 +1654,7 @@ impl LsapiPool {
     /// the pool slot held since that request started and `acquire_gen` the generation
     /// snapshotted then, so the socket re-pools under the same rules as a Tokio one.
     pub fn adopt_monoio(
-        &self,
+        self: &Arc<Self>,
         stream: std::os::unix::net::UnixStream,
         permit: PoolPermit,
         acquire_gen: u64,
@@ -1626,172 +1663,98 @@ impl LsapiPool {
         stream.set_nonblocking(true).map_err(PoolError::Connect)?;
         let stream = tokio::net::UnixStream::from_std(stream).map_err(PoolError::Connect)?;
         Ok(PooledConn {
+            pool: Arc::clone(self),
             stream: Some(stream),
-            worker: worker.retirement,
-            worker_pid_hint: worker.pid_hint,
-            idle: self.idle.clone(),
-            generation: self.generation.clone(),
-            external_generation: self.external_generation.clone(),
-            counters: self.counters.clone(),
+            worker,
             acquire_gen,
             _permit: Some(permit),
             reusable: false,
+            poisoned: false,
             reused: true,
         })
     }
 
-    /// Pop the newest live idle UDS socket for `generation` (LIFO), checking the
-    /// caller's local `shard` first before stealing across sibling shards or Tokio.
+    /// Take an idle connection of `generation`: the newest one of the serving core's own list,
+    /// then one of any other list.
     pub fn pop_monoio_idle_sharded(
         &self,
         shard: usize,
         generation: u64,
         now: Instant,
     ) -> Option<(StdUnixStream, MonoioWorker)> {
-        if self.idle_ttl.is_zero() {
-            return None;
-        }
+        let own = shard & (CORE_LISTS - 1);
         let mut stale = Vec::new();
-        let popped = self.pop_monoio_idle_collecting(shard, generation, now, &mut stale);
+        let taken = self.take_idle(own, generation, now, &mut stale, |entry| {
+            if !parked_recently(&entry, now) && !idle_socket_is_clean(&entry.socket) {
+                return None;
+            }
+            Some((entry.socket.into_std().ok()?, entry.worker))
+        });
         self.discard_stale(stale);
-        popped
+        taken
     }
 
-    /// [`Self::pop_monoio_idle_sharded`] that hands back the entries of another generation
-    /// it met: their workers are looked up only after the idle locks are released.
-    fn pop_monoio_idle_collecting(
+    /// Take the newest idle connection of `generation` that `accept` does not drop, from list
+    /// `own` before any other. Those of another generation go to `stale`: looking up their
+    /// workers is slow, so the caller does it with no list locked.
+    ///
+    /// The caller holds a `max_conns` slot and may dial if this returns `None`. A connection is
+    /// parked, and the bit of its list set, before its slot is given back. So whoever reads
+    /// an empty mask knows that no connection was parked at that moment: every open one
+    /// belonged to another slot, and one more stays within `max_conns`. The mask is one
+    /// atomic and a slot passes from thread to thread through the semaphore, so a later holder
+    /// of the slot cannot read the mask as it was before the connection was parked.
+    fn take_idle<T>(
         &self,
-        shard: usize,
+        own: usize,
         generation: u64,
         now: Instant,
-        stale: &mut Vec<StaleConn>,
-    ) -> Option<(StdUnixStream, MonoioWorker)> {
-        const AGED_PEEK_THRESHOLD: Duration = Duration::from_millis(50);
-        let base = shard & (MONOIO_IDLE_SHARDS - 1);
-        let base_bit = 1u16 << base;
-        // Check the caller's own cache-padded shard first (uncontended),
-        // then re-read `monoio_idle_mask` after any drained shard so a
-        // concurrent push to another shard is never missed (#896).
-        let mut try_shard = |idx: usize| -> Option<(StdUnixStream, MonoioWorker, Duration)> {
-            let mut idle = self.monoio_idle[idx].0.lock();
-            while let Some(entry) = idle.pop() {
-                if entry.generation != generation {
-                    stale.push(entry.into());
-                } else {
-                    let age = now.saturating_duration_since(entry.since);
-                    if age < self.idle_ttl {
-                        if idle.is_empty() {
-                            self.monoio_idle_mask
-                                .fetch_and(!(1u16 << idx), Ordering::Release);
-                        }
-                        return Some((
-                            entry.stream,
-                            entry.worker.with_pid_hint(entry.worker_pid_hint),
-                            age,
-                        ));
-                    }
-                }
-            }
-            self.monoio_idle_mask
-                .fetch_and(!(1u16 << idx), Ordering::Release);
-            None
-        };
+        stale: &mut Vec<IdleEntry>,
+        mut accept: impl FnMut(IdleEntry) -> Option<T>,
+    ) -> Option<T> {
         loop {
-            let mask = self.monoio_idle_mask.load(Ordering::Acquire);
+            let mask = self.idle.mask.load(Ordering::Acquire);
             if mask == 0 {
-                break;
+                return None;
             }
-            let idx = if (mask & base_bit) != 0 {
-                base
+            let list = if mask & (1 << own) != 0 {
+                own
             } else {
                 mask.trailing_zeros() as usize
             };
-            if let Some((stream, worker, age)) = try_shard(idx) {
-                if age < AGED_PEEK_THRESHOLD || is_monoio_idle_alive(&stream) {
-                    return Some((stream, worker));
-                }
-                // Aged socket already saw peer EOF / CONN_CLOSE — drop and try next.
+            if let Some(entry) = self.pop_idle(list, generation, now, stale)
+                && let Some(taken) = accept(entry)
+            {
+                return Some(taken);
             }
         }
-        // Tokio's idle list may hold a live socket (e.g. from cache priming): the two idle
-        // lists must never pin lsphp children against each other (#896).
-        while let Some((stream, worker, age)) = self.pop_any_idle(generation, now, stale) {
-            if age < AGED_PEEK_THRESHOLD || is_monoio_idle_alive(&stream) {
-                return Some((stream, worker));
-            }
-        }
-        None
     }
 
-    /// The last look before a dial, with both idle lists locked at once.
-    ///
-    /// The ordinary searches take one list after the other. In between, a request may park its
-    /// socket in the list already searched and the next one take the last socket of the other.
-    /// This slot's socket is then parked, not missing: a dial would make one connection more
-    /// than lsphp has workers, and wait for a worker until an idle connection expires.
-    fn pop_any_idle(
+    /// The newest connection of `generation` in one list that has not expired.
+    fn pop_idle(
         &self,
+        list: usize,
         generation: u64,
         now: Instant,
-        stale: &mut Vec<StaleConn>,
-    ) -> Option<(StdUnixStream, MonoioWorker, Duration)> {
-        // Lock-free empty-pool fast path: when no park is in flight, both idle
-        // counters are zero, and `park_epoch` did not advance across the check,
-        // skip acquiring all 17 mutexes (self.idle + 16 monoio_idle shards).
-        let epoch0 = self.idle.park_epoch.load(Ordering::Acquire);
-        if self.parking_active.load(Ordering::Acquire) == 0
-            && self.idle.len_relaxed() == 0
-            && self.monoio_idle_mask.load(Ordering::Acquire) == 0
-            && self.idle.park_epoch.load(Ordering::Acquire) == epoch0
+        stale: &mut Vec<IdleEntry>,
+    ) -> Option<IdleEntry> {
+        let expired =
+            |entry: &IdleEntry| now.saturating_duration_since(entry.since) >= self.idle_ttl;
+        let mut idle = self.idle.lock(list);
+        // The front holds the oldest entries: retire the expired ones, which newest-first
+        // reuse would otherwise leave behind. The periodic prune does it for the cores.
+        while list == TOKIO_LIST
+            && let Some(entry) = idle.pop_front_if(|entry| expired(entry))
         {
-            return None;
-        }
-        let mut tokio_idle = self.idle.lock();
-        let mut shards: [_; MONOIO_IDLE_SHARDS] =
-            std::array::from_fn(|idx| self.monoio_idle[idx].0.lock());
-        while let Some(entry) = tokio_idle.pop_back() {
             if entry.generation != generation {
-                stale.extend(StaleConn::from_idle(entry));
-            } else {
-                let age = now.saturating_duration_since(entry.since);
-                if age < self.idle_ttl
-                    && let Ok(stream) = entry.stream.into_std()
-                {
-                    return Some((
-                        stream,
-                        MonoioWorker {
-                            retirement: entry.worker,
-                            pid_hint: entry.worker_pid_hint,
-                        },
-                        age,
-                    ));
-                }
+                stale.push(entry);
             }
         }
-        for (idx, shard) in shards.iter_mut().enumerate() {
-            let mut found = None;
-            while found.is_none()
-                && let Some(entry) = shard.pop()
-            {
-                if entry.generation != generation {
-                    stale.push(entry.into());
-                } else {
-                    let age = now.saturating_duration_since(entry.since);
-                    if age < self.idle_ttl {
-                        found = Some((
-                            entry.stream,
-                            entry.worker.with_pid_hint(entry.worker_pid_hint),
-                            age,
-                        ));
-                    }
-                }
-            }
-            if shard.is_empty() {
-                self.monoio_idle_mask
-                    .fetch_and(!(1u16 << idx), Ordering::Release);
-            }
-            if found.is_some() {
-                return found;
+        while let Some(entry) = idle.pop_back() {
+            if entry.generation != generation {
+                stale.push(entry);
+            } else if !expired(&entry) {
+                return Some(entry);
             }
         }
         None
@@ -1816,12 +1779,9 @@ impl LsapiPool {
     /// socket's worker.
     pub fn park_monoio<'a>(
         self: &Arc<Self>,
-        mut conn: MonoioRelease,
+        conn: MonoioRelease,
         permit: MonoioPermit<'a>,
     ) -> Option<MonoioPermit<'a>> {
-        let merged_pid_hint = conn.worker_pid_hint.or(conn.worker.pid_hint);
-        conn.worker.pid_hint = merged_pid_hint;
-        conn.worker_pid_hint = merged_pid_hint;
         if conn.carried_body && unsent_bytes_fd(conn.stream.as_raw_fd()) != Some(0) {
             self.counters
                 .unread_body_drops
@@ -1833,130 +1793,150 @@ impl LsapiPool {
                 target: "hj_lsapi",
                 "lsphp left part of the request body unread"
             );
-            if let (Some(external), Some(worker)) = (
-                self.external_generation.as_deref(),
-                conn.worker.retirement.as_ref(),
-            ) {
-                worker.retire_if_stale(external, &self.counters);
-            }
+            self.retire_if_stale(&conn.worker);
             return Some(permit);
         }
+        let list = conn.shard & (CORE_LISTS - 1);
+        let mut entry = IdleEntry {
+            socket: IdleSocket::Plain(conn.stream),
+            worker: conn.worker,
+            since: Instant::now(),
+            generation: conn.generation,
+        };
         // Observing a new generation is what opens the window `worker_identity_matters` checks.
-        self.refresh_external_generation();
-        if conn.worker.retirement.is_none()
-            && let Some(external) = self
-                .external_generation
-                .as_ref()
-                .filter(|external| external.worker_identity_matters())
-        {
+        self.generation();
+        if let Some(external) = self.identity_wanted(&entry.worker) {
             let pool = Arc::clone(self);
             let permit = permit.into_owned(self);
             external.run_blocking(move || {
-                conn.worker.retirement =
-                    attempt_worker_attribution(&conn.stream, conn.worker_pid_hint, &pool.counters);
-                pool.repool_monoio(conn);
+                entry.worker.attribute(&entry.socket, &pool.counters);
+                pool.park(list, entry);
                 drop(permit);
             });
             return None;
         }
-        self.repool_monoio(conn);
+        self.park(list, entry);
         Some(permit)
     }
 
-    /// Park `conn` unless its generation or its worker's family has been replaced.
-    fn repool_monoio(&self, mut conn: MonoioRelease) {
-        let merged_pid_hint = conn.worker_pid_hint.or(conn.worker.pid_hint);
-        conn.worker.pid_hint = merged_pid_hint;
-        conn.worker_pid_hint = merged_pid_hint;
+    /// Give back a Tokio request's connection whose response ended cleanly. `permit` is kept
+    /// until the socket is parked or closed, so the pool cannot dial past `max_conns`.
+    fn repool(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        worker: MonoioWorker,
+        generation: u64,
+        permit: Option<PoolPermit>,
+    ) {
+        let mut entry = IdleEntry {
+            socket: IdleSocket::Tokio(stream),
+            worker,
+            since: Instant::now(),
+            generation,
+        };
+        if self.identity_wanted(&entry.worker).is_some() {
+            // Attribution makes blocking AF_NETLINK and `/proc` calls even with a PID hint,
+            // so it must not run on an async worker thread (#1019).
+            if let Ok(handle) = tokio::runtime::Handle::try_current()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                let pool = Arc::clone(self);
+                handle.spawn_blocking(move || {
+                    entry.worker.attribute(&entry.socket, &pool.counters);
+                    pool.park(TOKIO_LIST, entry);
+                    drop(permit);
+                });
+                return;
+            }
+            entry.worker.attribute(&entry.socket, &self.counters);
+        }
+        self.park(TOKIO_LIST, entry);
+    }
+
+    /// The generation source, if `worker` is unknown and a replaced family may still answer.
+    fn identity_wanted(&self, worker: &MonoioWorker) -> Option<&Arc<ExternalGeneration>> {
+        self.external_generation
+            .as_ref()
+            .filter(|external| worker.retirement.is_none() && external.worker_identity_matters())
+    }
+
+    /// Park a connection unless its generation or its worker's family has been replaced: then
+    /// it is closed, its worker retired first. The same goes for every connection while a
+    /// stopping supervisor's retirement is current, because a fresh dial still lands on a
+    /// draining worker then.
+    fn park(&self, list: usize, entry: IdleEntry) {
         let external = self.external_generation.as_deref();
-        let worker = conn.worker.retirement.as_ref();
-        let superseded = match (external, worker) {
+        let superseded = match (external, entry.worker.retirement.as_ref()) {
             (Some(external), Some(worker)) => {
                 external.worker_is_superseded(worker.marker_fingerprint)
             }
             _ => false,
         };
         if superseded
-            || self.refresh_external_generation() != conn.generation
+            || self.generation() != entry.generation
             || external.is_some_and(|external| external.snapshot().is_retired())
         {
             self.counters
                 .stale_checked_out_drops
                 .fetch_add(1, Ordering::Relaxed);
-            if let (Some(external), Some(worker)) = (external, worker) {
-                worker.retire_if_stale(external, &self.counters);
-            }
+            self.retire_if_stale(&entry.worker);
             return;
         }
         if self.idle_ttl.is_zero() {
             return;
         }
-        let entry = MonoioIdleEntry {
-            stream: conn.stream,
-            worker: conn.worker,
-            worker_pid_hint: conn.worker_pid_hint,
-            since: Instant::now(),
-            generation: conn.generation,
-        };
-        let idx = conn.shard & (MONOIO_IDLE_SHARDS - 1);
-        let mut stale = Vec::new();
-        self.parking_active.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut idle = self.monoio_idle[idx].0.lock();
-            let was_empty = idle.is_empty();
-            if idle
-                .first()
-                .is_some_and(|first| first.generation != entry.generation)
-            {
-                stale.extend(
-                    idle.extract_if(.., |parked| parked.generation != entry.generation)
-                        .map(StaleConn::from),
-                );
-            }
-            if idle.len() < self.max_conns {
-                idle.push(entry);
-            }
-            if idle.is_empty() {
-                if !was_empty {
-                    self.monoio_idle_mask
-                        .fetch_and(!(1u16 << idx), Ordering::Release);
-                }
-            } else if was_empty {
-                self.monoio_idle_mask
-                    .fetch_or(1u16 << idx, Ordering::Release);
-            }
-            self.idle.park_epoch.fetch_add(1, Ordering::Release);
+        let mut idle = self.idle.lock(list);
+        if idle.len() < self.max_conns {
+            idle.push_back(entry);
         }
-        self.parking_active.fetch_sub(1, Ordering::Release);
-        self.discard_stale(stale);
     }
 
-    /// Take every parked on-core connection matching `drop` out of the idle shards.
-    fn extract_monoio_idle(
-        &self,
-        mut drop: impl FnMut(&MonoioIdleEntry) -> bool,
-    ) -> Vec<MonoioIdleEntry> {
-        let mut extracted = Vec::new();
-        for (idx, shard) in self.monoio_idle.iter().enumerate() {
-            let mut idle = shard.0.lock();
-            extracted.extend(idle.extract_if(.., |entry| drop(entry)));
-            if idle.is_empty() {
-                self.monoio_idle_mask
-                    .fetch_and(!(1u16 << idx), Ordering::Release);
-            }
+    fn retire_if_stale(&self, worker: &MonoioWorker) {
+        if let (Some(external), Some(worker)) = (
+            self.external_generation.as_deref(),
+            worker.retirement.as_ref(),
+        ) {
+            worker.retire_if_stale(external, &self.counters);
         }
-        extracted
     }
 
-    /// Close connections of another generation, retiring old-family workers first.
-    fn discard_stale(&self, stale: Vec<StaleConn>) {
+    /// Close connections of another generation, first retiring any old-family worker behind
+    /// one.
+    ///
+    /// Connections pooled while no worker could be stale were never attributed, so a
+    /// family replacement can find many at once. Their attribution then runs on
+    /// the blocking pool instead of the request that observed the replacement;
+    /// each socket stays open until its worker is signalled, so the worker cannot
+    /// return to `accept` first.
+    fn discard_stale(&self, stale: Vec<IdleEntry>) {
         if stale.is_empty() {
             return;
         }
         self.counters
             .stale_idle_drops
             .fetch_add(stale.len() as u64, Ordering::Relaxed);
-        discard_stale_conns(stale, self.external_generation.as_ref(), &self.counters);
+        if !stale
+            .iter()
+            .any(|entry| self.identity_wanted(&entry.worker).is_some())
+        {
+            for entry in stale {
+                self.retire_if_stale(&entry.worker);
+            }
+            return;
+        }
+        let Some(external) = self.external_generation.clone() else {
+            return;
+        };
+        let counters = Arc::clone(&self.counters);
+        let reader = Arc::clone(&external);
+        external.run_blocking(move || {
+            for mut entry in stale {
+                entry.worker.attribute(&entry.socket, &counters);
+                if let Some(worker) = entry.worker.retirement.as_ref() {
+                    worker.retire_if_stale(&reader, &counters);
+                }
+            }
+        });
     }
 
     /// The response was complete inline on a serving core.
@@ -1995,9 +1975,9 @@ impl LsapiPool {
         self.record_dial_failure(class);
     }
 
-    /// Number of currently-idle pooled connections (does not prune).
+    /// Number of idle connections parked by Tokio requests (does not prune).
     pub fn idle_count(&self) -> usize {
-        self.idle.lock().len()
+        self.idle.lock(TOKIO_LIST).len()
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -2057,15 +2037,24 @@ impl LsapiPool {
 
     /// The pool's current generation.
     pub fn generation(&self) -> u64 {
-        self.refresh_external_generation()
+        let current = self.generation.load(Ordering::Acquire);
+        let Some(external) = &self.external_generation else {
+            return current;
+        };
+        let observed = external.load();
+        if observed <= current {
+            return current;
+        }
+        self.bump_generation(observed);
+        self.generation.load(Ordering::Acquire)
     }
 
-    /// Advance the pool to a new generation (called by the monitor after the
-    /// supervisor successfully restarts the master). Idle sockets pooled against
-    /// the prior generation are dropped immediately; in-flight re-pool paths will
-    /// observe the new generation and refuse to re-pool.
+    /// Advance the pool to a new generation: the monitor calls this after the supervisor
+    /// restarted the master, and [`Self::generation`] when the external counter moved.
+    /// Idle sockets pooled against the prior generation are dropped immediately;
+    /// in-flight re-pool paths will observe the new generation and refuse to re-pool.
     ///
-    /// `g` is the supervisor's generation counter. The pool generation only ever
+    /// `g` is the new generation counter. The pool generation only ever
     /// moves FORWARD: passing a stale or equal value is a no-op (it does NOT
     /// clear the idle set), so a debounced restart that was skipped cannot
     /// wrongly evict healthy keep-alive sockets. To force a fresh epoch without a
@@ -2073,82 +2062,40 @@ impl LsapiPool {
     pub fn bump_generation(&self, g: u64) {
         // `fetch_max` prevents a slower prior restart callback from overwriting a
         // newer generation after it observed an old value.
-        let cur = self.generation.fetch_max(g, Ordering::AcqRel);
-        if g > cur {
-            // Any socket pooled before the bump belongs to a dead worker.
-            let mut stale: Vec<_> = {
-                let mut idle = self.idle.lock();
-                idle.drain(..).filter_map(StaleConn::from_idle).collect()
-            };
-            stale.extend(
-                self.extract_monoio_idle(|_| true)
-                    .into_iter()
-                    .map(StaleConn::from),
-            );
-            self.discard_stale(stale);
-            self.counters
-                .generation_advances
-                .fetch_add(1, Ordering::Relaxed);
-            // A new epoch is a new world: retry attribution even if the prior
-            // family's environment made it fail persistently.
-            self.counters
-                .attribution_consecutive_failures
-                .store(0, Ordering::Relaxed);
+        if self.generation.fetch_max(g, Ordering::AcqRel) >= g {
+            return;
         }
-        // g <= cur: no real restart happened; leave the idle set intact.
-    }
-
-    fn refresh_external_generation(&self) -> u64 {
-        let after = refresh_generation(
-            &self.idle,
-            &self.generation,
-            self.external_generation.as_ref(),
-            &self.counters,
-        );
-        // Not `after > before`: a Tokio re-pool may have observed the advance first, and it
-        // cannot reach the on-core shards.
-        if self.monoio_swept.load(Ordering::Acquire) < after
-            && self.monoio_swept.fetch_max(after, Ordering::AcqRel) < after
-        {
-            let stale = self.extract_monoio_idle(|entry| entry.generation != after);
-            self.discard_stale(stale.into_iter().map(StaleConn::from).collect());
-        }
-        after
+        // A new epoch is a new world: retry attribution even if the prior
+        // family's environment made it fail persistently.
+        self.counters
+            .attribution_consecutive_failures
+            .store(0, Ordering::Relaxed);
+        // Any socket pooled before the bump belongs to a dead worker.
+        self.discard_stale(self.idle.remove(|entry| entry.generation < g));
+        self.counters
+            .generation_advances
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Drop every idle connection right now (e.g. the worker died / is being
     /// restarted). Outstanding `PooledConn`/`ReturnGuard`s are untouched but will
     /// refuse to re-pool once the generation advances.
     pub fn clear(&self) {
-        self.idle.lock().clear();
-        drop(self.extract_monoio_idle(|_| true));
+        drop(self.idle.remove(|_| true));
     }
 
     /// Discard idle entries older than `ttl` or stamped against a stale
-    /// generation. Called periodically by the monitor and inline on acquire.
+    /// generation. Called periodically by the monitor, or by the external watcher.
     pub fn prune_idle(&self, ttl: Duration) {
-        let cur = self.refresh_external_generation();
+        let cur = self.generation();
         let now = Instant::now();
-        let mut stale = Vec::new();
-        let mut idle = self.idle.lock();
-        let mut retained = VecDeque::with_capacity(idle.len());
-        while let Some(entry) = idle.pop_front() {
-            if entry.generation != cur {
-                stale.extend(StaleConn::from_idle(entry));
-            } else if now.duration_since(entry.since) < ttl {
-                retained.push_back(entry);
-            }
-        }
-        *idle = retained;
-        drop(idle);
-        stale.extend(
-            self.extract_monoio_idle(|entry| {
-                entry.generation != cur || now.saturating_duration_since(entry.since) >= ttl
-            })
+        let removed = self.idle.remove(|entry| {
+            entry.generation != cur || now.saturating_duration_since(entry.since) >= ttl
+        });
+        let (stale, expired) = removed
             .into_iter()
-            .filter(|entry| entry.generation != cur)
-            .map(StaleConn::from),
-        );
+            .partition(|entry| entry.generation != cur);
+        drop::<Vec<_>>(expired);
         self.discard_stale(stale);
     }
 
@@ -2156,7 +2103,7 @@ impl LsapiPool {
     /// socket. Waits up to `init_timeout` for a free slot and for the connect to
     /// complete. Idle entries older than the idle TTL or stamped against a stale
     /// generation are discarded (looping to a fresh dial).
-    pub async fn acquire(&self) -> Result<PooledConn, PoolError> {
+    pub async fn acquire(self: &Arc<Self>) -> Result<PooledConn, PoolError> {
         self.acquire_probed(Reuse::Probed).await
     }
 
@@ -2165,7 +2112,7 @@ impl LsapiPool {
     /// covers a dead reuse with a fresh dial, so the probe's nonblocking recv is a
     /// pure extra syscall on the hottest PHP path. The stale-TTL and
     /// wrong-generation filters below are NOT skipped — only the recv probe.
-    pub async fn acquire_unprobed(&self) -> Result<PooledConn, PoolError> {
+    pub async fn acquire_unprobed(self: &Arc<Self>) -> Result<PooledConn, PoolError> {
         self.acquire_probed(Reuse::Unprobed).await
     }
 
@@ -2175,11 +2122,11 @@ impl LsapiPool {
     /// passes the reuse probe but drops the next request it receives. It marks them in
     /// one sweep, so the next idle sockets are likely marked too, while a new
     /// connection is served by a worker the master has not marked.
-    pub async fn acquire_fresh(&self) -> Result<PooledConn, PoolError> {
+    pub async fn acquire_fresh(self: &Arc<Self>) -> Result<PooledConn, PoolError> {
         self.acquire_probed(Reuse::Never).await
     }
 
-    async fn acquire_probed(&self, reuse: Reuse) -> Result<PooledConn, PoolError> {
+    async fn acquire_probed(self: &Arc<Self>, reuse: Reuse) -> Result<PooledConn, PoolError> {
         let permit = match self.sem.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(tokio::sync::TryAcquireError::Closed) => return Err(PoolError::Closed),
@@ -2197,8 +2144,7 @@ impl LsapiPool {
 
         // Snapshot the generation we acquire against; the conn we hand out is
         // stamped with this on re-pool, and refused if the generation advanced.
-        let acquire_gen = self.refresh_external_generation();
-        let ttl = self.idle_ttl;
+        let acquire_gen = self.generation();
         let now = Instant::now();
 
         // Try to reuse a still-valid idle connection. Pop the next candidate that
@@ -2208,7 +2154,7 @@ impl LsapiPool {
         // socket passes the generation+TTL test yet fails on the next read with
         // ECONNRESET *before any response byte*, surfacing to the client as a 502
         // — a benign recycle turned into a user-visible error. A cheap non-blocking
-        // probe (`is_socket_healthy`) discards those dead sockets here so we fall
+        // probe (`idle_socket_is_clean`) discards those dead sockets here so we fall
         // through to a fresh dial. This shrinks but cannot fully close the race: a
         // socket lsphp closes in the window between the probe and the handler's
         // write/read still resets — that residual is exactly what the handler's
@@ -2217,78 +2163,32 @@ impl LsapiPool {
         // Wrong-generation entries are only collected here: their teardown
         // (UNIX_DIAG attribution + pidfd retirement) does blocking syscalls, so
         // it runs after the idle lock is released, like refresh/prune do.
-        let mut wrong_generation = Vec::new();
-        let reused = if matches!(reuse, Reuse::Never) {
-            // The slot may stand for an idle socket: the new connection takes its place.
-            // Skip the 17-mutex sweep when no idle socket exists anywhere.
-            if self.idle.len_relaxed() > 0 || self.monoio_idle_mask.load(Ordering::Acquire) != 0 {
-                drop(self.pop_any_idle(acquire_gen, now, &mut wrong_generation));
-            }
-            None
-        } else {
-            loop {
-                let candidate = {
-                    let mut idle = self.idle.lock();
-                    // The front holds the oldest entries: retire the expired ones, which
-                    // newest-first reuse would otherwise leave behind for good.
-                    while let Some(entry) =
-                        idle.pop_front_if(|entry| now.duration_since(entry.since) >= ttl)
-                    {
-                        if entry.generation != acquire_gen {
-                            wrong_generation.extend(StaleConn::from_idle(entry));
-                        }
-                    }
-                    loop {
-                        match idle.pop_back() {
-                            Some(entry) => {
-                                if entry.generation != acquire_gen {
-                                    wrong_generation.extend(StaleConn::from_idle(entry));
-                                } else if now.duration_since(entry.since) < ttl {
-                                    break Some(entry);
-                                }
-                                // Stale (wrong gen or too old): drop and keep looking.
-                            }
-                            None => break None,
-                        }
-                    }
+        let mut stale = Vec::new();
+        let reused = self.take_idle(TOKIO_LIST, acquire_gen, now, &mut stale, |entry| {
+            let usable = match reuse {
+                Reuse::Probed => idle_socket_is_clean(&entry.socket),
+                Reuse::Unprobed => {
+                    matches!(entry.socket, IdleSocket::Tokio(_))
+                        || parked_recently(&entry, now)
+                        || idle_socket_is_clean(&entry.socket)
                 }
-                .or_else(|| {
-                    // Symmetric with the on-core search: a socket the serving cores parked comes
-                    // back to the Tokio side, so POST/streaming/bridged PHP requests never
-                    // starve waiting for lsphp children pinned there (#896).
-                    while let Some((stream, worker)) =
-                        self.pop_monoio_idle_collecting(0, acquire_gen, now, &mut wrong_generation)
-                    {
-                        if stream.set_nonblocking(true).is_ok()
-                            && let Ok(stream) = UnixStream::from_std(stream)
-                        {
-                            return Some(IdleEntry {
-                                stream,
-                                since: now,
-                                generation: acquire_gen,
-                                worker: worker.retirement,
-                                worker_pid_hint: worker.pid_hint,
-                            });
-                        }
-                    }
-                    None
-                });
-                match candidate {
-                    Some(entry)
-                        if matches!(reuse, Reuse::Unprobed) || is_socket_healthy(&entry.stream) =>
-                    {
-                        break Some(entry);
-                    }
-                    // Half-closed or protocol-desynced: discard and try the next idle entry.
-                    Some(_dead) => continue,
-                    None => break None,
-                }
+                // The slot may stand for an idle socket: the new connection takes its place.
+                Reuse::Never => return Some(None),
+            };
+            if !usable {
+                return None;
             }
-        };
-        self.discard_stale(wrong_generation);
-        if let Some(entry) = reused {
+            Some(Some((entry.socket.into_tokio().ok()?, entry.worker)))
+        });
+        self.discard_stale(stale);
+        if let Some((stream, worker)) = reused.flatten() {
             if self.generation.load(Ordering::Acquire) != acquire_gen {
-                self.discard_stale(StaleConn::from_idle(entry).into_iter().collect());
+                self.discard_stale(vec![IdleEntry {
+                    socket: IdleSocket::Tokio(stream),
+                    worker,
+                    since: now,
+                    generation: acquire_gen,
+                }]);
             } else {
                 // A healthy reused socket proves the backend is reachable. If the breaker
                 // is open (this request is its half-open trial), that closes it — the
@@ -2300,16 +2200,13 @@ impl LsapiPool {
                     }
                 }
                 return Ok(PooledConn {
-                    stream: Some(entry.stream),
-                    worker: entry.worker,
-                    worker_pid_hint: entry.worker_pid_hint,
-                    idle: self.idle.clone(),
-                    generation: self.generation.clone(),
-                    external_generation: self.external_generation.clone(),
-                    counters: self.counters.clone(),
+                    pool: Arc::clone(self),
+                    stream: Some(stream),
+                    worker,
                     acquire_gen,
                     _permit: Some(PoolPermit::owned(permit)),
                     reusable: true,
+                    poisoned: false,
                     reused: true,
                 });
             }
@@ -2380,19 +2277,16 @@ impl LsapiPool {
         // bumps the pool epoch) stamped the worker we actually connected to, so this healthy
         // socket survives that bump on re-pool instead of being needlessly dropped (#38). Reused
         // idle sockets keep `acquire_gen` — they were validated against it at pop time.
-        let dial_gen = self.refresh_external_generation();
+        let dial_gen = self.generation();
 
         Ok(PooledConn {
+            pool: Arc::clone(self),
             stream: Some(stream),
-            worker: None,
-            worker_pid_hint: None,
-            idle: self.idle.clone(),
-            generation: self.generation.clone(),
-            external_generation: self.external_generation.clone(),
-            counters: self.counters.clone(),
+            worker: MonoioWorker::default(),
             acquire_gen: dial_gen,
             _permit: Some(PoolPermit::owned(permit)),
             reusable: true,
+            poisoned: false,
             reused: false,
         })
     }
@@ -2453,22 +2347,16 @@ enum Reuse {
     Never,
 }
 
-/// Non-blocking liveness probe for an idle pooled socket, run before reuse.
-///
-/// A healthy idle LSAPI keep-alive socket has NO data pending — lsphp sends
-/// nothing between requests — and is not at EOF. We attempt a single
-/// non-blocking 1-byte read:
-/// - `WouldBlock` (nothing to read) is the HEALTHY case → reuse the socket.
-/// - `Ok(0)` (EOF / clean close) or an IO error (e.g. `ECONNRESET`) means lsphp
-///   closed its end (worker recycled / idle-pruned) → unusable.
-/// - `Ok(n > 0)` means unexpected bytes on an idle connection (protocol desync)
-///   → also unusable.
-///
-/// The probe is non-destructive in the healthy case (no bytes are consumed and
-/// the socket stays registered with the reactor for the handler's later async
-/// reads); the only read that consumes a byte is on a socket we are discarding.
-fn is_socket_healthy(stream: &UnixStream) -> bool {
-    // A peek straight on the fd, not `try_read`: that skips the syscall whenever tokio's
+/// Whether an idle connection is so new that an on-core request uses it without a probe.
+fn parked_recently(entry: &IdleEntry, now: Instant) -> bool {
+    now.saturating_duration_since(entry.since) < Duration::from_millis(50)
+}
+
+/// Whether an idle socket may carry another request: open, with nothing to read. lsphp sends
+/// nothing between requests, so EOF or an error means it closed its end, and any pending byte
+/// (a CONN_CLOSE, or output written after RESP_END) belongs to the previous request.
+fn idle_socket_is_clean(stream: &impl AsRawFd) -> bool {
+    // A peek straight on the fd, not tokio's `try_read`: that skips the syscall whenever its
     // read readiness is clear, which says nothing about whether the worker closed its end.
     let mut probe = [0u8; 1];
     // SAFETY: `recv` writes at most one byte into `probe`, a local buffer.
@@ -2481,78 +2369,6 @@ fn is_socket_healthy(stream: &UnixStream) -> bool {
         )
     };
     n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
-}
-
-fn is_monoio_idle_alive(stream: &StdUnixStream) -> bool {
-    let mut buf = [0u8; 8];
-    // SAFETY: `stream` owns an open UDS fd; `buf` is 8 writable bytes.
-    let rc = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    if rc < 0 {
-        return matches!(
-            io::Error::last_os_error().kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        );
-    }
-    if rc == 0 {
-        return false; // peer closed EOF
-    }
-    // Unsolicited LSAPI `CONN_CLOSE` packet (`L`, `S`, m_type=8) sitting on an
-    // idle socket means lsphp already retired this keep-alive connection.
-    if rc >= 8
-        && buf[0] == b'L'
-        && buf[1] == b'S'
-        && buf[2] == crate::proto::PacketType::ConnClose as u8
-    {
-        return false;
-    }
-    true
-}
-
-fn refresh_generation(
-    idle: &Arc<TokioIdleQueue>,
-    generation: &Arc<AtomicU64>,
-    external: Option<&Arc<ExternalGeneration>>,
-    counters: &Arc<PoolCounters>,
-) -> u64 {
-    let Some(external) = external else {
-        return generation.load(Ordering::Acquire);
-    };
-    let observed = external.load();
-    let mut current = generation.load(Ordering::Acquire);
-    while observed > current {
-        match generation.compare_exchange_weak(
-            current,
-            observed,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                let stale: Vec<_> = {
-                    let mut idle = idle.lock();
-                    idle.drain(..).filter_map(StaleConn::from_idle).collect()
-                };
-                let dropped = stale.len();
-                counters
-                    .attribution_consecutive_failures
-                    .store(0, Ordering::Relaxed);
-                discard_stale_conns(stale, Some(external), counters);
-                counters.generation_advances.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .stale_idle_drops
-                    .fetch_add(dropped as u64, Ordering::Relaxed);
-                return observed;
-            }
-            Err(actual) => current = actual,
-        }
-    }
-    current
 }
 
 /// Consecutive attribution failures tolerated before capture attempts stop.
@@ -2593,124 +2409,21 @@ fn attempt_worker_attribution(
     }
 }
 
-/// Push a recovered socket back into the idle set IFF the pool generation has not
-/// advanced since it was acquired. A socket that spans a restart belongs to a
-/// dead worker, so we drop it instead of re-pooling. While a stopping supervisor's
-/// retirement is current, a fresh dial still lands on a draining worker, so it
-/// is never re-pooled either: the worker serves that one response and retires.
-fn repool_if_current(
-    idle: &Arc<TokioIdleQueue>,
-    generation: &Arc<AtomicU64>,
-    external_generation: Option<&Arc<ExternalGeneration>>,
-    counters: &Arc<PoolCounters>,
-    acquire_gen: u64,
-    stream: UnixStream,
-    worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
-    permit: Option<PoolPermit>,
-) {
-    // Attribution performs blocking AF_NETLINK + `/proc` syscalls even when a
-    // PID hint is present, so whenever `worker.is_none()` during a family-reload
-    // window and a multi-thread Tokio runtime is active, offload it to
-    // `spawn_blocking` (forwarding `worker_pid_hint`!) so async worker threads
-    // never block (#1019). Keep `permit` alive until the socket is actually
-    // returned to `idle` or closed so `max_conns` cannot over-dial or deadlock
-    // against keep-alive children.
-    if worker.is_none()
-        && external_generation.is_some_and(|external| external.worker_identity_matters())
-        && let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        let idle = Arc::clone(idle);
-        let generation = Arc::clone(generation);
-        let external_generation = external_generation.cloned();
-        let counters = Arc::clone(counters);
-        handle.spawn_blocking(move || {
-            repool_if_current_sync(
-                &idle,
-                &generation,
-                external_generation.as_ref(),
-                &counters,
-                acquire_gen,
-                stream,
-                None,
-                worker_pid_hint,
-            );
-            drop(permit);
-        });
-        return;
-    }
-    repool_if_current_sync(
-        idle,
-        generation,
-        external_generation,
-        counters,
-        acquire_gen,
-        stream,
-        worker,
-        worker_pid_hint,
-    );
-    drop(permit);
-}
-
-fn repool_if_current_sync(
-    idle: &Arc<TokioIdleQueue>,
-    generation: &Arc<AtomicU64>,
-    external_generation: Option<&Arc<ExternalGeneration>>,
-    counters: &Arc<PoolCounters>,
-    acquire_gen: u64,
-    stream: UnixStream,
-    mut worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
-) {
-    if worker.is_none()
-        && external_generation.is_some_and(|external| external.worker_identity_matters())
-    {
-        worker = attempt_worker_attribution(&stream, worker_pid_hint, counters);
-    }
-    let superseded_worker = match (external_generation, worker.as_ref()) {
-        (Some(external), Some(worker)) => external.worker_is_superseded(worker.marker_fingerprint),
-        _ => false,
-    };
-    if !superseded_worker
-        && refresh_generation(idle, generation, external_generation, counters) == acquire_gen
-        && !external_generation.is_some_and(|external| external.snapshot().is_retired())
-    {
-        idle.lock().push_back(IdleEntry {
-            stream,
-            worker,
-            worker_pid_hint,
-            since: Instant::now(),
-            generation: acquire_gen,
-        });
-    } else {
-        counters
-            .stale_checked_out_drops
-            .fetch_add(1, Ordering::Relaxed);
-        if let (Some(external), Some(worker)) = (external_generation, worker.as_ref()) {
-            worker.retire_if_stale(external, counters);
-        }
-    }
-    // else: generation advanced (worker restarted) -> drop the socket.
-}
-
 /// A connection borrowed from the pool. Returns to the idle set on drop unless
 /// [`PooledConn::poison`] was called (e.g. on a protocol or IO error) or the
 /// pool generation advanced while it was checked out.
 pub struct PooledConn {
+    pool: Arc<LsapiPool>,
     stream: Option<UnixStream>,
-    worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
-    idle: Arc<TokioIdleQueue>,
-    generation: Arc<AtomicU64>,
-    external_generation: Option<Arc<ExternalGeneration>>,
-    counters: Arc<PoolCounters>,
+    worker: MonoioWorker,
     /// Generation snapshotted at acquire; re-pool is refused if it advances.
     acquire_gen: u64,
     // `Option` so [`PooledConn::into_split`] can move the permit into the
     // [`ReturnGuard`]; it is otherwise released when this `PooledConn` drops.
     _permit: Option<PoolPermit>,
     reusable: bool,
+    /// Set for good by [`PooledConn::poison`]: a clean end cannot undo it.
+    poisoned: bool,
     /// True if this socket came from idle reuse (lsphp PC keep-alive), false if it
     /// was freshly dialed. The handler uses this to decide whether a pre-response
     /// reset is the stale-keep-alive race (safe to retry on a fresh dial) vs a
@@ -2752,15 +2465,16 @@ impl PooledConn {
         self.stream.as_mut().expect("stream present until drop")
     }
 
-    /// Record the lsphp worker PID hint advertised in the initial STDERR packet.
+    /// See [`ReturnGuard::record_worker_pid`].
     pub fn record_worker_pid(&mut self, pid: u32) {
-        self.worker_pid_hint = Some(pid);
-        record_known_lsphp_pid(pid);
+        if !self.worker.note_pid(pid) {
+            self.poison();
+        }
     }
 
     /// Mark this connection unusable; it will be dropped, not pooled, on release.
     pub fn poison(&mut self) {
-        self.reusable = false;
+        self.poisoned = true;
     }
 
     /// Call before the first request byte. A request in flight owns the socket: if the
@@ -2782,12 +2496,13 @@ impl PooledConn {
             || self
                 .stream
                 .as_ref()
-                .is_some_and(|s| reusable_after_upload(s, preread, &self.counters))
+                .is_some_and(|s| reusable_after_upload(s, preread, &self.pool.counters))
         {
             self.request_complete();
-        } else {
-            self.poison();
+            return;
         }
+        self.poison();
+        self.pool.retire_if_stale(&self.worker);
     }
 
     /// Split this connection into owned read/write halves for full-duplex use,
@@ -2816,19 +2531,15 @@ impl PooledConn {
             .expect("permit present until into_split/drop");
         let (read, write) = stream.into_split();
         let guard = ReturnGuard {
+            pool: Arc::clone(&self.pool),
             slot: Mutex::new(ReturnSlot {
                 read: None,
                 write: None,
-                worker: self.worker.take(),
-                worker_pid_hint: self.worker_pid_hint.take(),
-                poisoned: false,
+                worker: std::mem::take(&mut self.worker),
+                poisoned: self.poisoned,
                 carried_body: false,
                 preread_body: false,
             }),
-            idle: self.idle.clone(),
-            generation: self.generation.clone(),
-            external_generation: self.external_generation.clone(),
-            counters: self.counters.clone(),
             acquire_gen: self.acquire_gen,
             embedded_begin: AtomicBool::new(false),
             reused: self.reused,
@@ -2841,16 +2552,11 @@ impl PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
-            if self.reusable {
-                repool_if_current(
-                    &self.idle,
-                    &self.generation,
-                    self.external_generation.as_ref(),
-                    &self.counters,
-                    self.acquire_gen,
+            if self.reusable && !self.poisoned {
+                self.pool.repool(
                     stream,
-                    self.worker.take(),
-                    self.worker_pid_hint.take(),
+                    std::mem::take(&mut self.worker),
+                    self.acquire_gen,
                     self._permit.take(),
                 );
             }
@@ -2863,8 +2569,7 @@ impl Drop for PooledConn {
 struct ReturnSlot {
     read: Option<OwnedReadHalf>,
     write: Option<OwnedWriteHalf>,
-    worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
+    worker: MonoioWorker,
     poisoned: bool,
     carried_body: bool,
     preread_body: bool,
@@ -2880,11 +2585,8 @@ struct ReturnSlot {
 /// restarted under us). The semaphore permit is always released on drop, freeing
 /// the slot whether or not the socket is reusable.
 pub struct ReturnGuard {
+    pool: Arc<LsapiPool>,
     slot: Mutex<ReturnSlot>,
-    idle: Arc<TokioIdleQueue>,
-    generation: Arc<AtomicU64>,
-    external_generation: Option<Arc<ExternalGeneration>>,
-    counters: Arc<PoolCounters>,
     /// Generation snapshotted at acquire; re-pool is refused if it advances.
     acquire_gen: u64,
     /// Set by the body writer when it stopped short of an embedded
@@ -2906,20 +2608,8 @@ impl ReturnGuard {
     /// when procfs or pidfd access is unavailable.
     pub fn record_worker_pid(&self, pid: u32) {
         let mut slot = self.slot.lock();
-        if slot.worker.as_ref().is_some_and(|worker| worker.pid == pid)
-            || slot.worker_pid_hint == Some(pid)
-        {
-            return;
-        }
-        if slot.worker.is_some() || slot.worker_pid_hint.is_some() {
+        if !slot.worker.note_pid(pid) {
             slot.poisoned = true;
-            tracing::warn!(
-                worker_pid = pid,
-                "LSAPI keep-alive connection changed worker hint"
-            );
-        } else {
-            slot.worker_pid_hint = Some(pid);
-            record_known_lsphp_pid(pid);
         }
     }
 
@@ -2968,7 +2658,7 @@ impl ReturnGuard {
     pub(crate) fn block_embedded_begin(&self) {
         self.embedded_begin.store(true, Ordering::Release);
         self.poison();
-        note_embedded_begin(&self.counters);
+        self.pool.note_embedded_begin();
     }
 
     pub(crate) fn embedded_begin_blocked(&self) -> bool {
@@ -3020,134 +2710,28 @@ fn reusable_after_upload(stream: &UnixStream, preread: bool, counters: &PoolCoun
 
 impl Drop for ReturnGuard {
     fn drop(&mut self) {
-        let halves = {
-            let mut slot = self.slot.lock();
-            if slot.poisoned {
-                return;
-            }
-            (
-                slot.read.take(),
-                slot.write.take(),
-                slot.worker.take(),
-                slot.worker_pid_hint.take(),
-                slot.carried_body,
-                slot.preread_body,
-            )
+        let slot = self.slot.get_mut();
+        if slot.poisoned {
+            return;
+        }
+        // A missing half means that side did not finish cleanly; we then drop both. Halves
+        // not from the same socket (reunite Err) should be impossible here.
+        let (Some(read), Some(write)) = (slot.read.take(), slot.write.take()) else {
+            return;
         };
-
-        // A missing half means that side did not finish cleanly; we then drop both.
-        if let (Some(read), Some(write), worker, worker_pid_hint, carried_body, preread_body) =
-            halves
+        let Ok(stream) = read.reunite(write) else {
+            return;
+        };
+        let worker = std::mem::take(&mut slot.worker);
+        let preread = slot.preread_body && !slot.carried_body;
+        if (slot.carried_body || slot.preread_body)
+            && !reusable_after_upload(&stream, preread, &self.pool.counters)
         {
-            // Both directions completed cleanly: re-pool the recovered socket IFF
-            // the generation has not advanced (worker not restarted). Halves not
-            // from the same socket (reunite Err) should be impossible here.
-            if let Ok(stream) = read.reunite(write) {
-                if (carried_body || preread_body)
-                    && !reusable_after_upload(
-                        &stream,
-                        preread_body && !carried_body,
-                        &self.counters,
-                    )
-                {
-                    if let (Some(external), Some(worker)) =
-                        (self.external_generation.as_deref(), worker.as_ref())
-                    {
-                        worker.retire_if_stale(external, &self.counters);
-                    }
-                    return;
-                }
-                repool_if_current(
-                    &self.idle,
-                    &self.generation,
-                    self.external_generation.as_ref(),
-                    &self.counters,
-                    self.acquire_gen,
-                    stream,
-                    worker,
-                    worker_pid_hint,
-                    self._permit.take(),
-                )
-            }
+            self.pool.retire_if_stale(&worker);
+            return;
         }
-    }
-}
-
-/// An idle connection of a replaced generation, on its way to being closed.
-struct StaleConn {
-    stream: StdUnixStream,
-    worker: Option<WorkerRetirement>,
-    worker_pid_hint: Option<u32>,
-}
-
-impl StaleConn {
-    /// `None` when the socket cannot leave the reactor; it is then simply closed.
-    fn from_idle(entry: IdleEntry) -> Option<Self> {
-        Some(Self {
-            stream: entry.stream.into_std().ok()?,
-            worker: entry.worker,
-            worker_pid_hint: entry.worker_pid_hint,
-        })
-    }
-}
-
-impl From<MonoioIdleEntry> for StaleConn {
-    fn from(entry: MonoioIdleEntry) -> Self {
-        let worker_pid_hint = entry.worker_pid_hint.or(entry.worker.pid_hint);
-        Self {
-            stream: entry.stream,
-            worker: entry.worker.retirement,
-            worker_pid_hint,
-        }
-    }
-}
-
-/// Close stale idle connections, first retiring any old-family worker behind one.
-///
-/// Connections pooled while no worker could be stale were never attributed, so a
-/// family replacement can find many at once. Their attribution then runs on
-/// the blocking pool instead of the request that observed the replacement;
-/// each socket stays open until its worker is signalled, so the worker cannot
-/// return to `accept` first.
-fn discard_stale_conns(
-    conns: Vec<StaleConn>,
-    external_generation: Option<&Arc<ExternalGeneration>>,
-    counters: &Arc<PoolCounters>,
-) {
-    let Some(external) = external_generation else {
-        return;
-    };
-    if conns.is_empty() {
-        return;
-    }
-    let attribute =
-        conns.iter().any(|conn| conn.worker.is_none()) && external.worker_identity_matters();
-    if !attribute {
-        for conn in conns {
-            discard_stale_conn(conn, external, counters, false);
-        }
-        return;
-    }
-    let counters = counters.clone();
-    let reader = external.clone();
-    external.run_blocking(move || {
-        for conn in conns {
-            discard_stale_conn(conn, &reader, &counters, true);
-        }
-    });
-}
-
-fn discard_stale_conn(
-    mut conn: StaleConn,
-    external: &ExternalGeneration,
-    counters: &PoolCounters,
-    attribute: bool,
-) {
-    if attribute && conn.worker.is_none() {
-        conn.worker = attempt_worker_attribution(&conn.stream, conn.worker_pid_hint, counters);
-    }
-    if let Some(worker) = conn.worker.as_ref() {
-        worker.retire_if_stale(external, counters);
+        self.pool
+            .repool(stream, worker, self.acquire_gen, self._permit.take());
     }
 }
 
@@ -3437,8 +3021,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
-        let pool = LsapiPool::new(&socket_path, 3, Duration::from_secs(2))
-            .idle_ttl(Duration::from_secs(1));
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 3, Duration::from_secs(2))
+                .idle_ttl(Duration::from_secs(1)),
+        );
         let a = pool.acquire().await.unwrap();
         let mut b = pool.acquire().await.unwrap();
         let b_fd = b.stream_mut().as_raw_fd();
@@ -3477,9 +3063,11 @@ mod tests {
                 });
             }
         });
-        let pool = LsapiPool::new(&socket_path, 2, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 2, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
         assert_eq!(pool.generation(), 1);
 
         let idle = pool.acquire().await.unwrap();
@@ -3620,9 +3208,11 @@ mod tests {
                 held.push(stream);
             }
         });
-        let pool = LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
 
         let idle = pool.acquire().await.unwrap();
         let checked_out = pool.acquire().await.unwrap();
@@ -3662,6 +3252,13 @@ mod tests {
         let _ = std::fs::remove_file(generation_path);
     }
 
+    /// A child makes the copy: a writable descriptor in this process could be inherited
+    /// by another test's child and leave the program busy when it is started.
+    fn copy_program(from: &Path, to: &Path) {
+        let status = std::process::Command::new("cp").arg(from).arg(to).status();
+        assert!(status.unwrap().success());
+    }
+
     #[tokio::test]
     async fn superseded_family_worker_is_retired_not_repooled() {
         let Ok(python) = std::fs::canonicalize("/usr/bin/python3") else {
@@ -3670,7 +3267,7 @@ mod tests {
         let generation_path = tmp_generation("superseded-worker");
         let dir = generation_path.parent().unwrap().to_path_buf();
         let fake = dir.join("lsphp");
-        std::fs::copy(&python, &fake).unwrap();
+        copy_program(&python, &fake);
         let socket_path = dir.join("php.sock");
         let writer = ExternalGenerationWriter::open_or_create(&generation_path).unwrap();
         writer.advance_with_marker(1, "family-a");
@@ -3690,9 +3287,11 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let pool = LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
         writer.advance_with_marker(1, "family-b");
         let _ = pool.generation();
 
@@ -3746,9 +3345,11 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
             drop(stream);
         });
-        let pool = LsapiPool::new(&socket_path, 1, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 1, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
         // Attribution only runs once this reader has seen a family replaced.
         writer.advance_with_marker(1, "family-b");
         assert_eq!(pool.generation(), 2);
@@ -3818,9 +3419,11 @@ mod tests {
                 held.push(stream);
             }
         });
-        let pool = LsapiPool::new(&socket_path, 1, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 1, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
 
         for _ in 0..3 {
             drop(pool.acquire().await.unwrap());
@@ -3854,15 +3457,13 @@ mod tests {
     /// before the socket closes, so it cannot go back to `accept`.
     #[tokio::test]
     async fn unattributed_idle_worker_is_retired_when_its_family_is_replaced() {
-        use std::os::unix::process::ExitStatusExt;
-
         let Ok(python) = std::fs::canonicalize("/usr/bin/python3") else {
             return;
         };
         let generation_path = tmp_generation("idle-family-replaced");
         let dir = generation_path.parent().unwrap().to_path_buf();
         let fake = dir.join("lsphp");
-        std::fs::copy(&python, &fake).unwrap();
+        copy_program(&python, &fake);
         let socket_path = dir.join("php.sock");
         let writer = ExternalGenerationWriter::open_or_create(&generation_path).unwrap();
         writer.advance_with_marker(1, "family-a");
@@ -3882,9 +3483,11 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let pool = LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
-            .external_generation_file(&generation_path)
-            .unwrap();
+        let pool = Arc::new(
+            LsapiPool::new(&socket_path, 4, Duration::from_secs(2))
+                .external_generation_file(&generation_path)
+                .unwrap(),
+        );
 
         let conn = pool.acquire().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3894,25 +3497,14 @@ mod tests {
         writer.advance_with_marker(1, "family-b");
         let _ = pool.generation();
         assert_eq!(pool.idle_count(), 0);
-        let mut status = None;
-        for _ in 0..500 {
-            status = child.try_wait().unwrap();
-            if status.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let signal = retired_by(&pool, &mut child).await;
         let stats = pool.stats();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(stats.worker_attribution_failures, 0, "{stats:?}");
         assert_eq!(stats.stale_worker_retire_signals, 1, "{stats:?}");
         assert_eq!(
-            status.and_then(|s| s.signal()),
+            signal,
             Some(libc::SIGUSR1),
             "the old-family worker must be retired"
         );
@@ -3926,9 +3518,10 @@ mod tests {
     ) -> Option<std::process::Child> {
         let python = std::fs::canonicalize("/usr/bin/python3").ok()?;
         let fake = generation_path.parent().unwrap().join("lsphp");
-        std::fs::copy(&python, &fake).unwrap();
+        copy_program(&python, &fake);
+        // The path appears only once the socket listens.
         let script = format!(
-            "import socket\ns=socket.socket(socket.AF_UNIX)\ns.bind({:?})\ns.listen(16)\nheld=[]\nwhile True:\n    c,_=s.accept(); held.append(c); c.send(b'a')\n",
+            "import os,socket\np={:?}\ns=socket.socket(socket.AF_UNIX)\ns.bind(p+'~')\ns.listen(16)\nos.rename(p+'~',p)\nheld=[]\nwhile True:\n    c,_=s.accept(); held.append(c); c.send(b'a')\n",
             socket_path.to_str().unwrap()
         );
         let child = std::process::Command::new(&fake)
@@ -3947,10 +3540,13 @@ mod tests {
     }
 
     /// The signal that ended `child`, or `None` if it is still running after a while.
-    async fn retired_by(child: &mut std::process::Child) -> Option<i32> {
+    /// `pool` counts the signal after sending it, so this waits for both.
+    async fn retired_by(pool: &LsapiPool, child: &mut std::process::Child) -> Option<i32> {
         use std::os::unix::process::ExitStatusExt;
         for _ in 0..500 {
-            if let Some(status) = child.try_wait().unwrap() {
+            if let Some(status) = child.try_wait().unwrap()
+                && pool.stats().stale_worker_retire_signals > 0
+            {
                 return status.signal();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3999,7 +3595,6 @@ mod tests {
                         let conn = MonoioRelease {
                             stream,
                             worker,
-                            worker_pid_hint: None,
                             generation,
                             shard,
                             carried_body: false,
@@ -4033,6 +3628,70 @@ mod tests {
         );
     }
 
+    /// lsphp sends nothing between two requests, so bytes waiting on a parked connection are
+    /// left over from the previous one, whatever packet they hold.
+    #[test]
+    fn a_parked_on_core_socket_with_unread_bytes_is_not_reused() {
+        use crate::proto::PacketType;
+        let pool = Arc::new(LsapiPool::new("/nonexistent", 1, Duration::from_secs(1)));
+        for ptype in [
+            PacketType::RespStream,
+            PacketType::StderrStream,
+            PacketType::ConnClose,
+        ] {
+            let (stream, mut peer) = StdUnixStream::pair().unwrap();
+            let conn = MonoioRelease {
+                stream,
+                worker: MonoioWorker::default(),
+                generation: 0,
+                shard: 0,
+                carried_body: false,
+            };
+            let permit = pool.try_acquire_monoio_permit().unwrap();
+            pool.release_monoio(conn, MonoioPermit::Borrowed(permit));
+            let packet = [b'L', b'S', ptype as u8, 1, 8, 0, 0, 0];
+            std::io::Write::write_all(&mut peer, &packet).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                pool.pop_monoio_idle_sharded(0, 0, Instant::now()).is_none(),
+                "{ptype:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_on_core_socket_is_reused_only_within_the_idle_timeout() {
+        let idle = Duration::from_secs(60);
+        let park = |pool: &Arc<LsapiPool>| {
+            let (stream, peer) = StdUnixStream::pair().unwrap();
+            let conn = MonoioRelease {
+                stream,
+                worker: MonoioWorker::default(),
+                generation: 0,
+                shard: 0,
+                carried_body: false,
+            };
+            let permit = pool.try_acquire_monoio_permit().unwrap();
+            pool.release_monoio(conn, MonoioPermit::Borrowed(permit));
+            peer
+        };
+        let pool = LsapiPool::new("/nonexistent", 1, Duration::from_secs(1)).idle_ttl(idle);
+        let pool = Arc::new(pool);
+        for (age, reused) in [(idle / 2, true), (idle, false)] {
+            let _peer = park(&pool);
+            let taken = pool.pop_monoio_idle_sharded(0, 0, Instant::now() + age);
+            assert_eq!(taken.is_some(), reused, "{age:?}");
+        }
+
+        // Without an idle timeout nothing is parked: the socket is closed at once.
+        let pool = LsapiPool::new("/nonexistent", 1, Duration::from_secs(1));
+        let pool = Arc::new(pool.idle_ttl(Duration::ZERO));
+        let mut peer = park(&pool);
+        assert_eq!(pool.idle.mask.load(Ordering::Acquire), 0);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(std::io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+    }
+
     async fn monoio_dial(pool: &Arc<LsapiPool>, socket_path: &Path) -> (MonoioRelease, PoolPermit) {
         let permit = pool.acquire_monoio_owned_permit().await.unwrap();
         let generation = pool.generation();
@@ -4041,7 +3700,6 @@ mod tests {
         let conn = MonoioRelease {
             stream,
             worker: MonoioWorker::default(),
-            worker_pid_hint: None,
             generation,
             shard: 3,
             carried_body: false,
@@ -4068,26 +3726,29 @@ mod tests {
                     .external_generation_file(&generation_path)
                     .unwrap(),
             );
+            let tokio_conn = if tokio_observes_first {
+                Some(pool.acquire().await.unwrap())
+            } else {
+                None
+            };
             let (conn, permit) = monoio_dial(&pool, &socket_path).await;
             pool.release_monoio(conn, MonoioPermit::Owned(permit));
-            assert_ne!(pool.monoio_idle_mask.load(Ordering::Acquire), 0, "parked");
+            assert_ne!(pool.idle.mask.load(Ordering::Acquire), 0, "parked");
 
             writer.advance_with_marker(1, "family-b");
-            if tokio_observes_first {
-                refresh_generation(
-                    &pool.idle,
-                    &pool.generation,
-                    pool.external_generation.as_ref(),
-                    &pool.counters,
-                );
-            }
+            drop(tokio_conn);
             pool.generation();
-            assert_eq!(pool.monoio_idle_mask.load(Ordering::Acquire), 0);
-            let signal = retired_by(&mut child).await;
+            assert_eq!(pool.idle.mask.load(Ordering::Acquire), 0);
+            let signal = retired_by(&pool, &mut child).await;
             let stats = pool.stats();
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(signal, Some(libc::SIGUSR1), "{stats:?}");
-            assert_eq!(stats.stale_worker_retire_signals, 1, "{stats:?}");
+            // Both connections lead to the one fake worker, which may outlive the first signal.
+            let most = 1 + u64::from(tokio_observes_first);
+            assert!(
+                (1..=most).contains(&stats.stale_worker_retire_signals),
+                "{stats:?}"
+            );
             assert_eq!(stats.stale_idle_drops, 1, "{stats:?}");
         }
     }
@@ -4117,14 +3778,15 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         pool.release_monoio(conn, MonoioPermit::Owned(permit));
-        let signal = retired_by(&mut child).await;
+        let signal = retired_by(&pool, &mut child).await;
         let stats = pool.stats();
-        let parked = pool.monoio_idle_mask.load(Ordering::Acquire);
+        let parked = pool.idle.mask.load(Ordering::Acquire);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(signal, Some(libc::SIGUSR1), "{stats:?}");
         assert_eq!(parked, 0, "an old-family worker must not be parked");
         assert_eq!(stats.stale_checked_out_drops, 1, "{stats:?}");
-        assert_eq!(pool.inflight(), 0, "the slot is given back");
+        // That happens after the signal.
+        wait_for_stat(&pool, "the slot is given back", |_| pool.inflight() == 0).await;
     }
 
     #[tokio::test]
@@ -4138,7 +3800,7 @@ mod tests {
                 held.push(s);
             }
         });
-        let pool = LsapiPool::new(&path, 4, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
         assert_eq!((pool.inflight(), pool.take_inflight_max()), (0, 0));
 
         let a = pool.acquire().await.unwrap();
@@ -4167,12 +3829,14 @@ mod tests {
         let path = tmp_sock("peeruid");
         let listener = UnixListener::bind(&path).unwrap();
         let uid = rustix::process::geteuid().as_raw();
-        let refused = LsapiPool::from_uds(&path, 1, Duration::from_secs(1))
-            .with_listener_uid(uid.wrapping_add(1));
+        let pool = |uid| {
+            Arc::new(LsapiPool::from_uds(&path, 1, Duration::from_secs(1)).with_listener_uid(uid))
+        };
+        let refused = pool(uid.wrapping_add(1));
         assert!(matches!(refused.acquire().await, Err(PoolError::Connect(e))
             if e.kind() == io::ErrorKind::PermissionDenied));
         assert_eq!(refused.inflight(), 0);
-        let allowed = LsapiPool::from_uds(&path, 1, Duration::from_secs(1)).with_listener_uid(uid);
+        let allowed = pool(uid);
         let connection = allowed.acquire().await.unwrap();
         drop(connection);
         drop(listener);
@@ -4190,7 +3854,7 @@ mod tests {
             s.write_all(&buf).await.unwrap();
         });
 
-        let pool = LsapiPool::new(&path, 4, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 4, Duration::from_secs(2)));
         let mut conn = pool.acquire().await.unwrap();
         conn.stream_mut().write_all(b"ping").await.unwrap();
         let mut back = [0u8; 4];
@@ -4218,8 +3882,9 @@ mod tests {
             s.write_all(&buf).await.unwrap();
         });
 
-        let pool =
-            LsapiPool::new(&path, 2, Duration::from_secs(2)).retry_timeout(Duration::from_secs(2));
+        let pool = Arc::new(
+            LsapiPool::new(&path, 2, Duration::from_secs(2)).retry_timeout(Duration::from_secs(2)),
+        );
         let mut conn = pool
             .acquire()
             .await
@@ -4238,7 +3903,7 @@ mod tests {
         // (healthy) worker, so it must NOT be dropped on re-pool merely because the pool generation
         // bumped between acquire-entry and the dial completing. The server binds only after a delay
         // so acquire() retries across the window, and we bump the generation mid-retry. Pre-fix the
-        // conn carried the pre-bump (old) gen and repool_if_current dropped it (idle_count==0);
+        // conn carried the pre-bump (old) gen and the re-pool dropped it (idle_count==0);
         // post-fix it carries the post-bump gen (re-snapshotted after connect) and is retained.
         let path = tmp_sock("gen-straddle");
         let p2 = path.clone();
@@ -4275,8 +3940,10 @@ mod tests {
     async fn retry_budget_bounds_a_down_backend() {
         // A genuinely-absent backend must still FAIL within the retry budget — never hang.
         let path = tmp_sock("retry-down"); // never bound
-        let pool = LsapiPool::new(&path, 1, Duration::from_millis(100))
-            .retry_timeout(Duration::from_millis(300));
+        let pool = Arc::new(
+            LsapiPool::new(&path, 1, Duration::from_millis(100))
+                .retry_timeout(Duration::from_millis(300)),
+        );
         let t0 = Instant::now();
         let r = pool.acquire().await;
         let elapsed = t0.elapsed();
@@ -4306,7 +3973,7 @@ mod tests {
             drop(s);
         });
 
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let _c = pool.acquire().await.unwrap();
             // dropped here -> returned to idle
@@ -4339,7 +4006,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
 
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let _c = pool.acquire().await.unwrap(); // dials conn #1
             // dropped here -> returned to idle (still, regardless of health)
@@ -4375,7 +4042,7 @@ mod tests {
             s.write_all(&buf).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let _c = pool.acquire().await.unwrap(); // dial; idle on drop
         }
@@ -4426,7 +4093,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(s);
         });
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let mut c = pool.acquire().await.unwrap();
             c.poison();
@@ -4437,10 +4104,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_that_changed_workers_is_not_pooled_after_a_clean_end() {
+        let path = tmp_sock("pidchange");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
+        for (pid, pooled) in [(4_000_001, 1), (4_000_001, 1), (4_000_002, 0)] {
+            let mut conn = pool.acquire().await.unwrap();
+            conn.begin_request();
+            conn.record_worker_pid(pid);
+            conn.request_complete();
+            drop(conn);
+            assert_eq!(pool.idle_count(), pooled, "worker {pid}");
+        }
+    }
+
+    #[tokio::test]
     async fn acquire_times_out_when_no_listener() {
         let path = tmp_sock("noconn");
         // no listener bound
-        let pool = LsapiPool::new(&path, 1, Duration::from_millis(150));
+        let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_millis(150)));
         match pool.acquire().await {
             Err(PoolError::Connect(_)) | Err(PoolError::Timeout(_)) => {}
             Err(other) => panic!("unexpected error: {other:?}"),
@@ -4458,7 +4140,7 @@ mod tests {
             drop(s);
         });
 
-        let pool = LsapiPool::new(&path, 1, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(2)));
         {
             let conn = pool.acquire().await.unwrap();
             let (read, write, guard) = conn.into_split();
@@ -4486,7 +4168,7 @@ mod tests {
             drop(s);
         });
 
-        let pool = LsapiPool::new(&path, 1, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(2)));
         {
             let conn = pool.acquire().await.unwrap();
             let (read, write, guard) = conn.into_split();
@@ -4511,7 +4193,7 @@ mod tests {
             drop(s);
         });
 
-        let pool = LsapiPool::new(&path, 1, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(2)));
         {
             let conn = pool.acquire().await.unwrap();
             let (read, write, guard) = conn.into_split();
@@ -4539,7 +4221,7 @@ mod tests {
             }
         });
 
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(5));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(5)));
         // Pool one idle connection.
         {
             let _c = pool.acquire().await.unwrap();
@@ -4593,7 +4275,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             drop(s);
         });
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let _c = pool.acquire().await.unwrap();
         }
@@ -4618,8 +4300,9 @@ mod tests {
             }
         });
         // Tiny TTL so the pooled socket is stale by the next acquire.
-        let pool =
-            LsapiPool::new(&path, 2, Duration::from_secs(2)).idle_ttl(Duration::from_millis(10));
+        let pool = Arc::new(
+            LsapiPool::new(&path, 2, Duration::from_secs(2)).idle_ttl(Duration::from_millis(10)),
+        );
         {
             let _c = pool.acquire().await.unwrap();
         }
@@ -4646,7 +4329,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             drop(s);
         });
-        let pool = LsapiPool::new(&path, 2, Duration::from_secs(2));
+        let pool = Arc::new(LsapiPool::new(&path, 2, Duration::from_secs(2)));
         {
             let _c = pool.acquire().await.unwrap();
         }
@@ -4801,7 +4484,6 @@ mod tests {
                 MonoioRelease {
                     stream: std_stream,
                     worker,
-                    worker_pid_hint: Some(4242),
                     generation,
                     shard: 0,
                     carried_body: false,
@@ -4817,14 +4499,13 @@ mod tests {
             .expect("reused on-core socket");
         assert_eq!(worker2.pid_hint(), Some(4242));
 
-        // Re-park with `worker_pid_hint: None` (simulating Request #2): merged hint stays 4242.
+        // Re-park after Request #2: the hint stays 4242.
         let permit2 = pool.try_acquire_monoio_permit().unwrap();
         let returned_permit2 = pool
             .park_monoio(
                 MonoioRelease {
                     stream: stream2,
                     worker: worker2,
-                    worker_pid_hint: None,
                     generation,
                     shard: 0,
                     carried_body: false,
@@ -4834,13 +4515,13 @@ mod tests {
             .expect("sync park #2");
         drop(returned_permit2);
 
-        // Tokio acquire steals the monoio idle socket and must inherit worker_pid_hint = Some(4242).
+        // Tokio acquire steals the monoio idle socket and must inherit the hint Some(4242).
         let mut conn = pool.acquire().await.unwrap();
-        assert_eq!(conn.worker_pid_hint, Some(4242));
+        assert_eq!(conn.worker.pid_hint, Some(4242));
         conn.request_complete();
         drop(conn);
 
-        // Pop back to monoio via `pop_any_idle` stealing from Tokio's idle list: hint stays 4242.
+        // Pop back to monoio by stealing from Tokio's idle list: hint stays 4242.
         let (stream3, worker3) = pool
             .pop_monoio_idle_sharded(0, generation, Instant::now())
             .expect("stolen back from Tokio idle");
@@ -4851,7 +4532,7 @@ mod tests {
         let adopted = pool
             .adopt_monoio(stream3, permit3, generation, worker3)
             .expect("adopt_monoio");
-        assert_eq!(adopted.worker_pid_hint, Some(4242));
+        assert_eq!(adopted.worker.pid_hint, Some(4242));
         drop(adopted);
 
         let _ = server.await;

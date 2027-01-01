@@ -437,6 +437,7 @@ async fn fastcgi_buffering_opt_out_streams_through_compression_and_the_bridge() 
             .await
             .expect("early data")
             .unwrap()
+            .data()
             .unwrap()
             .to_vec();
         assert!(!wire.is_empty());
@@ -454,7 +455,7 @@ async fn fastcgi_buffering_opt_out_streams_through_compression_and_the_bridge() 
             .await
             .unwrap();
         while let Some(chunk) = rx.recv().await {
-            wire.extend_from_slice(&chunk.unwrap());
+            wire.extend_from_slice(&chunk.data().unwrap());
         }
         pump.await.unwrap();
         if compressed {
@@ -985,7 +986,10 @@ async fn sized_http2_proxy_starts_before_eof_and_keeps_late_trailers() {
                 .await
                 .expect("response stalled behind EOF")
                 .unwrap();
-            assert!(matches!(bridged.body, BridgeBody::Frames { .. }));
+            assert!(matches!(
+                bridged.body,
+                BridgeBody::Stream { trailers: true, .. }
+            ));
             let Body::Stream(mut body) = bridge_resp_to_response(bridged).into_body() else {
                 panic!()
             };
@@ -1066,13 +1070,6 @@ proxy = "{raw}"
             assert_eq!(target.authority, expected, "{raw}");
             assert_eq!(target.is_unix_transport(), raw.starts_with("unix:"));
             assert_eq!(target.is_tls(), raw.starts_with("https:"));
-            if !target.is_unix_transport() {
-                assert!(
-                    target.pool_key().ends_with(expected),
-                    "{}",
-                    target.pool_key()
-                );
-            }
         }
     }
     std::fs::remove_dir_all(root).unwrap();

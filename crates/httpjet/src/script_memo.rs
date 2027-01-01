@@ -18,9 +18,6 @@
 //! that does so for a learned path (it started to opt in, set a cookie, purged) clears the
 //! slot and pins the path off for [`PIN_SECS`], so a path whose behaviour depends on the
 //! query string cannot flip back and forth.
-//!
-//! Kill switch: env `HJ_ONCORE_SCRIPT_MEMO=0` (read once) makes [`allows`] false and
-//! [`learn`] a no-op.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -67,11 +64,6 @@ pub(crate) enum Flip {
     Purge,
     Control,
     Cookie,
-}
-
-fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("HJ_ONCORE_SCRIPT_MEMO").is_ok_and(|v| v == "0"))
 }
 
 /// Seconds since the first call, never 0 (0 marks an empty slot).
@@ -195,7 +187,7 @@ fn stands(slot: &AtomicU64, k: u32, t: u32) -> bool {
 }
 
 /// True when `(path, query, member)` was learned as never opting in (exact or
-/// promoted path-wildcard tier), is not pinned off, and the feature is on.
+/// promoted path-wildcard tier) and is not pinned off.
 pub(crate) fn allows_for(
     generation: u64,
     vhost: &str,
@@ -203,9 +195,6 @@ pub(crate) fn allows_for(
     query: &str,
     member: bool,
 ) -> bool {
-    if !enabled() {
-        return false;
-    }
     let (i, k) = key(generation, vhost, path, query, member);
     let t = now();
     if live(&PIN[i], k, t) {
@@ -223,8 +212,7 @@ pub(crate) fn allows_for(
     false
 }
 
-/// True when `path` was learned as never opting in (guest cohort), is not pinned off,
-/// and the feature is on.
+/// True when `path` was learned as never opting in (guest cohort) and is not pinned off.
 #[cfg(test)]
 pub(crate) fn allows(generation: u64, vhost: &str, path: &str, query: &str) -> bool {
     allows_for(generation, vhost, path, query, false)
@@ -234,9 +222,6 @@ pub(crate) fn allows(generation: u64, vhost: &str, path: &str, query: &str) -> b
 /// After [`PATH_PROMOTE_THRESHOLD`] distinct queries for an eligible path,
 /// promotes `(generation, vhost, path, member)` to the path-wildcard tier.
 pub(crate) fn learn_for(generation: u64, vhost: &str, path: &str, query: &str, member: bool) {
-    if !enabled() {
-        return;
-    }
     let (i, k) = key(generation, vhost, path, query, member);
     let t = now();
     if live(&PIN[i], k, t) {

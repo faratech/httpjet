@@ -36,6 +36,19 @@ impl Op<PollAdd> {
 
     pub(crate) async fn wait(self) -> io::Result<()> {
         let complete = self.await;
+        #[cfg(all(target_os = "linux", feature = "iouring"))]
+        if !complete.data.is_read && !crate::driver::op::is_legacy() {
+            if let Ok(mask) = complete.meta.result {
+                if (mask.into_inner() & crate::driver::uring::buf_ring::WRITABLE_OR_ERROR_MASK) == 0
+                {
+                    return crate::driver::uring::buf_ring::poll_writable_via_epoll_shared(
+                        complete.data.fd,
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
+        }
         complete.meta.result.map(|_| ())
     }
 }

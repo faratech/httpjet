@@ -1,16 +1,19 @@
-//! End-to-end HTTP/2 server conformance tests, driving the public [`hj_h2::server::serve`]
-//! entry over an in-memory duplex with a hand-rolled HPACK client. These exercise only the
-//! crate's public API (the service closure, `Config`, the frame codec, the HPACK codec);
-//! tests that reach into private internals (the field-block fragmenter, the file streamer)
-//! stay in `src/server/send.rs`.
+//! End-to-end HTTP/2 server conformance tests, driving the public
+//! [`hj_h2::server::serve_local_with_prefix`] entry over an in-memory duplex with a
+//! hand-rolled HPACK client. These exercise only the crate's public API (the service closure,
+//! `Config`, the frame codec, the HPACK codec); tests that reach into private internals (the
+//! field-block fragmenter, the file streamer) stay in `src/server/send.rs`.
 
 use bytes::Bytes;
 use hj_core::{Body, Request, Response};
 use hj_h2::frame::{self, FrameHeader};
 use hj_h2::hpack::{Decoder, Encoder};
-use hj_h2::server::{Config, serve};
+use hj_h2::server::Config;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod common;
+use common::serve;
 
 async fn noop_service(_req: Request) -> Response {
     hj_core::text_response(http::StatusCode::OK, "")
@@ -2276,7 +2279,7 @@ async fn pre_response_window_overflow_reset_tears_down_the_receiving_stream() {
     let _ = srv.await;
 }
 
-/// Regression (#599), tokio loop: a response waiting on credit the reader withholds
+/// Regression (#599): a response waiting on credit the reader withholds
 /// (while it keeps the connection alive with PINGs) is reset by the send-stall deadline.
 #[tokio::test]
 async fn send_stall_deadline_resets_a_credit_starved_response() {
@@ -2553,105 +2556,6 @@ async fn unfinished_request_body_expires_while_other_frames_arrive() {
     let _ = srv.await;
 }
 
-/// (#1035) Each 16 KiB of a stream's own DATA restarts its body window, so a steady upload
-/// outlasting the timeout is answered, while the ceiling still resets it. Paused clock:
-/// `chunks` DATA frames of 16 KiB, one every 400 ms, against a 1 s body timeout.
-async fn paced_upload_end(
-    ceiling: std::time::Duration,
-    chunks: usize,
-) -> (Result<Vec<u8>, u32>, std::time::Duration) {
-    let (client, server) = tokio::io::duplex(1 << 20);
-    let config = Config {
-        conn_idle_timeout: None,
-        request_body_timeout: Some(std::time::Duration::from_secs(1)),
-        request_body_ceiling: ceiling,
-        ..Config::default()
-    };
-    let service = |req: Request| async move {
-        let body = req.into_body().collect().await.unwrap().to_bytes();
-        hj_core::text_response(http::StatusCode::OK, body.len().to_string())
-    };
-    let srv = tokio::spawn(async move { serve(server, service, config, None).await });
-    let (mut reader, mut writer) = tokio::io::split(client);
-    let mut wire = hj_h2::conn::PREFACE.to_vec();
-    frame::write_settings(&mut wire, &[]);
-    let mut enc = Encoder::new();
-    let mut block = Vec::new();
-    let length = (chunks * 16 * 1024).to_string();
-    for (name, value) in [
-        (":method", "POST"),
-        (":scheme", "https"),
-        (":path", "/upload"),
-        ("content-length", length.as_str()),
-    ] {
-        enc.encode_header(&mut block, name, value);
-    }
-    frame::write_frame(
-        &mut wire,
-        frame::kind::HEADERS,
-        frame::flags::END_HEADERS,
-        1,
-        &block,
-    );
-    writer.write_all(&wire).await.unwrap();
-    let started = tokio::time::Instant::now();
-    let upload = tokio::spawn(async move {
-        for index in 0..chunks {
-            let flags = if index + 1 == chunks {
-                frame::flags::END_STREAM
-            } else {
-                0
-            };
-            let mut data = Vec::new();
-            frame::write_frame(&mut data, frame::kind::DATA, flags, 1, &[b'x'; 16 * 1024]);
-            writer.write_all(&data).await.unwrap();
-            if index + 1 < chunks {
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            }
-        }
-        writer
-    });
-    let mut body = Vec::new();
-    let end = loop {
-        let (hdr, payload) = read_frame(&mut reader).await;
-        if hdr.stream_id != 1 {
-            continue;
-        }
-        if hdr.kind == frame::kind::RST_STREAM {
-            break Err(u32::from_be_bytes(payload[..4].try_into().unwrap()));
-        }
-        if hdr.kind == frame::kind::DATA {
-            body.extend_from_slice(&payload);
-            if hdr.flags & frame::flags::END_STREAM != 0 {
-                break Ok(body);
-            }
-        }
-    };
-    let took = started.elapsed();
-    drop(upload.await.unwrap());
-    drop(reader);
-    let _ = srv.await;
-    (end, took)
-}
-
-#[tokio::test(start_paused = true)]
-async fn steady_request_body_outlasting_the_timeout_is_answered() {
-    let (end, took) = paced_upload_end(hj_core::body_deadline::BODY_DEADLINE_CEILING, 7).await;
-    assert_eq!(end, Ok(b"114688".to_vec()));
-    assert!(took >= std::time::Duration::from_millis(2400), "{took:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn steady_request_body_is_reset_at_the_ceiling() {
-    let ceiling = std::time::Duration::from_millis(1500);
-    let (end, took) = paced_upload_end(ceiling, 10).await;
-    assert_eq!(end, Err(frame::error_code::CANCEL));
-    assert!(
-        took >= ceiling && took < ceiling + std::time::Duration::from_millis(10),
-        "{took:?}"
-    );
-}
-
 #[tokio::test]
 async fn rejects_data_on_stream_zero() {
     // DATA on stream 0 is a connection error (§6.1) -> GOAWAY.
@@ -2689,9 +2593,13 @@ async fn graceful_shutdown_drains_inflight() {
     use tokio_util::sync::CancellationToken;
     let token = CancellationToken::new();
     let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let service = |_req: Request| async move {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        hj_core::text_response(http::StatusCode::OK, "drained")
+    let (started, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let service = move |_req: Request| {
+        started.send(()).unwrap();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            hj_core::text_response(http::StatusCode::OK, "drained")
+        }
     };
     let tok = token.clone();
     let srv =
@@ -2715,7 +2623,7 @@ async fn graceful_shutdown_drains_inflight() {
     client.flush().await.unwrap();
 
     // Let the request reach the (slow) handler, then signal shutdown.
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    reached.recv().await.unwrap();
     token.cancel();
 
     let (goaway, body) = tokio::time::timeout(std::time::Duration::from_secs(3), async {

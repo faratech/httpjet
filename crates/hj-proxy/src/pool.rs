@@ -11,8 +11,8 @@
 //! response straight through with no read-idle timeout — essential for SSE and
 //! long-lived proxied streams.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -161,7 +161,10 @@ fn upstream_roots(
 /// Consecutive connect failures before the circuit breaker opens.
 const CB_THRESHOLD: u32 = 3;
 /// How long the breaker stays open before allowing a half-open trial dial.
-const CB_HALF_OPEN_AFTER: Duration = Duration::from_secs(10);
+const CB_HALF_OPEN_AFTER_MS: u64 = 10_000;
+/// How long until the next half-open trial when there was no capacity to dial for one. Other
+/// peers get the requests in between.
+const CB_TRIAL_RETRY_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BreakerGate {
@@ -170,7 +173,9 @@ enum BreakerGate {
     /// This checkout is the single admitted half-open trial; it must dial
     /// fresh (#628) so its success/failure closes or re-arms the breaker —
     /// idle reuse would consume the trial without ever reporting back.
-    HalfOpenTrial,
+    /// Carries the `open_until` timestamp this trial armed so a capacity-starved
+    /// give-back only shortens its own window.
+    HalfOpenTrial(u64),
 }
 /// Default upstream response-head timeout: how long to wait for the upstream to
 /// return response *headers* (the streamed body is unaffected, so SSE / long
@@ -311,8 +316,6 @@ pub(crate) struct PooledConn {
 
 /// A single reverse-proxy upstream: an authority plus its idle connection pool.
 pub struct Upstream {
-    /// Logical name / pool key.
-    pub name: String,
     /// `host:port` (or `localhost` for UDS) used for the upstream `Host`
     /// fallback and TCP dial.
     pub authority: String,
@@ -346,20 +349,16 @@ pub struct Upstream {
     response_timeout: Duration,
     idle: Mutex<VecDeque<PooledConn>>,
     rpc_session: std::sync::OnceLock<tokio::sync::Mutex<Option<Arc<crate::grpc_shared::Session>>>>,
-    /// Consecutive connect-failure count feeding the circuit breaker.
-    fail_count: AtomicU32,
-    /// Lock-free fast-path hint mirroring `tripped_at.is_some()`.
-    breaker_tripped: std::sync::atomic::AtomicBool,
-    /// When the breaker opened (`None` = closed). While open, checkout fast-fails
-    /// without dialing, avoiding a connect-timeout storm against a dead upstream.
-    tripped_at: Mutex<Option<Instant>>,
+    /// Consecutive connect-failure count feeding the circuit breaker. Locked while a dial's
+    /// result sets `open_until`, so that the breaker follows the result that came last.
+    fail_count: Mutex<u32>,
+    /// The circuit breaker: 0 = closed, else the epoch-ms until which it is open. Until then
+    /// selection prefers the next peer and checkout fast-fails without dialing, avoiding a
+    /// connect-timeout storm against a dead upstream.
+    open_until: AtomicU64,
     /// TLS client configuration is built at pool construction. Retaining an
     /// error makes every dial fail before opening a socket until config reload.
     tls_config: Option<Result<Arc<rustls::ClientConfig>, Arc<str>>>,
-    /// (Tier 1.2) Shared with the owning [`UpstreamPool`]: epoch-ms until which the
-    /// POOL skips this peer for new requests (failover). Set when the breaker trips,
-    /// cleared on a successful dial. Lock-free so `Peer::available` takes zero mutexes.
-    bad_until: arc_swap::ArcSwap<AtomicU64>,
     /// Lock-free active HTTP/2 multiplexed sender slot: concurrent H2 checkouts
     /// clone `SendRequest` without contending on `self.idle`'s mutex.
     h2_active: arc_swap::ArcSwapOption<ActiveH2>,
@@ -428,7 +427,6 @@ impl Upstream {
             None
         };
         Arc::new(Upstream {
-            name: target.pool_key(),
             authority: target.authority.clone(),
             transport: target.transport.clone(),
             requires_h2,
@@ -448,11 +446,9 @@ impl Upstream {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             idle: Mutex::new(VecDeque::new()),
             rpc_session: std::sync::OnceLock::new(),
-            fail_count: AtomicU32::new(0),
-            breaker_tripped: std::sync::atomic::AtomicBool::new(false),
-            tripped_at: Mutex::new(None),
+            fail_count: Mutex::new(0),
+            open_until: AtomicU64::new(0),
             tls_config,
-            bad_until: arc_swap::ArcSwap::from_pointee(AtomicU64::new(0)),
             h2_active: arc_swap::ArcSwapOption::empty(),
             next_h2_id: AtomicU64::new(1),
             h2_dial_lock: tokio::sync::Mutex::new(()),
@@ -509,67 +505,66 @@ impl Upstream {
         self.response_timeout
     }
 
-    /// True if the circuit breaker is currently open (recent connect failures).
+    /// Leave to dial for a request that cannot use an idle connection. What comes of it goes to
+    /// [`Self::account_dial`].
+    fn admit_dial(&self) -> Result<BreakerGate, ProxyError> {
+        match self.breaker_gate() {
+            BreakerGate::Open => Err(ProxyError::CircuitOpen),
+            gate => Ok(gate),
+        }
+    }
+
+    /// The state of the circuit breaker (recent connect failures).
     /// Side effect: once the open window has elapsed it admits ONE half-open trial
     /// dial and re-arms the window, so concurrent checkouts stay fast-failed until
     /// that trial resolves.
-    pub(crate) fn breaker_open(&self) -> bool {
-        matches!(self.breaker_gate(), BreakerGate::Open)
-    }
-
     fn breaker_gate(&self) -> BreakerGate {
-        if !self.breaker_tripped.load(Ordering::Acquire) {
+        let until = self.open_until.load(Ordering::Acquire);
+        if until == 0 {
             return BreakerGate::Closed;
         }
-        let mut tripped = self.tripped_at.lock();
-        match *tripped {
-            Some(at) if at.elapsed() < CB_HALF_OPEN_AFTER => BreakerGate::Open,
-            Some(_) => {
-                // Half-open: admit EXACTLY ONE trial dial per window. RE-ARM the window
-                // (rather than clearing to None) so any concurrent/subsequent checkout sees
-                // "open" again until this trial reports back — a success clears `tripped_at`
-                // (closing the breaker), a failure leaves it armed. Clearing to None let an
-                // entire burst dial a still-dead upstream at once. Re-arming (vs a separate
-                // in-flight flag) self-heals: a trial that never reports back simply lets the
-                // window elapse again and admit one more probe — never a stuck-open breaker.
-                *tripped = Some(Instant::now());
-                BreakerGate::HalfOpenTrial
-            }
-            None => BreakerGate::Closed,
+        let now = now_epoch_ms();
+        if now < until {
+            return BreakerGate::Open;
+        }
+        // Half-open: admit EXACTLY ONE trial dial per window. The winner RE-ARMS the window, so
+        // selection and every other checkout see "open" again until the trial reports back.
+        // Closing it instead let an entire burst dial a still-dead upstream at once. Re-arming
+        // (vs a separate in-flight flag) self-heals: a trial that never reports back simply
+        // lets the window elapse again and admit one more probe, never a stuck-open breaker.
+        let armed = now + CB_HALF_OPEN_AFTER_MS;
+        match self
+            .open_until
+            .compare_exchange(until, armed, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => BreakerGate::HalfOpenTrial(armed),
+            Err(0) => BreakerGate::Closed,
+            Err(_) => BreakerGate::Open,
         }
     }
 
-    /// Record a successful dial: reset the failure count and close the breaker
-    /// (and clear the pool-level failover mark).
+    /// Whether selection may send a new request here: the breaker is closed, or its window has
+    /// elapsed and the request can be the half-open trial.
+    fn selectable(&self, now_ms: u64) -> bool {
+        self.open_until.load(Ordering::Relaxed) <= now_ms
+    }
+
+    /// Record a successful dial: reset the failure count and close the breaker.
     pub(crate) fn note_dial_success(&self) {
-        self.fail_count.store(0, Ordering::Relaxed);
-        if self.breaker_tripped.load(Ordering::Acquire) {
-            let mut tripped = self.tripped_at.lock();
-            *tripped = None;
-            self.breaker_tripped.store(false, Ordering::Release);
-        }
-        self.bad_until.load().store(0, Ordering::Relaxed);
+        let mut failures = self.fail_count.lock();
+        *failures = 0;
+        self.open_until.store(0, Ordering::Release);
     }
 
-    /// Record a failed dial: trip the breaker once the threshold is reached. A
-    /// trip also marks the peer bad at the POOL level for one half-open window,
+    /// Record a failed dial: open the breaker for one window once the threshold is reached,
     /// so new requests fail over to the next peer instead of fast-failing here.
     pub(crate) fn note_dial_failure(&self) {
-        let n = self.fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if n >= CB_THRESHOLD {
-            {
-                let mut tripped = self.tripped_at.lock();
-                *tripped = Some(Instant::now());
-                self.breaker_tripped.store(true, Ordering::Release);
-            }
-            let until = now_epoch_ms() + CB_HALF_OPEN_AFTER.as_millis() as u64;
-            self.bad_until.load().store(until, Ordering::Relaxed);
+        let mut failures = self.fail_count.lock();
+        *failures = failures.saturating_add(1);
+        if *failures >= CB_THRESHOLD {
+            self.open_until
+                .store(now_epoch_ms() + CB_HALF_OPEN_AFTER_MS, Ordering::Release);
         }
-    }
-
-    /// Install the pool-shared failover handle (called once at pool creation).
-    fn set_bad_until_handle(&self, handle: Arc<AtomicU64>) {
-        self.bad_until.store(handle);
     }
 
     /// Number of connections currently idle in the pool (for tests/metrics).
@@ -601,8 +596,8 @@ impl Upstream {
         // without note_dial_success, leaving the breaker armed forever.
         match self.breaker_gate() {
             BreakerGate::Open => return Err(ProxyError::CircuitOpen),
-            BreakerGate::HalfOpenTrial => {
-                let sender = self.dial_tracked().await?;
+            gate @ BreakerGate::HalfOpenTrial(_) => {
+                let sender = self.dial_tracked(gate, ProxyHandshake(None)).await?;
                 if let AnySender::H2 { id, ref sender } = sender {
                     self.h2_active.store(Some(Arc::new(ActiveH2 {
                         id,
@@ -664,19 +659,17 @@ impl Upstream {
                 wait_for_dial(&DIAL_WAITERS, self.dial_timeout()).await?
             }
         };
+        let mut gate = BreakerGate::Closed;
         if waited {
-            match self.breaker_gate() {
-                BreakerGate::Open => return Err(ProxyError::CircuitOpen),
-                BreakerGate::Closed => {
-                    if let Some(sender) = self.take_idle() {
-                        return Ok((sender, true));
-                    }
-                }
-                BreakerGate::HalfOpenTrial => {}
+            gate = self.admit_dial()?;
+            if gate == BreakerGate::Closed
+                && let Some(sender) = self.take_idle()
+            {
+                return Ok((sender, true));
             }
         }
         let result = self.dial_reserved(ProxyHandshake(None), local).await;
-        let sender = self.account_dial(result)?;
+        let sender = self.account_dial(gate, result)?;
         if let AnySender::H2 { id, ref sender } = sender {
             self.h2_active.store(Some(Arc::new(ActiveH2 {
                 id,
@@ -742,15 +735,12 @@ impl Upstream {
     /// queue wait, because prod sets `initTimeout=600` on ext processors and a retry must not
     /// park for ten minutes.
     pub(crate) async fn checkout_fresh(&self) -> Result<AnySender, ProxyError> {
-        if self.breaker_open() {
-            return Err(ProxyError::CircuitOpen);
-        }
         let budget = self.dial_timeout();
-        match tokio::time::timeout(budget, self.dial_tracked()).await {
+        match tokio::time::timeout(budget, self.dial_fresh()).await {
             Ok(r) => r,
             Err(_) => {
                 // This budget is shorter than `dial`'s own `connect_timeout`, so it is the arm
-                // that fires against a black-holed upstream. Cancelling `dial_tracked` skips
+                // that fires against a black-holed upstream. Cancelling `dial_fresh` skips
                 // its bookkeeping, so record the failure here or the breaker never trips.
                 self.note_dial_failure();
                 Err(ProxyError::ConnectTimeout)
@@ -758,34 +748,51 @@ impl Upstream {
         }
     }
 
+    /// Dial without a look at the pool. WebSocket upgrades use the same transport, TLS
+    /// verification, deadlines, and breaker accounting as ordinary requests.
+    pub(crate) async fn dial_fresh(&self) -> Result<AnySender, ProxyError> {
+        self.dial_tracked(self.admit_dial()?, ProxyHandshake(None))
+            .await
+    }
+
     /// Dial, feeding the breaker so a run of connect failures opens it (and a success
     /// closes it).
-    async fn dial_tracked(&self) -> Result<AnySender, ProxyError> {
-        self.dial_admitted(dial_permit()?).await
-    }
-
-    /// Dial with an already acquired process-wide permit. WebSocket upgrades use
-    /// the same transport, TLS verification, deadlines, and breaker accounting.
-    pub(crate) async fn dial_admitted(
+    async fn dial_tracked<H: DialHandshake>(
         &self,
-        _permit: OwnedSemaphorePermit,
-    ) -> Result<AnySender, ProxyError> {
-        self.account_dial(self.dial_inner(None).await)
+        gate: BreakerGate,
+        handshake: H,
+    ) -> Result<H::Output, ProxyError> {
+        let result = match dial_permit() {
+            Ok(_permit) => self.dial_transport(handshake).await,
+            Err(error) => Err(error),
+        };
+        self.account_dial(gate, result)
     }
 
-    fn account_dial(&self, result: Result<AnySender, ProxyError>) -> Result<AnySender, ProxyError> {
-        match result {
-            Ok(sender) => {
-                self.note_dial_success();
-                Ok(sender)
-            }
-            Err(e) => {
-                if !matches!(e, ProxyError::DialBusy) {
-                    self.note_dial_failure();
+    /// Tell the breaker how the dial went that `gate` admitted.
+    fn account_dial<T>(
+        &self,
+        gate: BreakerGate,
+        result: Result<T, ProxyError>,
+    ) -> Result<T, ProxyError> {
+        match &result {
+            Ok(_) => self.note_dial_success(),
+            Err(ProxyError::DialBusy | ProxyError::DialBudget) => {
+                if let BreakerGate::HalfOpenTrial(armed) = gate {
+                    let retry_at = now_epoch_ms() + CB_TRIAL_RETRY_MS;
+                    if retry_at < armed {
+                        let _ = self.open_until.compare_exchange(
+                            armed,
+                            retry_at,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
                 }
-                Err(e)
             }
+            Err(_) => self.note_dial_failure(),
         }
+        result
     }
 
     pub(crate) async fn checkout_dedicated(&self) -> Result<DedicatedConnection, ProxyError> {
@@ -794,36 +801,16 @@ impl Upstream {
                 "dedicated RPC connection requires HTTP/2".into(),
             ));
         }
-        let _permit = dial_permit()?;
-        if matches!(self.breaker_gate(), BreakerGate::Open) {
-            return Err(ProxyError::CircuitOpen);
-        }
         let (owner, driver) = tokio::sync::oneshot::channel();
-        match self.dial_inner(Some(owner)).await {
-            Ok(sender) => {
-                let driver = driver.await.map_err(|_| {
-                    ProxyError::Other("RPC connection driver ownership is missing".into())
-                })?;
-                self.note_dial_success();
-                Ok(DedicatedConnection {
-                    sender: Mutex::new(sender),
-                    _driver: driver,
-                })
-            }
-            Err(error) => {
-                if !matches!(error, ProxyError::DialBusy) {
-                    self.note_dial_failure();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn dial_inner(
-        &self,
-        owner: Option<tokio::sync::oneshot::Sender<OwnedDriver>>,
-    ) -> Result<AnySender, ProxyError> {
-        self.dial_transport(ProxyHandshake(owner)).await
+        let handshake = ProxyHandshake(Some(owner));
+        let sender = self.dial_tracked(self.admit_dial()?, handshake).await?;
+        let driver = driver
+            .await
+            .map_err(|_| ProxyError::Other("RPC connection driver ownership is missing".into()))?;
+        Ok(DedicatedConnection {
+            sender: Mutex::new(sender),
+            _driver: driver,
+        })
     }
 
     pub(crate) async fn shared_rpc_session(
@@ -835,32 +822,18 @@ impl Upstream {
             .await
             .map_err(|_| ProxyError::ConnectTimeout)?;
         if let Some(current) = slot.as_ref() {
-            if !current.is_closed() && stale.is_none_or(|failed| !Arc::ptr_eq(failed, current)) {
+            if stale.is_none_or(|failed| !Arc::ptr_eq(failed, current))
+                && current.is_usable(self.dial_timeout()).await
+            {
                 return Ok(current.clone());
             }
-            // Another call may still own a draining connection. An individual
-            // RPC timeout never marks the connection stale.
+            // Calls that still run on it keep it until they end.
             slot.take();
         }
-        let _permit = dial_permit()?;
-        if matches!(self.breaker_gate(), BreakerGate::Open) {
-            return Err(ProxyError::CircuitOpen);
-        }
-        match self.dial_transport(GrpcHandshake).await {
-            Ok(session) => {
-                self.note_dial_success();
-                let session = Arc::new(session);
-                *slot = Some(session.clone());
-                Ok(session)
-            }
-            Err(error) => {
-                slot.take();
-                if !matches!(error, ProxyError::DialBusy) {
-                    self.note_dial_failure();
-                }
-                Err(error)
-            }
-        }
+        let session = self.dial_tracked(self.admit_dial()?, GrpcHandshake).await?;
+        let session = Arc::new(session);
+        *slot = Some(session.clone());
+        Ok(session)
     }
 
     async fn dial_transport<H: DialHandshake>(
@@ -1093,16 +1066,7 @@ impl Upstream {
     }
 }
 
-#[derive(Clone)]
-struct PoolEntry {
-    upstream: Arc<Upstream>,
-    /// Per-peer failover mark: epoch-ms until which the peer is skipped for NEW
-    /// requests (set when the peer's breaker trips, cleared on a successful dial).
-    /// Bound into `upstream` once at creation and carried across reloads together.
-    bad_until: Arc<AtomicU64>,
-}
-
-/// A registry of upstreams keyed by [`ProxyTarget::pool_key`]. Lets the proxy
+/// A registry of upstreams keyed by `PoolKey`. Lets the proxy
 /// reuse pools across requests for both configured ext-processors and ad-hoc
 /// rewrite targets.
 #[derive(Default)]
@@ -1112,9 +1076,8 @@ pub struct UpstreamPool {
     health_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     published_groups: Arc<Mutex<Option<Vec<Arc<balance::Group>>>>>,
     groups: Mutex<hashbrown::HashMap<balance::GroupKey, Arc<balance::Group>>>,
-    /// Named-peer pools + failover cooldowns under a single `RwLock`, bucketed by
-    /// 64-bit `PoolKeyRef` hash so the hot read path takes 1 read lock and 0 allocs.
-    pools: RwLock<HashMap<u64, Vec<(PoolKey, PoolEntry)>>>,
+    /// The pools of named peers. The warm path takes one read lock and allocates nothing.
+    pools: RwLock<hashbrown::HashMap<PoolKey, Arc<Upstream>>>,
     /// (Tier 1.2) Requests served by a failover peer because the primary was marked.
     failovers: Arc<AtomicU64>,
 }
@@ -1174,25 +1137,21 @@ fn dial_budget() -> Arc<Semaphore> {
     budget
 }
 
-fn dial_refused() -> ProxyError {
-    ProxyError::Other("global proxy dial budget exhausted".into())
-}
-
 pub(crate) fn dial_permit() -> Result<OwnedSemaphorePermit, ProxyError> {
     dial_budget()
         .try_acquire_owned()
-        .map_err(|_| dial_refused())
+        .map_err(|_| ProxyError::DialBudget)
 }
 
 async fn wait_for_dial(
     waiters: &Semaphore,
     budget: Duration,
 ) -> Result<OwnedSemaphorePermit, ProxyError> {
-    let _waiting = waiters.try_acquire().map_err(|_| dial_refused())?;
+    let _waiting = waiters.try_acquire().map_err(|_| ProxyError::DialBudget)?;
     tokio::time::timeout(budget.min(DIAL_GRACE), dial_budget().acquire_owned())
         .await
-        .map_err(|_| dial_refused())?
-        .map_err(|_| dial_refused())
+        .map_err(|_| ProxyError::DialBudget)?
+        .map_err(|_| ProxyError::DialBudget)
 }
 
 struct DynamicPool {
@@ -1230,15 +1189,17 @@ impl DynamicPool {
 
 fn now_epoch_ms() -> u64 {
     static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    // Offset by +1 ms so `0` remains the unset sentinel for `bad_until`.
+    // Offset by +1 ms so `0` always means a closed breaker in `Upstream::open_until`.
     (EPOCH.elapsed().as_millis() as u64).saturating_add(1)
 }
 
+/// What makes requests share one [`Upstream`]: the peer, its credentials and its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PoolKey {
     identity_epoch: u64,
     scope: Option<String>,
     name: Option<String>,
+    /// In lower case.
     scheme: String,
     authority: String,
     transport: TargetTransport,
@@ -1250,26 +1211,39 @@ struct PoolKey {
     connect_timeout: Duration,
 }
 
-impl std::hash::Hash for PoolKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.identity_epoch.hash(state);
-        self.scope.as_deref().hash(state);
-        self.name.as_deref().hash(state);
-        for b in self.scheme.bytes() {
-            b.to_ascii_lowercase().hash(state);
+impl PoolKey {
+    fn borrowed(&self) -> PoolKeyRef<'_> {
+        PoolKeyRef {
+            identity_epoch: self.identity_epoch,
+            scope: self.scope.as_deref(),
+            name: self.name.as_deref(),
+            scheme: &self.scheme,
+            authority: &self.authority,
+            transport: &self.transport,
+            client_cert_file: self.client_cert_file.as_deref(),
+            client_key_file: self.client_key_file.as_deref(),
+            upstream_ca_file: self.upstream_ca_file.as_deref(),
+            max_conns: self.max_conns,
+            keep_alive: self.keep_alive,
+            connect_timeout: self.connect_timeout,
         }
-        self.authority.as_str().hash(state);
-        self.transport.hash(state);
-        self.client_cert_file.as_deref().hash(state);
-        self.client_key_file.as_deref().hash(state);
-        self.upstream_ca_file.as_deref().hash(state);
-        self.max_conns.hash(state);
-        self.keep_alive.hash(state);
-        self.connect_timeout.hash(state);
+    }
+
+    fn has_configured_tls_files(&self) -> bool {
+        self.client_cert_file.is_some()
+            || self.client_key_file.is_some()
+            || self.upstream_ca_file.is_some()
     }
 }
 
-/// Borrowed lookup key matching [`PoolKey`] without allocating any Strings or PathBufs.
+impl std::hash::Hash for PoolKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.borrowed().hash(state);
+    }
+}
+
+/// A [`PoolKey`] borrowed from a target: a lookup copies no strings or paths.
+#[derive(Clone, Copy)]
 struct PoolKeyRef<'a> {
     identity_epoch: u64,
     scope: Option<&'a str>,
@@ -1306,21 +1280,25 @@ impl std::hash::Hash for PoolKeyRef<'_> {
 
 impl hashbrown::Equivalent<PoolKey> for PoolKeyRef<'_> {
     fn equivalent(&self, key: &PoolKey) -> bool {
-        key.eq_ref(self)
+        key.identity_epoch == self.identity_epoch
+            && key.scope.as_deref() == self.scope
+            && key.name.as_deref() == self.name
+            && key.scheme.eq_ignore_ascii_case(self.scheme)
+            && key.authority == self.authority
+            && &key.transport == self.transport
+            && key.client_cert_file.as_deref() == self.client_cert_file
+            && key.client_key_file.as_deref() == self.client_key_file
+            && key.upstream_ca_file.as_deref() == self.upstream_ca_file
+            && key.max_conns == self.max_conns
+            && key.keep_alive == self.keep_alive
+            && key.connect_timeout == self.connect_timeout
     }
 }
 
 impl<'a> PoolKeyRef<'a> {
-    fn from_target(
-        target: &'a ProxyTarget,
-        max_conns: u32,
-        keep_alive: Duration,
-        connect_timeout: Duration,
-    ) -> Self {
-        Self::from_target_with_epoch(target, 0, max_conns, keep_alive, connect_timeout)
-    }
-
-    fn from_target_with_epoch(
+    /// `identity_epoch` counts only for a target with TLS files: they can change in place, so
+    /// each generation reads them again.
+    fn new(
         target: &'a ProxyTarget,
         identity_epoch: u64,
         max_conns: u32,
@@ -1350,67 +1328,48 @@ impl<'a> PoolKeyRef<'a> {
         }
     }
 
-    fn hash64(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
-    }
-}
-
-impl PoolKey {
-    fn eq_ref(&self, r: &PoolKeyRef<'_>) -> bool {
-        self.identity_epoch == r.identity_epoch
-            && self.scope.as_deref() == r.scope
-            && self.name.as_deref() == r.name
-            && self.scheme.eq_ignore_ascii_case(r.scheme)
-            && self.authority == r.authority
-            && &self.transport == r.transport
-            && self.client_cert_file.as_deref() == r.client_cert_file
-            && self.client_key_file.as_deref() == r.client_key_file
-            && self.upstream_ca_file.as_deref() == r.upstream_ca_file
-            && self.max_conns == r.max_conns
-            && self.keep_alive == r.keep_alive
-            && self.connect_timeout == r.connect_timeout
-    }
-
-    fn hash64(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
-    }
-
-    fn new(
-        target: &ProxyTarget,
+    /// The key of every peer of `target`, in the order of [`ProxyTarget::peers`] but without
+    /// its copies.
+    fn peers(
+        target: &'a ProxyTarget,
+        identity_epoch: u64,
         max_conns: u32,
         keep_alive: Duration,
         connect_timeout: Duration,
-    ) -> Self {
-        PoolKey {
-            identity_epoch: 0,
-            scope: target.scope.clone(),
-            name: target.name.clone(),
-            scheme: target.scheme.to_ascii_lowercase(),
-            authority: target.authority.clone(),
-            transport: target.transport.clone(),
-            client_cert_file: target.client_cert_file.clone(),
-            client_key_file: target.client_key_file.clone(),
-            upstream_ca_file: target.upstream_ca_file.clone(),
-            max_conns: max_conns.max(1),
+    ) -> impl Iterator<Item = PoolKeyRef<'a>> {
+        let primary = Self::new(
+            target,
+            identity_epoch,
+            max_conns,
             keep_alive,
-            connect_timeout: if connect_timeout.is_zero() {
-                Duration::from_secs(10)
-            } else {
-                connect_timeout
+            connect_timeout,
+        );
+        let failover = target.failover.iter().map(move |transport| PoolKeyRef {
+            transport,
+            authority: match transport {
+                TargetTransport::Tcp(address) => address,
+                TargetTransport::Uds(_) => "localhost",
             },
-        }
+            ..primary
+        });
+        std::iter::once(primary).chain(failover)
     }
 
-    fn has_configured_tls_files(&self) -> bool {
-        self.client_cert_file.is_some()
-            || self.client_key_file.is_some()
-            || self.upstream_ca_file.is_some()
+    fn to_key(self) -> PoolKey {
+        PoolKey {
+            identity_epoch: self.identity_epoch,
+            scope: self.scope.map(str::to_owned),
+            name: self.name.map(str::to_owned),
+            scheme: self.scheme.to_ascii_lowercase(),
+            authority: self.authority.to_owned(),
+            transport: self.transport.clone(),
+            client_cert_file: self.client_cert_file.map(Into::into),
+            client_key_file: self.client_key_file.map(Into::into),
+            upstream_ca_file: self.upstream_ca_file.map(Into::into),
+            max_conns: self.max_conns,
+            keep_alive: self.keep_alive,
+            connect_timeout: self.connect_timeout,
+        }
     }
 }
 
@@ -1422,7 +1381,7 @@ impl UpstreamPool {
             health_tasks: Mutex::new(Vec::new()),
             published_groups: Arc::new(Mutex::new(None)),
             groups: Mutex::new(hashbrown::HashMap::new()),
-            pools: RwLock::new(HashMap::new()),
+            pools: RwLock::new(hashbrown::HashMap::new()),
             failovers: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -1444,115 +1403,46 @@ impl UpstreamPool {
         if target.name.is_none() {
             return self.dynamic_pool(target, max_conns, keep_alive, connect_timeout);
         }
-        let now_ms = now_epoch_ms();
-        // Fast path for single-target upstreams (no failover): avoid allocating
-        // and deep-cloning `ProxyTarget` via `target.peers()` on every request.
-        if target.failover.is_empty() {
-            let pools = self.pools.read();
-            let kref = PoolKeyRef::from_target(target, max_conns, keep_alive, connect_timeout);
-            let h = kref.hash64();
-            if let Some(entry) = pools
-                .get(&h)
-                .and_then(|bucket| bucket.iter().find(|(k, _)| k.eq_ref(&kref)))
-                .map(|(_, e)| e)
-                && entry.bad_until.load(Ordering::Relaxed) <= now_ms
-            {
-                return Ok(Arc::clone(&entry.upstream));
-            }
-        }
-        // Borrow the primary and each failover identity on the warm path. Building
-        // target.peers() here cloned each peer's entire failover list even when
-        // the first healthy pool was already present.
-        if !target.failover.is_empty() {
-            let pools = self.pools.read();
-            for (idx, transport) in std::iter::once(None)
-                .chain(target.failover.iter().map(Some))
-                .enumerate()
-            {
-                let mut kref =
-                    PoolKeyRef::from_target(target, max_conns, keep_alive, connect_timeout);
-                if let Some(transport) = transport {
-                    kref.transport = transport;
-                    kref.authority = match transport {
-                        TargetTransport::Tcp(addr) => addr,
-                        TargetTransport::Uds(_) => "localhost",
-                    };
-                }
-                let h = kref.hash64();
-                let Some(entry) = pools
-                    .get(&h)
-                    .and_then(|bucket| bucket.iter().find(|(k, _)| k.eq_ref(&kref)))
-                    .map(|(_, e)| e)
-                else {
-                    // First time seeing this peer — fall through to write path.
-                    break;
-                };
-                if entry.bad_until.load(Ordering::Relaxed) > now_ms {
-                    continue;
-                }
-                if idx > 0 {
-                    self.failovers.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(Arc::clone(&entry.upstream));
-            }
-        }
-        // Cold write path (first creation of a named peer, or all peers marked bad).
-        let peers = target.peers();
-        let mut pools = self.pools.write();
-        for (idx, peer) in peers.iter().enumerate() {
-            let kref = PoolKeyRef::from_target(peer, max_conns, keep_alive, connect_timeout);
-            let h = kref.hash64();
-            let bucket = pools.entry(h).or_default();
-            if let Some((_, entry)) = bucket.iter().find(|(k, _)| k.eq_ref(&kref)) {
-                if entry.bad_until.load(Ordering::Relaxed) > now_ms {
-                    continue;
-                }
-                if idx > 0 {
-                    self.failovers.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(Arc::clone(&entry.upstream));
-            }
-            let key = PoolKey::new(peer, max_conns, keep_alive, connect_timeout);
-            let bad_until = Arc::new(AtomicU64::new(0));
-            let upstream = Upstream::new(peer, max_conns, keep_alive, connect_timeout);
-            upstream.set_bad_until_handle(Arc::clone(&bad_until));
-            bucket.push((
-                key,
-                PoolEntry {
-                    upstream: Arc::clone(&upstream),
-                    bad_until,
-                },
-            ));
-            if idx > 0 {
+        let keys = || PoolKeyRef::peers(target, 0, max_conns, keep_alive, connect_timeout);
+        // With no other peer to prefer, an open breaker does not change the choice.
+        let usable =
+            |upstream: &Upstream| target.failover.is_empty() || upstream.selectable(now_epoch_ms());
+        let chosen = |index: usize, upstream: &Arc<Upstream>| {
+            if index > 0 {
                 self.failovers.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(upstream);
+            Ok(Arc::clone(upstream))
+        };
+        {
+            let pools = self.pools.read();
+            for (index, key) in keys().enumerate() {
+                match pools.get(&key) {
+                    Some(upstream) if usable(upstream) => return chosen(index, upstream),
+                    Some(_) => {}
+                    // The first request for this peer: create its pool below.
+                    None => break,
+                }
+            }
+        }
+        // Cold path: a peer without a pool, or all peers marked bad.
+        let mut pools = self.pools.write();
+        for (index, (key, peer)) in keys().zip(target.peers()).enumerate() {
+            match pools.get(&key) {
+                Some(upstream) if usable(upstream) => return chosen(index, upstream),
+                Some(_) => {}
+                None => {
+                    let upstream = Upstream::new(&peer, max_conns, keep_alive, connect_timeout);
+                    pools.insert(key.to_key(), Arc::clone(&upstream));
+                    return chosen(index, &upstream);
+                }
+            }
         }
         // Every peer marked bad: serve from the primary (its breaker half-open
         // window decides fast-fail vs trial dial) rather than refusing outright.
-        let Some(primary) = peers.first() else {
-            return Err(hj_core::HandlerError::BadGateway(
-                "proxy target has no peers".into(),
-            ));
-        };
-        let kref = PoolKeyRef::from_target(primary, max_conns, keep_alive, connect_timeout);
-        let h = kref.hash64();
-        let bucket = pools.entry(h).or_default();
-        if let Some((_, entry)) = bucket.iter().find(|(k, _)| k.eq_ref(&kref)) {
-            return Ok(Arc::clone(&entry.upstream));
-        }
-        let key = PoolKey::new(primary, max_conns, keep_alive, connect_timeout);
-        let bad_until = Arc::new(AtomicU64::new(0));
-        let upstream = Upstream::new(primary, max_conns, keep_alive, connect_timeout);
-        upstream.set_bad_until_handle(Arc::clone(&bad_until));
-        bucket.push((
-            key,
-            PoolEntry {
-                upstream: Arc::clone(&upstream),
-                bad_until,
-            },
-        ));
-        Ok(upstream)
+        keys()
+            .next()
+            .and_then(|primary| pools.get(&primary).cloned())
+            .ok_or(hj_core::HandlerError::ServiceUnavailable)
     }
 
     fn dynamic_pool(
@@ -1567,46 +1457,35 @@ impl UpstreamPool {
         // Failure/backoff state lives in the same entry as the semaphore.
         registry.prune(now);
         let registry = &mut registry.pools;
-        let peers = target.peers();
         let now_ms = now_epoch_ms();
-        let (index, selected) = peers
-            .iter()
+        let keys = || PoolKeyRef::peers(target, self.identity_epoch, max, keep, connect);
+        let Some((index, key)) = keys()
             .enumerate()
-            .find(|(_, peer)| {
-                let kref = PoolKeyRef::from_target_with_epoch(
-                    peer,
-                    self.identity_epoch,
-                    max,
-                    keep,
-                    connect,
-                );
-                let Some(pool) = registry.get(&kref) else {
+            .find(|(_, key)| {
+                let Some(pool) = registry.get(key) else {
                     return true;
                 };
                 if now.duration_since(pool.last_used) >= DYNAMIC_POOL_TTL && !pool.upstream_in_use()
                 {
                     // The selected key still observes its exact TTL between broad sweeps.
-                    registry.remove(&kref);
+                    registry.remove(key);
                     return true;
                 }
-                pool.upstream.bad_until.load().load(Ordering::Relaxed) <= now_ms
+                pool.upstream.selectable(now_ms)
             })
-            .unwrap_or((0, &peers[0]));
+            .or_else(|| keys().enumerate().next())
+        else {
+            return Err(hj_core::HandlerError::ServiceUnavailable);
+        };
         if index > 0 {
             self.failovers.fetch_add(1, Ordering::Relaxed);
         }
-        let kref =
-            PoolKeyRef::from_target_with_epoch(selected, self.identity_epoch, max, keep, connect);
-        if let Some(pool) = registry.get_mut(&kref) {
+        if let Some(pool) = registry.get_mut(&key) {
             pool.last_used = now;
             return Ok(pool.upstream.clone());
         }
-        let mut key = PoolKey::new(selected, max, keep, connect);
-        if key.has_configured_tls_files() {
-            key.identity_epoch = self.identity_epoch;
-        }
         // One vhost's rules cannot fill the registry for the others.
-        let in_scope = |k: &PoolKey| k.scope == key.scope;
+        let in_scope = |k: &PoolKey| k.scope.as_deref() == key.scope;
         if key.scope.is_some()
             && registry.keys().filter(|k| in_scope(k)).count() >= MAX_DYNAMIC_POOLS_PER_SCOPE
         {
@@ -1628,23 +1507,22 @@ impl UpstreamPool {
                 .filter(|(_, p)| !p.upstream_in_use())
                 .min_by_key(|(_, p)| p.last_used)
                 .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                registry.remove(&key);
+            if let Some(old) = oldest {
+                registry.remove(&old);
             } else {
                 return Err(hj_core::HandlerError::ServiceUnavailable);
             }
         }
         let upstream = Upstream::new_with_dials(
-            selected,
+            &target.peers().swap_remove(index),
             max,
             keep,
             connect,
-            dynamic_dial_share(selected.scope.as_deref()),
+            dynamic_dial_share(key.scope),
             Some(DYNAMIC_DIALS.clone()),
         );
-        upstream.set_bad_until_handle(Arc::new(AtomicU64::new(0)));
         registry.insert(
-            key,
+            key.to_key(),
             DynamicPool {
                 upstream: upstream.clone(),
                 last_used: now,
@@ -1660,7 +1538,7 @@ impl UpstreamPool {
 
     /// Number of distinct upstream pools (for tests/metrics).
     pub fn len(&self) -> usize {
-        self.pools.read().values().map(Vec::len).sum::<usize>() + self.dynamic.lock().pools.len()
+        self.pools.read().len() + self.dynamic.lock().pools.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1694,46 +1572,33 @@ impl UpstreamPool {
             .map(|(k, g)| (k.clone(), g.clone()))
             .collect();
         let retained_named: HashSet<PoolKey> = named_targets
-            .into_iter()
-            .flat_map(|target| target.peers())
-            .filter(|target| target.name.is_some())
-            .map(|target| {
-                PoolKey::new(
-                    &target,
+            .iter()
+            .flat_map(|target| {
+                PoolKeyRef::peers(
+                    target,
+                    0,
                     target.max_conns.unwrap_or(default_max_conns),
                     target.keep_alive.unwrap_or(default_keep_alive),
                     target.connect_timeout.unwrap_or(default_connect_timeout),
                 )
             })
+            .map(PoolKeyRef::to_key)
             .collect();
-        let pools = self.pools.read();
-        let mut retained: HashMap<u64, Vec<(PoolKey, PoolEntry)>> = HashMap::new();
-        for bucket in pools.values() {
-            for (key, entry) in bucket {
-                // TLS files can rotate in place without changing their paths. Rebuild any
-                // explicitly authenticated TLS upstream for the new generation so it re-reads the
-                // identity (or retains a new load error) while the old generation's in-flight handles
-                // drain naturally. Anonymous pools still retain their live connections.
-                if !key.has_configured_tls_files()
-                    && (key.name.is_none() || retained_named.contains(key))
-                {
-                    // (#584) Carry failover cooldowns together with retained upstreams.
-                    let cloned = entry.clone();
-                    cloned
-                        .upstream
-                        .set_bad_until_handle(Arc::clone(&cloned.bad_until));
-                    retained
-                        .entry(key.hash64())
-                        .or_default()
-                        .push((key.clone(), cloned));
-                }
-            }
-        }
-        drop(pools);
+        // TLS files can rotate in place without changing their paths. Rebuild any
+        // explicitly authenticated TLS upstream for the new generation so it re-reads the
+        // identity (or retains a new load error) while the old generation's in-flight handles
+        // drain naturally. (#584) The breaker is part of the upstream, so it is carried along.
+        let pools = self
+            .pools
+            .read()
+            .iter()
+            .filter(|(key, _)| !key.has_configured_tls_files() && retained_named.contains(*key))
+            .map(|(key, upstream)| (key.clone(), Arc::clone(upstream)))
+            .collect();
         UpstreamPool {
             dynamic: self.dynamic.clone(),
             identity_epoch: NEXT_IDENTITY_EPOCH.fetch_add(1, Ordering::Relaxed),
-            pools: RwLock::new(retained),
+            pools: RwLock::new(pools),
             health_tasks: Mutex::new(Vec::new()),
             published_groups: self.published_groups.clone(),
             groups: Mutex::new(groups),
@@ -1796,10 +1661,10 @@ mod tests {
                 } else {
                     assert!(matches!(result, Err(ProxyError::ConnectTimeout)));
                 }
-                assert_eq!(primary.fail_count.load(Ordering::Relaxed), attempt);
+                assert_eq!(*primary.fail_count.lock(), attempt);
                 assert!(primary.rpc_session.get().unwrap().lock().await.is_none());
             }
-            assert!(primary.breaker_open());
+            assert_eq!(primary.breaker_gate(), BreakerGate::Open);
             let peer = tokio::spawn(accept_shared_rpc(healthy.clone()));
             let fallback = select();
             assert_eq!(
@@ -1929,7 +1794,7 @@ mod tests {
             let up = upstream.clone();
             dials.push(tokio::spawn(TEST_DIAL_BUDGET.scope(
                 budget.clone(),
-                async move { up.dial_tracked().await.is_ok() },
+                async move { up.dial_fresh().await.is_ok() },
             )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1938,7 +1803,7 @@ mod tests {
             assert!(
                 matches!(
                     TEST_DIAL_BUDGET
-                        .scope(budget.clone(), upstream.dial_tracked())
+                        .scope(budget.clone(), upstream.dial_fresh())
                         .await,
                     Err(ProxyError::DialBusy)
                 ),
@@ -2280,6 +2145,22 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
+    /// The path does not decide which pool an ad-hoc target uses; the address and the
+    /// upstream protocol do.
+    #[test]
+    fn ad_hoc_targets_share_a_pool_by_address_and_protocol() {
+        let pool = UpstreamPool::new();
+        let upstream = |url: &str| {
+            let target = ProxyTarget::parse_url(url).unwrap();
+            pool.get_or_create(&target, 10, Duration::from_secs(5), Duration::from_secs(1))
+                .unwrap()
+        };
+        let first = upstream("http://127.0.0.1:29011/a");
+        assert!(Arc::ptr_eq(&first, &upstream("http://127.0.0.1:29011/b")));
+        assert!(!Arc::ptr_eq(&first, &upstream("http://127.0.0.1:29012/a")));
+        assert!(!Arc::ptr_eq(&first, &upstream("h2://127.0.0.1:29011/a")));
+    }
+
     #[test]
     fn equally_named_vhost_processors_have_distinct_pools() {
         let mut a = ProxyTarget::parse_url("http://127.0.0.1:29001")
@@ -2337,7 +2218,7 @@ mod tests {
         assert_eq!(primary.authority, "127.0.0.1:29001");
 
         // Trip the primary's breaker (CB_THRESHOLD consecutive dial failures) —
-        // the pool-level failover mark is installed by the pool itself.
+        // selection reads the same word, so the peer is skipped at once.
         for _ in 0..3 {
             primary.note_dial_failure();
         }
@@ -2369,16 +2250,51 @@ mod tests {
             "all-bad fallback remains primary"
         );
 
-        // The primary recovers after the failover mark expires.
-        std::thread::sleep(crate::pool::CB_HALF_OPEN_AFTER + Duration::from_millis(50));
+        // The primary recovers once its window has elapsed.
+        primary.open_until.store(1, Ordering::Release);
         let recovered = pool
             .get_or_create(&target, 10, Duration::from_secs(5), Duration::from_secs(1))
             .unwrap();
         assert_eq!(recovered.authority, "127.0.0.1:29001");
     }
 
+    /// The half-open trial to a primary that drops packets takes as long as the connect
+    /// timeout. Selection and the breaker used to keep separate marks: the trial renewed only
+    /// the breaker's, so every other request was sent to the primary and refused (502).
+    #[test]
+    fn requests_use_the_failover_peer_while_a_half_open_trial_is_dialing() {
+        for grouped in [false, true] {
+            let mut target = ProxyTarget::parse_url("http://127.0.0.1:29001").unwrap();
+            target.name = Some("lb".into());
+            target
+                .failover
+                .push(TargetTransport::Tcp("127.0.0.1:29002".into()));
+            if grouped {
+                // Anything but the default configuration selects through a group.
+                target.load_balance.weights = vec![2, 1];
+            }
+            let pool = UpstreamPool::new();
+            let (keep, connect) = (Duration::from_secs(5), Duration::from_secs(1));
+            let select = || pool.select(&target, 10, keep, connect, None).unwrap().0;
+            let primary = select();
+            for _ in 0..CB_THRESHOLD {
+                primary.note_dial_failure();
+            }
+            assert_eq!(select().authority, "127.0.0.1:29002");
+            primary.open_until.store(1, Ordering::Release);
+            assert!(Arc::ptr_eq(&select(), &primary), "grouped={grouped}");
+            assert!(matches!(
+                primary.breaker_gate(),
+                BreakerGate::HalfOpenTrial(_)
+            ));
+            assert_eq!(select().authority, "127.0.0.1:29002", "grouped={grouped}");
+            primary.note_dial_success();
+            assert!(Arc::ptr_eq(&select(), &primary), "grouped={grouped}");
+        }
+    }
+
     /// Regression (#584): failover must survive a config reload — the new
-    /// generation retains the upstreams AND their bad_until cooldowns, and a
+    /// generation retains the upstreams AND their breakers, and a
     /// failure recorded after the reload reaches the new pool's check.
     #[test]
     fn failover_survives_retained_generation() {
@@ -3152,19 +3068,35 @@ mod tests {
     fn circuit_breaker_trips_at_threshold_and_resets_on_success() {
         let t = ProxyTarget::parse_url("http://127.0.0.1:8002/").unwrap();
         let u = Upstream::new(&t, 4, Duration::from_secs(30), Duration::from_secs(5));
-        assert!(!u.breaker_open(), "breaker starts closed");
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Closed,
+            "breaker starts closed"
+        );
         // Failures below the threshold keep it closed.
         for _ in 0..CB_THRESHOLD - 1 {
             u.note_dial_failure();
         }
-        assert!(!u.breaker_open(), "stays closed below threshold");
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Closed,
+            "stays closed below threshold"
+        );
         // Reaching the threshold opens it (fast-fail without dialing).
         u.note_dial_failure();
-        assert!(u.breaker_open(), "opens at the failure threshold");
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Open,
+            "opens at the failure threshold"
+        );
         // A successful dial closes it and clears the counter.
         u.note_dial_success();
-        assert!(!u.breaker_open(), "success closes the breaker");
-        assert_eq!(u.fail_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Closed,
+            "success closes the breaker"
+        );
+        assert_eq!(*u.fail_count.lock(), 0);
     }
 
     #[test]
@@ -3174,21 +3106,29 @@ mod tests {
         for _ in 0..CB_THRESHOLD {
             u.note_dial_failure();
         }
-        assert!(u.breaker_open(), "tripped");
-        // Simulate the open window having elapsed (without sleeping CB_HALF_OPEN_AFTER).
-        *u.tripped_at.lock() = Some(Instant::now() - CB_HALF_OPEN_AFTER - Duration::from_millis(1));
+        assert_eq!(u.breaker_gate(), BreakerGate::Open, "tripped");
+        // Simulate the open window having elapsed (without sleeping).
+        u.open_until.store(1, Ordering::Release);
         // The first checkout after the window is the single half-open trial (reads closed)...
-        assert!(!u.breaker_open(), "half-open admits exactly one trial dial");
+        assert!(
+            matches!(u.breaker_gate(), BreakerGate::HalfOpenTrial(_)),
+            "half-open admits exactly one trial dial"
+        );
         // ...and the window is RE-ARMED, so concurrent/subsequent checkouts stay fast-failed
         // instead of a herd all dialing the still-dead upstream.
-        assert!(
-            u.breaker_open(),
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Open,
             "subsequent checkouts stay open until the trial resolves"
         );
-        assert!(u.breaker_open(), "still open");
+        assert_eq!(u.breaker_gate(), BreakerGate::Open, "still open");
         // A successful trial closes the breaker.
         u.note_dial_success();
-        assert!(!u.breaker_open(), "trial success closes the breaker");
+        assert_eq!(
+            u.breaker_gate(),
+            BreakerGate::Closed,
+            "trial success closes the breaker"
+        );
     }
 
     #[test]
@@ -3202,9 +3142,170 @@ mod tests {
             u.note_dial_failure();
         }
         assert_eq!(u.breaker_gate(), BreakerGate::Open);
-        *u.tripped_at.lock() = Some(Instant::now() - CB_HALF_OPEN_AFTER - Duration::from_millis(1));
-        assert_eq!(u.breaker_gate(), BreakerGate::HalfOpenTrial);
+        u.open_until.store(1, Ordering::Release);
+        assert!(matches!(u.breaker_gate(), BreakerGate::HalfOpenTrial(_)));
         assert_eq!(u.breaker_gate(), BreakerGate::Open);
+    }
+
+    /// When a dial fails while another succeeds, either may count second. The breaker must not
+    /// stay open without a failure on record.
+    #[test]
+    fn a_success_during_the_last_failure_cannot_leave_the_breaker_open() {
+        use std::sync::atomic::AtomicUsize;
+        let t = ProxyTarget::parse_url("http://127.0.0.1:8002/").unwrap();
+        let u = Upstream::new(&t, 4, Duration::from_secs(30), Duration::from_secs(5));
+        let (round, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let wait_for = |counter: &AtomicUsize, value| {
+            while counter.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 1.. {
+                    wait_for(&round, i);
+                    if round.load(Ordering::Acquire) == usize::MAX {
+                        return;
+                    }
+                    u.note_dial_success();
+                    done.store(i, Ordering::Release);
+                }
+            });
+            let start = Instant::now();
+            let mut stuck = 0;
+            for i in 1.. {
+                if start.elapsed() > Duration::from_millis(200) {
+                    break;
+                }
+                for _ in 1..CB_THRESHOLD {
+                    u.note_dial_failure();
+                }
+                round.store(i, Ordering::Release);
+                for _ in 0..i % 64 {
+                    std::hint::spin_loop();
+                }
+                u.note_dial_failure();
+                wait_for(&done, i);
+                let open = u.breaker_gate() != BreakerGate::Closed;
+                stuck += usize::from(open && *u.fail_count.lock() == 0);
+                u.note_dial_success();
+            }
+            round.store(usize::MAX, Ordering::Release);
+            assert_eq!(stuck, 0, "open without a failure on record");
+        });
+    }
+
+    /// A trial says nothing when there was no capacity to dial. The next one must not have to
+    /// wait for the whole window.
+    #[tokio::test]
+    async fn a_half_open_trial_that_could_not_dial_is_repeated_soon() {
+        let mut target = ProxyTarget::parse_url("h2://127.0.0.1:1").unwrap();
+        target.name = Some("app".into());
+        for path in ["ordinary", "retry", "dedicated", "shared", "websocket"] {
+            for own_share in [false, true] {
+                let proxy = Proxy::new();
+                let mut target = target.clone();
+                target.http2 = path != "websocket";
+                target.max_conns = Some(4);
+                target.keep_alive = Some(Duration::from_secs(5));
+                target.connect_timeout = Some(Duration::from_secs(5));
+                let (up, _) = proxy
+                    .pool()
+                    .select(
+                        &target,
+                        4,
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                for _ in 0..CB_THRESHOLD {
+                    up.note_dial_failure();
+                }
+                up.open_until.store(1, Ordering::Release);
+                let held = own_share.then(|| {
+                    let all = MAX_DIALS_PER_UPSTREAM as u32;
+                    up.dials.try_acquire_many(all).unwrap()
+                });
+                let budget = Arc::new(Semaphore::new(usize::from(own_share)));
+                let before = now_epoch_ms();
+                let refused = TEST_DIAL_BUDGET
+                    .scope(budget, async {
+                        match path {
+                            "ordinary" => up.checkout().await.is_err(),
+                            "retry" => up.checkout_fresh().await.is_err(),
+                            "dedicated" => up.checkout_dedicated().await.is_err(),
+                            "shared" => up.shared_rpc_session(None).await.is_err(),
+                            _ => {
+                                let ctx = crate::tests::ctx("192.0.2.1", false);
+                                let request = http::Request::get("/socket")
+                                    .header("connection", "upgrade")
+                                    .header("upgrade", "websocket")
+                                    .body(hj_core::empty_incoming())
+                                    .unwrap();
+                                let upgrade = proxy.proxy_websocket(&ctx, request, &target);
+                                upgrade.await.is_err()
+                            }
+                        }
+                    })
+                    .await;
+                drop(held);
+                assert!(refused);
+                let until = up.open_until.load(Ordering::Relaxed) - CB_TRIAL_RETRY_MS;
+                assert!(
+                    (before..=now_epoch_ms()).contains(&until),
+                    "{path}, own share {own_share}: {until}, {before}"
+                );
+            }
+        }
+    }
+
+    /// The window of a trial is shorter than a dial may take. That is on purpose: a trial that
+    /// hangs must not keep the next one from finding the upstream back.
+    #[tokio::test]
+    async fn a_hanging_half_open_trial_does_not_hold_up_the_next() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = ProxyTarget::parse_url(&format!("h2://{address}")).unwrap();
+        let up = Upstream::new(&target, 4, Duration::from_secs(30), Duration::from_secs(5));
+        for _ in 0..CB_THRESHOLD {
+            up.note_dial_failure();
+        }
+        up.open_until.store(1, Ordering::Release);
+        let hanging = tokio::spawn({
+            let up = up.clone();
+            async move { up.shared_rpc_session(None).await.is_ok() }
+        });
+        let _silent = listener.accept().await.unwrap();
+        assert!(matches!(up.checkout().await, Err(ProxyError::CircuitOpen)));
+        up.open_until.store(1, Ordering::Release);
+        assert!(up.checkout().await.is_ok());
+        assert!(!hanging.is_finished());
+        assert_eq!(up.breaker_gate(), BreakerGate::Closed);
+        hanging.abort();
+    }
+
+    /// Giving back a capacity-starved half-open trial must only shorten the window armed by that
+    /// trial, not trim a fresher open window set by an overlapping real failure or a newer trial.
+    #[test]
+    fn half_open_trial_giveback_does_not_trim_overlapping_failure() {
+        let target = ProxyTarget::parse_url("http://127.0.0.1:8002/").unwrap();
+        let up = Upstream::new(&target, 4, Duration::from_secs(30), Duration::from_secs(5));
+        for _ in 0..CB_THRESHOLD {
+            up.note_dial_failure();
+        }
+        up.open_until.store(1, Ordering::Release);
+        let gate = up.breaker_gate();
+        assert!(matches!(gate, BreakerGate::HalfOpenTrial(_)));
+        // An overlapping real dial fails and pushes open_until forward (simulated +15 s).
+        let fresher = now_epoch_ms() + CB_HALF_OPEN_AFTER_MS + 5_000;
+        up.open_until.store(fresher, Ordering::Release);
+        let _: Result<(), ProxyError> = up.account_dial(gate, Err(ProxyError::DialBusy));
+        assert_eq!(
+            up.open_until.load(Ordering::Acquire),
+            fresher,
+            "stale give-back must not shorten a fresher open window"
+        );
     }
 
     #[test]

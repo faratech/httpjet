@@ -8,6 +8,9 @@ use hj_rewrite::{
     RewriteInput, RuleSet, evaluate,
 };
 
+mod common;
+use common::chain_header_ops;
+
 fn env_for(
     ht: &Htaccess,
     uri: &str,
@@ -450,11 +453,11 @@ fn if_scoped_header_tests_the_rewritten_path() {
     )
     .unwrap();
     let names = |rel_path: &str, request_path: &str| -> Vec<String> {
-        hj_rewrite::chain_response_headers([&ht], rel_path, None, request_path, 200, &[])
+        chain_header_ops([&ht], rel_path, None, request_path, 200, &[])
             .iter()
-            .map(|op| op.name().to_string())
+            .map(|op| op.name.clone())
             .collect()
     };
-    assert_eq!(names("/index.php", "/threads/x.1/"), ["Link"]);
+    assert_eq!(names("/index.php", "/threads/x.1/"), ["link"]);
     assert!(names("/threads/x.1", "/threads/x.1/").is_empty());
 }

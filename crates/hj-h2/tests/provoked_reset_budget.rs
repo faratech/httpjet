@@ -12,8 +12,11 @@ use bytes::Bytes;
 use hj_core::{Body, Request, Response};
 use hj_h2::frame::{self, FrameHeader};
 use hj_h2::hpack::Encoder;
-use hj_h2::server::{Config, serve};
+use hj_h2::server::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod common;
+use common::serve;
 
 const ROUNDS: u32 = 300;
 
@@ -120,50 +123,6 @@ fn counting_never(starts: Arc<AtomicUsize>) -> impl Fn(Request) -> std::future::
     }
 }
 
-async fn tokio_flood(how: Provoke) {
-    let starts = Arc::new(AtomicUsize::new(0));
-    let (mut client, server) = tokio::io::duplex(1 << 20);
-    let svc = counting_never(starts.clone());
-    let srv = tokio::spawn(async move { serve(server, svc, Config::default(), None).await });
-    client.write_all(&flood(how)).await.unwrap();
-    let mut seen = Vec::new();
-    let code = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut buf = [0u8; 16384];
-        loop {
-            if let Some(code) = find_goaway(&seen) {
-                return code;
-            }
-            let n = client.read(&mut buf).await.unwrap();
-            assert!(n > 0, "server closed without a GOAWAY ({how:?})");
-            seen.extend_from_slice(&buf[..n]);
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("provoked-reset flood ({how:?}) never drew a GOAWAY"));
-    assert_eq!(code, frame::error_code::ENHANCE_YOUR_CALM, "{how:?}");
-    let started = starts.load(Ordering::Relaxed);
-    assert!(
-        started <= 202,
-        "{how:?}: {started} handlers started past the reset budget"
-    );
-    srv.abort();
-}
-
-#[tokio::test]
-async fn zero_window_update_on_inflight_streams_trips_reset_budget() {
-    tokio_flood(Provoke::ZeroWindowUpdate).await;
-}
-
-#[tokio::test]
-async fn self_dependent_priority_on_inflight_streams_trips_reset_budget() {
-    tokio_flood(Provoke::SelfPriority).await;
-}
-
-#[tokio::test]
-async fn data_on_half_closed_inflight_streams_trips_reset_budget() {
-    tokio_flood(Provoke::DataOnHalfClosed).await;
-}
-
 /// The other side of the budget: answering frames on streams whose response already
 /// finished (no handler in flight) costs no backend work and must not trip it.
 #[tokio::test]
@@ -246,12 +205,6 @@ async fn resets_of_finished_streams_are_not_charged() {
     let _ = srv.await;
 }
 
-#[tokio::test]
-async fn pre_response_window_overflow_on_inflight_streams_trips_reset_budget() {
-    tokio_flood(Provoke::WindowOverflow).await;
-}
-
-#[cfg(feature = "monoio")]
 mod monoio_path {
     use super::*;
     use std::io::{Read, Write};
@@ -278,7 +231,6 @@ mod monoio_path {
                     Vec::new(),
                     svc,
                     Config::default(),
-                    None,
                     None,
                 )
                 .await;

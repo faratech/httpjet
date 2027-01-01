@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hj_core::config::{
@@ -113,6 +113,20 @@ fn temp_root(tag: &str) -> PathBuf {
     p
 }
 
+/// Remove the folder of a server, log files and all. Every state opens its log files on
+/// threads of their own, at any time after it was built. One that does so during the removal
+/// makes it fail with a folder that is not empty.
+pub(crate) fn remove_root(root: impl AsRef<Path>) {
+    let root = root.as_ref();
+    while let Err(error) = std::fs::remove_dir_all(root) {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => return,
+            std::io::ErrorKind::DirectoryNotEmpty => std::thread::yield_now(),
+            _ => panic!("remove {}: {error}", root.display()),
+        }
+    }
+}
+
 fn mime() -> MimeMap {
     let mut by_suffix = BTreeMap::new();
     by_suffix.insert("html".to_string(), "text/html".to_string());
@@ -194,7 +208,9 @@ pub(crate) async fn traced_websocket_handshakes(state: &ServerState) -> Vec<Opti
         });
         let mut target = hj_proxy::ProxyTarget::parse_url(&format!("ws://{addr}/socket")).unwrap();
         target.name = named.then(|| "synthetic-websocket".to_owned());
+        let (upgrade, _) = crate::uring::bridge::UringUpgradeRequest::channel();
         let mut req = http::Request::builder()
+            .extension(upgrade)
             .uri("/socket")
             .header("host", "canon.test")
             .header("connection", "Upgrade")
@@ -640,17 +656,30 @@ async fn serve_page_with_validator(
     proto: Proto,
     tag: Option<&str>,
 ) -> Option<Response> {
-    let req = identity_page_request(path, tag);
-    super::fast_serve_uring(
+    let conn = crate::uring::bridge::BridgeCtx::plain(
+        SocketAddr::from(([127, 0, 0, 1], 40000)),
+        SocketAddr::from(([127, 0, 0, 1], 80)),
+        proto,
+    );
+    serve_on_core(state, &conn, identity_page_request(path, tag)).await
+}
+
+/// The entry of the serving cores, for a request that needs no PHP.
+async fn serve_on_core(
+    state: &Arc<ServerState>,
+    conn: &crate::uring::bridge::BridgeCtx,
+    mut req: Request,
+) -> Option<Response> {
+    let (mut resume, mut prefix) = (None, None);
+    super::fast_serve_uring_local(
         state,
         LISTENER,
-        &crate::uring::bridge::BridgeCtx::plain(
-            SocketAddr::from(([127, 0, 0, 1], 40000)),
-            SocketAddr::from(([127, 0, 0, 1], 80)),
-            proto,
-        ),
-        &req,
+        conn,
+        &mut req,
         false,
+        0usize.into(),
+        &mut resume,
+        &mut prefix,
     )
     .await
 }
@@ -994,7 +1023,9 @@ fn plain_context(kind: ContextKind, uri: &str) -> Context {
     }
 }
 
+/// A handshake as the transport passes it on: with a connection to hand over.
 fn websocket_get(path: &str) -> Request {
+    let (upgrade, _) = crate::uring::bridge::UringUpgradeRequest::channel();
     http::Request::builder()
         .method("GET")
         .uri(path)
@@ -1003,6 +1034,7 @@ fn websocket_get(path: &str) -> Request {
         .header(header::UPGRADE, "websocket")
         .header("sec-websocket-version", "13")
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .extension(upgrade)
         .body(hj_core::empty_incoming())
         .unwrap()
 }

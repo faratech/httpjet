@@ -17,6 +17,8 @@ use crate::error::{ConfigError, Result};
 use crate::model::*;
 use crate::units::parse_bytes;
 
+use super::scalar::{REQ_HEADER_SIZE, in_range};
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct TomlConfig {
@@ -894,7 +896,12 @@ pub(crate) fn parse_toml_config(
         tuning.max_req_url_len = v;
     }
     if let Some(v) = raw.tuning.max_req_header_size {
-        tuning.max_req_header_size = v;
+        tuning.max_req_header_size = in_range(
+            v as u64,
+            tuning.max_req_header_size as u64,
+            REQ_HEADER_SIZE,
+            "tuning.max_req_header_size",
+        ) as usize;
     }
     if let Some(ref s) = raw.tuning.max_req_body_size {
         tuning.max_req_body_size = parse_bytes(s).ok_or_else(|| ConfigError::InvalidValue {
@@ -1899,6 +1906,29 @@ strip_prefix = true
         assert!(vh.cors[0].allow_credentials);
         assert_eq!(vh.basic_auth.len(), 1);
         assert_eq!(vh.strip_prefix_routes, vec!["/api/v1/"]);
+    }
+
+    /// Above about 800 KB a client could send more distinct header names than
+    /// `http::HeaderMap` holds. It panics then, and a release build aborts on a panic.
+    #[test]
+    fn request_header_size_has_the_range_of_the_xml_directive() {
+        let size = |value: u64| {
+            let doc = format!(
+                "[tuning]\nmax_req_header_size = {value}\n\
+                 [[listeners]]\nname = \"http\"\naddress = \"*:8080\"\n\
+                 [[vhosts]]\nname = \"v\"\ndomains = [\"example.com\"]\nroot = \"/var/www\"\n"
+            );
+            parse_toml_config(Path::new("/etc/httpjet"), Path::new("httpjet.toml"), &doc)
+                .expect("an out-of-range value is not an error")
+                .tuning
+                .max_req_header_size
+        };
+        let default = Tuning::default().max_req_header_size;
+        assert_eq!(size(1024), 1024);
+        assert_eq!(size(131_068), 131_068);
+        for outside in [0, 1023, 131_069, 1 << 20, i64::MAX as u64] {
+            assert_eq!(size(outside), default, "{outside}");
+        }
     }
 
     #[test]

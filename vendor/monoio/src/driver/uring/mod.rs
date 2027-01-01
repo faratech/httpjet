@@ -84,7 +84,7 @@ pub(crate) struct UringInner {
 
     // Uring support ext_arg
     ext_arg: bool,
-    // Opt-in only; the ring's kernel feature bit controls compatibility.
+    /// httpjet patch: the kernel can leave a wait for the network out of the CPU's I/O wait.
     no_iowait: bool,
 
     /// httpjet patch: registered fixed-file slots and the ones waiting to be cleared.
@@ -95,17 +95,6 @@ pub(crate) struct UringInner {
 // type wraps the slab and ensures that, on drop, the slab is empty.
 struct Ops {
     slab: Slab<MaybeFdLifecycle>,
-}
-
-fn no_iowait_enabled(params: &io_uring::Parameters) -> bool {
-    no_iowait_allowed(
-        params.is_feature_no_iowait(),
-        std::env::var("HTTPJET_URING_NO_IOWAIT").as_deref() == Ok("1"),
-    )
-}
-
-fn no_iowait_allowed(supported: bool, configured: bool) -> bool {
-    supported && configured
 }
 
 /// httpjet patch: poll for a short while before sleeping. A sleep and the wake that ends it
@@ -379,14 +368,6 @@ mod no_iowait_tests {
     use super::*;
 
     #[test]
-    fn requires_kernel_feature_and_explicit_configuration() {
-        assert!(!no_iowait_allowed(false, false));
-        assert!(!no_iowait_allowed(false, true));
-        assert!(!no_iowait_allowed(true, false));
-        assert!(no_iowait_allowed(true, true));
-    }
-
-    #[test]
     fn kernel_wait_preserves_submission_completion_and_timeout() {
         let mut uring = IoUring::new(8).expect("test requires an available kernel ring");
         assert!(uring.params().is_feature_no_iowait(), "host acceptance requires NO_IOWAIT support");
@@ -424,7 +405,7 @@ impl IoUringDriver {
             ops: Ops::new(),
             timespec: Timespec::new(),
             ext_arg: uring.params().is_feature_ext_arg(),
-            no_iowait: no_iowait_enabled(uring.params()),
+            no_iowait: uring.params().is_feature_no_iowait(),
             fixed: Rc::default(),
             uring,
         }));
@@ -458,7 +439,7 @@ impl IoUringDriver {
             ops: Ops::new(),
             timespec: Timespec::new(),
             ext_arg: uring.params().is_feature_ext_arg(),
-            no_iowait: no_iowait_enabled(uring.params()),
+            no_iowait: uring.params().is_feature_no_iowait(),
             fixed: Rc::default(),
             uring,
             shared_waker: std::sync::Arc::new(waker::EventWaker::new(waker)),
@@ -637,12 +618,9 @@ impl IoUringDriver {
         // A foreign waker that arrived while this thread was blocked or busy is queued,
         // with the eventfd completion that woke us. Draining it now runs its task in this
         // pass; left for the next park it costs an `io_uring_enter` before the task can run.
-        // `HJ_MONOIO_WAKE_DRAIN=0` restores the old behaviour.
         #[cfg(feature = "sync")]
-        if wake_drain_enabled() {
-            while let Ok(w) = inner.waker_receiver.try_recv() {
-                w.wake();
-            }
+        while let Ok(w) = inner.waker_receiver.try_recv() {
+            w.wake();
         }
 
         Ok(())
@@ -686,10 +664,8 @@ impl Driver for IoUringDriver {
         }
         inner.tick()?;
         #[cfg(feature = "sync")]
-        if wake_drain_enabled() {
-            while let Ok(w) = inner.waker_receiver.try_recv() {
-                w.wake();
-            }
+        while let Ok(w) = inner.waker_receiver.try_recv() {
+            w.wake();
         }
         Ok(())
     }
@@ -1086,10 +1062,4 @@ fn resultify(cqe: &cqueue::Entry) -> io::Result<u32> {
     } else {
         Err(io::Error::from_raw_os_error(-res))
     }
-}
-
-#[cfg(feature = "sync")]
-fn wake_drain_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HJ_MONOIO_WAKE_DRAIN").as_deref() != Some(std::ffi::OsStr::new("0")))
 }

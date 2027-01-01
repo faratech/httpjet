@@ -204,10 +204,10 @@ async fn proxy_websocket_inner(
     mut req: Request,
     target: ProxyTarget,
 ) -> Response {
-    let uring_upgrade = req.extensions_mut().remove::<UringUpgradeRequest>();
-    let client_on_upgrade = uring_upgrade
-        .is_none()
-        .then(|| hyper::upgrade::on(&mut req));
+    let Some(handoff) = req.extensions_mut().remove::<UringUpgradeRequest>() else {
+        tracing::warn!(request_id = %ctx.request_id, "WebSocket handshake without a connection to hand over -> 502");
+        return error_page(StatusCode::BAD_GATEWAY);
+    };
 
     let mut upgrade = match state.proxy.proxy_websocket(ctx, req, &target).await {
         Ok(u) => u,
@@ -232,36 +232,14 @@ async fn proxy_websocket_inner(
     // lifetime.
     let permit = (upgrade.permit.take(), upgrade.relay_slot.take());
 
-    if let Some(handoff) = uring_upgrade {
-        let io = start_uring_upgrade_relay(
-            hyper_util::rt::TokioIo::new(upstream_io),
-            reservation,
-            permit,
-        );
-        if handoff.handoff(io).await.is_err() {
-            return error_page(StatusCode::BAD_GATEWAY);
-        }
-        return resp;
-    }
-
-    let Some(client_on_upgrade) = client_on_upgrade else {
+    let io = start_uring_upgrade_relay(
+        hyper_util::rt::TokioIo::new(upstream_io),
+        reservation,
+        permit,
+    );
+    if handoff.handoff(io).await.is_err() {
         return error_page(StatusCode::BAD_GATEWAY);
-    };
-    // After we return `resp` (101), hyper upgrades the client connection; the
-    // future resolves with the client IO, which we bridge to the upstream.
-    tokio::spawn(async move {
-        let _reservation = reservation;
-        let _permit = permit;
-        match client_on_upgrade.await {
-            Ok(client_upgraded) => {
-                let client_io = hyper_util::rt::TokioIo::new(client_upgraded);
-                if let Err(e) = hj_proxy::Proxy::relay_upgraded(client_io, upstream_io).await {
-                    tracing::debug!(error = %e, "websocket relay ended");
-                }
-            }
-            Err(e) => tracing::debug!(error = %e, "client upgrade failed"),
-        }
-    });
+    }
     resp
 }
 

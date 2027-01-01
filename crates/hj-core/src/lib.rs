@@ -8,6 +8,7 @@ pub mod budget;
 pub mod channel;
 pub mod completion;
 pub mod context;
+pub mod file_read;
 pub mod handler;
 pub mod http_util;
 pub mod net;
@@ -31,9 +32,10 @@ pub use context::{
     ClientCert, CloseDelimitedBody, Http10Request, Proto, ProxiedBody, RedirectGuard, ReqCtx,
     TlsParams,
 };
+pub use file_read::read_resident;
 pub use handler::{
     DirectoryListingTarget, Handler, HandlerError, Request, Response, ResponseTransform,
-    text_response,
+    is_temporary, text_response,
 };
 pub use http_util::{
     CACHE_CONTROL_HEADER_NAMES, CONTROL_HEADER_NAMES, SharedHeaders, body_forbidden_status,

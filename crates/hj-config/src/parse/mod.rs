@@ -436,7 +436,7 @@ fn convert_tuning(r: RawTuning) -> Tuning {
             .filter(|v| *v <= 32_767)
             .unwrap_or(d.max_keep_alive_req),
         // OLS httpserver.cpp: maxReqURLLen 100..=MAX_URL_LEN (64 KiB),
-        // maxReqHeaderSize 1024..=131072-4, maxReqBodySize >= 4096 (#926).
+        // maxReqBodySize >= 4096 (#926).
         max_req_url_len: bytes_in_range(
             &r.max_req_url_len,
             d.max_req_url_len as u64,
@@ -446,7 +446,7 @@ fn convert_tuning(r: RawTuning) -> Tuning {
         max_req_header_size: bytes_in_range(
             &r.max_req_header_size,
             d.max_req_header_size as u64,
-            1024..=131_068,
+            REQ_HEADER_SIZE,
             "maxReqHeaderSize",
         ) as usize,
         max_req_body_size: bytes_in_range(

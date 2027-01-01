@@ -1,7 +1,10 @@
-//! Share a zstd frame only while its original PHP response is still in flight.
+//! Share a zstd frame with a live sender or, when enabled, among PHP
+//! requests already admitted before that frame was offered.
 //! Every request executes the script and applies its own policy and headers.
 //! A weak slot cannot keep either representation alive. A follower borrows
-//! the compressed bytes alone, so it cannot extend the comparison window.
+//! the compressed bytes alone. A fresh sender may offer its own independently
+//! rendered input under the same checks and budget. It never owns a previous
+//! sender or its input.
 use bytes::Bytes;
 use hj_compress::{Encoding, PreEncoded};
 use hj_core::{Body, Proto, ReqCtx, Request, Response};
@@ -16,12 +19,18 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::state::{ServerState, ShardedAtomic};
 
+mod batch;
+pub(in crate::pipeline) use batch::Batch;
+
 static ENABLED: LazyLock<bool> =
     LazyLock::new(|| !std::env::var("HJ_PHP_ZSTD_OVERLAP").is_ok_and(|v| v == "0"));
 
-// One pending frame per participating thread per protocol. Bound the
-// process total too, including frames that outlive a retiring worker.
+// One local lookup slot per thread and protocol. Bound all senders per
+// protocol including earlier sends, retiring workers and admitted batches.
 const MAX_ACTIVE: usize = 32;
+// Limit successive comparisons using an identical wire allocation. The
+// next independent encoder starts again from freshly rendered PHP output.
+const MAX_TRANSFERS: u8 = 8;
 // Equal-sized personalized renders can still differ on every response.
 // After one mismatch let a short run through without retaining more inputs.
 const BACKOFF: u8 = 16;
@@ -32,10 +41,14 @@ struct Counters {
     shared: ShardedAtomic,
     different: ShardedAtomic,
     peer_hits: ShardedAtomic,
+    new_owners: ShardedAtomic,
+    batch_hits: ShardedAtomic,
+    batches: Option<Box<batch::Table>>,
+    fresh_owner: bool,
     peers: Option<Box<[Peer; 16]>>,
 }
 
-// A QUIC worker consults one recent sender only after a local miss. Different
+// A worker consults one recent sender only after a local miss. Different
 // hosts or lengths can collide. None of these hints authorize reuse.
 #[repr(align(64))]
 #[derive(Default)]
@@ -49,20 +62,35 @@ impl Counters {
     }
 }
 
-static H2: LazyLock<Counters> = LazyLock::new(Counters::default);
+static H2: LazyLock<Counters> = LazyLock::new(|| Counters {
+    batches: std::env::var_os("HJ_H2_PHP_BATCH")
+        .is_some_and(|v| v == "1")
+        .then(Box::default),
+    fresh_owner: std::env::var_os("HJ_H2_FRAME_OWNER").is_some_and(|value| value == "1"),
+    peers: std::env::var_os("HJ_H2_ZSTD_PEERS")
+        .is_some_and(|value| value == "1")
+        .then(Box::default),
+    ..Counters::default()
+});
 static H3: LazyLock<Counters> = LazyLock::new(|| Counters {
+    fresh_owner: std::env::var_os("HJ_H3_FRAME_OWNER").is_some_and(|value| value == "1"),
     peers: (!std::env::var("HJ_H3_ZSTD_PEERS").is_ok_and(|v| v == "0")).then(Box::default),
     ..Counters::default()
 });
 
-struct Frame {
+struct Scope {
     generation: u64,
     proto: Proto,
     vhost: Arc<hj_core::config::VHostConfig>,
     host: Option<HeaderValue>,
     uri: Uri,
     tls: bool,
+}
+
+struct Frame {
+    scope: Scope,
     preset: bool,
+    transfers: u8,
     sending: AtomicBool,
     identity: Bytes,
     encoded: Bytes,
@@ -97,6 +125,7 @@ impl<const CROSS_WORKER: bool> AsRef<[u8]> for First<CROSS_WORKER> {
 struct Slot {
     last_size: Cell<usize>,
     skip: Cell<u8>,
+    alternate: Cell<bool>,
     pending: RefCell<Weak<Frame>>,
 }
 
@@ -119,9 +148,19 @@ thread_local! {
     static QUIC: Slot = Slot::default();
 }
 
-fn eligible(req: &Request, resp: &Response) -> bool {
+pub(in crate::pipeline) fn join_batch(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    req: &Request,
+) -> Option<Arc<Batch>> {
+    if ctx.protocol != Proto::Http2 || H2.batches.is_none() || !*ENABLED {
+        return None;
+    }
+    Batch::join(&H2, state, ctx, req)
+}
+
+fn eligible_request(req: &Request) -> bool {
     let h = req.headers();
-    let r = resp.headers();
     req.method() == http::Method::GET
         && req.uri().query().is_none()
         && !h.contains_key(header::AUTHORIZATION)
@@ -130,6 +169,11 @@ fn eligible(req: &Request, resp: &Response) -> bool {
         && !h.contains_key(header::RANGE)
         && !h.contains_key(header::CACHE_CONTROL)
         && !h.contains_key(header::PRAGMA)
+}
+
+fn eligible(req: &Request, resp: &Response) -> bool {
+    let r = resp.headers();
+    eligible_request(req)
         && resp.status() == StatusCode::OK
         && !r.contains_key(header::ETAG)
         && !r.contains_key(header::SET_COOKIE)
@@ -149,9 +193,32 @@ fn eligible(req: &Request, resp: &Response) -> bool {
         && resp.extensions().get::<hj_core::ProxiedBody>().is_none()
 }
 
+impl Scope {
+    fn new(state: &ServerState, ctx: &ReqCtx, req: &Request) -> Self {
+        Self {
+            generation: state.generation,
+            proto: ctx.protocol,
+            vhost: Arc::clone(&ctx.vhost),
+            host: req.headers().get(header::HOST).cloned(),
+            uri: req.uri().clone(),
+            tls: ctx.is_tls,
+        }
+    }
+
+    fn matches(&self, state: &ServerState, ctx: &ReqCtx, req: &Request) -> bool {
+        self.generation == state.generation
+            && self.proto == ctx.protocol
+            && self.tls == ctx.is_tls
+            && Arc::ptr_eq(&self.vhost, &ctx.vhost)
+            && self.host.as_ref() == req.headers().get(header::HOST)
+            && &self.uri == req.uri()
+    }
+}
+
 /// The source bytes have already been rendered and all response policy
 /// applied. Compare the entire input, including the last byte. A URL, tag,
 /// fingerprint or length alone can never select another response's bytes.
+#[allow(clippy::too_many_arguments)]
 fn try_share<const CROSS_WORKER: bool>(
     slot: &Slot,
     counts: &'static Counters,
@@ -160,6 +227,7 @@ fn try_share<const CROSS_WORKER: bool>(
     req: &Request,
     resp: &mut Response,
     preset: bool,
+    batch: Option<&Batch>,
 ) -> bool {
     let Body::Full(body) = resp.body() else {
         return false;
@@ -178,38 +246,98 @@ fn try_share<const CROSS_WORKER: bool>(
             state.compress.transform_sync(ctx, resp);
         }
     };
-    let local = slot.pending.borrow().upgrade();
+    let offer = |resp: &mut Response, identity: Bytes, transfers: u8| {
+        // Keep the normal FreshBody marker and charge the original response
+        // as usual. A marker names the same allocation through the owner.
+        if resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v == "zstd")
+            && let Body::Full(encoded) = resp.body_mut()
+            && encoded.len() < identity.len()
+            && counts
+                .active
+                .try_update(Relaxed, Relaxed, |n| (n < MAX_ACTIVE).then_some(n + 1))
+                .is_ok()
+        {
+            if transfers != 0 {
+                counts.new_owners.fetch_add(1, Relaxed);
+            }
+            let frame = Arc::new(Frame {
+                scope: Scope::new(state, ctx, req),
+                preset,
+                transfers,
+                sending: AtomicBool::new(true),
+                identity,
+                encoded: std::mem::take(encoded),
+                counts,
+            });
+            if CROSS_WORKER && let Some(group) = batch {
+                group.publish(&frame);
+            }
+            let weak = Arc::downgrade(&frame);
+            if CROSS_WORKER
+                && let Some(peer) = counts.peer(ctx, frame.identity.len())
+                && let Ok(mut hint) = peer.0.try_lock()
+            {
+                *hint = weak.clone();
+            }
+            *slot.pending.borrow_mut() = weak;
+            *encoded = Bytes::from_owner(First::<CROSS_WORKER>(frame));
+        }
+    };
+    // Only a member admitted before publication can use a retired frame.
+    // A peer-table hit still needs a live sender, even if this batch holds
+    // the final strong reference. Reject stale hints before a fresh encode.
+    let admitted = batch.and_then(Batch::frame);
+    let current = |frame: &Arc<Frame>| {
+        !CROSS_WORKER || counts.batches.is_none() || frame.sending.load(Acquire)
+    };
+    let local = admitted
+        .cloned()
+        .or_else(|| slot.pending.borrow().upgrade().filter(current));
     let remote = local.is_none();
     let candidate = local.or_else(|| {
         if !CROSS_WORKER {
             return None;
         }
         let hint = counts.peer(ctx, body.len())?.0.try_lock().ok()?;
-        hint.upgrade()
+        hint.upgrade().filter(current)
     });
     // No lock is held during matching, compression or sending.
     if let Some(frame) = candidate {
-        if frame.generation == state.generation
-            && frame.proto == ctx.protocol
-            && frame.tls == ctx.is_tls
-            && frame.preset == preset
-            && Arc::ptr_eq(&frame.vhost, &ctx.vhost)
-            && frame.host.as_ref() == req.headers().get(header::HOST)
-            && &frame.uri == req.uri()
-        {
+        if frame.preset == preset && frame.scope.matches(state, ctx, req) {
             if frame.identity != *body {
                 slot.skip.set(BACKOFF);
                 counts.different.fetch_add(1, Relaxed);
                 return false;
             }
-            if CROSS_WORKER && !frame.sending.load(Acquire) {
+            if CROSS_WORKER && admitted.is_none() && !frame.sending.load(Acquire) {
                 return false;
             }
+            // A remote match can seed this worker. On a busy local lane
+            // alternate sends to avoid holding every input simultaneously.
+            // Never wrap a previous First. frame.encoded is always the raw
+            // codec output, and only this request owns the new comparison.
+            let fresh = (counts.fresh_owner
+                && admitted.is_none()
+                && frame.transfers < MAX_TRANSFERS
+                && body.as_ptr() != frame.identity.as_ptr()
+                && (remote || slot.alternate.replace(!slot.alternate.get())))
+            .then(|| body.clone());
             let pre = PreEncoded::new(Encoding::Zstd, body.clone(), frame.encoded.clone());
             resp.extensions_mut().insert(pre);
             encode(resp);
+            if let Some(identity) = fresh {
+                offer(resp, identity, frame.transfers + 1);
+            }
+            if CROSS_WORKER && batch.is_none() {
+                Batch::note_shared(counts, state, ctx, req);
+            }
             counts.shared.fetch_add(1, Relaxed);
-            if CROSS_WORKER && remote {
+            if admitted.is_some() {
+                counts.batch_hits.fetch_add(1, Relaxed);
+            } else if CROSS_WORKER && remote {
                 counts.peer_hits.fetch_add(1, Relaxed);
             }
             return true;
@@ -222,42 +350,7 @@ fn try_share<const CROSS_WORKER: bool>(
     }
     let identity = body.clone();
     encode(resp);
-    // Keep the normal FreshBody marker and charge the original response
-    // as usual. A marker names the same allocation through the owner.
-    if resp
-        .headers()
-        .get(header::CONTENT_ENCODING)
-        .is_some_and(|v| v == "zstd")
-        && let Body::Full(encoded) = resp.body_mut()
-        && encoded.len() < identity.len()
-        && counts
-            .active
-            .try_update(Relaxed, Relaxed, |n| (n < MAX_ACTIVE).then_some(n + 1))
-            .is_ok()
-    {
-        let frame = Arc::new(Frame {
-            generation: state.generation,
-            proto: ctx.protocol,
-            vhost: Arc::clone(&ctx.vhost),
-            host: req.headers().get(header::HOST).cloned(),
-            uri: req.uri().clone(),
-            tls: ctx.is_tls,
-            preset,
-            sending: AtomicBool::new(true),
-            identity,
-            encoded: std::mem::take(encoded),
-            counts,
-        });
-        let weak = Arc::downgrade(&frame);
-        if CROSS_WORKER
-            && let Some(peer) = counts.peer(ctx, frame.identity.len())
-            && let Ok(mut hint) = peer.0.try_lock()
-        {
-            *hint = weak.clone();
-        }
-        *slot.pending.borrow_mut() = weak;
-        *encoded = Bytes::from_owner(First::<CROSS_WORKER>(frame));
-    }
+    offer(resp, identity, 0);
     true
 }
 
@@ -267,20 +360,24 @@ pub(in crate::pipeline) fn try_encode(
     req: &Request,
     resp: &mut Response,
     parallel_page: bool,
+    batch: Option<&Batch>,
 ) -> bool {
     if !*ENABLED {
         return false;
     }
-    // The H2 specialization does not consult or publish to the shared
-    // table and does not synchronize owner retirement. Never use the H3
-    // compression preset for a TCP request.
+    // Keep the default H2 path local, including unsynchronized retirement.
+    // The optional TCP table has its own budget and always uses the TCP preset.
     match ctx.protocol {
-        Proto::Http2 => {
-            TCP.with(|slot| try_share::<false>(slot, &H2, state, ctx, req, resp, false))
-        }
+        Proto::Http2 => TCP.with(|slot| {
+            if H2.peers.is_some() {
+                try_share::<true>(slot, &H2, state, ctx, req, resp, false, batch)
+            } else {
+                try_share::<false>(slot, &H2, state, ctx, req, resp, false, None)
+            }
+        }),
         Proto::Http3 => QUIC.with(|slot| {
             let preset = parallel_page && state.compress.fast_html_h3_only();
-            try_share::<true>(slot, &H3, state, ctx, req, resp, preset)
+            try_share::<true>(slot, &H3, state, ctx, req, resp, preset, None)
         }),
         _ => false,
     }
@@ -298,7 +395,7 @@ pub(in crate::pipeline) fn render(out: &mut String) {
         return;
     }
     out.push_str(
-        "# HELP httpjet_php_frame_active Original responses currently eligible for frame sharing.\n\
+        "# HELP httpjet_php_frame_active Outstanding PHP frame inputs held by senders or active requests.\n\
          # TYPE httpjet_php_frame_active gauge\n\
          # HELP httpjet_php_frame_total PHP responses compared with an in-flight zstd frame.\n\
          # TYPE httpjet_php_frame_total counter\n",
@@ -308,6 +405,25 @@ pub(in crate::pipeline) fn render(out: &mut String) {
          # TYPE httpjet_php_frame_peers_enabled gauge\n\
          # HELP httpjet_php_frame_peer_hits_total Shared frames obtained from other workers.\n\
          # TYPE httpjet_php_frame_peer_hits_total counter\n",
+    );
+    out.push_str(
+        "# HELP httpjet_php_frame_owner_enabled New PHP senders can offer independently rendered identical inputs.\n\
+         # TYPE httpjet_php_frame_owner_enabled gauge\n\
+         # HELP httpjet_php_frame_owner_total Verified shared encodes offered with a new sender's own identity.\n\
+         # TYPE httpjet_php_frame_owner_total counter\n",
+    );
+    out.push_str(
+        "# HELP httpjet_php_batch_enabled Allow sharing a fresh zstd encoding among already admitted PHP requests.\n\
+         # TYPE httpjet_php_batch_enabled gauge\n\
+         # HELP httpjet_php_batch_total Verified shared encodes from the same group of active PHP requests.\n\
+         # TYPE httpjet_php_batch_total counter\n",
+    );
+    let _ = writeln!(
+        out,
+        "httpjet_php_batch_enabled{{proto=\"h2\"}} {}\n\
+         httpjet_php_batch_total{{proto=\"h2\"}} {}",
+        u8::from(H2.batches.is_some() && H2.peers.is_some()),
+        H2.batch_hits.load(Relaxed)
     );
     for (proto, counters) in [("h2", &*H2), ("h3", &*H3)] {
         let _ = writeln!(
@@ -321,6 +437,13 @@ pub(in crate::pipeline) fn render(out: &mut String) {
             out,
             "httpjet_php_frame_active{{proto=\"{proto}\"}} {}",
             counters.active.load(Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "httpjet_php_frame_owner_enabled{{proto=\"{proto}\"}} {}\n\
+             httpjet_php_frame_owner_total{{proto=\"{proto}\"}} {}",
+            u8::from(counters.fresh_owner),
+            counters.new_owners.load(Relaxed)
         );
         for (result, n) in [
             ("shared", &counters.shared),
@@ -340,7 +463,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{e2e, tests::bare_ctx_for_headers};
 
-    fn request() -> Request {
+    pub(super) fn request() -> Request {
         http::Request::builder()
             .uri("/one.php")
             .header(header::HOST, "example.org")
@@ -348,11 +471,75 @@ mod tests {
             .unwrap()
     }
 
-    fn page() -> Response {
+    pub(super) fn page() -> Response {
         http::Response::builder()
             .header(header::CONTENT_TYPE, "text/html; charset=UTF-8")
             .body(Body::Full(Bytes::from(vec![b'x'; 75_000])))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_owner_never_pins_the_previous_sender_and_stops_at_the_limit() {
+        static COUNTS: LazyLock<Counters> = LazyLock::new(|| Counters {
+            fresh_owner: true,
+            peers: Some(Box::default()),
+            ..Counters::default()
+        });
+        let root = std::env::temp_dir().join(format!("hj-frame-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = e2e::build_state(root.clone());
+        let mut ctx = bare_ctx_for_headers();
+        ctx.protocol = Proto::Http2;
+        ctx.env
+            .push((hj_compress::ACCEPT_ENCODING_ENV.into(), "zstd".into()));
+        let req = request();
+        let slot = Slot::default();
+        assert!(!slot.probe(75_000));
+        let send = |slot: &Slot, resp: &mut Response| {
+            try_share::<true>(slot, &COUNTS, &state, &ctx, &req, resp, false, None)
+        };
+        let mut first = page();
+        assert!(send(&slot, &mut first));
+        let wire_ptr = slot.pending.borrow().upgrade().unwrap().encoded.as_ptr();
+        for n in 1..=MAX_TRANSFERS {
+            let old = slot.pending.borrow().clone();
+            let mut passive = page();
+            assert!(send(&slot, &mut passive));
+            assert!(Weak::ptr_eq(&old, &slot.pending.borrow()));
+            let mut next = page();
+            let Body::Full(input) = next.body() else {
+                panic!()
+            };
+            let own_ptr = input.as_ptr();
+            assert!(send(&slot, &mut next));
+            drop(first);
+            assert!(
+                old.upgrade().is_none(),
+                "no old owner even while two replies share the frame"
+            );
+            let new = slot.pending.borrow().upgrade().unwrap();
+            assert_eq!(new.transfers, n);
+            assert_eq!(new.identity.as_ptr(), own_ptr);
+            assert_eq!(new.encoded.as_ptr(), wire_ptr);
+            assert_eq!(COUNTS.active.load(Relaxed), 1);
+            first = next;
+        }
+        let remote = Slot::default();
+        assert!(!remote.probe(75_000));
+        let mut last = page();
+        assert!(send(&remote, &mut last));
+        assert!(remote.pending.borrow().upgrade().is_none());
+        assert_eq!(COUNTS.new_owners.load(Relaxed), MAX_TRANSFERS as u64);
+        drop(first);
+        assert_eq!(COUNTS.active.load(Relaxed), 0);
+        let Body::Full(body) = last.body() else {
+            panic!()
+        };
+        assert_eq!(
+            hj_compress::decode_bytes(Encoding::Zstd, body).unwrap(),
+            vec![b'x'; 75_000]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -368,7 +555,7 @@ mod tests {
         let req = request();
         let slot = Slot::default();
         let try_encode = |ctx: &ReqCtx, req: &Request, resp: &mut Response, preset: bool| {
-            try_share::<false>(&slot, &COUNTS, &state, ctx, req, resp, preset)
+            try_share::<false>(&slot, &COUNTS, &state, ctx, req, resp, preset, None)
         };
         let mut first = page();
         assert!(!try_encode(&ctx, &req, &mut first, false));
@@ -442,9 +629,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_cannot_publish_or_read_another_workers_frame() {
-        // Give the specialization a live table even though the real H2
-        // configuration never allocates one.
+    async fn local_only_tcp_cannot_publish_or_read_another_workers_frame() {
+        // Give the specialization a live table to verify that the
+        // local-only mode ignores even a valid cross-worker hit.
         static COUNTS: LazyLock<Counters> = LazyLock::new(|| Counters {
             peers: Some(Box::default()),
             ..Counters::default()
@@ -464,7 +651,7 @@ mod tests {
         assert!(!a.probe(75_000));
         assert!(!b.probe(75_000));
         assert!(try_share::<false>(
-            &a, &COUNTS, &state, &ctx, &req, &mut first, false
+            &a, &COUNTS, &state, &ctx, &req, &mut first, false, None
         ));
         let peer = COUNTS.peer(&ctx, 75_000).unwrap();
         assert!(peer.0.lock().unwrap().upgrade().is_none());
@@ -476,7 +663,8 @@ mod tests {
             &ctx,
             &req,
             &mut second,
-            false
+            false,
+            None
         ));
         assert_eq!(COUNTS.shared.load(Relaxed), 0);
         assert_eq!(COUNTS.active.load(Relaxed), 2);
@@ -492,15 +680,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_cross_worker_hit_preserves_headers_and_cannot_extend_the_original_send() {
-        static COUNTS: LazyLock<Counters> = LazyLock::new(|| Counters {
-            peers: Some(Box::default()),
-            ..Counters::default()
-        });
+        fn with_peers() -> Counters {
+            Counters {
+                peers: Some(Box::default()),
+                ..Counters::default()
+            }
+        }
+        static TCP_COUNTS: LazyLock<Counters> = LazyLock::new(with_peers);
+        static QUIC_COUNTS: LazyLock<Counters> = LazyLock::new(with_peers);
+        check_cross_worker_hit(Proto::Http2, &TCP_COUNTS);
+        check_cross_worker_hit(Proto::Http3, &QUIC_COUNTS);
+    }
+
+    fn check_cross_worker_hit(proto: Proto, counts: &'static Counters) {
         let root = std::env::temp_dir().join(format!("hj-overlap-peers-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let state = e2e::build_state(root.clone());
         let mut ctx = bare_ctx_for_headers();
-        ctx.protocol = Proto::Http3;
+        ctx.protocol = proto;
         ctx.env
             .push((hj_compress::ACCEPT_ENCODING_ENV.into(), "zstd".into()));
         let origin = Slot::default();
@@ -508,12 +705,13 @@ mod tests {
         let mut first = page();
         assert!(try_share::<true>(
             &origin,
-            &COUNTS,
+            counts,
             &state,
             &ctx,
             &request(),
             &mut first,
-            false
+            false,
+            None
         ));
         let check = origin.pending.borrow().upgrade().unwrap();
         let state2 = state.clone();
@@ -527,12 +725,13 @@ mod tests {
                 .insert("x-test", HeaderValue::from_static("own"));
             assert!(try_share::<true>(
                 &other,
-                &COUNTS,
+                counts,
                 &state2,
                 &ctx2,
                 &request(),
                 &mut follower,
-                false
+                false,
+                None
             ));
             assert_eq!(follower.headers()["x-test"], "own");
             assert!(other.pending.borrow().upgrade().is_none());
@@ -544,7 +743,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(second.as_ptr(), check.encoded.as_ptr());
-        assert_eq!(COUNTS.peer_hits.load(Relaxed), 1);
+        assert_eq!(counts.peer_hits.load(Relaxed), 1);
         let probe = Slot::default();
         assert!(!probe.probe(75_000));
         let mut last = vec![b'x'; 75_000];
@@ -553,14 +752,15 @@ mod tests {
         *distinct.body_mut() = Body::Full(Bytes::from(last));
         assert!(!try_share::<true>(
             &probe,
-            &COUNTS,
+            counts,
             &state,
             &ctx,
             &request(),
             &mut distinct,
-            false
+            false,
+            None
         ));
-        assert_eq!(COUNTS.different.load(Relaxed), 1);
+        assert_eq!(counts.different.load(Relaxed), 1);
         drop(first);
         // Simulate a compare racing the last send. Another probe can
         // still upgrade the Weak but may no longer use this body.
@@ -568,36 +768,38 @@ mod tests {
         probe.skip.set(0);
         assert!(!try_share::<true>(
             &probe,
-            &COUNTS,
+            counts,
             &state,
             &ctx,
             &request(),
             &mut page(),
-            false
+            false,
+            None
         ));
-        assert_eq!(COUNTS.peer_hits.load(Relaxed), 1);
+        assert_eq!(counts.peer_hits.load(Relaxed), 1);
         drop(check);
-        assert_eq!(COUNTS.active.load(Relaxed), 0);
+        assert_eq!(counts.active.load(Relaxed), 0);
         assert_eq!(
             hj_compress::decode_bytes(Encoding::Zstd, &second).unwrap(),
             vec![b'x'; 75_000]
         );
         // An occupied hint cannot block a fresh encoding.
-        let lock = COUNTS.peer(&ctx, 75_000).unwrap().0.lock().unwrap();
+        let lock = counts.peer(&ctx, 75_000).unwrap().0.lock().unwrap();
         let mut fresh = page();
         assert!(try_share::<true>(
             &probe,
-            &COUNTS,
+            counts,
             &state,
             &ctx,
             &request(),
             &mut fresh,
-            false
+            false,
+            None
         ));
-        assert_eq!(COUNTS.peer_hits.load(Relaxed), 1);
+        assert_eq!(counts.peer_hits.load(Relaxed), 1);
         drop(lock);
         drop(fresh);
-        assert_eq!(COUNTS.active.load(Relaxed), 0);
+        assert_eq!(counts.active.load(Relaxed), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 

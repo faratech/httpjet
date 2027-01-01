@@ -163,27 +163,19 @@ pub(super) fn secs_in_range(
     range: std::ops::RangeInclusive<u64>,
     tag: &str,
 ) -> Duration {
-    let secs = match s.as_deref().and_then(parse_secs) {
-        Some(v) if range.contains(&v) => v,
-        Some(v) => {
-            tracing::warn!(
-                tag,
-                value = v,
-                default,
-                "tuning value outside [{}, {}]; using the default",
-                range.start(),
-                range.end()
-            );
-            default
-        }
-        None => default,
-    };
+    let secs = s
+        .as_deref()
+        .and_then(parse_secs)
+        .map_or(default, |v| in_range(v, default, range, tag));
     Duration::from_secs(secs)
 }
 
 pub(super) fn bytes_of(s: &Option<String>, default: u64) -> u64 {
     s.as_deref().and_then(parse_bytes).unwrap_or(default)
 }
+
+/// OLS httpserver.cpp: maxReqHeaderSize 1024..=131072-4 (#926).
+pub(super) const REQ_HEADER_SIZE: std::ops::RangeInclusive<u64> = 1024..=131_068;
 
 /// Byte-size counterpart of [`secs_in_range`]: LSWS `getLongValue` falls back to
 /// the default (with a warning) for a value outside `range` (#926).
@@ -193,21 +185,29 @@ pub(super) fn bytes_in_range(
     range: std::ops::RangeInclusive<u64>,
     tag: &str,
 ) -> u64 {
-    match s.as_deref().and_then(parse_bytes) {
-        Some(v) if range.contains(&v) => v,
-        Some(v) => {
-            tracing::warn!(
-                tag,
-                value = v,
-                default,
-                "tuning value outside [{}, {}]; using the default",
-                range.start(),
-                range.end()
-            );
-            default
-        }
-        None => default,
+    s.as_deref()
+        .and_then(parse_bytes)
+        .map_or(default, |v| in_range(v, default, range, tag))
+}
+
+pub(super) fn in_range(
+    v: u64,
+    default: u64,
+    range: std::ops::RangeInclusive<u64>,
+    tag: &str,
+) -> u64 {
+    if range.contains(&v) {
+        return v;
     }
+    tracing::warn!(
+        tag,
+        value = v,
+        default,
+        "tuning value outside [{}, {}]; using the default",
+        range.start(),
+        range.end()
+    );
+    default
 }
 
 pub(super) fn nonempty(s: Option<String>) -> Option<String> {

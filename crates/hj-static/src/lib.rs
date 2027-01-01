@@ -102,19 +102,11 @@ const ETAG_ALL: u32 = ETAG_INODE | ETAG_MTIME | ETAG_SIZE;
 /// eviction policy and new file versions keep being cached.
 const META_CACHE_CAP: usize = 16_384;
 
-/// How long a docroot that failed the symlink-free open keeps opening with a plain
-/// (symlink-following) `open`, and how many such docroots are remembered.
-const SYMLINKED_ROOT_TTL: Duration = Duration::from_secs(1);
-const SYMLINKED_ROOT_CAP: usize = 256;
-
-/// Path-resolution cache cap + freshness window. A successful directory→file
-/// resolution is memoized for this short window. A memo hit re-opens the final
-/// target through the same beneath-root resolver and accepts it only when its
-/// descriptor identity matches, so an atomic replacement cannot combine stale
-/// validators with current bytes. The TTL bounds how long an unchanged identity
-/// stays memoized.
-const RESOLVE_CACHE_CAP: usize = 16_384;
-const RESOLVE_TTL: Duration = Duration::from_secs(1);
+/// How long an opened docroot and the answer to "which precompressed siblings exist" are
+/// reused, and how many of each are kept.
+const PROBE_TTL: Duration = Duration::from_secs(1);
+const ROOT_CACHE_CAP: usize = 256;
+const SIBLING_CACHE_CAP: usize = 16_384;
 
 /// Identity of a file *version* that determines its cacheable static headers:
 /// ETag (size/mtime/inode under the `fileETag` mask), Last-Modified (mtime), and
@@ -170,33 +162,23 @@ struct RootDirEntry {
 
 struct HdrCache {
     /// Monotonic epoch for `AtomicU64` nanosecond deadlines, allowing 1-second TTL
-    /// entries (`resolve`, `siblings`, `root_dirs`) to refresh in place without
+    /// entries (`siblings`, `root_dirs`) to refresh in place without
     /// taking a `DashMap` write lock or reallocating `PathBuf`/`Arc` wrappers.
     base: Instant,
     /// File-version -> (ETag, Last-Modified, Content-Length).
     meta: DashMap<MetaKey, Arc<CachedMeta>, rustc_hash::FxBuildHasher>,
-    /// (doc_root, rel, wants_dir) hash -> the resolved file, TTL-coalesced.
-    /// Keyed by a hash with the originating (root, rel, wants_dir) stored in the
-    /// entry for a collision guard (a hash clash degrades to a re-resolve, never
-    /// wrong content). See [`RESOLVE_TTL`].
-    resolve: DashMap<u64, Arc<ResolveEntry>, rustc_hash::FxBuildHasher>,
-    /// Docroot -> deadline of its "a symlink is on the path" verdict. See
-    /// [`StaticFiles::open_root`].
-    symlinked_roots: DashMap<PathBuf, Instant, rustc_hash::FxBuildHasher>,
     /// (doc_root, primary_path, allow_symlink) hash -> bitmask + atomic TTL.
-    /// Avoids 1-3 ENOENT `openat2` syscalls per unmemoized static request when no
+    /// Avoids 1-3 ENOENT `openat2` syscalls per static request when no
     /// precompressed sibling exists, with zero PathBuf allocation on hit.
     siblings: DashMap<u64, SiblingEntry, rustc_hash::FxBuildHasher>,
     /// Docroot -> (opened `RootDir` fd, atomic TTL). Avoids `openat2` + `close` (2 syscalls)
-    /// on every unmemoized static request; capped and refreshed on `RESOLVE_TTL` (1 s).
+    /// on every static request; capped and refreshed on `PROBE_TTL` (1 s).
     root_dirs: DashMap<PathBuf, RootDirEntry, rustc_hash::FxBuildHasher>,
     /// Approximate entry counts for the cap gates — `DashMap::len()` sweeps every
     /// shard, and a full map paid that sweep on every uncached request. Bumped on
     /// new-key insert and reset when a full map is cleared, so they are exact up
     /// to insert races.
     meta_count: AtomicUsize,
-    resolve_count: AtomicUsize,
-    symlinked_roots_count: AtomicUsize,
     siblings_count: AtomicUsize,
     root_dirs_count: AtomicUsize,
     evicting: std::sync::atomic::AtomicBool,
@@ -208,13 +190,9 @@ impl Default for HdrCache {
         Self {
             base: Instant::now(),
             meta: DashMap::with_hasher(rustc_hash::FxBuildHasher),
-            resolve: DashMap::with_hasher(rustc_hash::FxBuildHasher),
-            symlinked_roots: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             siblings: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             root_dirs: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             meta_count: AtomicUsize::new(0),
-            resolve_count: AtomicUsize::new(0),
-            symlinked_roots_count: AtomicUsize::new(0),
             siblings_count: AtomicUsize::new(0),
             root_dirs_count: AtomicUsize::new(0),
             evicting: std::sync::atomic::AtomicBool::new(false),
@@ -294,27 +272,13 @@ fn admit<K: Eq + Hash + Clone, V, S: std::hash::BuildHasher + Clone>(
 }
 
 /// The document root, opened once per request: every beneath-root open of the
-/// request (target, directory index, memo re-open, precompressed siblings)
+/// request (target, directory index, precompressed siblings)
 /// resolves against this one descriptor.
 struct RootDir {
     fd: OwnedFd,
     /// The docroot path was opened with `RESOLVE_NO_SYMLINKS`, so it crossed no
     /// symlink and its normalized lexical form names the opened directory.
     symlink_free: bool,
-}
-
-/// A memoized successful path resolution and its freshness deadline. The stored
-/// (root, rel, wants_dir, allow_symlink) are the collision guard for the hashed
-/// key — `index_files` also feeds the hash (it can change a directory→index
-/// resolution) but is not compared, as a hash clash on it is astronomically
-/// unlikely and still degrades to a re-resolve, never to wrong content.
-struct ResolveEntry {
-    root: PathBuf,
-    rel: PathBuf,
-    wants_dir: bool,
-    allow_symlink: bool,
-    file: ResolvedFile,
-    expires_ns: AtomicU64,
 }
 
 struct MimeHeaders {
@@ -375,23 +339,28 @@ impl StaticFiles {
     /// without traversing any symlink component beneath `doc_root`. Uses the
     /// cached `RootDir` descriptor and `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
     /// (falling back to the `O_NOFOLLOW` descriptor walk when `openat2` is unavailable).
-    pub fn verify_regular_file_no_symlinks(&self, doc_root: &Path, candidate: &Path) -> bool {
-        let Ok(rel) = candidate.strip_prefix(doc_root) else {
-            return false;
+    /// `Err` is no verdict: the candidate could not be looked at.
+    pub fn verify_regular_file_no_symlinks(
+        &self,
+        doc_root: &Path,
+        candidate: &Path,
+    ) -> io::Result<bool> {
+        let Some(rel) = candidate
+            .strip_prefix(doc_root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|rel| !rel.is_empty())
+        else {
+            return Ok(false);
         };
-        let Some(rel_str) = rel.to_str() else {
-            return false;
-        };
-        if rel_str.is_empty() {
-            return false;
+        let opened = self
+            .open_root(doc_root)
+            .and_then(|root| open_beneath(&root.fd, rel, false));
+        match opened.map_err(HandlerError::from_open) {
+            Ok((_, meta, followed_symlink)) => Ok(meta.is_file() && !followed_symlink),
+            Err(HandlerError::Io(error)) => Err(error),
+            Err(_) => Ok(false),
         }
-        let Ok(root) = self.open_root(doc_root) else {
-            return false;
-        };
-        matches!(
-            open_beneath(&root.fd, rel_str, false),
-            Ok((_, meta, false)) if meta.is_file()
-        )
     }
 
     /// Pre-built (ETag, Last-Modified, Content-Length) for a file version,
@@ -451,156 +420,10 @@ impl StaticFiles {
         )
     }
 
-    /// [`resolve_file`] with a short TTL memo on success, so a file requested
-    /// repeatedly within [`RESOLVE_TTL`] re-opens the memoized final target and
-    /// skips directory/index discovery after a descriptor identity check. A
-    /// changed identity or expired directory selection re-runs the resolver. Only `File` outcomes are cached;
-    /// `DirectorySlash` (a redirect) and errors fall through.
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_cached(
-        &self,
-        root: &RootDir,
-        doc_root: &Path,
-        rel: &Path,
-        wants_dir: bool,
-        index_files: &[String],
-        allow_symlink: bool,
-        want_resolved: bool,
-        allow_listing: bool,
-    ) -> Result<Resolved, HandlerError> {
-        let mut h = rustc_hash::FxHasher::default();
-        doc_root.hash(&mut h);
-        rel.hash(&mut h);
-        wants_dir.hash(&mut h);
-        allow_symlink.hash(&mut h);
-        index_files.hash(&mut h);
-        let key = h.finish();
-
-        let now = Instant::now();
-        let now_ns = self.hdr.now_ns(now);
-        let cached_entry = self.hdr.resolve.get(&key).and_then(|e| {
-            (e.wants_dir == wants_dir
-                && e.allow_symlink == allow_symlink
-                && e.root == doc_root
-                && e.rel == rel)
-                .then(|| Arc::clone(e.value()))
-        });
-        // A matching index inode says nothing about newly added earlier candidates.
-        if let Some(entry) = cached_entry
-            && (!wants_dir || entry.expires_ns.load(Ordering::Acquire) > now_ns)
-        {
-            let mut resolved = entry.file.clone();
-            if let Some((file, resolved_path)) =
-                resolved.reopen_matching(root, doc_root, allow_symlink)
-            {
-                if !wants_dir && entry.expires_ns.load(Ordering::Acquire) <= now_ns {
-                    // File identity still matches after TTL expiry: refresh deadline
-                    // atomically in place without taking a DashMap write lock or
-                    // reallocating `ResolveEntry`/`PathBuf`.
-                    entry
-                        .expires_ns
-                        .store(self.hdr.deadline_ns(now, RESOLVE_TTL), Ordering::Release);
-                }
-                resolved.file = Some(file);
-                resolved.resolved_path = resolved_path;
-                return Ok(Resolved::File(resolved));
-            }
-        }
-        let resolved = resolve_file(
-            root,
-            doc_root,
-            rel,
-            wants_dir,
-            index_files,
-            allow_symlink,
-            want_resolved,
-            allow_listing,
-        )?;
-        if let Resolved::File(ref f) = resolved {
-            // Refreshing an existing (now-expired) key never needs room.
-            if self.hdr.resolve_count.load(Ordering::Relaxed) >= RESOLVE_CACHE_CAP
-                && !self.hdr.resolve.contains_key(&key)
-            {
-                self.make_resolve_room(now);
-            }
-            let prev = self.hdr.resolve.insert(
-                key,
-                Arc::new(ResolveEntry {
-                    root: doc_root.to_path_buf(),
-                    rel: rel.to_path_buf(),
-                    wants_dir,
-                    allow_symlink,
-                    file: f.clone(),
-                    expires_ns: AtomicU64::new(self.hdr.deadline_ns(now, RESOLVE_TTL)),
-                }),
-            );
-            if prev.is_none() {
-                self.hdr.resolve_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Ok(resolved)
-    }
-
-    /// Free room in the resolve memo: sweep expired entries first, then uniformly
-    /// prune ~25% across all shards (rotating `phase = 0..4`) under a single-flight
-    /// CAS guard so concurrent misses cannot stampede or starve shard 0.
-    fn make_resolve_room(&self, now: Instant) {
-        if self
-            .hdr
-            .evicting
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let _guard = EvictGuard(&self.hdr.evicting);
-        let now_ns = self.hdr.now_ns(now);
-        let mut evicted = 0usize;
-        self.hdr.resolve.retain(|_, e| {
-            if e.expires_ns.load(Ordering::Acquire) > now_ns {
-                true
-            } else {
-                evicted += 1;
-                false
-            }
-        });
-        if evicted > 0 {
-            let _ =
-                self.hdr
-                    .resolve_count
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(evicted))
-                    });
-        }
-        if self.hdr.resolve_count.load(Ordering::Relaxed) >= (RESOLVE_CACHE_CAP * 3) / 4 {
-            let phase = self.hdr.evict_cursor.fetch_add(1, Ordering::Relaxed) & 3;
-            let mut seen = 0usize;
-            let mut extra = 0usize;
-            self.hdr.resolve.retain(|_, _| {
-                let drop = (seen & 3) == phase;
-                seen = seen.wrapping_add(1);
-                if drop {
-                    extra += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            if extra > 0 {
-                let _ = self.hdr.resolve_count.try_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |cur| Some(cur.saturating_sub(extra)),
-                );
-            }
-        }
-    }
-
     /// Open `doc_root` with `RESOLVE_NO_SYMLINKS`, so a symlink-free docroot is
     /// known to be one. A docroot with a symlink on its path (or a kernel without
-    /// `openat2`) falls back to the plain open every request used before, and is
-    /// remembered for [`SYMLINKED_ROOT_TTL`] so it does not also pay a failing
-    /// `openat2` each time.
+    /// `openat2`) falls back to a plain open. Either descriptor is reused for
+    /// [`PROBE_TTL`].
     fn open_root(&self, doc_root: &Path) -> io::Result<Arc<RootDir>> {
         let now = Instant::now();
         let now_ns = self.hdr.now_ns(now);
@@ -609,13 +432,7 @@ impl StaticFiles {
         {
             return Ok(Arc::clone(&entry.root));
         }
-        let symlinked = self.hdr.symlinked_roots_count.load(Ordering::Relaxed) != 0
-            && self
-                .hdr
-                .symlinked_roots
-                .get(doc_root)
-                .is_some_and(|until| *until > now);
-        if !symlinked && !openat2_unavailable() {
+        if !openat2_unavailable() {
             use rustix::io::Errno;
             match rustix::fs::openat2(
                 rustix::fs::CWD,
@@ -625,7 +442,7 @@ impl StaticFiles {
                 ResolveFlags::NO_SYMLINKS,
             ) {
                 Ok(fd) => {
-                    let deadline = self.hdr.deadline_ns(now, RESOLVE_TTL);
+                    let deadline = self.hdr.deadline_ns(now, PROBE_TTL);
                     // Refresh in place when the docroot inode/device did not change.
                     if let Some(entry) = self.hdr.root_dirs.get(doc_root)
                         && entry.root.symlink_free
@@ -643,7 +460,7 @@ impl StaticFiles {
                         &self.hdr.root_dirs_count,
                         &self.hdr.evicting,
                         &self.hdr.evict_cursor,
-                        SYMLINKED_ROOT_CAP,
+                        ROOT_CACHE_CAP,
                         doc_root.to_path_buf(),
                         RootDirEntry {
                             root: Arc::clone(&rd),
@@ -664,21 +481,12 @@ impl StaticFiles {
                         || e == Errno::OPNOTSUPP =>
                 {
                     note_openat2_error(e);
-                    admit(
-                        &self.hdr.symlinked_roots,
-                        &self.hdr.symlinked_roots_count,
-                        &self.hdr.evicting,
-                        &self.hdr.evict_cursor,
-                        SYMLINKED_ROOT_CAP,
-                        doc_root.to_path_buf(),
-                        Instant::now() + SYMLINKED_ROOT_TTL,
-                    );
                 }
                 Err(_) => {}
             }
         }
         let fd = open_dir(doc_root)?;
-        let deadline = self.hdr.deadline_ns(now, RESOLVE_TTL);
+        let deadline = self.hdr.deadline_ns(now, PROBE_TTL);
         if let Some(entry) = self.hdr.root_dirs.get(doc_root)
             && !entry.root.symlink_free
             && same_dir_fd(&entry.root.fd, &fd)
@@ -695,7 +503,7 @@ impl StaticFiles {
             &self.hdr.root_dirs_count,
             &self.hdr.evicting,
             &self.hdr.evict_cursor,
-            SYMLINKED_ROOT_CAP,
+            ROOT_CACHE_CAP,
             doc_root.to_path_buf(),
             RootDirEntry {
                 root: Arc::clone(&rd),
@@ -758,64 +566,17 @@ struct ResolvedFile {
     ctime: (i64, u32),
     /// Canonical path of the exact fd opened during resolution. This is used by
     /// `accessDenyDir` and the transport; `path` remains the lexical identity for
-    /// URI-derived metadata and resolve-memo revalidation.
+    /// URI-derived metadata.
     resolved_path: Arc<Path>,
     /// The verified fd from resolution, pinned into the response (`FileBody.file`)
     /// so the transport streams it WITHOUT re-opening by path — one open/close pair
     /// per uncached static serve removed, and for followSymbolLink-off vhosts the
     /// TOCTOU window between verify-by-fd and re-open-by-path disappears entirely
-    /// (the served bytes ARE the verified inode). Single-owner: a fresh resolve
-    /// carries `Some`; clones (the resolve memo's stored copy) drop to `None`.
+    /// (the served bytes ARE the verified inode).
     file: Option<std::fs::File>,
 }
 
-impl Clone for ResolvedFile {
-    fn clone(&self) -> Self {
-        ResolvedFile {
-            path: Arc::clone(&self.path),
-            len: self.len,
-            mtime: self.mtime,
-            inode: self.inode,
-            dev: self.dev,
-            ctime: self.ctime,
-            resolved_path: Arc::clone(&self.resolved_path),
-            file: None,
-        }
-    }
-}
-
 impl ResolvedFile {
-    /// Re-open this memoized final target through the same resolver and return
-    /// the descriptor only when its fstat identity still matches the memo.
-    /// The identity check and selected descriptor are therefore one operation:
-    /// an atomic pathname replacement can never pair the memo's validators with
-    /// bytes from the replacement inode.
-    fn reopen_matching(
-        &self,
-        root: &RootDir,
-        doc_root: &Path,
-        allow_symlink: bool,
-    ) -> Option<(std::fs::File, Arc<Path>)> {
-        let rel = self.path.strip_prefix(doc_root).ok()?.to_string_lossy();
-        let (fd, meta, followed_symlink) =
-            open_beneath(&root.fd, rel.as_ref(), allow_symlink).ok()?;
-        if !meta.is_file()
-            || meta.len != self.len
-            || meta.inode != self.inode
-            || meta.dev != self.dev
-            || meta.ctime != self.ctime
-            || meta.mtime != self.mtime
-        {
-            return None;
-        }
-        let resolved_path = if followed_symlink || self.resolved_path != self.path {
-            Arc::<Path>::from(opened_path(root, &fd, &self.path, followed_symlink).ok()?)
-        } else {
-            Arc::clone(&self.path)
-        };
-        Some((std::fs::File::from(fd), resolved_path))
-    }
-
     /// Build the ETag for the LiteSpeed `fileETag` bitmask using full mtime precision.
     fn etag(&self, file_etag: u32) -> Option<String> {
         let bits = file_etag & ETAG_ALL;
@@ -1088,7 +849,7 @@ impl StaticFiles {
 
         // Resolve to a concrete regular file (handling directory -> index).
         // Borrow the index list (lives as long as `ctx`) instead of cloning the Vec<String>
-        // on every static request — resolve_cached takes a slice.
+        // on every static request.
         let index_files: &[String] = match overrides.index_files {
             Some(index) => index,
             None if ctx.vhost.index_files.is_empty() => &ctx.server.index_files,
@@ -1099,10 +860,13 @@ impl StaticFiles {
         // for it (#285): with no deny rules the per-resolve /proc readlink is pure
         // waste on the uncached static path.
         let want_resolved = !ctx.server.security.access_deny_dir.is_empty();
-        let root = self
-            .open_root(&doc_root)
-            .map_err(|_| HandlerError::NotFound)?;
-        let mut resolved = match self.resolve_cached(
+        let root =
+            self.open_root(&doc_root)
+                .map_err(|error| match HandlerError::from_open(error) {
+                    error @ HandlerError::Io(_) => error,
+                    _ => HandlerError::NotFound,
+                })?;
+        let mut resolved = match resolve_file(
             &root,
             &doc_root,
             &rel,
@@ -1248,14 +1012,15 @@ impl StaticFiles {
                     if (mask & probed_bit) != 0 && (mask & present_bit) == 0 {
                         continue;
                     }
-                    if let Some(sibling) = resolve_precompressed_sibling(
+                    let sibling = resolve_precompressed_sibling(
                         &root,
                         &doc_root,
                         &resolved.path,
                         ext_suffix,
                         allow_symlink,
                         want_resolved,
-                    ) {
+                    );
+                    if let Ok(sibling) = sibling {
                         if (mask & (probed_bit | present_bit)) != (probed_bit | present_bit) {
                             mask |= probed_bit | present_bit;
                             mask_dirty = true;
@@ -1270,13 +1035,15 @@ impl StaticFiles {
                         content_encoding = Some(enc);
                         resolved = sibling;
                         break;
-                    } else if (mask & probed_bit) == 0 || (mask & present_bit) != 0 {
+                    } else if !matches!(sibling, Err(HandlerError::Io(_)))
+                        && ((mask & probed_bit) == 0 || (mask & present_bit) != 0)
+                    {
                         mask = (mask | probed_bit) & !present_bit;
                         mask_dirty = true;
                     }
                 }
                 if mask_dirty {
-                    let deadline = self.hdr.deadline_ns(now, RESOLVE_TTL);
+                    let deadline = self.hdr.deadline_ns(now, PROBE_TTL);
                     let refreshed_in_place = stale_entry_mask == Some(mask)
                         && self.hdr.siblings.get(&sib_key).is_some_and(|e| {
                             if e.mask == mask
@@ -1298,7 +1065,7 @@ impl StaticFiles {
                             &self.hdr.siblings_count,
                             &self.hdr.evicting,
                             &self.hdr.evict_cursor,
-                            RESOLVE_CACHE_CAP,
+                            SIBLING_CACHE_CAP,
                             sib_key,
                             SiblingEntry {
                                 doc_root: doc_root.to_path_buf(),
@@ -1707,7 +1474,7 @@ fn resolve_file(
     // First, stat the target itself (whether file or directory).
     let (fd, stat, followed_symlink) = match open_beneath(root_fd, rel_open, allow_symlink) {
         Ok(pair) => pair,
-        Err(e) => return Err(map_open_err(e)),
+        Err(e) => return Err(HandlerError::from_open(e)),
     };
 
     if stat.is_dir() {
@@ -1722,7 +1489,8 @@ fn resolve_file(
         if !wants_dir {
             let lexical = doc_root.join(rel);
             let resolved = if want_resolved || followed_symlink {
-                opened_path(root, &fd, &lexical, followed_symlink).map_err(map_open_err)?
+                opened_path(root, &fd, &lexical, followed_symlink)
+                    .map_err(HandlerError::from_open)?
             } else {
                 // No deny rules and no symlink traversal => no canonical-path
                 // consumer; the lexical join is only a redirect-building hint.
@@ -1734,7 +1502,7 @@ fn resolve_file(
         // 404 (no autoindex). This matches OLS `HttpReq` directory handling:
         // with a trailing slash, no index found, and autoindex off, it returns
         // SC_404 (NOT 403). 403 is reserved for EACCES on open/stat, which
-        // `map_open_err` already produces.
+        // `HandlerError::from_open` already produces.
         for idx in index_files {
             if !safe_index_name(idx) {
                 // (#244) Fail closed: skip the entry entirely, never open it.
@@ -1745,15 +1513,20 @@ fn resolve_file(
             } else {
                 format!("{}/{}", rel_str.trim_end_matches('/'), idx)
             };
-            if let Ok((cfd, cstat, followed_symlink)) =
-                open_beneath(root_fd, &child_rel, allow_symlink)
+            let child = match open_beneath(root_fd, &child_rel, allow_symlink)
+                .map_err(HandlerError::from_open)
             {
+                // It may well be there: neither the next name nor "no index" is the answer.
+                Err(error @ HandlerError::Io(_)) => return Err(error),
+                child => child,
+            };
+            if let Ok((cfd, cstat, followed_symlink)) = child {
                 if cstat.is_file() {
                     let abs: Arc<Path> = doc_root.join(&child_rel).into();
                     let resolved_path = if want_resolved || followed_symlink {
                         Arc::<Path>::from(
                             opened_path(root, &cfd, &abs, followed_symlink)
-                                .map_err(map_open_err)?,
+                                .map_err(HandlerError::from_open)?,
                         )
                     } else {
                         // No deny rule or symlink traversal needs a canonical
@@ -1777,8 +1550,8 @@ fn resolve_file(
         // A later pathname lookup would bypass the resolver's confinement.
         if allow_listing {
             let lexical = doc_root.join(rel);
-            let resolved_path =
-                opened_path(root, &fd, &lexical, followed_symlink).map_err(map_open_err)?;
+            let resolved_path = opened_path(root, &fd, &lexical, followed_symlink)
+                .map_err(HandlerError::from_open)?;
             return Err(HandlerError::DirectoryListing(Box::new(
                 hj_core::DirectoryListingTarget {
                     directory: std::fs::File::from(fd),
@@ -1802,7 +1575,9 @@ fn resolve_file(
 
     let abs: Arc<Path> = doc_root.join(rel).into();
     let resolved_path = if want_resolved || followed_symlink {
-        Arc::<Path>::from(opened_path(root, &fd, &abs, followed_symlink).map_err(map_open_err)?)
+        Arc::<Path>::from(
+            opened_path(root, &fd, &abs, followed_symlink).map_err(HandlerError::from_open)?,
+        )
     } else {
         // See above: without accessDenyDir or symlink traversal, no policy
         // consumer needs the canonical form.
@@ -1866,8 +1641,9 @@ fn resolved_fd_path(fd: &OwnedFd, _lexical: &Path) -> io::Result<PathBuf> {
 }
 
 /// Resolve a precompressed sibling with the same path and file-type guarantees
-/// as the primary request target. A missing or unusable representation is just
-/// a candidate miss, allowing the caller to try the next accepted encoding.
+/// as the primary request target. Any error is just a candidate miss, allowing the
+/// caller to try the next accepted encoding; only [`HandlerError::Io`] says nothing
+/// about the sibling and must not be remembered as its absence.
 fn resolve_precompressed_sibling(
     root: &RootDir,
     doc_root: &Path,
@@ -1875,22 +1651,27 @@ fn resolve_precompressed_sibling(
     suffix: &str,
     allow_symlink: bool,
     want_resolved: bool,
-) -> Option<ResolvedFile> {
+) -> Result<ResolvedFile, HandlerError> {
     let mut sibling_os = primary_path.as_os_str().to_os_string();
     sibling_os.push(suffix);
     let sibling: Arc<Path> = PathBuf::from(sibling_os).into();
-    let rel = sibling.strip_prefix(doc_root).ok()?;
+    let rel = sibling
+        .strip_prefix(doc_root)
+        .map_err(|_| HandlerError::NotFound)?;
     let rel = rel.to_string_lossy();
-    let (fd, stat, followed_symlink) = open_beneath(&root.fd, rel.as_ref(), allow_symlink).ok()?;
+    let (fd, stat, followed_symlink) =
+        open_beneath(&root.fd, rel.as_ref(), allow_symlink).map_err(HandlerError::from_open)?;
     if !stat.is_file() {
-        return None;
+        return Err(HandlerError::NotFound);
     }
     let resolved_path = if want_resolved || followed_symlink {
-        Arc::<Path>::from(opened_path(root, &fd, &sibling, followed_symlink).ok()?)
+        Arc::<Path>::from(
+            opened_path(root, &fd, &sibling, followed_symlink).map_err(HandlerError::from_open)?,
+        )
     } else {
         Arc::clone(&sibling)
     };
-    Some(ResolvedFile {
+    Ok(ResolvedFile {
         path: sibling,
         len: stat.len,
         mtime: stat.mtime,
@@ -2137,7 +1918,8 @@ fn open_beneath(
                 if e == rustix::io::Errno::LOOP
                     || e == rustix::io::Errno::XDEV
                     || e == rustix::io::Errno::NOSYS
-                    || e == rustix::io::Errno::OPNOTSUPP =>
+                    || e == rustix::io::Errno::OPNOTSUPP
+                    || e == rustix::io::Errno::AGAIN =>
             {
                 (
                     rustix::fs::openat(root_fd, rel, oflags, Mode::empty())?,
@@ -2154,8 +1936,14 @@ fn open_beneath(
             // would only block a symlink in the FINAL component, so an in-docroot
             // intermediate symlink (e.g. `/link_to_etc/passwd`, where `link_to_etc` ->
             // `/etc`) would be traversed and leak files outside the root: walk the path
-            // one no-follow component at a time instead.
-            Err(e) if e == rustix::io::Errno::NOSYS || e == rustix::io::Errno::OPNOTSUPP => {
+            // one no-follow component at a time instead. EAGAIN: a rename or mount anywhere
+            // ran while the kernel resolved a `..`; the walk holds each directory open and
+            // cannot be disturbed like that.
+            Err(e)
+                if e == rustix::io::Errno::NOSYS
+                    || e == rustix::io::Errno::OPNOTSUPP
+                    || e == rustix::io::Errno::AGAIN =>
+            {
                 (open_beneath_no_symlinks(root_fd, rel, oflags)?, false)
             }
             Err(e) => return Err(io::Error::from(e)),
@@ -2186,28 +1974,6 @@ fn open_beneath(
         mode_is_file: meta.is_file(),
     };
     Ok((OwnedFd::from(file), info, followed_symlink))
-}
-
-/// Map an open error to a handler error: NotFound for ENOENT, Forbidden for
-/// EACCES / escape attempts (EXDEV/ELOOP from RESOLVE_BENEATH), else Io.
-fn map_open_err(e: io::Error) -> HandlerError {
-    use io::ErrorKind::*;
-    match e.kind() {
-        NotFound => HandlerError::NotFound,
-        PermissionDenied => HandlerError::Forbidden,
-        _ => {
-            // RESOLVE_BENEATH escape returns EXDEV; NO_SYMLINKS returns ELOOP.
-            // Both surface as "Other" io errorkinds across libc versions; treat
-            // any directory/loop/xdev style failure as Forbidden, else 404.
-            match e.raw_os_error() {
-                Some(18) => HandlerError::Forbidden, // EXDEV
-                Some(40) => HandlerError::Forbidden, // ELOOP
-                Some(13) => HandlerError::Forbidden, // EACCES
-                Some(2) => HandlerError::NotFound,   // ENOENT
-                _ => HandlerError::NotFound,
-            }
-        }
-    }
 }
 
 /// Outcome of parsing a `Range` header.

@@ -2,7 +2,6 @@
 //! long-poll) is reset after `shutdown_idle_stream_timeout` instead of holding the drain
 //! to the transport's bound; a response still producing and a handler yet to answer keep
 //! running; a connection still waiting for the client preface closes at once.
-#![cfg(feature = "monoio")]
 
 use std::io::{Read, Write};
 use std::pin::Pin;
@@ -196,7 +195,6 @@ where
                 service,
                 config,
                 Some(shutdown),
-                None,
             )
             .await;
             let _ = done.send((result, Instant::now()));

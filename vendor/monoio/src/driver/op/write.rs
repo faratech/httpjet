@@ -141,7 +141,7 @@ impl<T: IoBuf> OpAble for WriteAt<T> {
 pub(crate) struct WriteVec<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed
     /// while the operation is in-flight.
-    fd: SharedFd,
+    pub(crate) fd: SharedFd,
     pub(crate) buf_vec: T,
 }
 

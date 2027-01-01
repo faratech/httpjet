@@ -620,6 +620,59 @@ async fn run_direct_plaintext(state: &Arc<ServerState>, path: &str) -> Response 
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warm_static_path_rechecks_the_forwarded_acl_and_plaintext_mtls() {
+    let (root, state) = forwarded_deny_state("warm-access");
+    let allowed = get(CANON_HOST, "/page.html", None);
+    let denied = || {
+        get_with(
+            CANON_HOST,
+            "/page.html",
+            &[("CF-Connecting-IP", "203.0.113.9")],
+        )
+    };
+    assert_eq!(
+        run_tls(&state, get(CANON_HOST, "/page.html", None))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        fast_serve_tls(&state, &allowed).await.unwrap().status(),
+        200
+    );
+    assert!(fast_serve_tls(&state, &denied()).await.is_none());
+    assert_eq!(run_tls(&state, denied()).await.status(), 403);
+    assert_eq!(
+        fast_serve_tls(&state, &allowed).await.unwrap().status(),
+        200
+    );
+
+    let mtls = mtls_required_state(root.clone());
+    let path = "/other.html";
+    assert_eq!(run(&mtls, get(CANON_HOST, path, None)).await.status(), 200);
+    assert_eq!(fast_serve_get(&mtls, path).await.unwrap().status(), 200);
+    assert!(
+        fast_serve(
+            &mtls,
+            LISTENER,
+            "198.51.100.20".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            40000,
+            false,
+            false,
+            false,
+            Proto::Http1,
+            None,
+            &get(CANON_HOST, path, None),
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(run_direct_plaintext(&mtls, path).await.status(), 301);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The cleartext ACME http-01 exemption on an mTLS-required vhost serves only a
 /// static token file: a missing token never reaches the front controller, the
 /// path's own deny still applies, and every other path is still redirected.

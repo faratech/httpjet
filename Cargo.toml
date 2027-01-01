@@ -27,7 +27,7 @@ panic = "warn"
 unreachable = "warn"
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 publish = false
 rust-version = "1.101.0"
@@ -62,7 +62,7 @@ hj-h2 = { path = "crates/hj-h2" }
 
 # async runtime + io
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "fs", "signal", "sync", "time", "macros", "process"] }
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = "0.7"
 monoio = { version = "=0.2.4" }
 # Same crate/version monoio drives its rings with — used only to hand
 # `uring_builder` a flags-configured io_uring::Builder (#330).

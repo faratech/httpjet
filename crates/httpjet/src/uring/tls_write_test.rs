@@ -30,8 +30,8 @@ struct Client {
     pend_every: usize,
     /// This write call fails with a connection reset.
     fail_call: Option<usize>,
-    /// Allow `writev` for opt-in owned-ciphertext batch tests.
-    allow_writev: bool,
+    /// This write call never completes, so its future can be dropped in flight.
+    stuck_call: Option<usize>,
 }
 
 impl Client {
@@ -95,60 +95,56 @@ impl Future for YieldOnce {
     }
 }
 
-const SINK_RESET: &str = "sink reset mid-batch";
+impl MemoryIo {
+    /// One write call on the socket, which takes a prefix of `bytes`.
+    async fn send(&self, bytes: &[u8]) -> io::Result<usize> {
+        let (pend, fail, stuck) = {
+            let mut client = self.0.borrow_mut();
+            client.calls += 1;
+            let call = client.calls;
+            (
+                client.pend_every != 0 && call.is_multiple_of(client.pend_every),
+                client.fail_call == Some(call),
+                client.stuck_call == Some(call),
+            )
+        };
+        if stuck {
+            std::future::pending::<()>().await;
+        }
+        if pend {
+            YieldOnce(false).await;
+        }
+        if fail {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        let mut client = self.0.borrow_mut();
+        let n = bytes.len().min(client.max_write);
+        client.writes += 1;
+        client.deliver(&bytes[..n]);
+        Ok(n)
+    }
+}
 
 impl AsyncWriteRent for MemoryIo {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        let (call, max_write, pend_every, fail_call) = {
-            let mut client = self.0.borrow_mut();
-            client.calls += 1;
-            (
-                client.calls,
-                client.max_write,
-                client.pend_every,
-                client.fail_call,
-            )
-        };
-        if pend_every != 0 && call % pend_every == 0 {
-            YieldOnce(false).await;
-        }
-        if fail_call == Some(call) {
-            return (
-                Err(io::Error::new(io::ErrorKind::ConnectionReset, SINK_RESET)),
-                buf,
-            );
-        }
         // SAFETY: an IoBuf guarantees `bytes_init` initialized bytes at `read_ptr`.
         let bytes = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
-        let n = bytes.len().min(max_write);
-        let mut client = self.0.borrow_mut();
-        client.writes += 1;
-        client.deliver(&bytes[..n]);
-        (Ok(n), buf)
+        (self.send(bytes).await, buf)
     }
 
     async fn writev<T: IoVecBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        let allow_writev = self.0.borrow().allow_writev;
-        if !allow_writev {
-            panic!("the TLS adapter flushes ciphertext with write_all");
-        }
         let ptr = buf.read_iovec_ptr();
-        let count = buf.read_iovec_len();
         let mut combined = Vec::new();
-        for idx in 0..count {
-            // SAFETY: `IoVecBuf` owns `count` readable descriptors for this call.
+        for idx in 0..buf.read_iovec_len() {
+            // SAFETY: `IoVecBuf` owns that many readable descriptors for this call.
             let iov = unsafe { &*ptr.add(idx) };
             if iov.iov_len > 0 {
-                let slice =
-                    unsafe { std::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len) };
-                combined.extend_from_slice(slice);
+                combined.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len)
+                });
             }
         }
-        let mut client = self.0.borrow_mut();
-        client.calls += 1;
-        client.writes += 1;
-        client.deliver(&combined);
-        (Ok(combined.len()), buf)
+        (self.send(&combined).await, buf)
     }
 
     async fn flush(&mut self) -> io::Result<()> {
@@ -172,17 +168,6 @@ async fn handshake(
 async fn handshake_with_tickets(
     version: &'static rustls::SupportedProtocolVersion,
     tickets: usize,
-) -> (
-    monoio_rustls::ServerTlsStream<MemoryIo>,
-    Rc<RefCell<Client>>,
-) {
-    handshake_with_options(version, tickets, false).await
-}
-
-async fn handshake_with_options(
-    version: &'static rustls::SupportedProtocolVersion,
-    tickets: usize,
-    owned_ciphertext: bool,
 ) -> (
     monoio_rustls::ServerTlsStream<MemoryIo>,
     Rc<RefCell<Client>>,
@@ -227,10 +212,9 @@ async fn handshake_with_options(
         max_write: usize::MAX,
         pend_every: 0,
         fail_call: None,
-        allow_writev: owned_ciphertext,
+        stuck_call: None,
     }));
-    let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server))
-        .with_owned_ciphertext_writes(owned_ciphertext);
+    let acceptor = monoio_rustls::TlsAcceptor::from(Arc::new(server));
     let stream = acceptor.accept(MemoryIo(client.clone())).await.unwrap();
     assert!(!client.borrow().tls.is_handshaking());
     (stream, client)
@@ -257,33 +241,6 @@ fn tls13_server_flight_and_multi_record_write_each_take_one_socket_write() {
         assert_eq!(client.borrow().writes, 2, "three records, one write");
         assert_eq!(client.borrow().plaintext, body);
     });
-}
-
-/// A peer may finish the handshake and stay silent for the whole idle window: it holds no
-/// write buffer meanwhile, whether or not session tickets still wait for the first write.
-#[test]
-fn a_connection_without_a_request_holds_no_write_buffer() {
-    let mut runtime = super::build_core_runtime().unwrap();
-    for (version, tickets) in [
-        (&rustls::version::TLS12, 0),
-        (&rustls::version::TLS13, 0),
-        (&rustls::version::TLS13, 2),
-    ] {
-        runtime.block_on(async {
-            let (mut stream, client) = handshake_with_tickets(version, tickets).await;
-            assert!(
-                !stream.holds_write_buffer(),
-                "{version:?} tickets={tickets}"
-            );
-            let (written, _) = stream.write(b"reply".to_vec()).await;
-            assert_eq!(written.unwrap(), 5);
-            assert_eq!(client.borrow().plaintext, b"reply");
-            assert!(
-                !stream.holds_write_buffer(),
-                "{version:?} tickets={tickets}"
-            );
-        });
-    }
 }
 
 #[test]
@@ -360,8 +317,63 @@ fn short_and_pending_socket_writes_deliver_every_record_intact() {
     }
 }
 
-/// A socket error part-way through a multi-record batch fails that write; the next
-/// write returns the stored error itself and never reaches the socket (#971).
+/// How one write on `stream` ended and how the next ones did, through the unsplit stream or
+/// the split write half. `cancel` drops the first write at its first Pending.
+async fn writes_after_a_broken_one(
+    stream: monoio_rustls::ServerTlsStream<MemoryIo>,
+    client: &RefCell<Client>,
+    split: bool,
+    cancel: bool,
+) -> Option<io::Error> {
+    async fn run(
+        stream: &mut impl AsyncWriteRent,
+        client: &RefCell<Client>,
+        cancel: bool,
+    ) -> Option<io::Error> {
+        let first = {
+            let mut write = std::pin::pin!(stream.write(pattern(40 * 1024)));
+            if cancel {
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(write.as_mut().poll(&mut cx).is_pending());
+                None
+            } else {
+                Some(write.await.0.expect_err("the reset write fails"))
+            }
+        };
+        let (calls, received) = {
+            let client = client.borrow();
+            (client.calls, client.plaintext.len())
+        };
+        let broken = |result: io::Result<()>| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        };
+        broken(stream.write(pattern(100)).await.0.map(drop));
+        broken(
+            stream
+                .writev(VecBuf::from(vec![pattern(10), pattern(20)]))
+                .await
+                .0
+                .map(drop),
+        );
+        broken(stream.flush().await);
+        broken(stream.shutdown().await);
+        let client = client.borrow();
+        assert_eq!(client.calls, calls, "no later write reached the socket");
+        assert_eq!(client.plaintext.len(), received);
+        first
+    }
+    if split {
+        let (_read, mut write) = stream.into_split();
+        run(&mut write, client, cancel).await
+    } else {
+        let mut stream = stream;
+        run(&mut stream, client, cancel).await
+    }
+}
+
+/// A socket error part-way through a multi-record batch fails that write. Part of a record
+/// is on the wire then, so every later write, flush and close_notify is refused without
+/// touching the socket (#971).
 #[test]
 fn socket_error_mid_batch_is_returned_by_the_next_write() {
     let mut runtime = super::build_core_runtime().unwrap();
@@ -374,72 +386,51 @@ fn socket_error_mid_batch_is_returned_by_the_next_write() {
                 client.fail_call = Some(client.calls + 5);
                 client.writes
             };
-            let body = pattern(40 * 1024);
-            let (first, calls, second) = if split {
-                let (_read, mut write) = stream.into_split();
-                let (first, _) = write.write(body).await;
-                let calls = client.borrow().calls;
-                let (second, _) = write.write(pattern(100)).await;
-                (first, calls, second)
-            } else {
-                let mut stream = stream;
-                let (first, _) = stream.write(body).await;
-                let calls = client.borrow().calls;
-                let (second, _) = stream.write(pattern(100)).await;
-                (first, calls, second)
-            };
-            let first = first.expect_err("the reset write fails");
-            assert_eq!(
-                first.kind(),
-                io::ErrorKind::ConnectionReset,
-                "split={split}"
-            );
+            let first = writes_after_a_broken_one(stream, &client, split, false).await;
+            assert_eq!(first.unwrap().kind(), io::ErrorKind::ConnectionReset);
             assert_eq!(
                 client.borrow().writes - writes,
                 4,
                 "split={split}: four short writes left before the reset"
             );
-            let second = second.expect_err("the next write fails too");
-            assert_eq!(
-                second.kind(),
-                io::ErrorKind::ConnectionReset,
-                "split={split}"
-            );
-            assert_eq!(
-                second.to_string(),
-                SINK_RESET,
-                "split={split}: the stored error"
-            );
-            assert_eq!(
-                client.borrow().calls,
-                calls,
-                "split={split}: the stored error is returned without a socket write"
-            );
         });
     }
 }
 
+/// The same for a write dropped in flight (a reader that flushed an alert, cancelled by a
+/// shutdown): an error, not a panic, whether or not part of a record had left (#1050).
 #[test]
-fn owned_ciphertext_handshake_flushes_server_flight_with_writev_and_holds_no_buffer() {
+fn write_cancelled_in_flight_is_an_error_not_a_panic() {
+    let mut runtime = super::build_core_runtime().unwrap();
+    for split in [false, true] {
+        for sent in [0, 3] {
+            runtime.block_on(async {
+                let (stream, client) = handshake(&rustls::version::TLS13).await;
+                let writes = {
+                    let mut client = client.borrow_mut();
+                    client.max_write = 1000;
+                    client.stuck_call = Some(client.calls + 1 + sent);
+                    client.writes
+                };
+                writes_after_a_broken_one(stream, &client, split, true).await;
+                assert_eq!(client.borrow().writes - writes, sent, "split={split}");
+            });
+        }
+    }
+}
+
+#[test]
+fn each_handshake_flight_leaves_in_one_socket_write() {
     let mut runtime = super::build_core_runtime().unwrap();
     for (tickets, expected_writes) in [(0, 1), (2, 2)] {
         runtime.block_on(async {
             let (mut stream, client) =
-                handshake_with_options(&rustls::version::TLS13, tickets, true).await;
-            assert_eq!(
-                client.borrow().writes,
-                expected_writes,
-                "tickets={tickets}: owned-ciphertext handshake flushes each flight in one vectored write"
-            );
-            assert!(
-                !stream.holds_write_buffer(),
-                "tickets={tickets}: owned-ciphertext handshake never allocates an idle write buffer"
-            );
+                handshake_with_tickets(&rustls::version::TLS13, tickets).await;
+            assert_eq!(client.borrow().writes, expected_writes, "tickets={tickets}");
             let body = pattern(40 * 1024);
             let (written, _) = stream.write(body.clone()).await;
             assert_eq!(written.unwrap(), body.len());
             assert_eq!(client.borrow().plaintext, body);
-            assert!(!stream.holds_write_buffer());
         });
     }
 }

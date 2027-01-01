@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn symlink_resolve_memo_refreshes_canonical_policy_target() {
+async fn a_moved_symlink_is_judged_by_its_new_target() {
     use std::os::unix::fs::symlink;
 
     const SOURCE: &[u8] = b"<?php echo 'same-inode secret';";
@@ -25,7 +25,7 @@ async fn symlink_resolve_memo_refreshes_canonical_policy_target() {
     assert_eq!(
         second.status(),
         http::StatusCode::SERVICE_UNAVAILABLE,
-        "same-inode memo replay retained the old safe-looking target name"
+        "the script behind the link was judged by the name the link had before"
     );
     assert_ne!(body_bytes(second.into_body()).as_ref(), SOURCE);
 }
@@ -384,9 +384,7 @@ fn repeated_plain_file_hits_use_the_memo_only_while_the_public_snapshot_is_curre
         let request = identity_page_request(path, None);
         let mut pending = fast_serve_req(&state, &request).await.unwrap();
         let meta = crate::lscache::public_response_memo(&pending).unwrap();
-        let snapshot = crate::lscache::page_hit_shared_key(&pending)
-            .and_then(|key| key.entry.as_ref()?.upgrade())
-            .unwrap();
+        let snapshot = crate::lscache::page_hit_entry(&pending).unwrap();
         assert!(meta.lease.is_current() && !snapshot.variants_filled);
         assert!(fast_memo::page_body_eligible(
             &snapshot,
@@ -826,6 +824,27 @@ RewriteRule ^.*$ index.php [NC,L]
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Store the answer to `warm` and return what `probe` finds. The memo keeps an answer for
+    /// one second. A busy machine can use that up between two steps, and then a miss says
+    /// nothing, so store it again.
+    async fn hit_while_fresh<T>(
+        state: &Arc<ServerState>,
+        warm: impl Fn() -> Request,
+        probe: impl Fn() -> Option<T>,
+    ) -> T {
+        loop {
+            let stored = std::time::Instant::now();
+            let _ = serve(state, warm()).await;
+            if let Some(hit) = probe() {
+                return hit;
+            }
+            assert!(
+                stored.elapsed() >= std::time::Duration::from_secs(1),
+                "a fresh answer was not served"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn borrowed_h2_memo_obeys_scope_vary_and_request_guards() {
         let (root, mut state) = setup(
@@ -834,19 +853,13 @@ RewriteRule ^.*$ index.php [NC,L]
         );
         borrowed_generation(&mut state);
         std::fs::write(root.join("borrowed.txt"), b"borrowed payload").unwrap();
-        let warm = req("/borrowed.txt", &[("origin", "https://a.test")]);
+        let plain = || req("/borrowed.txt", &[("origin", "https://a.test")]);
         assert!(
-            borrowed_h2(&state, &warm, false).is_none(),
+            borrowed_h2(&state, &plain(), false).is_none(),
             "cold lookup grants nothing"
         );
-        let _ = serve(&state, warm).await;
         let before = hits(&state);
-        let hit = borrowed_h2(
-            &state,
-            &req("/borrowed.txt", &[("origin", "https://a.test")]),
-            false,
-        )
-        .unwrap();
+        let hit = hit_while_fresh(&state, plain, || borrowed_h2(&state, &plain(), false)).await;
         assert_eq!(&hit.1[..], b"borrowed payload");
         assert_eq!(hit.0[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://a.test");
         assert!(hit.0.contains_key(header::DATE));
@@ -905,40 +918,21 @@ RewriteRule ^.*$ index.php [NC,L]
         );
         // Native static memo replay remains valid with CC/Pragma; page memo
         // replay is the narrower case tested separately below.
-        assert!(
-            borrowed_h2(
-                &state,
-                &req(
-                    "/borrowed.txt",
-                    &[
-                        ("origin", "https://a.test"),
-                        ("cache-control", "no-cache"),
-                        ("pragma", "no-cache")
-                    ]
-                ),
-                false
-            )
-            .is_some()
+        let reload = req(
+            "/borrowed.txt",
+            &[
+                ("origin", "https://a.test"),
+                ("cache-control", "no-cache"),
+                ("pragma", "no-cache"),
+            ],
         );
+        hit_while_fresh(&state, plain, || borrowed_h2(&state, &reload, false)).await;
         let (id_root, mut request_ids) = setup("borrowed-h2-request-id", "");
         Arc::get_mut(&mut request_ids).unwrap().generation = state.generation;
-        assert!(
-            borrowed_h2(
-                &request_ids,
-                &req("/borrowed.txt", &[("origin", "https://a.test")]),
-                false
-            )
-            .is_some()
-        );
+        hit_while_fresh(&state, plain, || borrowed_h2(&request_ids, &plain(), false)).await;
         Arc::get_mut(&mut request_ids).unwrap().request_id_header = true;
-        assert!(
-            borrowed_h2(
-                &request_ids,
-                &req("/borrowed.txt", &[("origin", "https://a.test")]),
-                false
-            )
-            .is_none()
-        );
+        let _ = serve(&state, plain()).await;
+        assert!(borrowed_h2(&request_ids, &plain(), false).is_none());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(id_root).unwrap();
     }
@@ -1066,6 +1060,79 @@ RewriteRule ^.*$ index.php [NC,L]
             borrowed_h2(&state, &warm, true).is_none(),
             "rate checks remain live"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A raw replay that cannot be served is answered, and charged, by the normal path.
+    #[tokio::test]
+    async fn an_evicted_h3_replay_is_charged_to_the_client_once() {
+        let (root, mut state) = setup("raw-h3-evicted", "");
+        borrowed_generation(&mut state);
+        let tuning = Tuning {
+            per_ip_rate: 4,
+            per_ip_rate_window: std::time::Duration::from_secs(60),
+            ..Tuning::default()
+        };
+        Arc::get_mut(&mut state).unwrap().client_throttle =
+            Arc::new(hj_acl::ClientThrottle::from_tuning(&tuning));
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let request = req("/a.css", &[]);
+        let raw = b"raw field section";
+        let charged = || state.client_throttle.allowed_total();
+        let serve = || {
+            fast_serve(
+                &state,
+                LISTENER,
+                peer,
+                SocketAddr::from(([127, 0, 0, 1], 443)),
+                40000,
+                true,
+                false,
+                false,
+                Proto::Http3,
+                None,
+                &request,
+            )
+        };
+        let replay = || {
+            super::super::probe_borrowed_h3_raw_memo(
+                &state,
+                LISTENER,
+                peer,
+                false,
+                false,
+                raw,
+                std::time::Instant::now(),
+                &mut |_, _, _| 200,
+            )
+        };
+        assert!(serve().await.is_some());
+        let (hit, _) = super::super::probe_borrowed_h3_memo(
+            &state,
+            LISTENER,
+            peer,
+            true,
+            false,
+            false,
+            None,
+            request.method(),
+            request.uri(),
+            request.headers(),
+            Some(raw),
+            None,
+        );
+        drop(hit.expect("the memo entry seeds the raw replay"));
+        assert_eq!(charged(), 2);
+        assert!(replay());
+        assert_eq!(charged(), 3);
+
+        super::super::fast_memo::reclaim_idle(
+            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        );
+        assert!(!replay(), "the body went with the memo entry");
+        assert_eq!(charged(), 3, "the normal path charges this request");
+        assert!(serve().await.is_some());
+        assert_eq!(charged(), 4);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1545,11 +1612,10 @@ async fn fast_memo_never_replays_a_target_chain_ip_deny() {
     std::fs::remove_dir_all(root).ok();
 }
 
-/// The routed-prefix memo skips the target's own access chain on a hit, so a cached page
-/// whose URL is a symlink into a directory with an address rule must not enter it.
+/// A cached page whose URL is a symlink into a directory with an address rule is refused
+/// to a cookied client that rule denies, however often an allowed client was served it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prefix_memo_never_skips_a_symlink_targets_ip_deny() {
-    use std::sync::atomic::Ordering;
+async fn a_cookied_page_hit_honours_a_symlink_targets_ip_deny() {
     let root = temp_root("prefix-target-ip-deny");
     std::fs::create_dir(root.join("restricted")).unwrap();
     std::fs::create_dir(root.join("pub")).unwrap();
@@ -1578,17 +1644,12 @@ async fn prefix_memo_never_skips_a_symlink_targets_ip_deny() {
         None,
     );
     let cookied = |path: &str| get_with(CANON_HOST, path, &[("cookie", "_ga=1")]);
-    let hits = || state.metrics.prefix_memo_hits.load(Ordering::Relaxed);
     let allowed = IpAddr::V4(Ipv4Addr::LOCALHOST);
     for path in ["/pub/plain.html", "/pub/page.html"] {
         seed_public_entry(&state, &store, path, b"cached").await;
-        let before = hits();
         for _ in 0..3 {
             let served = fast_serve_from(&state, allowed, &cookied(path)).await;
             assert!(is_cache_hit(served.as_ref()), "{path}");
-        }
-        if path == "/pub/plain.html" {
-            assert!(hits() > before, "control: a plain target is memoized");
         }
     }
     let denied = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -1596,7 +1657,7 @@ async fn prefix_memo_never_skips_a_symlink_targets_ip_deny() {
         fast_serve_from(&state, denied, &cookied("/pub/page.html"))
             .await
             .is_none(),
-        "the prefix memo served a client the target chain denies"
+        "a cookied page hit was served to a client the target chain denies"
     );
     std::fs::remove_dir_all(root).ok();
 }

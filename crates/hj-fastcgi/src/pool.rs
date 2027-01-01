@@ -306,6 +306,12 @@ impl PooledConnection {
     pub(crate) fn was_reused(&self) -> bool {
         self.reused
     }
+
+    fn stream(&mut self) -> std::io::Result<Pin<&mut Stream>> {
+        self.stream.as_mut().map(Pin::new).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection stream missing")
+        })
+    }
 }
 
 impl AsyncRead for PooledConnection {
@@ -314,13 +320,7 @@ impl AsyncRead for PooledConnection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection stream missing",
-            )));
-        };
-        Pin::new(stream).poll_read(cx, buf)
+        self.stream()?.poll_read(cx, buf)
     }
 }
 
@@ -330,39 +330,21 @@ impl AsyncWrite for PooledConnection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection stream missing",
-            )));
-        };
-        Pin::new(stream).poll_write(cx, buf)
+        self.stream()?.poll_write(cx, buf)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection stream missing",
-            )));
-        };
-        Pin::new(stream).poll_flush(cx)
+        self.stream()?.poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "connection stream missing",
-            )));
-        };
-        Pin::new(stream).poll_shutdown(cx)
+        self.stream()?.poll_shutdown(cx)
     }
 }
 

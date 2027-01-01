@@ -146,11 +146,11 @@ fn chain_dir_count(request_path: &str) -> usize {
     }
 }
 
-/// What tells one version of an access file from the next. The modification time
+/// What tells one version of an access or password file from the next. The modification time
 /// alone survives a content change made by `cp -p`, `rsync -t` or a deploy tree with
 /// fixed timestamps; the inode change time cannot be set from user space.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     mtime: (i64, i64),
     ctime: (i64, i64),
     size: u64,
@@ -158,16 +158,36 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(file: &Path) -> Option<Self> {
+    /// `None`: there is no such file. An error says that there may be one.
+    fn of(file: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::metadata(file) {
+            Ok(m) => Ok(Some(Self::from(&m))),
+            Err(e) if counts_as_absent(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl From<&std::fs::Metadata> for FileStamp {
+    fn from(m: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(file).ok()?;
-        Some(Self {
+        Self {
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
             size: m.size(),
             inode: (m.dev(), m.ino()),
-        })
+        }
     }
+}
+
+/// Whether a failed `stat` means that an access file does not exist. A directory that may
+/// not be searched counts too: a name below it cannot be told from a missing one.
+fn counts_as_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        error.kind(),
+        K::NotFound | K::NotADirectory | K::InvalidFilename | K::InvalidInput | K::PermissionDenied
+    )
 }
 
 /// A cache entry: the parsed `.htaccess`, the stamp it was parsed at, and when
@@ -397,8 +417,12 @@ impl Default for HtaccessCache {
     }
 }
 
+/// Whether `path` is a directory, or may be one: what is below it can hold rules.
 fn is_dir(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_dir(),
+        Err(e) => !counts_as_absent(&e),
+    }
 }
 
 /// The fail-closed stand-in for "this request must not be served": an
@@ -881,7 +905,15 @@ impl HtaccessCache {
             armed: claimed_reval,
         };
 
-        let cur_stamp = FileStamp::of(&file);
+        let cur_stamp = match FileStamp::of(&file) {
+            Ok(stamp) => stamp,
+            // As for an unreadable file below, but not remembered: the next request
+            // looks again, and `now` keeps every memo from holding the denial.
+            Err(e) => {
+                tracing::warn!(path = %file.display(), error = %e, "unreadable .htaccess; failing closed");
+                return (Some(deny_all_sentinel()), false, Instant::now());
+            }
+        };
 
         // Revalidate: if the file is unchanged, refresh the check timestamp and reuse.
         if let Some(hit) = self.revalidated(&file, dir, cur_stamp) {
@@ -924,7 +956,12 @@ impl HtaccessCache {
             // of the cost of a long rule chain, and the rules give the same result
             // without it.
             (Some(_), Ok(text)) => match Htaccess::parse_deferred(&text) {
-                Ok(h) => Some(Arc::new(h)),
+                Ok(h) => {
+                    if let Some(line) = h.rewrite_in_section {
+                        tracing::warn!(path = %file.display(), line, "RewriteRule inside <Files> or <If> runs for the whole folder");
+                    }
+                    Some(Arc::new(h))
+                }
                 Err(e) => {
                     tracing::warn!(path = %file.display(), error = %e, "failed to parse .htaccess");
                     // Fail CLOSED like Apache (which 500s the request): `parse`
@@ -1134,6 +1171,35 @@ mod deadline_tests {
                 == crate::directives::AccessDecision::Denied
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An access file whose `stat` fails for another reason than absence may hold rules:
+    /// deny, and apply them as soon as it can be read.
+    #[test]
+    fn an_access_file_that_cannot_be_looked_at_is_not_absent() {
+        let root = std::env::temp_dir().join(format!("hj-stat-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(".htaccess");
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        let cache = HtaccessCache::new();
+        let decision = || {
+            let now = Instant::now();
+            let (chain, until) = cache.load_shared_chain_at(&root, "/a.txt", ".htaccess", now);
+            let decision = chain
+                .files
+                .first()
+                .map(|h| h.access_decision("/a.txt", "GET"));
+            (decision, until > now)
+        };
+        let denied = Some(crate::directives::AccessDecision::Denied);
+        assert_eq!(decision().0, denied);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "Header set X-Rules seen\n").unwrap();
+        let (decision, memoized) = decision();
+        assert!(decision.is_some() && decision != denied, "{decision:?}");
+        assert!(memoized);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -202,7 +202,6 @@ pub struct VhostMetrics {
 /// thread's shard and reads sum across all shards.
 #[derive(Default)]
 pub struct TelemetryShard {
-    delivery_eligible: [AtomicU64; 3],
     split_encodings: [delivery::SplitEncodings; 3],
     // --- outcome counters (every request, ~free) ---
     pub cache_hits: AtomicU64,
@@ -1211,7 +1210,8 @@ impl Telemetry {
 /// Instantaneous gauges at the row's `ts`: `active_*`, `rss_anon_bytes`,
 /// `pagecache_*_bytes`, `pagecache_entries` and `lsapi_inflight_now`;
 /// `lsapi_inflight_max_tick` is the peak in-flight count since the previous row.
-/// A source that cannot be read (no page cache, no PHP pool, a /proc failure) emits 0.
+/// A source that cannot be read (no page cache, no PHP pool, a /proc failure) emits 0;
+/// the `cpu_ticks_*` and `slices_*` columns keep their last value instead.
 pub const EXTRA_NAMES: [&str; 29] = [
     "tls_handshakes_full",
     "tls_handshakes_resumed",
@@ -1311,7 +1311,7 @@ impl ExtraSample {
     }
 }
 
-/// Per-thread-class CPU totals; see [`CpuSampler`].
+/// Per-thread-class CPU totals; see [`sample_cpu`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTotals {
     pub ticks_tokio: u64,
@@ -1355,6 +1355,24 @@ struct ThreadSample {
     slices: Option<u64>,
 }
 
+/// One sampler for the process, so `telemetry.tsv` and `/metrics` report the same totals.
+static CPU: std::sync::LazyLock<std::sync::Mutex<CpuSampler>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The process's CPU by thread class. A reading younger than `max_age` is reused: one
+/// costs about three system calls per thread. Blocking.
+pub fn sample_cpu(max_age: Duration) -> CpuTotals {
+    let mut cpu = CPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, totals)) = cpu.latest
+        && at.elapsed() < max_age
+    {
+        return totals;
+    }
+    cpu.sample()
+}
+
 /// Turns per-thread `/proc/self/task/*` readings into monotonic per-class totals.
 /// Threads come and go (the tokio blocking pool idles threads out), so each class
 /// accumulates per-thread deltas between samples instead of summing live threads;
@@ -1362,9 +1380,10 @@ struct ThreadSample {
 /// classified sum, so the four tick columns add up to the process's CPU and a thread's
 /// final unsampled ticks land in `other` rather than vanishing.
 #[derive(Debug, Default)]
-pub struct CpuSampler {
+struct CpuSampler {
     last: std::collections::HashMap<u32, (ThreadClass, u64, u64)>,
     acc: CpuTotals,
+    latest: Option<(std::time::Instant, CpuTotals)>,
 }
 
 impl CpuSampler {
@@ -1425,11 +1444,11 @@ impl CpuSampler {
     }
 
     /// Read `/proc/self/task/*` and `/proc/self/stat` (blocking; a few dozen tiny
-    /// procfs reads). An unreadable process stat yields 0 for `ticks_other` and
-    /// `minflt_total`.
+    /// procfs reads). An unreadable process stat yields 0 for `minflt_total`.
     fn sample(&mut self) -> CpuTotals {
         let mut threads = Vec::new();
         let mut unread = Vec::new();
+        let mut complete = false;
         if let Ok(dir) = std::fs::read_dir("/proc/self/task") {
             for entry in dir.flatten() {
                 let Some(tid) = entry.file_name().to_str().and_then(|t| t.parse().ok()) else {
@@ -1466,12 +1485,28 @@ impl CpuSampler {
                 });
             }
             self.absorb(&threads, &unread);
+            // The time of a thread that has exited belongs in the residual. A thread that is
+            // still there gets its time in its own class at the next reading.
+            complete = !unread
+                .iter()
+                .any(|tid| std::path::Path::new(&format!("/proc/self/task/{tid}")).exists());
         }
         let process = std::fs::read_to_string("/proc/self/stat")
             .ok()
             .and_then(|s| parse_proc_stat(&s))
             .unwrap_or_default();
-        self.totals(process.ticks, process.minflt)
+        let mut totals = self.totals(process.ticks, process.minflt);
+        // The threads and the process are read at different moments and in whole ticks, so
+        // the residual alone can go down. After an incomplete reading it is too high.
+        let last = self.acc.ticks_other;
+        totals.ticks_other = if complete {
+            totals.ticks_other.max(last)
+        } else {
+            last
+        };
+        self.acc.ticks_other = totals.ticks_other;
+        self.latest = Some((std::time::Instant::now(), totals));
+        totals
     }
 }
 
@@ -1515,15 +1550,11 @@ fn parse_schedstat_slices(line: &str) -> Option<u64> {
 /// [`ServerState`]: crate::state::ServerState
 pub struct TelemetrySampler {
     state: std::sync::Arc<crate::state::ServerState>,
-    cpu: std::sync::Mutex<CpuSampler>,
 }
 
 impl TelemetrySampler {
     pub fn new(state: std::sync::Arc<crate::state::ServerState>) -> Self {
-        TelemetrySampler {
-            state,
-            cpu: std::sync::Mutex::new(CpuSampler::default()),
-        }
+        TelemetrySampler { state }
     }
 
     pub fn telemetry(&self) -> &Telemetry {
@@ -1544,11 +1575,6 @@ impl TelemetrySampler {
             .as_ref()
             .and_then(|registry| registry.default_pool_inflight())
             .unwrap_or_default();
-        let cpu = self
-            .cpu
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .sample();
         ExtraSample {
             tls_handshakes_full: m.tls_handshakes_full.load(Relaxed),
             tls_handshakes_resumed: m.tls_handshakes_resumed.load(Relaxed),
@@ -1564,7 +1590,7 @@ impl TelemetrySampler {
             pagecache_disk_bytes: page.disk_bytes,
             lsapi_inflight_now: lsapi_now,
             lsapi_inflight_max_tick: lsapi_max,
-            cpu,
+            cpu: sample_cpu(Duration::ZERO),
             pagecache_entries: page.entries,
             pagecache_purges_total: page.purges,
             pagecache_purges_received_total: m.purges_received.load(Relaxed),
@@ -1720,7 +1746,7 @@ fn label_escape(s: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2045,6 +2071,96 @@ mod tests {
         );
     }
 
+    fn process_ticks(path: &str) -> u64 {
+        parse_proc_stat(&std::fs::read_to_string(path).unwrap())
+            .unwrap()
+            .ticks
+    }
+
+    /// A thread of the given name that has used `ticks` of CPU and lives until the sender is
+    /// dropped.
+    pub(crate) fn busy_thread(
+        name: &str,
+        ticks: u64,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while process_ticks("/proc/thread-self/stat") < ticks {}
+                drop(ready);
+                let _ = stopped.recv();
+            })
+            .unwrap();
+        let _ = is_ready.recv();
+        (stop, thread)
+    }
+
+    /// `/metrics` and the telemetry flush alternate on one sampler: neither counts a live
+    /// thread's time again, and no class goes down.
+    #[test]
+    fn interleaved_cpu_readers_count_each_tick_once() {
+        let sum = |c: CpuTotals| c.ticks_tokio + c.ticks_uring_tls + c.ticks_uring + c.ticks_other;
+        let (stop, thread) = busy_thread("tokio-busy", 20);
+        let before = process_ticks("/proc/self/stat");
+        let mut last = sample_cpu(Duration::ZERO);
+        assert!(last.ticks_tokio >= 20, "{last:?}");
+        assert!(sum(last) >= before, "{last:?} against {before}");
+        for round in 0..20 {
+            let now = sample_cpu(Duration::from_secs(10 * (round % 2)));
+            assert!(
+                now.ticks_tokio >= last.ticks_tokio
+                    && now.ticks_uring_tls >= last.ticks_uring_tls
+                    && now.ticks_uring >= last.ticks_uring
+                    && now.ticks_other >= last.ticks_other,
+                "{now:?} after {last:?}"
+            );
+            last = now;
+        }
+        // Loose: threads of other tests can run between the reads of one sample.
+        let after = process_ticks("/proc/self/stat");
+        assert!(sum(last) <= 2 * after, "{last:?} against {after}");
+        drop(stop);
+        thread.join().unwrap();
+    }
+
+    /// With one descriptor left, the task directory opens and no thread file does, while
+    /// `/proc/self/stat` is readable afterwards. That time was counted as `other` and then
+    /// again in the thread's own class.
+    #[test]
+    fn cpu_of_an_unread_thread_is_counted_once() {
+        if crate::uring::tests::ran_in_child(
+            "telemetry::tests::cpu_of_an_unread_thread_is_counted_once",
+        ) {
+            return;
+        }
+        let mut s = CpuSampler::default();
+        s.sample();
+        let (stop, thread) = busy_thread("tokio-busy", 50);
+        let files = rustix::process::Resource::Nofile;
+        let mut limit = rustix::process::getrlimit(files);
+        limit.current = Some(64);
+        rustix::process::setrlimit(files, limit).unwrap();
+        let mut held = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            held.push(file);
+        }
+        s.sample();
+        held.pop();
+        let during = s.sample();
+        assert_eq!(during.ticks_tokio, 0, "no thread was readable");
+        drop(held);
+        let c = s.sample();
+        let process = process_ticks("/proc/self/stat");
+        assert!(c.ticks_tokio >= 50, "{c:?}");
+        // Some slack for whole ticks; the thread's 50 would be far over it.
+        let sum = c.ticks_tokio + c.ticks_uring_tls + c.ticks_uring + c.ticks_other;
+        assert!(sum <= process + 10, "{c:?} against {process}");
+        drop(stop);
+        thread.join().unwrap();
+    }
+
     #[test]
     fn cpu_sampler_reads_this_process() {
         let mut s = CpuSampler::default();
@@ -2238,9 +2354,6 @@ mod tests {
                 std::path::Path::new(path),
                 file_id(inode),
                 bytes::Bytes::from_static(b"x"),
-                std::sync::Arc::from("text/plain"),
-                String::new(),
-                String::new(),
             ));
         }
         // A changed file identity tears the cached copy down: one eviction.

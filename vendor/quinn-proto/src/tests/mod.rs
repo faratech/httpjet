@@ -2049,6 +2049,110 @@ fn migration() {
     );
 }
 
+/// A packet from a new client address moves the connection to a path on which nothing is in flight
+/// yet. The loss timer that the old path had set must not run out there.
+#[test]
+fn loss_timer_of_the_old_path_does_not_expire_after_migration() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(b"hello").unwrap();
+    pair.drive_server();
+    pair.client.inbound.clear();
+    let due = pair.server.next_wakeup().unwrap();
+
+    pair.client.addr.set_port(1);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    let (time, addr) = (pair.time, pair.client.addr);
+    pair.server.drive_incoming(time, addr);
+    let events = pair.server.conn_events.remove(&server_ch).unwrap();
+    let conn = pair.server_conn_mut(server_ch);
+    for event in events {
+        conn.handle_event(event);
+    }
+    assert_eq!(conn.remote_address(), addr);
+    conn.handle_timeout(due);
+
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    let chunk = chunks.next(usize::MAX).unwrap().unwrap();
+    assert_eq!(chunk.bytes, &b"hello"[..]);
+    let _ = chunks.finalize();
+}
+
+/// The same on the way back: the new address is never confirmed, and the socket takes no packet
+/// while the server returns to the old path, so nothing sets the timer again.
+#[test]
+fn loss_timer_of_a_failed_path_does_not_expire_on_the_old_one() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    let old = pair.client.addr;
+    pair.client.addr.set_port(1);
+    // Enough bytes that the limit on replies to an unconfirmed address does not stop the timer.
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 4096]).unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    let new = pair.client.addr;
+    let conn = pair.server_conn_mut(server_ch);
+    assert_eq!(conn.remote_address(), new);
+    while !conn.is_closed() {
+        let due = conn.poll_timeout().unwrap();
+        conn.handle_timeout(due);
+    }
+    assert_eq!(conn.remote_address(), old);
+}
+
+/// The address of a client changes, and everything the server sends there is lost. Back on the old
+/// path it has to go on by itself, because the client may have nothing left to send.
+#[test]
+fn reply_sent_to_an_address_that_fails_is_sent_again() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    let old = pair.client.addr;
+    pair.client.addr.set_port(1);
+    // Enough bytes that the limit on replies to an unconfirmed address allows a few packets.
+    let upload = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, upload)
+        .write(&[0; 4096])
+        .unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    pair.client.inbound.clear();
+    pair.client.addr = old;
+
+    // Later than the change, so that the validation ends before the second probe timeout.
+    pair.time += Duration::from_millis(1);
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(b"hello").unwrap();
+    pair.drive_server();
+    while pair.client.inbound.is_empty() {
+        pair.time = pair.server.next_wakeup().expect("the server fell silent");
+        pair.drive_server();
+    }
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    let chunk = chunks.next(usize::MAX).unwrap().unwrap();
+    assert_eq!(chunk.bytes, &b"hello"[..]);
+    let _ = chunks.finalize();
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(

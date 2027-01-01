@@ -207,6 +207,12 @@ impl TransportResources {
         })
     }
 
+    pub(crate) fn claim_predecessors(&self) {
+        for group in &self.groups {
+            group.claim_predecessors();
+        }
+    }
+
     pub(crate) fn activate(&self) {
         #[cfg(feature = "ocsp")]
         for task in &self.ocsp {
@@ -296,12 +302,13 @@ impl ResourceSlots {
         } else {
             None
         };
-        if let Some(mut old) = self.active.replace(next) {
+        let old = self.active.replace(next);
+        self.active.as_ref().unwrap().activate();
+        if let Some(mut old) = old {
             old.retired_quic = retired_quic;
             old.stop();
             *slot.expect("active resource set has a retirement slot") = Some(old);
         }
-        self.active.as_ref().unwrap().activate();
     }
 
     /// Move only finished owners out. The caller drops/joins them AFTER releasing

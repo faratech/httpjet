@@ -164,6 +164,10 @@ impl Placement {
         })
     }
 
+    pub(super) fn relaxed(&self) -> bool {
+        self.policy.relaxed
+    }
+
     fn change(&mut self, relaxed: bool) -> bool {
         if self.policy.relaxed == relaxed {
             return true;
@@ -304,6 +308,55 @@ mod tests {
         spin(60);
         let busy = clock.read().unwrap().since(before).unwrap().running;
         assert!(busy > idle + 5_000_000, "{idle} {busy}");
+    }
+
+    /// No request arrives here, so only the worker's own timer can bring it home.
+    #[test]
+    fn a_relaxed_worker_goes_home_without_traffic() {
+        use std::time::{Duration, Instant};
+
+        let allowed = sched_getaffinity(Some(rustix::process::getpid())).unwrap();
+        let mut cpus = (0..CpuSet::MAX_CPU).filter(|&cpu| allowed.is_set(cpu));
+        let (Some(first), Some(second)) = (cpus.next(), cpus.next()) else {
+            return;
+        };
+        let (mut home, mut local) = (CpuSet::new(), CpuSet::new());
+        home.set(first);
+        local.set(first);
+        local.set(second);
+        let worker = std::thread::spawn(move || {
+            sched_setaffinity(None, &local).unwrap();
+            let mut runtime = super::super::build_core_runtime().unwrap();
+            runtime.block_on(async move {
+                let clock = Clock::for_this_thread().unwrap();
+                RELAXED.fetch_add(1, Relaxed);
+                let placement = Placement {
+                    home,
+                    allowed,
+                    local,
+                    last: clock.read().unwrap(),
+                    clock,
+                    policy: Policy {
+                        relaxed: true,
+                        quiet: 0,
+                    },
+                };
+                let shutdown = super::super::CancellationToken::new();
+                let ticker = monoio::spawn(super::super::access_chunk_flush_ticker(
+                    shutdown.clone(),
+                    Some(placement),
+                ));
+                let started = Instant::now();
+                while sched_getaffinity(None).unwrap() != home {
+                    assert!(started.elapsed() < Duration::from_secs(20), "still away");
+                    // This thread must look idle: under 2 ms of CPU time between two ticks.
+                    monoio::time::sleep(Duration::from_millis(500)).await;
+                }
+                shutdown.cancel();
+                ticker.await;
+            });
+        });
+        worker.join().unwrap();
     }
 
     #[test]

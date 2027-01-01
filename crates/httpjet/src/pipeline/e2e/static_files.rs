@@ -164,6 +164,74 @@ async fn status_guard_applies_to_a_real_static_not_modified_response() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Without a free descriptor the server knows nothing about a file, a script or a
+/// listing: a 5xx, never a 404 or 403 that a CDN may keep. A `.htaccess` that cannot be
+/// opened still denies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_out_of_descriptors_answers_a_server_error() {
+    if crate::uring::tests::ran_in_child(
+        "pipeline::e2e::static_files::running_out_of_descriptors_answers_a_server_error",
+    ) {
+        return;
+    }
+    let root = temp_root("no-descriptors");
+    for dir in ["list", "rules"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^go$ /app.php [L]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rules/.htaccess"), "Header set X-Rules seen\n").unwrap();
+    for file in [
+        "warm.txt",
+        "page.txt",
+        "app.php",
+        "list/a.txt",
+        "rules/page.txt",
+    ] {
+        std::fs::write(root.join(file), b"body").unwrap();
+    }
+    let state = build_state_inner(root.clone(), vec![], vec![], true, None, None, |server| {
+        server.index_files.clear();
+        let vhost = server.vhosts.get_mut(VHOST).unwrap().config.as_mut();
+        let vhost = Arc::make_mut(vhost.unwrap());
+        vhost.index_files.clear();
+        vhost.autoindex = true;
+    });
+    let status = async |path: &str| run(&state, get(CANON_HOST, path, None)).await.status();
+
+    assert_eq!(status("/warm.txt").await, 200);
+    let mut answers = Vec::new();
+    for (path, free) in [
+        ("/page.txt", 0),
+        ("/app.php", 0),
+        ("/go", 0),
+        ("/list/", 1),
+        ("/rules/page.txt", 0),
+    ] {
+        let held = crate::uring::tests::leave_descriptors(free);
+        let on_core = fast_serve_req(&state, &get(CANON_HOST, path, None)).await;
+        let full = status(path).await;
+        drop(held);
+        assert!(on_core.is_none(), "{path}");
+        answers.push((path, full.as_u16()));
+    }
+    let expected = [
+        ("/page.txt", 503),
+        ("/app.php", 503),
+        ("/go", 503),
+        ("/list/", 503),
+        ("/rules/page.txt", 403),
+    ];
+    assert_eq!(answers, expected);
+    for path in ["/page.txt", "/list/"] {
+        assert_eq!(status(path).await, 200, "{path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Regression (#1010): a declared vhost whose file has no `<docRoot>` (LSWS's stub
 /// `default.xml`) is skipped as OLS skips it. The server still starts, the other
 /// vhost serves, and the stub's mapped host answers 503.
@@ -201,7 +269,7 @@ async fn vhost_without_doc_root_is_skipped_and_its_host_answers_503() {
     }
     let unknown = run(&state, get("other.test", "/page.txt", None)).await;
     assert_eq!(unknown.status(), http::StatusCode::NOT_FOUND);
-    std::fs::remove_dir_all(root).unwrap();
+    remove_root(root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -547,8 +615,7 @@ async fn distinct_static_queries_can_share_headers_but_never_request_ids_or_hits
             assert_eq!(&body_bytes(response.into_body())[..], b"original bytes");
         }
         assert_eq!(state.metrics.fast_memo_hits.load(Relaxed), 0);
-        let indexed = std::env::var_os("HJ_H2_ASSET_HEADERS").is_none_or(|v| v != "0");
-        assert_eq!(repeated != 0, indexed && !request_ids);
+        assert_eq!(repeated != 0, !request_ids);
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -577,12 +644,11 @@ async fn recent_static_miss_keeps_error_documents_and_rechecks_changed_files_and
     let miss = run(&state, get(CANON_HOST, path, None)).await;
     assert_eq!(miss.status(), http::StatusCode::NOT_FOUND);
     assert_eq!(body_bytes(miss.into_body()), b"custom missing"[..]);
-    for mode in [Mode::Off, Mode::Scripts, Mode::Shadow] {
+    for mode in [Mode::Off, Mode::Scripts] {
         state.early_bridge.set_mode(mode);
         assert!(fast_serve_get(&state, path).await.is_none());
     }
-    assert_eq!(reasons()["static_status"], 4);
-    assert_eq!(state.early_bridge.predicted_snapshot()[1].1, 1);
+    assert_eq!(reasons()["static_status"], 3);
     state.early_bridge.set_mode(Mode::On);
     std::fs::write(root.join("new.txt"), b"present now").unwrap();
     let file = run(&state, get(CANON_HOST, path, None)).await;
@@ -1625,7 +1691,7 @@ async fn xml_autoindex_respects_directory_policy() {
         let response = run(&state, get("stub.test", path, None)).await;
         assert_eq!(response.status(), status, "{path}");
     }
-    std::fs::remove_dir_all(root).unwrap();
+    remove_root(root);
 }
 
 /// (#943) A static 304 carries the expiresByType Cache-Control/Expires its 200

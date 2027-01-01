@@ -12,6 +12,7 @@ documentation.workspace = true
 [dependencies]
 hj-core = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }

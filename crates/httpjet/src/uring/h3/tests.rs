@@ -1089,7 +1089,7 @@ mod h3_codec_tests {
         drop(later);
         assert_eq!(runtime.active_conns.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(server_root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
     }
 
     #[tokio::test]
@@ -1172,7 +1172,7 @@ mod h3_codec_tests {
         ));
 
         std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(server_root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
     }
 
     #[test]
@@ -1823,7 +1823,7 @@ mod h3_codec_tests {
     }
 
     #[test]
-    fn decoded_request_heads_are_charged_to_every_request_budget() {
+    fn buffered_requests_are_charged_to_every_request_budget() {
         const REFS: usize = 455;
         let limits = H3RequestLimits::new(16_380, 1 << 20);
         let wire = static_ref_request(REFS, b"");
@@ -1845,7 +1845,6 @@ mod h3_codec_tests {
                     break 'probe;
                 }
                 let frames = &st.inflight_requests[&id].frames;
-                assert_eq!(frames.head_footprint, 0);
                 assert_eq!(frames.inspected_content_length(), Some(None));
                 assert_eq!(frames.charged, wire.len());
                 accepted += 1;
@@ -1864,7 +1863,7 @@ mod h3_codec_tests {
     }
 
     #[test]
-    fn decoded_head_charge_ends_when_dispatch_consumes_the_head() {
+    fn a_request_charge_lasts_until_its_body_is_dropped() {
         let id = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
         let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 20));
         let mut st = H3State {
@@ -1874,7 +1873,6 @@ mod h3_codec_tests {
         st.inflight_requests.entry(id).or_default();
         let wire = static_ref_request(100, b"body");
         append_request_bytes(&mut st, id, &wire, H3RequestLimits::new(16_380, 1024)).unwrap();
-        assert_eq!(st.inflight_requests[&id].frames.head_footprint, 0);
         assert_eq!(
             st.inflight_requests[&id].frames.inspected_content_length(),
             Some(None)
@@ -1886,8 +1884,7 @@ mod h3_codec_tests {
             bytes: taken.frames.charged,
         };
         assert_eq!(st.total_req_bytes.get(), wire.len());
-        let (parsed, head) = taken.frames.finish(taken.body, taken.lease).unwrap();
-        assert!(head.is_none());
+        let parsed = taken.frames.finish(taken.body, taken.lease).unwrap();
         assert_eq!(
             budget.in_flight(),
             wire.len() as u64,
@@ -2011,7 +2008,7 @@ mod h3_codec_tests {
             "dispatch must transfer, never release/reacquire"
         );
         drop(st);
-        let (parsed, _) = taken.frames.finish(taken.body, taken.lease).unwrap();
+        let parsed = taken.frames.finish(taken.body, taken.lease).unwrap();
         assert_eq!(parsed.body.as_ref(), &[1, 2, 3, 4]);
         assert_eq!(
             parsed.body.as_ptr(),
@@ -2218,6 +2215,71 @@ mod h3_codec_tests {
             connection.bridge.capacity(),
             crate::uring::bridge::CONNECTION_RESPONSE_MEM
         );
+    }
+
+    /// A proxied reply that forwards trailers lost the length its upstream declared.
+    #[tokio::test]
+    async fn a_forwarded_trailer_response_keeps_its_known_content_length() {
+        use http_body_util::BodyExt;
+        for declared in [Some("5"), None] {
+            let bridge = crate::uring::bridge::spawn_on_current(1, move |_req, _ctx: BridgeCtx| {
+                let body = http_body_util::Full::new(Bytes::from_static(b"hello"))
+                    .with_trailers(async {
+                        let mut fields = http::HeaderMap::new();
+                        fields.insert("grpc-status", "0".parse().unwrap());
+                        Some(Ok(fields))
+                    })
+                    .map_err(|never: std::convert::Infallible| match never {})
+                    .boxed();
+                let mut response = http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .extension(hj_core::trailers::ForwardTrailers)
+                    .body(hj_core::Body::Stream(body))
+                    .unwrap();
+                if let Some(length) = declared {
+                    response
+                        .headers_mut()
+                        .insert("content-length", length.parse().unwrap());
+                }
+                async move { response }
+            });
+            let fields = literal_qpack_fields(&BASE_HEAD);
+            let mut wire = Vec::new();
+            write_varint(&mut wire, 1);
+            write_varint(&mut wire, fields.len() as u64);
+            wire.extend(fields);
+            let (frames, body) = received_request(&wire);
+            let outcome = handle_h3_request(
+                frames,
+                body,
+                None,
+                false,
+                None,
+                None,
+                "127.0.0.1:32000".parse().unwrap(),
+                "127.0.0.1:8443".parse().unwrap(),
+                &bridge,
+                crate::uring::ClientAuth::None,
+                H3RequestLimits::new(4096, 4096),
+                None,
+                None,
+                None,
+                Default::default(),
+            )
+            .await;
+            let H3Body::Stream { head, .. } = outcome.body else {
+                panic!("a response with trailers is streamed");
+            };
+            let head = parse_h3_request(head).unwrap().field;
+            let lengths: Vec<_> = qpack_decode(&head)
+                .unwrap()
+                .into_iter()
+                .filter(|(name, _)| name == b"content-length")
+                .map(|(_, value)| value)
+                .collect();
+            let expected: Vec<Vec<u8>> = declared.iter().map(|n| n.as_bytes().to_vec()).collect();
+            assert_eq!(lengths, expected);
+        }
     }
 
     #[test]
@@ -2455,6 +2517,130 @@ mod h3_codec_tests {
                 }]
             );
         }
+    }
+
+    type Forwarded = monoio::task::JoinHandle<Result<(), ()>>;
+
+    /// The body channel of a streamed response, its forwarder and what the driver receives.
+    fn forwarding(
+        shutdown: Option<CancellationToken>,
+    ) -> (
+        tokio::sync::mpsc::Sender<StreamItem>,
+        LocalCompRx,
+        Arc<hj_core::budget::BodyBufferBudget>,
+        Forwarded,
+    ) {
+        let (body, rx) = tokio::sync::mpsc::channel(4);
+        let (tx, completions) = local_comp_channel(4);
+        let global = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 20));
+        let egress = H3EgressBudget::new(global.clone());
+        let task = monoio::spawn(async move {
+            forward_h3_stream(rx, 4096, Some(&egress), shutdown.as_ref(), |kind| {
+                tx.send_async(Completion {
+                    conn: ConnectionHandle(0),
+                    stream: StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0),
+                    epoch: 0,
+                    kind,
+                })
+            })
+            .await
+        });
+        (body, completions, global, task)
+    }
+
+    #[test]
+    fn a_slow_client_holds_a_stream_at_one_item_through_its_trailers() {
+        crate::uring::build_core_runtime().unwrap().block_on(async {
+            let (body, completions, global, task) = forwarding(None);
+            let mut fields = http::HeaderMap::new();
+            fields.insert("grpc-status", "0".parse().unwrap());
+            for item in [
+                StreamItem::Data(Bytes::from_static(b"first")),
+                StreamItem::Data(Bytes::new()),
+                StreamItem::Data(Bytes::from_static(b"second")),
+                StreamItem::trailers(fields),
+            ] {
+                body.try_send(item).ok().unwrap();
+            }
+            for expected in [&b"first"[..], b"second"] {
+                let CompletionKind::Chunk {
+                    data,
+                    fin: false,
+                    ack: Some(ack),
+                    lease,
+                } = completions.recv_async().await.unwrap().kind
+                else {
+                    panic!("expected a chunk");
+                };
+                assert_eq!(data, expected);
+                for _ in 0..8 {
+                    monoio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert!(completions.is_empty(), "nothing follows an undrained item");
+                assert_eq!(global.in_flight(), expected.len() as u64 + 16);
+                drop(lease);
+                ack.acknowledge();
+            }
+            let CompletionKind::Trailers { data, ack, .. } =
+                completions.recv_async().await.unwrap().kind
+            else {
+                panic!("expected the trailers");
+            };
+            assert_eq!(
+                qpack_decode(&parse_h3_request(data.to_vec()).unwrap().field).unwrap(),
+                [(b"grpc-status".to_vec(), b"0".to_vec())]
+            );
+            ack.acknowledge();
+            assert_eq!(task.await, Ok(()));
+            assert!(completions.is_empty(), "trailers end the stream themselves");
+            assert_eq!(global.in_flight(), 0);
+        });
+    }
+
+    #[test]
+    fn a_reset_stream_releases_the_backend_of_its_body() {
+        crate::uring::build_core_runtime().unwrap().block_on(async {
+            let (body, completions, global, task) = forwarding(None);
+            body.try_send(StreamItem::Data(Bytes::from_static(b"data")))
+                .ok()
+                .unwrap();
+            // The driver drops what it had queued when the client resets the stream.
+            drop(completions.recv_async().await.unwrap());
+            assert_eq!(task.await, Err(()));
+            assert!(body.is_closed(), "the producer sees the client is gone");
+            assert!(completions.is_empty());
+            assert_eq!(global.in_flight(), 0);
+        });
+    }
+
+    #[test]
+    fn a_stream_that_cannot_finish_is_reset_with_the_code_for_its_cause() {
+        crate::uring::build_core_runtime().unwrap().block_on(async {
+            let code = async |completions: &LocalCompRx| match completions
+                .recv_async()
+                .await
+                .unwrap()
+                .kind
+            {
+                CompletionKind::Abort(code) => code,
+                _ => panic!("expected a reset"),
+            };
+            let (body, completions, _, task) = forwarding(None);
+            body.try_send(StreamItem::Abort).ok().unwrap();
+            assert_eq!(code(&completions).await, H3_INTERNAL_ERROR);
+            assert_eq!(task.await, Ok(()));
+
+            let mut large = http::HeaderMap::new();
+            large.insert("x-large", "v".repeat(4096).parse().unwrap());
+            let (body, completions, _, _task) = forwarding(None);
+            body.try_send(StreamItem::trailers(large)).ok().unwrap();
+            assert_eq!(code(&completions).await, H3_INTERNAL_ERROR);
+
+            let shutdown = CancellationToken::new();
+            let (_body, completions, _, _task) = forwarding(Some(shutdown.clone()));
+            shutdown.cancel();
+            assert_eq!(code(&completions).await, H3_REQUEST_CANCELLED);
+        });
     }
 
     #[test]
@@ -3088,7 +3274,7 @@ mod h3_codec_tests {
             let allocation = st.inflight_requests[&id].buf.as_ptr();
             let taken = take_request_for_dispatch(&mut st, id);
             assert_eq!(taken.frames.charged, stream.len(), "chunk={chunk}");
-            let (parsed, _) = taken.frames.finish(taken.body, None).unwrap();
+            let parsed = taken.frames.finish(taken.body, None).unwrap();
             assert_eq!(parsed.field, field);
             assert_eq!(parsed.body.as_ref(), b"first-second");
             assert_eq!(
@@ -3126,37 +3312,186 @@ mod h3_codec_tests {
         );
     }
 
+    type Fields = [(&'static [u8], &'static [u8])];
+
+    const BASE_HEAD: [(&[u8], &[u8]); 4] = [
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+        (b":authority", b"a.test"),
+    ];
+
+    /// `BASE_HEAD` with one pseudo-header's value replaced.
+    fn base_head_with(
+        name: &'static [u8],
+        value: &'static [u8],
+    ) -> Vec<(&'static [u8], &'static [u8])> {
+        let mut fields = BASE_HEAD.to_vec();
+        let field = fields.iter_mut().find(|(n, _)| *n == name).unwrap();
+        field.1 = value;
+        fields
+    }
+
+    /// `BASE_HEAD` followed by `extra`.
+    fn base_head_and(extra: &Fields) -> Vec<(&'static [u8], &'static [u8])> {
+        [&BASE_HEAD[..], extra].concat()
+    }
+
     #[test]
     fn request_pseudo_headers_require_one_scheme() {
-        let base = vec![
-            (b":method".to_vec(), b"GET".to_vec()),
-            (b":path".to_vec(), b"/".to_vec()),
-        ];
-        assert!(split_h3_request_headers(base.clone()).is_none());
-
-        let mut valid = base.clone();
-        valid.insert(1, (b":scheme".to_vec(), b"https".to_vec()));
-        assert!(split_h3_request_headers(valid.clone()).is_some());
-
-        let mut non_https = base.clone();
-        non_https.insert(1, (b":scheme".to_vec(), b"http".to_vec()));
+        assert!(request_from_raw_qpack(&BASE_HEAD).is_some());
+        let mut missing = BASE_HEAD.to_vec();
+        missing.remove(1);
+        assert!(request_from_raw_qpack(&missing).is_none());
         assert!(
-            split_h3_request_headers(non_https).is_none(),
+            request_from_raw_qpack(&base_head_with(b":scheme", b"http")).is_none(),
             "QUIC requests must use :scheme=https"
         );
-
-        let mut connect = valid.clone();
-        connect[0].1 = b"CONNECT".to_vec();
         assert!(
-            split_h3_request_headers(connect).is_none(),
+            request_from_raw_qpack(&base_head_with(b":method", b"CONNECT")).is_none(),
             "CONNECT is rejected until its distinct pseudo-header rules are implemented"
         );
-
-        valid.insert(2, (b":scheme".to_vec(), b"https".to_vec()));
         assert!(
-            split_h3_request_headers(valid).is_none(),
+            request_from_raw_qpack(&base_head_and(&[(b":scheme", b"https")])).is_none(),
             "duplicate :scheme must be rejected"
         );
+    }
+
+    #[test]
+    fn request_pseudo_headers_are_known_unique_complete_and_first() {
+        assert!(request_from_raw_qpack(&BASE_HEAD).is_some());
+        for (index, (name, value)) in BASE_HEAD.into_iter().enumerate() {
+            let mut duplicated = BASE_HEAD.to_vec();
+            duplicated.push((name, value));
+            assert!(
+                request_from_raw_qpack(&duplicated).is_none(),
+                "a second {} must be rejected",
+                String::from_utf8_lossy(name)
+            );
+            let mut missing = BASE_HEAD.to_vec();
+            missing.remove(index);
+            assert!(
+                request_from_raw_qpack(&missing).is_none(),
+                "{} is required",
+                String::from_utf8_lossy(name)
+            );
+            missing.extend([(b"accept".as_slice(), b"*/*".as_slice()), (name, value)]);
+            assert!(
+                request_from_raw_qpack(&missing).is_none(),
+                "{} after a regular field must be rejected",
+                String::from_utf8_lossy(name)
+            );
+        }
+        for unknown in [b":protocol".as_slice(), b":status", b":", b":Method"] {
+            assert!(
+                request_from_raw_qpack(&base_head_and(&[(unknown, b"websocket")])).is_none(),
+                "{} is not a request pseudo-header here",
+                String::from_utf8_lossy(unknown)
+            );
+        }
+        for method in [b"".as_slice(), b"GE T", b"GET\r\nx"] {
+            assert!(request_from_raw_qpack(&base_head_with(b":method", method)).is_none());
+        }
+        for path in [
+            b"".as_slice(),
+            b"relative",
+            b"https://a.test/",
+            b"/a b",
+            b"/\xff\xfe",
+        ] {
+            assert!(request_from_raw_qpack(&base_head_with(b":path", path)).is_none());
+        }
+    }
+
+    #[test]
+    fn regular_request_fields_are_valid_lowercase_and_not_connection_specific() {
+        let req = request_from_raw_qpack(&base_head_and(&[
+            (b"accept", b"*/*"),
+            (b"te", b"trailers"),
+            (b"x-empty", b""),
+        ]))
+        .expect("valid regular fields");
+        assert_eq!(req.headers()["accept"], "*/*");
+        assert_eq!(req.headers()["te"], "trailers");
+        assert_eq!(req.headers()["x-empty"], "");
+        let refused: &Fields = &[
+            (b"X-Upper", b"v"),
+            (b"Host", b"a.test"),
+            (b"", b"v"),
+            (b"bad name", b"v"),
+            (b"x-ctl", b"a\r\nb"),
+            (b"x-nul", b"a\0b"),
+            (b"x-lead", b" v"),
+            (b"x-trail", b"v\t"),
+            (b"te", b"gzip"),
+            (b"te", b"trailers, gzip"),
+            (b"connection", b"close"),
+            (b"keep-alive", b"timeout=5"),
+            (b"proxy-connection", b"keep-alive"),
+            (b"transfer-encoding", b"chunked"),
+            (b"upgrade", b"websocket"),
+        ];
+        for &(name, value) in refused {
+            assert!(
+                request_from_raw_qpack(&base_head_and(&[(name, value)])).is_none(),
+                "{}: {} must be rejected",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(value)
+            );
+        }
+    }
+
+    #[test]
+    fn request_content_length_must_be_valid_and_match_the_body() {
+        let decode = |extra: &Fields, body_len| {
+            decode_h3_request_direct(
+                &literal_qpack_fields(&base_head_and(extra)),
+                16_380,
+                body_len,
+                hj_core::empty_incoming(),
+            )
+        };
+        assert!(decode(&[], 5).is_some(), "content-length is optional");
+        assert!(decode(&[(b"content-length", b"5")], 5).is_some());
+        assert!(
+            decode(&[(b"content-length", b"5"), (b"content-length", b"5")], 5).is_some(),
+            "equal repeats agree"
+        );
+        let refused: [(&Fields, usize); 9] = [
+            (&[(b"content-length", b"5")], 4),
+            (&[(b"content-length", b"5")], 0),
+            (&[(b"content-length", b"+5")], 5),
+            (&[(b"content-length", b"5x")], 5),
+            (&[(b"content-length", b"")], 0),
+            (&[(b"content-length", b"5, 6")], 5),
+            (&[(b"content-length", b"5"), (b"content-length", b"6")], 5),
+            (&[(b"content-length", b"5"), (b"content-length", b"6")], 6),
+            (&[(b"content-length", b"6"), (b"content-length", b"5")], 5),
+        ];
+        for (extra, body_len) in refused {
+            assert!(decode(extra, body_len).is_none(), "{extra:?} {body_len}");
+        }
+    }
+
+    #[test]
+    fn request_head_enforces_the_decoded_field_section_limit() {
+        let field = literal_qpack_fields(&BASE_HEAD);
+        let size: usize = BASE_HEAD.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+        let decode = |limit| decode_h3_request_direct(&field, limit, 0, hj_core::empty_incoming());
+        assert_eq!(decode(size).expect("exactly at the limit").1, size);
+        assert!(decode(size - 1).is_none());
+    }
+
+    #[test]
+    fn request_cookie_fields_are_joined_into_one() {
+        let req = request_from_raw_qpack(&base_head_and(&[
+            (b"cookie", b"xf_session=abc"),
+            (b"accept", b"*/*"),
+            (b"cookie", b"xf_user=42"),
+        ]))
+        .expect("valid split cookie");
+        let cookies: Vec<_> = req.headers().get_all(http::header::COOKIE).iter().collect();
+        assert_eq!(cookies, ["xf_session=abc; xf_user=42"]);
     }
 
     pub(super) fn literal_qpack_fields(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -3171,11 +3506,14 @@ mod h3_codec_tests {
         block
     }
 
-    fn request_from_raw_qpack(fields: &[(&[u8], &[u8])]) -> Option<http::Request<()>> {
-        let decoded = qpack_decode(&literal_qpack_fields(fields))?;
-        let head = split_h3_request_headers(decoded)?;
-        let builder = build_h3_request_head(head)?;
-        builder.body(()).ok()
+    fn request_from_raw_qpack(fields: &[(&[u8], &[u8])]) -> Option<hj_core::Request> {
+        decode_h3_request_direct(
+            &literal_qpack_fields(fields),
+            16_380,
+            0,
+            hj_core::empty_incoming(),
+        )
+        .map(|(request, _)| request)
     }
 
     #[test]
@@ -3290,19 +3628,6 @@ mod h3_codec_tests {
         ] {
             assert!(!valid_h3_trailers(&invalid, 4096));
         }
-    }
-
-    #[test]
-    fn split_cookie_fields_are_coalesced_before_dispatch() {
-        let mut req = http::Request::builder()
-            .header(http::header::COOKIE, "xf_session=abc")
-            .header(http::header::COOKIE, "xf_user=42")
-            .body(())
-            .unwrap();
-        hj_core::coalesce_cookie_crumbs(req.headers_mut());
-        let values: Vec<_> = req.headers().get_all(http::header::COOKIE).iter().collect();
-        assert_eq!(values.len(), 1);
-        assert_eq!(values[0], "xf_session=abc; xf_user=42");
     }
 
     // Response encode round-trips through the request parser/decoder (responses are also
@@ -4093,7 +4418,10 @@ mod admission_tests {
             PendingPart::data_frame(body, None, Some(budget.reserve(40 * 1024).unwrap()));
         assert!(matches!(&part, PendingPart::DataFrame { data, .. } if data.as_ptr() == pointer));
         let mut sent = 0;
-        assert_eq!(part.write(&mut conn.send_stream(id), &mut sent), Ok(true));
+        assert_eq!(
+            part.write_capped(&mut conn.send_stream(id), &mut sent, None),
+            Ok(true)
+        );
         assert!(sent > 32 * 1024);
         drop(part);
         assert_eq!(
@@ -4132,9 +4460,10 @@ mod admission_tests {
         let mut part = PendingPart::data_frame(body, None, None);
         let mut sent = 0;
         assert_eq!(
-            part.write(
+            part.write_capped(
                 &mut e.conns.get_mut(&e.hd).unwrap().send_stream(id),
-                &mut sent
+                &mut sent,
+                None
             ),
             Err(WriteError::Blocked)
         );
@@ -4182,7 +4511,7 @@ mod admission_tests {
                 }
             }
             if !finished {
-                match part.write(&mut conn.send_stream(id), &mut sent) {
+                match part.write_capped(&mut conn.send_stream(id), &mut sent, None) {
                     Ok(true) => {
                         conn.send_stream(id).finish().unwrap();
                         finished = true;
@@ -4430,31 +4759,38 @@ mod admission_tests {
             assert_eq!(work, FxConnSet::from_iter([e.hd]));
             assert!(deadlines.next().is_none_or(|deadline| deadline > near));
             pending_work_wait(!work.is_empty(), true).await;
-            pump::<1>(
-                &udp,
-                None,
-                &mut no_recv_multi,
-                &mut slots,
-                &mut metas,
-                &mut scratch,
-                &mut tx_scratch,
-                &mut h.server,
-                &mut e.conns,
-                &mut e.h3,
-                &mut deadlines,
-                &mut epoch,
-                &h.handshakes,
-                &inflight,
-                &bridge,
-                local,
-                &tx,
-                &rx,
-                &h.runtime,
-                &policy,
-                true,
-                &mut work,
-            )
-            .await;
+            // A loaded machine can stop this thread until quinn's own timer is due,
+            // which queues the connection again. Each such timer doubles.
+            for _ in 0..16 {
+                if work.is_empty() {
+                    break;
+                }
+                pump::<1>(
+                    &udp,
+                    None,
+                    &mut no_recv_multi,
+                    &mut slots,
+                    &mut metas,
+                    &mut scratch,
+                    &mut tx_scratch,
+                    &mut h.server,
+                    &mut e.conns,
+                    &mut e.h3,
+                    &mut deadlines,
+                    &mut epoch,
+                    &h.handshakes,
+                    &inflight,
+                    &bridge,
+                    local,
+                    &tx,
+                    &rx,
+                    &h.runtime,
+                    &policy,
+                    true,
+                    &mut work,
+                )
+                .await;
+            }
             assert!(remaining(&e.h3[&e.hd]) < before, "queued Writable was lost");
             assert!(work.is_empty(), "a genuinely blocked stream was requeued");
         });
@@ -4772,6 +5108,15 @@ mod admission_tests {
 
     #[test]
     fn blocked_batch_yields_to_timer_preserves_other_connection_and_drains_on_writable() {
+        blocked_send_yields_and_drains(SendBatch::Four);
+    }
+
+    #[test]
+    fn a_blocked_send_of_one_message_yields_and_drains_like_a_batch() {
+        blocked_send_yields_and_drains(SendBatch::One);
+    }
+
+    fn blocked_send_yields_and_drains(batch: SendBatch) {
         let first_sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let second_sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4814,7 +5159,7 @@ mod admission_tests {
                 UdpSocket::from_std(socket).unwrap(),
                 state,
                 GsoSegments::Ten,
-                SendBatch::Four,
+                batch,
             );
             // Inject a no-acceptance EAGAIN at the actual adapter boundary. The
             // subsequent readiness wait and sendmmsg are real loopback I/O.
@@ -5425,7 +5770,8 @@ mod admission_tests {
             });
         assert!(!probed, "stay off the acknowledgement path until expiry");
         assert!(early.is_empty(), "inside its window the response waits");
-        let late = now + window * (super::FIN_ACK_WINDOWS + 1);
+        // The FIN is stamped with the real clock, which `now` can trail on a busy machine.
+        let late = Instant::now() + window * (super::FIN_ACK_WINDOWS + 1);
         assert_eq!(
             e.h3[&e.hd].next_deadline().map(|d| d <= late),
             Some(true),
@@ -6241,9 +6587,9 @@ mod admission_tests {
         let expected_wire =
             encode_h3_headers_frame_with_extra(http::StatusCode::OK, shared.as_ref(), 0);
         // Miss populates both field_section_size and wire; second call hits cache.
-        assert_eq!(cached_h3_shared_field_section_size(&shared), expected_size);
-        assert_eq!(cached_h3_shared_field_section_size(&shared), expected_size);
-        let wire = encode_cached_h3_shared_headers_with_extra(&shared, 16);
+        assert_eq!(shared_field_section_size(&shared), expected_size);
+        assert_eq!(shared_field_section_size(&shared), expected_size);
+        let wire = shared_head_with_room(&shared, 16);
         assert_eq!(wire, expected_wire);
         assert!(wire.capacity() >= expected_wire.len() + 16);
     }
@@ -6549,6 +6895,857 @@ mod admission_tests {
             "fair quantum should keep concurrent streams within 16 KiB of each other: rem1={rem1}, rem2={rem2}"
         );
     }
+
+    /// Every way a whole response reaches its stream: with its body length, and whether the
+    /// peer allows a dynamic QPACK table.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Full(usize),
+        Buffered(usize),
+        Dynamic(usize, bool),
+        Memo(usize, bool),
+    }
+
+    const WAYS: [Way; 12] = [
+        Way::Full(3000),
+        Way::Buffered(0),
+        Way::Buffered(6000),
+        Way::Dynamic(0, false),
+        Way::Dynamic(6000, false),
+        Way::Dynamic(0, true),
+        Way::Dynamic(6000, true),
+        Way::Memo(0, false),
+        Way::Memo(700, false),
+        Way::Memo(6000, false),
+        Way::Memo(0, true),
+        Way::Memo(6000, true),
+    ];
+
+    impl Way {
+        fn body(self) -> Bytes {
+            let (Self::Full(len)
+            | Self::Buffered(len)
+            | Self::Dynamic(len, _)
+            | Self::Memo(len, _)) = self;
+            Bytes::from(vec![b'b'; len])
+        }
+
+        fn dynamic_table(self) -> bool {
+            matches!(self, Self::Dynamic(_, true) | Self::Memo(_, true))
+        }
+
+        fn is_memo(self) -> bool {
+            matches!(self, Self::Memo(..))
+        }
+    }
+
+    /// The server has received one request and is about to answer it.
+    struct Answering {
+        e: Established,
+        way: Way,
+        id: StreamId,
+        peer: SocketAddr,
+        now: Instant,
+        headers: Arc<http::HeaderMap>,
+        /// What the client must read from the stream.
+        wire: Vec<u8>,
+        global: Arc<hj_core::budget::BodyBufferBudget>,
+        ended: std::sync::mpsc::Receiver<(hj_core::ResponseEnd, Option<u64>)>,
+    }
+
+    /// Connection-level credit that holds a part of every response in `WAYS`, and a head of
+    /// 24 KB, so that running out of it is the connection's limit and never the stream's.
+    const SMALL_CREDIT: u32 = 12_000;
+
+    impl Answering {
+        fn new(h: &mut Harness, way: Way, budget: u64, now: Instant) -> Self {
+            let peer = spoofed(95);
+            let mut e = h.establish(peer, now);
+            let mut headers = http::HeaderMap::new();
+            for n in 0..12 {
+                let name = http::HeaderName::from_bytes(format!("x-big-{n}").as_bytes()).unwrap();
+                let value = format!("{n:02}{}", "{".repeat(1998));
+                headers.insert(name, http::HeaderValue::from_str(&value).unwrap());
+            }
+            let headers = Arc::new(headers);
+            let id = e.client.streams().open(Dir::Bi).unwrap();
+            let request = super::h3_codec_tests::request_stream(&GET_HEAD, &[]);
+            let mut send = e.client.send_stream(id);
+            assert_eq!(send.write(&request).unwrap(), request.len());
+            send.finish().unwrap();
+            h.to_server(&mut e.conns, &mut e.client, peer, now);
+            assert_eq!(serve_pass(h, &mut e, now), vec![id]);
+            let st = e.h3.get_mut(&e.hd).unwrap();
+            drop(reclaim_request(st, id));
+            st.request_cancellations.insert(id, None);
+            assert!(st.control_setup);
+            let global = Arc::new(hj_core::budget::BodyBufferBudget::new(budget));
+            st.egress_budget = Some(H3EgressBudget::new(global.clone()));
+
+            let body = way.body();
+            let mut wire;
+            if way.dynamic_table() {
+                // The client has acknowledged two of the headers, so the head refers to them.
+                let table = &mut st.qpack_dyn;
+                table.configure_peer_capacity(4096);
+                table.encode_shared_200(400, &headers);
+                let inserted = table.insert_count();
+                assert!(inserted > 0 && inserted < 63);
+                table.consume_decoder_bytes(&[inserted as u8]).unwrap();
+                wire = table
+                    .encode_shared_200_with_body_len(400, &headers, body.len())
+                    .to_vec();
+                assert_eq!(table.stream_rics_len(), 1);
+                table.rollback_stream_ric(400);
+                wire.extend_from_slice(&body);
+            } else {
+                wire = encode_h3_headers_frame(http::StatusCode::OK, &headers);
+                if !body.is_empty() {
+                    encode_h3_data_frame(&mut wire, &body);
+                }
+            }
+            let (_, ended) = std::sync::mpsc::channel();
+            Self {
+                e,
+                way,
+                id,
+                peer,
+                now,
+                headers,
+                wire,
+                global,
+                ended,
+            }
+        }
+
+        fn state(&mut self) -> &mut H3State {
+            self.e.h3.get_mut(&self.e.hd).unwrap()
+        }
+
+        fn conn(&mut self) -> &mut quinn_proto::Connection {
+            self.e.conns.get_mut(&self.e.hd).unwrap()
+        }
+
+        /// Write the response. False if a memo hit was handed back to the caller.
+        fn answer(&mut self) -> bool {
+            let (tx, ended) = std::sync::mpsc::channel();
+            self.ended = ended;
+            let completion = (!self.way.is_memo()).then(|| {
+                hj_core::ResponseCompletion::counting(move |end, sent| {
+                    tx.send((end, sent)).unwrap();
+                })
+            });
+            let body = self.way.body();
+            let headers = self.headers.clone();
+            let budget = self.state().egress_budget.clone().unwrap();
+            let lease = || Some(budget.reserve(self.wire.len()).unwrap());
+            let head = || Bytes::from(encode_h3_headers_frame(http::StatusCode::OK, &self.headers));
+            let kind = match self.way {
+                Way::Memo(..) => {
+                    let (hd, id) = (self.e.hd, self.id);
+                    return write_h3_memo_hit_direct(
+                        self.e.conns.get_mut(&hd).unwrap(),
+                        self.e.h3.get_mut(&hd).unwrap(),
+                        id,
+                        &headers,
+                        &body,
+                        None,
+                    );
+                }
+                Way::Full(_) => CompletionKind::Full(self.wire.clone().into(), completion, lease()),
+                Way::Buffered(_) => CompletionKind::Buffered {
+                    head: head(),
+                    body,
+                    completion,
+                    lease: lease(),
+                },
+                Way::Dynamic(..) => CompletionKind::DynamicBuffered {
+                    status: http::StatusCode::OK,
+                    headers: H3DynHeaders::Shared(headers),
+                    body,
+                    egress_budget: Some(budget.clone()),
+                    completion,
+                },
+            };
+            let completion = Completion {
+                conn: self.e.hd,
+                stream: self.id,
+                epoch: self.e.h3[&self.e.hd].epoch,
+                kind,
+            };
+            write_completion(&mut self.e.conns, &mut self.e.h3, completion);
+            true
+        }
+
+        /// Exchange datagrams until the client has the whole response or sees it reset, and
+        /// the server has given back everything it held for it.
+        fn deliver(&mut self, h: &mut Harness) -> Result<Vec<u8>, u64> {
+            let (peer, id, start) = (self.peer, self.id, self.now);
+            let e = &mut self.e;
+            let mut received = Vec::new();
+            let mut end = None;
+            let mut others = Vec::new();
+            for tick in 1..=2000 {
+                let now = start + Duration::from_millis(tick);
+                for connection in [&mut e.client, e.conns.get_mut(&e.hd).unwrap()] {
+                    if connection.poll_timeout().is_some_and(|at| at <= now) {
+                        connection.handle_timeout(now);
+                    }
+                }
+                let server = e.conns.get_mut(&e.hd).unwrap();
+                h.to_client(server, e.client_handle, &mut e.client, now);
+                while let Some(other) = e.client.streams().accept(Dir::Uni) {
+                    others.push(other);
+                }
+                for stream in others.iter().copied().chain([id]) {
+                    let mut stream_end = None;
+                    let mut recv = e.client.recv_stream(stream);
+                    let Ok(mut chunks) = recv.read(true) else {
+                        continue;
+                    };
+                    while stream_end.is_none() {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(chunk)) if stream == id => {
+                                received.extend_from_slice(&chunk.bytes);
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => stream_end = Some(Ok(())),
+                            Err(quinn_proto::ReadError::Reset(code)) => {
+                                stream_end = Some(Err(code.into_inner()));
+                            }
+                            Err(quinn_proto::ReadError::Blocked) => break,
+                        }
+                    }
+                    let _ = chunks.finalize();
+                    if stream == id {
+                        end = end.or(stream_end);
+                    }
+                }
+                h.to_server(&mut e.conns, &mut e.client, peer, now);
+                assert!(serve_pass(h, e, now).is_empty());
+                let st = &e.h3[&e.hd];
+                assert!(!st.rejected);
+                if let Some(end) = end
+                    && st.response_fins.is_empty()
+                    && self.global.in_flight() == 0
+                {
+                    return end.map(|()| received);
+                }
+            }
+            panic!(
+                "{:?}: {} of {} bytes arrived, {} queued, {} charged",
+                self.way,
+                received.len(),
+                self.wire.len(),
+                e.h3[&e.hd].pending.len(),
+                self.global.in_flight()
+            );
+        }
+
+        fn ended(&self) -> Option<(hj_core::ResponseEnd, Option<u64>)> {
+            self.ended.try_recv().ok()
+        }
+    }
+
+    fn harness_with_credit(credit: u32) -> Harness {
+        let mut h = Harness::new(65_000);
+        let mut transport = quinn_proto::TransportConfig::default();
+        transport.receive_window(credit.into());
+        h.client_config.transport_config(Arc::new(transport));
+        h
+    }
+
+    const ROOM: u64 = 1 << 20;
+    /// Zero means no limit.
+    const NO_ROOM: u64 = 1;
+
+    #[test]
+    fn a_response_that_fits_is_written_and_finished_at_once() {
+        let mut h = Harness::new(65_000);
+        for way in WAYS {
+            let mut a = Answering::new(&mut h, way, ROOM, Instant::now());
+            assert!(a.answer(), "{way:?}");
+            let id = a.id;
+            assert!(a.state().pending.is_empty(), "{way:?}");
+            assert!(a.state().response_fins.contains_key(&id), "{way:?}");
+            if !way.is_memo() {
+                let sent = Some(a.wire.len() as u64);
+                assert_eq!(a.ended(), Some((hj_core::ResponseEnd::Complete, sent)));
+            }
+            assert_eq!(a.global.in_flight() > 0, !way.is_memo(), "{way:?}");
+            assert_eq!(a.deliver(&mut h).as_ref(), Ok(&a.wire), "{way:?}");
+        }
+    }
+
+    /// The connection runs out of credit inside the head. quinn reports the stream as
+    /// writable again only if a write found no credit at all, so stopping after the partial
+    /// write would leave the rest queued for ever.
+    #[test]
+    fn a_response_cut_by_the_connection_window_resumes_with_new_credit() {
+        let mut h = harness_with_credit(SMALL_CREDIT);
+        for way in WAYS {
+            let mut a = Answering::new(&mut h, way, ROOM, Instant::now());
+            assert!(a.answer(), "{way:?}");
+            let id = a.id;
+            let pending = &a.state().pending[&id];
+            assert!(
+                pending.headers_on_wire && pending.stall.is_some(),
+                "{way:?}"
+            );
+            assert!(
+                a.global.in_flight() > 0,
+                "{way:?}: queued bytes are charged"
+            );
+            assert!(a.ended().is_none(), "{way:?}");
+            assert_eq!(a.deliver(&mut h).as_ref(), Ok(&a.wire), "{way:?}");
+            if !way.is_memo() {
+                let sent = Some(a.wire.len() as u64);
+                assert_eq!(a.ended(), Some((hj_core::ResponseEnd::Complete, sent)));
+            }
+        }
+    }
+
+    /// Use up the credit of the connection on another stream.
+    fn exhaust_credit(conn: &mut quinn_proto::Connection) {
+        let filler = conn.streams().open(Dir::Uni).unwrap();
+        while conn.send_stream(filler).write(&[0; 1024]).is_ok() {}
+    }
+
+    #[test]
+    fn a_response_without_any_credit_waits_whole() {
+        let mut h = harness_with_credit(SMALL_CREDIT);
+        for way in WAYS {
+            let mut a = Answering::new(&mut h, way, ROOM, Instant::now());
+            exhaust_credit(a.conn());
+            assert!(a.answer(), "{way:?}");
+            let id = a.id;
+            let pending = &a.state().pending[&id];
+            assert!(
+                !pending.headers_on_wire && pending.stall.is_some(),
+                "{way:?}"
+            );
+            assert!(a.global.in_flight() > 0, "{way:?}");
+            assert_eq!(a.deliver(&mut h).as_ref(), Ok(&a.wire), "{way:?}");
+        }
+    }
+
+    /// Once a part of the head is on the wire the client may acknowledge its references, so a
+    /// cancelled response gives its QPACK reservation back only if nothing was sent.
+    #[test]
+    fn a_cancelled_response_returns_its_table_references_only_if_nothing_was_sent() {
+        let mut h = harness_with_credit(SMALL_CREDIT);
+        for way in WAYS.into_iter().filter(|way| way.dynamic_table()) {
+            for sent in [false, true] {
+                let mut a = Answering::new(&mut h, way, ROOM, Instant::now());
+                if !sent {
+                    exhaust_credit(a.conn());
+                }
+                assert!(a.answer(), "{way:?}");
+                let id = a.id;
+                let st = a.state();
+                assert_eq!(st.qpack_dyn.stream_rics_len(), 1, "{way:?}");
+                cancel_dispatched_request(st, id);
+                assert_eq!(st.qpack_dyn.stream_rics_len(), usize::from(sent), "{way:?}");
+                a.conn().send_stream(id).reset(0u32.into()).unwrap();
+                assert_eq!(a.global.in_flight(), 0, "{way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_or_reset_stream_takes_no_response() {
+        let mut h = Harness::new(65_000);
+        for way in WAYS {
+            for stopped in [true, false] {
+                let mut a = Answering::new(&mut h, way, ROOM, Instant::now());
+                let (id, now, peer) = (a.id, a.now, a.peer);
+                let code = quinn_proto::VarInt::from_u32(H3_REQUEST_CANCELLED);
+                if stopped {
+                    a.e.client.recv_stream(id).stop(code).unwrap();
+                    h.to_server(&mut a.e.conns, &mut a.e.client, peer, now);
+                } else {
+                    a.conn().send_stream(id).reset(code).unwrap();
+                }
+                assert!(a.answer(), "{way:?}: no second answer on this stream");
+                let st = a.state();
+                assert!(st.pending.is_empty(), "{way:?}");
+                assert!(st.response_fins.is_empty(), "{way:?}");
+                assert!(st.request_cancellations.is_empty() || stopped, "{way:?}");
+                assert_eq!(st.qpack_dyn.stream_rics_len(), 0, "{way:?}");
+                assert_eq!(a.global.in_flight(), 0, "{way:?}");
+                if !way.is_memo() {
+                    let (end, _) = a.ended().unwrap();
+                    assert_eq!(end, hj_core::ResponseEnd::Cancelled, "{way:?}");
+                }
+            }
+        }
+    }
+
+    /// A memo hit that must wait but may not charge its bytes goes back to the caller, which
+    /// answers 503, as long as the stream is untouched. Otherwise the stream is reset.
+    #[test]
+    fn a_memo_hit_over_the_egress_budget_is_handed_back_or_reset() {
+        let mut h = harness_with_credit(SMALL_CREDIT);
+        for way in WAYS.into_iter().filter(|way| way.is_memo()) {
+            let mut a = Answering::new(&mut h, way, NO_ROOM, Instant::now());
+            exhaust_credit(a.conn());
+            assert!(!a.answer(), "{way:?}");
+            assert!(a.state().pending.is_empty(), "{way:?}");
+            assert_eq!(a.state().qpack_dyn.stream_rics_len(), 0, "{way:?}");
+
+            let mut a = Answering::new(&mut h, way, NO_ROOM, Instant::now());
+            assert!(a.answer(), "{way:?}: part of the answer is on the wire");
+            assert!(a.state().pending.is_empty(), "{way:?}");
+            assert!(a.state().response_fins.is_empty(), "{way:?}");
+            assert_eq!(a.deliver(&mut h), Err(H3_INTERNAL_ERROR.into()), "{way:?}");
+        }
+    }
+
+    /// The raw memo charges the client before the connection is asked whether it can take the
+    /// page, so the refusal is answered there and not by the normal path, which charges too.
+    #[tokio::test]
+    async fn a_replay_its_connection_cannot_take_is_refused_in_place_and_charged_once() {
+        let root = std::env::temp_dir().join(format!("hj-h3-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("page.txt"), b"page").unwrap();
+        let mut state = crate::pipeline::e2e::build_state(root.clone());
+        Arc::get_mut(&mut state).unwrap().client_throttle = Arc::new(
+            hj_acl::ClientThrottle::from_tuning(&hj_core::config::Tuning {
+                per_ip_rate: 1000,
+                per_ip_rate_window: Duration::from_secs(600),
+                ..Default::default()
+            }),
+        );
+        let request = super::h3_codec_tests::request_stream(
+            &[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"canon.test"),
+                (b":path", b"/page.txt"),
+            ],
+            &[],
+        );
+        let engine = H3RequestEngine::new("http".into());
+        let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
+            panic!("a static file is served on its core")
+        });
+        let (peer, now) = (spoofed(96), Instant::now());
+        // The first hit in the page memo fills the raw memo.
+        for turn in 0.. {
+            if state.metrics.fast_memo_hits.load(Relaxed) > 0 {
+                break;
+            }
+            assert!(turn < 20);
+            let mut frames = H3FrameCounter::default();
+            let mut body = Vec::new();
+            let limits = H3RequestLimits::new(4096, 4096);
+            frames.consume(&request, &mut body, limits).unwrap();
+            handle_h3_request(
+                frames,
+                body,
+                None,
+                false,
+                None,
+                None,
+                peer,
+                "127.0.0.1:8443".parse().unwrap(),
+                &bridge,
+                crate::uring::ClientAuth::None,
+                limits,
+                Some(crate::serving_generation::RequestGeneration(state.clone())),
+                Some((&engine, Default::default())),
+                None,
+                Default::default(),
+            )
+            .await;
+        }
+
+        let mut h = harness_with_credit(SMALL_CREDIT);
+        for refusal in [
+            None,
+            Some(http::StatusCode::INTERNAL_SERVER_ERROR),
+            Some(http::StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let mut e = h.establish(peer, now);
+            assert!(serve_pass(&mut h, &mut e, now).is_empty());
+            let global = Arc::new(hj_core::budget::BodyBufferBudget::new(NO_ROOM));
+            let st = e.h3.get_mut(&e.hd).unwrap();
+            st.request_engine = Some(engine.clone());
+            st.serving_view = Some(crate::serving_generation::ServingView::new(Arc::new(
+                ArcSwap::new(state.clone()),
+            )));
+            st.egress_budget = Some(H3EgressBudget::new(global.clone()));
+            match refusal {
+                Some(http::StatusCode::INTERNAL_SERVER_ERROR) => {
+                    st.peer_max_field_section_size.set(Some(80));
+                }
+                Some(_) => exhaust_credit(e.conns.get_mut(&e.hd).unwrap()),
+                None => {}
+            }
+            let charged = state.client_throttle.allowed_total();
+            let id = e.client.streams().open(Dir::Bi).unwrap();
+            let mut send = e.client.send_stream(id);
+            assert_eq!(send.write(&request).unwrap(), request.len());
+            send.finish().unwrap();
+            h.to_server(&mut e.conns, &mut e.client, peer, now);
+            let handed_on = serve_pass(&mut h, &mut e, now);
+            assert!(handed_on.is_empty(), "{refusal:?}");
+            assert_eq!(state.client_throttle.allowed_total(), charged + 1);
+
+            let mut a = Answering {
+                e,
+                way: Way::Memo(4, false),
+                id,
+                peer,
+                now,
+                headers: Default::default(),
+                wire: Vec::new(),
+                global,
+                ended: std::sync::mpsc::channel().1,
+            };
+            let received = a.deliver(&mut h).unwrap();
+            match refusal {
+                Some(status) => assert_eq!(received, h3_error(status)),
+                None => assert!(received.ends_with(b"page")),
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        crate::pipeline::e2e::remove_root(&state.server.server_root);
+    }
+
+    /// When a raw-memo replay is refused by the client's field limit (500) or the send budget
+    /// (503), both telemetry (`record_replay`) and the access log must record the refused status
+    /// and empty body rather than the cached 200. Check both the throttled (direct) and
+    /// unthrottled (`ReplayBatch`) accounting paths.
+    #[tokio::test]
+    async fn a_refused_raw_memo_replay_logs_and_records_its_actual_status() {
+        let prom_counter = |state: &crate::state::ServerState, metric: &str| -> u64 {
+            let mut out = String::new();
+            state.telemetry.render_into(&mut out);
+            out.lines()
+                .find_map(|line| {
+                    line.strip_prefix(metric)
+                        .and_then(|rest| rest.strip_prefix(' '))
+                        .and_then(|val| val.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+
+        for (case_idx, per_ip_rate) in [(0u16, 0u32), (1u16, 1000u32)] {
+            let root = std::env::temp_dir().join(format!(
+                "hj-h3-refused-log-{}-{case_idx}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("page.txt"), b"page").unwrap();
+            let log_path = root.join("access.log");
+            let logger = Arc::new(hj_log::AccessLogger::spawn(
+                log_path.clone(),
+                hj_log::LogFormat::CombinedHost,
+                10 * 1024 * 1024,
+                1,
+                false,
+            ));
+
+            let mut state = crate::pipeline::e2e::build_state(root.clone());
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.access_log = Some(logger.clone());
+                if per_ip_rate > 0 {
+                    s.client_throttle = Arc::new(hj_acl::ClientThrottle::from_tuning(
+                        &hj_core::config::Tuning {
+                            per_ip_rate,
+                            per_ip_rate_window: Duration::from_secs(600),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+
+            let request = super::h3_codec_tests::request_stream(
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"canon.test"),
+                    (b":path", b"/page.txt"),
+                ],
+                &[],
+            );
+            let engine = H3RequestEngine::new("http".into());
+            let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
+                panic!("a static file is served on its core")
+            });
+            let (peer, now) = (spoofed(97 + case_idx), Instant::now());
+
+            // Warm the page memo and raw memo hint.
+            for turn in 0.. {
+                if state.metrics.fast_memo_hits.load(Relaxed) > 0 {
+                    break;
+                }
+                assert!(turn < 20);
+                let mut frames = H3FrameCounter::default();
+                let mut body = Vec::new();
+                let limits = H3RequestLimits::new(4096, 4096);
+                frames.consume(&request, &mut body, limits).unwrap();
+                handle_h3_request(
+                    frames,
+                    body,
+                    None,
+                    false,
+                    None,
+                    None,
+                    peer,
+                    "127.0.0.1:8443".parse().unwrap(),
+                    &bridge,
+                    crate::uring::ClientAuth::None,
+                    limits,
+                    Some(crate::serving_generation::RequestGeneration(state.clone())),
+                    Some((&engine, Default::default())),
+                    None,
+                    Default::default(),
+                )
+                .await;
+            }
+            crate::pipeline::flush_access_chunks();
+            let base_2xx = prom_counter(&state, "httpjet_status_2xx");
+            let base_5xx = prom_counter(&state, "httpjet_status_5xx");
+
+            let mut h = harness_with_credit(SMALL_CREDIT);
+            for refusal in [
+                None,
+                Some(http::StatusCode::INTERNAL_SERVER_ERROR),
+                Some(http::StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let mut e = h.establish(peer, now);
+                assert!(serve_pass(&mut h, &mut e, now).is_empty());
+                let global = Arc::new(hj_core::budget::BodyBufferBudget::new(NO_ROOM));
+                let st = e.h3.get_mut(&e.hd).unwrap();
+                st.request_engine = Some(engine.clone());
+                st.serving_view = Some(crate::serving_generation::ServingView::new(Arc::new(
+                    ArcSwap::new(state.clone()),
+                )));
+                st.egress_budget = Some(H3EgressBudget::new(global.clone()));
+                match refusal {
+                    Some(http::StatusCode::INTERNAL_SERVER_ERROR) => {
+                        st.peer_max_field_section_size.set(Some(80));
+                    }
+                    Some(_) => exhaust_credit(e.conns.get_mut(&e.hd).unwrap()),
+                    None => {}
+                }
+                let id = e.client.streams().open(Dir::Bi).unwrap();
+                let mut send = e.client.send_stream(id);
+                assert_eq!(send.write(&request).unwrap(), request.len());
+                send.finish().unwrap();
+                h.to_server(&mut e.conns, &mut e.client, peer, now);
+                let handed_on = serve_pass(&mut h, &mut e, now);
+                assert!(handed_on.is_empty(), "{refusal:?}");
+
+                let mut a = Answering {
+                    e,
+                    way: Way::Memo(4, false),
+                    id,
+                    peer,
+                    now,
+                    headers: Default::default(),
+                    wire: Vec::new(),
+                    global,
+                    ended: std::sync::mpsc::channel().1,
+                };
+                let received = a.deliver(&mut h).unwrap();
+                match refusal {
+                    Some(status) => assert_eq!(received, h3_error(status)),
+                    None => assert!(received.ends_with(b"page")),
+                }
+            }
+
+            crate::pipeline::flush_access_chunks();
+            logger.as_ref().clone().shutdown().await;
+
+            assert_eq!(
+                prom_counter(&state, "httpjet_status_2xx"),
+                base_2xx + 1,
+                "per_ip_rate={per_ip_rate}: only the accepted replay should count as 2xx"
+            );
+            assert_eq!(
+                prom_counter(&state, "httpjet_status_5xx"),
+                base_5xx + 2,
+                "per_ip_rate={per_ip_rate}: both 500 and 503 refusals should count as 5xx"
+            );
+
+            let log_text = std::fs::read_to_string(&log_path).unwrap();
+            let count_500 = log_text
+                .lines()
+                .filter(|l| l.contains("\"GET /page.txt HTTP/3\" 500 - "))
+                .count();
+            let count_503 = log_text
+                .lines()
+                .filter(|l| l.contains("\"GET /page.txt HTTP/3\" 503 - "))
+                .count();
+            assert_eq!(count_500, 1, "per_ip_rate={per_ip_rate}\n{log_text}");
+            assert_eq!(count_503, 1, "per_ip_rate={per_ip_rate}\n{log_text}");
+
+            std::fs::remove_dir_all(root).unwrap();
+            crate::pipeline::e2e::remove_root(&state.server.server_root);
+        }
+    }
+
+    /// The decoded `probe_borrowed_h3_memo` path (always taken under `LogFormat::Json` since
+    /// JSON bypasses `H3_RAW_MEMO_HINTS`) must also log and count 500/503 refusals accurately
+    /// without incrementing 2xx or `fast_memo_hits` (reviews/u-h3h1-2.md finding 1).
+    #[tokio::test]
+    async fn a_refused_decoded_h3_memo_replay_logs_and_records_its_actual_status_in_json() {
+        let prom_counter = |state: &crate::state::ServerState, metric: &str| -> u64 {
+            let mut out = String::new();
+            state.telemetry.render_into(&mut out);
+            out.lines()
+                .find_map(|line| {
+                    line.strip_prefix(metric)
+                        .and_then(|rest| rest.strip_prefix(' '))
+                        .and_then(|val| val.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("hj-h3-refused-json-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("page.txt"), b"page").unwrap();
+        let log_path = root.join("access.log");
+        let logger = Arc::new(hj_log::AccessLogger::spawn(
+            log_path.clone(),
+            hj_log::LogFormat::Json,
+            10 * 1024 * 1024,
+            1,
+            false,
+        ));
+        let mut state = crate::pipeline::e2e::build_state(root.clone());
+        Arc::get_mut(&mut state).unwrap().access_log = Some(logger.clone());
+
+        let request = super::h3_codec_tests::request_stream(
+            &[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"canon.test"),
+                (b":path", b"/page.txt"),
+            ],
+            &[],
+        );
+        let engine = H3RequestEngine::new("http".into());
+        let bridge = crate::uring::bridge::spawn_on_current(1, |_, _| async {
+            panic!("a static file is served on its core")
+        });
+        let peer = spoofed(109);
+        let limits = H3RequestLimits::new(4096, 4096);
+
+        let run_once = |max_fields: Option<u64>, budget: Option<H3EgressBudget>| {
+            let state = state.clone();
+            let engine = &engine;
+            let bridge = &bridge;
+            let request = &request;
+            async move {
+                let mut frames = H3FrameCounter::default();
+                let mut body = Vec::new();
+                frames.consume(request, &mut body, limits).unwrap();
+                let cap = std::rc::Rc::new(std::cell::Cell::new(max_fields));
+                handle_h3_request(
+                    frames,
+                    body,
+                    None,
+                    false,
+                    None,
+                    None,
+                    peer,
+                    "127.0.0.1:8443".parse().unwrap(),
+                    bridge,
+                    crate::uring::ClientAuth::None,
+                    limits,
+                    Some(crate::serving_generation::RequestGeneration(state)),
+                    Some((engine, Default::default())),
+                    budget,
+                    cap,
+                )
+                .await
+            }
+        };
+
+        // Warm fast_memo until the decoded memo path hits.
+        for turn in 0.. {
+            if state.metrics.fast_memo_hits.load(Relaxed) > 0 {
+                break;
+            }
+            assert!(turn < 20);
+            run_once(None, None).await;
+        }
+        let base_2xx = prom_counter(&state, "httpjet_status_2xx");
+        let base_5xx = prom_counter(&state, "httpjet_status_5xx");
+        let base_hits = state.metrics.fast_memo_hits.load(Relaxed);
+
+        // 1. Peer field limit refusal -> 500.
+        let out_500 = run_once(Some(80), None).await;
+        assert!(
+            matches!(out_500.body, H3Body::Full { ref data, .. } if data.as_ref() == h3_error(http::StatusCode::INTERNAL_SERVER_ERROR).as_slice())
+        );
+
+        // 2. Exhausted egress budget -> 503.
+        let zero_budget =
+            H3EgressBudget::new(Arc::new(hj_core::budget::BodyBufferBudget::new(NO_ROOM)));
+        let out_503 = run_once(None, Some(zero_budget.clone())).await;
+        assert!(
+            matches!(out_503.body, H3Body::Full { ref data, .. } if data.as_ref() == h3_error(http::StatusCode::SERVICE_UNAVAILABLE).as_slice())
+        );
+
+        // 3. Both at once: the client gets the status that is logged.
+        let out_both = run_once(Some(80), Some(zero_budget)).await;
+        assert!(
+            matches!(out_both.body, H3Body::Full { ref data, .. } if data.as_ref() == h3_error(http::StatusCode::INTERNAL_SERVER_ERROR).as_slice())
+        );
+
+        crate::pipeline::flush_access_chunks();
+        logger.as_ref().clone().shutdown().await;
+
+        assert_eq!(prom_counter(&state, "httpjet_status_2xx"), base_2xx);
+        assert_eq!(prom_counter(&state, "httpjet_status_5xx"), base_5xx + 3);
+        assert_eq!(state.metrics.fast_memo_hits.load(Relaxed), base_hits);
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log_text
+                .lines()
+                .filter(|l| l.contains("\"status\":500"))
+                .count(),
+            2,
+            "{log_text}"
+        );
+        assert_eq!(
+            log_text
+                .lines()
+                .filter(|l| l.contains("\"status\":503"))
+                .count(),
+            1,
+            "{log_text}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        crate::pipeline::e2e::remove_root(&state.server.server_root);
+    }
+
+    #[test]
+    fn a_dynamic_response_over_the_egress_budget_becomes_a_503() {
+        let mut h = Harness::new(65_000);
+        for way in WAYS {
+            let Way::Dynamic(..) = way else { continue };
+            let mut a = Answering::new(&mut h, way, NO_ROOM, Instant::now());
+            assert!(a.answer());
+            assert_eq!(a.ended(), Some((hj_core::ResponseEnd::Cancelled, None)));
+            assert_eq!(a.state().qpack_dyn.stream_rics_len(), 0, "{way:?}");
+            assert_eq!(
+                a.deliver(&mut h),
+                Ok(h3_error(http::StatusCode::SERVICE_UNAVAILABLE)),
+                "{way:?}"
+            );
+        }
+    }
 }
 
 /// A handshake that fails before completing keeps its source's count for as long as
@@ -6682,13 +7879,11 @@ fn h3_dynamic_qpack_compresses_repeated_headers_with_zero_blocked_streams() {
 #[test]
 fn contended_send_limits_leave_standalone_and_solo_unchanged() {
     for mode in [FlushMode::Coalesce, FlushMode::FirstResponse] {
-        assert_eq!(mode.with_contention(true, 16).turn_limit(), 16);
-        assert_eq!(mode.with_contention(false, 16), mode);
-        assert_eq!(mode.with_contention(true, 0), mode);
-        assert_eq!(mode.with_contention(true, 128), mode);
+        assert_eq!(mode.with_contention(true).turn_limit(), SHARED_TX_DATAGRAMS);
+        assert_eq!(mode.with_contention(false), mode);
     }
     assert_eq!(
-        FlushMode::Standalone.with_contention(true, 16),
+        FlushMode::Standalone.with_contention(true),
         FlushMode::Standalone
     );
 }
@@ -6701,7 +7896,7 @@ fn cancelled_requests_end_with_their_core() {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..16)
         .map(|_| tokio::sync::oneshot::channel::<()>())
         .unzip();
-    let mut runtime = super::super::build_h3_core_runtime().unwrap();
+    let mut runtime = super::super::build_core_runtime().unwrap();
     runtime.block_on(async move {
         let mut budget = scheduling::InlineBudget::default();
         let mut start = |head: tokio::sync::oneshot::Receiver<()>| {
@@ -6804,25 +7999,122 @@ fn shared_qpack_date_tick_preserves_original_and_unpatchable_headers() {
         }
         let original = encode_h3_headers_frame(http::StatusCode::OK, &headers);
         let shared = Arc::new(headers.clone());
-        let old = encode_cached_h3_shared_headers_bytes(&shared);
+        let old = shared_frames(&shared, Suffix::None, None);
         headers.insert(
             http::header::DATE,
             http::HeaderValue::from_bytes(next).unwrap(),
         );
         let expected = encode_h3_headers_frame(http::StatusCode::OK, &headers);
         for _ in 0..2 {
-            let patched =
-                with_cached_h3_shared_headers_bytes_with_date(&shared, Some(next), Bytes::clone);
+            let patched = shared_frames(&shared, Suffix::None, Some(next));
             assert_eq!(patched.as_ref(), expected.as_slice());
             assert_eq!(
-                encode_cached_h3_shared_headers_with_meta(&shared, 20, Some(next)).0,
-                expected
-            );
-            assert_eq!(
-                encode_cached_h3_shared_headers_bytes(&shared).as_ref(),
+                shared_frames(&shared, Suffix::None, None).as_ref(),
                 original.as_slice()
             );
             assert_eq!(old.as_ref(), original.as_slice());
+        }
+    }
+}
+
+/// One slot holds every form of a header map's frames. Each answer must be what a fresh
+/// encoding gives, whatever the slot held before, and a clone taken earlier must not change.
+#[test]
+fn one_cached_head_serves_every_body_and_date() {
+    let fresh = |headers: &http::HeaderMap, date: Option<&[u8; 29]>, suffix: Suffix<'_>| {
+        let mut headers = headers.clone();
+        if let Some(date) = date {
+            headers.insert(
+                http::header::DATE,
+                http::HeaderValue::from_bytes(date).unwrap(),
+            );
+        }
+        let mut out = encode_h3_headers_frame(http::StatusCode::OK, &headers);
+        match suffix {
+            Suffix::None => {}
+            Suffix::DataHeader(len) => encode_h3_data_header(&mut out, len),
+            Suffix::Body(body) => encode_h3_data_frame(&mut out, body),
+        }
+        out
+    };
+    let bodies = [
+        Bytes::from(vec![b'a'; 700]),
+        Bytes::from(vec![b'b'; 700]),
+        Bytes::from(vec![b'c'; 20]),
+    ];
+    let suffixes = [
+        Suffix::None,
+        Suffix::Body(&bodies[0]),
+        Suffix::Body(&bodies[1]),
+        Suffix::Body(&bodies[2]),
+        Suffix::DataHeader(700),
+        Suffix::DataHeader(70_000),
+    ];
+    let dates = [
+        None,
+        Some(b"Mon, 01 Jan 2024 00:00:01 GMT"),
+        Some(b"Mon, 01 Jan 2024 00:00:02 GMT"),
+    ];
+    for date in [
+        &["Mon, 01 Jan 2024 00:00:00 GMT"][..],
+        &["app-date"],
+        &[
+            "Mon, 01 Jan 2024 00:00:00 GMT",
+            "Mon, 01 Jan 2024 00:00:00 GMT",
+        ],
+        &[],
+    ] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-page", http::HeaderValue::from_static("front"));
+        for value in date {
+            headers.append(http::header::DATE, http::HeaderValue::from_static(value));
+        }
+        let shared = Arc::new(headers.clone());
+        let size = h3_field_section_size(http::StatusCode::OK, &headers);
+        let cases = || {
+            suffixes
+                .into_iter()
+                .flat_map(|suffix| dates.map(|date| (suffix, date)))
+        };
+        let mut earlier = Vec::new();
+        for before in cases() {
+            for (suffix, date) in [before].into_iter().chain(cases()) {
+                let wanted = fresh(&headers, date, suffix);
+                let frames = shared_frames(&shared, suffix, date);
+                assert_eq!(frames.as_ref(), wanted.as_slice());
+                assert_eq!(shared_field_section_size(&shared), size);
+                earlier.push((frames, wanted));
+            }
+        }
+        for (frames, wanted) in earlier {
+            assert_eq!(frames.as_ref(), wanted.as_slice());
+        }
+    }
+}
+
+/// More live maps than slots: a map must never get the frames of the one before it.
+#[test]
+fn header_maps_that_share_a_slot_keep_their_own_frames() {
+    let body = Bytes::from_static(b"shared body");
+    let maps: Vec<_> = (0..300)
+        .map(|n| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-page", http::HeaderValue::from(n));
+            Arc::new(headers)
+        })
+        .collect();
+    for _ in 0..2 {
+        for headers in &maps {
+            let mut wanted = encode_h3_headers_frame(http::StatusCode::OK, headers);
+            encode_h3_data_frame(&mut wanted, &body);
+            assert_eq!(
+                shared_frames(headers, Suffix::Body(&body), None).as_ref(),
+                wanted.as_slice()
+            );
+            assert_eq!(
+                shared_field_section_size(headers),
+                h3_field_section_size(http::StatusCode::OK, headers)
+            );
         }
     }
 }

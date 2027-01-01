@@ -69,6 +69,28 @@ pub enum HandlerError {
 }
 
 impl HandlerError {
+    /// The error for a file or directory that could not be opened or looked at.
+    ///
+    /// `NotFound` and `Forbidden` are only for what the path itself says: a client or a
+    /// CDN may keep those answers, and the server's own memos do. A missing descriptor,
+    /// missing memory or a failing disk says nothing about the path and stays
+    /// [`HandlerError::Io`].
+    pub fn from_open(error: std::io::Error) -> Self {
+        use std::io::ErrorKind as K;
+        // No stable `ErrorKind`. ENXIO and ENODEV: a special file, which is not served.
+        const ENXIO: i32 = 6;
+        const ENODEV: i32 = 19;
+        const ELOOP: i32 = 40;
+        match (error.kind(), error.raw_os_error()) {
+            (K::NotFound | K::NotADirectory | K::InvalidFilename | K::InvalidInput, _)
+            | (_, Some(ENXIO | ENODEV)) => HandlerError::NotFound,
+            (K::PermissionDenied | K::CrossesDevices, _) | (_, Some(ELOOP)) => {
+                HandlerError::Forbidden
+            }
+            _ => HandlerError::Io(error),
+        }
+    }
+
     /// HTTP status code this error maps to.
     pub fn status(&self) -> http::StatusCode {
         use http::StatusCode as S;
@@ -83,9 +105,19 @@ impl HandlerError {
             HandlerError::GatewayTimeout => S::GATEWAY_TIMEOUT,
             HandlerError::PayloadTooLarge => S::PAYLOAD_TOO_LARGE,
             HandlerError::RequestHeaderFieldsTooLarge => S::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            HandlerError::Io(error) if is_temporary(error) => S::SERVICE_UNAVAILABLE,
             HandlerError::Io(_) | HandlerError::Other(_) => S::INTERNAL_SERVER_ERROR,
         }
     }
+}
+
+/// Out of descriptors or memory, or told to try again: the same call may work next time.
+pub fn is_temporary(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(error.kind(), K::WouldBlock | K::OutOfMemory)
+        || matches!(error.raw_os_error(), Some(ENFILE | EMFILE))
 }
 
 /// A terminal request handler (static files, LSAPI/PHP, reverse proxy, ...).
@@ -110,4 +142,35 @@ pub fn text_response(status: http::StatusCode, body: impl Into<Body>) -> Respons
         http::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HandlerError;
+
+    /// Only what the path itself says may be a 404 or a 403, which caches keep.
+    #[test]
+    fn an_open_that_says_nothing_about_the_path_is_a_server_error() {
+        for (errno, name, status) in [
+            (2, "ENOENT", 404),
+            (20, "ENOTDIR", 404),
+            (36, "ENAMETOOLONG", 404),
+            (22, "EINVAL", 404),
+            (6, "ENXIO", 404),
+            (19, "ENODEV", 404),
+            (1, "EPERM", 403),
+            (13, "EACCES", 403),
+            (18, "EXDEV", 403),
+            (40, "ELOOP", 403),
+            (11, "EAGAIN", 503),
+            (12, "ENOMEM", 503),
+            (23, "ENFILE", 503),
+            (24, "EMFILE", 503),
+            (5, "EIO", 500),
+            (116, "ESTALE", 500),
+        ] {
+            let error = HandlerError::from_open(std::io::Error::from_raw_os_error(errno));
+            assert_eq!(error.status().as_u16(), status, "{name}");
+        }
+    }
 }

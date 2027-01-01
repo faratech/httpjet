@@ -347,15 +347,50 @@ impl std::fmt::Debug for TcpStream {
 impl AsyncWriteRent for TcpStream {
     #[inline]
     fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        // Submit the write operation
+        // Submit eagerly so dropping before poll retains `buf` in the driver slab.
         let op = Op::send(self.fd.clone(), buf).unwrap();
-        op.result()
+        async move {
+            let complete = op.await;
+            let res = complete.meta.result.map(|v| v.into_inner() as usize);
+            #[cfg(all(target_os = "linux", feature = "iouring"))]
+            if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                && !crate::driver::op::is_legacy()
+            {
+                return crate::driver::uring::buf_ring::wait_and_send_buf(
+                    complete.data.fd.raw_fd(),
+                    Some(complete.data.fd),
+                    None,
+                    complete.data.buf,
+                    None,
+                )
+                .await;
+            }
+            (res, complete.data.buf)
+        }
     }
 
     #[inline]
     fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> impl Future<Output = BufResult<usize, T>> {
+        // Submit eagerly so dropping before poll retains `buf_vec` in the driver slab.
         let op = Op::writev(self.fd.clone(), buf_vec).unwrap();
-        op.result()
+        async move {
+            let complete = op.await;
+            let res = complete.meta.result.map(|v| v.into_inner() as usize);
+            #[cfg(all(target_os = "linux", feature = "iouring"))]
+            if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                && !crate::driver::op::is_legacy()
+            {
+                return crate::driver::uring::buf_ring::wait_and_sendmsg_iov(
+                    complete.data.fd.raw_fd(),
+                    Some(complete.data.fd),
+                    None,
+                    complete.data.buf_vec,
+                    None,
+                )
+                .await;
+            }
+            (res, complete.data.buf_vec)
+        }
     }
 
     #[inline]
@@ -393,8 +428,25 @@ impl CancelableAsyncWriteRent for TcpStream {
         }
 
         let op = Op::send(fd, buf).unwrap();
-        let _guard = c.associate_op(op.op_canceller());
-        op.result().await
+        let complete = {
+            let _guard = c.clone().associate_op(op.op_canceller());
+            op.await
+        };
+        let res = complete.meta.result.map(|v| v.into_inner() as usize);
+        #[cfg(all(target_os = "linux", feature = "iouring"))]
+        if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            && !crate::driver::op::is_legacy()
+        {
+            return crate::driver::uring::buf_ring::wait_and_send_buf(
+                complete.data.fd.raw_fd(),
+                Some(complete.data.fd),
+                None,
+                complete.data.buf,
+                Some(&c),
+            )
+            .await;
+        }
+        (res, complete.data.buf)
     }
 
     #[inline]
@@ -409,9 +461,26 @@ impl CancelableAsyncWriteRent for TcpStream {
             return (Err(operation_canceled()), buf_vec);
         }
 
-        let op = Op::writev(fd.clone(), buf_vec).unwrap();
-        let _guard = c.associate_op(op.op_canceller());
-        op.result().await
+        let op = Op::writev(fd, buf_vec).unwrap();
+        let complete = {
+            let _guard = c.clone().associate_op(op.op_canceller());
+            op.await
+        };
+        let res = complete.meta.result.map(|v| v.into_inner() as usize);
+        #[cfg(all(target_os = "linux", feature = "iouring"))]
+        if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            && !crate::driver::op::is_legacy()
+        {
+            return crate::driver::uring::buf_ring::wait_and_sendmsg_iov(
+                complete.data.fd.raw_fd(),
+                Some(complete.data.fd),
+                None,
+                complete.data.buf_vec,
+                Some(&c),
+            )
+            .await;
+        }
+        (res, complete.data.buf_vec)
     }
 
     #[inline]

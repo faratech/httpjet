@@ -13,8 +13,6 @@
 //!
 //! ## What the orchestrator wires up
 //!
-//! - [`LsapiCodec`] — `tokio_util` `Encoder<LsapiFrame>` + `Decoder` for the
-//!   8-byte-header wire format (honors the endianness flag on decode).
 //! - [`LsapiFrame`] / [`PacketType`] — raw frames and type constants;
 //!   [`build_begin_request_body`] assembles a BEGIN_REQUEST body (req header +
 //!   CGI env table + request body), and [`RespHeader`] / [`parse_resp_header`]
@@ -70,16 +68,16 @@ pub use handler::{
 };
 pub use jail::{Credentials, JailConfig, NamespaceFlags};
 pub use limits::ResourceLimits;
-pub use monitor::{InFlight, InFlightGuard, Monitor, MonitorConfig};
+pub use monitor::{Monitor, MonitorConfig};
 pub use pool::{
     DEFAULT_EXTERNAL_GENERATION_PATH, ExternalGeneration, ExternalGenerationWriter, LsapiPool,
     MonoioPermit, MonoioRelease, MonoioWorker, PoolError, PoolPermit, PoolStats, PooledConn,
     ReturnGuard,
 };
 pub use proto::{
-    HEADER_INDEX_LEN, HEADER_OFFSET_LEN, KNOWN_HEADER_COUNT, KNOWN_HEADER_NAMES, LsapiCodec,
-    LsapiFrame, MAX_DATA_PACKET_LEN, PACKET_HEADER_LEN, PacketType, REQ_HEADER_LEN, RespHeader,
-    SOCK_FILENO, SpecialEnvType, WireHeader, build_begin_request, build_begin_request_body,
+    HEADER_INDEX_LEN, HEADER_OFFSET_LEN, KNOWN_HEADER_COUNT, KNOWN_HEADER_NAMES, LsapiFrame,
+    MAX_DATA_PACKET_LEN, PACKET_HEADER_LEN, PacketType, REQ_HEADER_LEN, RespHeader, SOCK_FILENO,
+    SpecialEnvType, WireHeader, build_begin_request, build_begin_request_body,
     build_begin_request_framed, known_header_index, may_be_lsapi_begin_request, parse_resp_header,
 };
 pub use registry::{LsapiRegistry, MonoioPoolTarget, PoolKey};

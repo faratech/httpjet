@@ -117,6 +117,11 @@ impl BodyBufferBudget {
         }
     }
 
+    /// Whether `n` more bytes would fit now. Reserves nothing and counts no refusal.
+    pub fn has_room(&self, n: u64) -> bool {
+        self.max_bytes == 0 || self.in_flight().saturating_add(n) <= self.max_bytes
+    }
+
     /// Bytes currently reserved by live buffered bodies.
     pub fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Relaxed)

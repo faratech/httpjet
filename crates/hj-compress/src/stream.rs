@@ -609,15 +609,6 @@ impl CompressStream {
         self
     }
 
-    pub(crate) fn with_size_hint(mut self, bytes: u64) -> Self {
-        if (1..=8 * 1024 * 1024).contains(&bytes)
-            && let EncState::Active(encoder) = &mut self.state
-        {
-            encoder.expect_size(bytes as u32, false);
-        }
-        self
-    }
-
     /// For a proxied feed (`hj_core::ProxiedBody`): a client may be consuming it as it
     /// arrives, so whatever is pending goes out whenever the upstream stalls. A fast
     /// upstream still batches, since nothing is pending-and-idle between its frames.
@@ -926,12 +917,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_sized_frames_skip_input_copy_and_reset_advisory_size() {
+    async fn full_sized_frames_skip_the_input_copy() {
         let data = Bytes::from(vec![b'x'; FLUSH_THRESHOLD * 4]);
         for coding in [Encoding::Zstd, Encoding::Gzip, Encoding::Brotli] {
-            let source = || into_stream_body(http_body_util::Full::new(data.clone()));
-            let mut stream = CompressStream::new(source(), coding, &Levels::default())
-                .with_size_hint(data.len() as u64);
+            let source = into_stream_body(Full::new(data.clone()));
+            let mut stream = CompressStream::new(source, coding, &Levels::default());
             let mut wire = Vec::new();
             while let Some(f) = stream.frame().await {
                 wire.extend_from_slice(f.unwrap().data_ref().unwrap());

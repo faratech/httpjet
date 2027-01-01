@@ -1,12 +1,13 @@
-//! LSAPI wire protocol: constants, packet header, codec, and frame types.
+//! LSAPI wire protocol: constants, packet header, and frame types.
 //!
 //! Everything here is transcribed from the PHP `litespeed` SAPI sources vendored
 //! under `crates/hj-lsapi/vendor/` (`lsapidef.h`, `lsapilib.c`, BSD-3-Clause).
 //!
 //! This module is split into two halves over the shared constants below:
-//!   - [`frame`] — the wire [`LsapiFrame`] type, the [`LsapiCodec`]
-//!     (`Encoder`/`Decoder`) that adds/strips the 8-byte packet header, and the
-//!     RESP_HEADER parser ([`RespHeader`] / [`parse_resp_header`]).
+//!   - [`frame`] — what both LSAPI clients read: the packet header check
+//!     ([`parse_packet_header`]), the rules for packets before the response head
+//!     ([`before_head`]), and the RESP_HEADER parser ([`RespHeader`] /
+//!     [`parse_resp_header`]).
 //!   - [`builder`] — the BEGIN_REQUEST packet builders
 //!     ([`build_begin_request`], [`build_begin_request_body`],
 //!     [`build_begin_request_framed`]).
@@ -130,12 +131,12 @@ pub(crate) use begin_scan::{
 
 pub use builder::{
     FieldTooLong, SpecialEnvType, WireHeader, build_begin_request, build_begin_request_body,
-    build_begin_request_framed, build_begin_request_framed_into, encode_env_tail_bytes,
-    try_build_begin_request_framed_into, try_build_begin_request_framed_with_tail_into,
+    build_begin_request_framed, build_begin_request_framed_into,
+    try_build_begin_request_framed_into,
 };
 pub use frame::{
-    LsapiCodec, LsapiFrame, RespHeader, parse_resp_header, parse_resp_header_into,
-    parse_resp_header_raw_into,
+    BeforeHead, LsapiFrame, PacketHead, RespHeader, before_head, parse_packet_header,
+    parse_resp_header, parse_resp_header_into, parse_resp_header_raw_into,
 };
 
 /// Packet magic byte 0 (`'L'`).

@@ -317,8 +317,17 @@ fn a_larger_returned_buffer_replaces_the_smallest_in_a_full_pool() {
     assert_eq!(pool.len(), FILL_BIG_BUFS_KEEP);
 }
 
+/// For the two tests that look into the process-wide pool, which no other test fills.
+fn big_pool_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn big_fill_buffers_are_reused_but_only_two_are_kept() {
+    let _alone = big_pool_alone();
     let big = hj_core::BODY_BUF_CAP + 4096;
     let a = take_fill_buf(big);
     assert!(a.capacity() >= big);
@@ -346,6 +355,7 @@ fn big_fill_buffers_are_reused_but_only_two_are_kept() {
 
 #[test]
 fn a_frozen_big_fill_buffer_returns_to_the_pool_on_the_last_drop() {
+    let _alone = big_pool_alone();
     FILL_BIG_BUFS.lock().unwrap().clear();
     let mut buf = take_fill_buf(hj_core::BODY_BUF_CAP * 2);
     buf.extend_from_slice(&[7u8; 1000]);
@@ -713,117 +723,6 @@ async fn streamed_store_hashes_the_validator_only_when_admitted() {
     );
 }
 
-#[test]
-fn public_publication_returns_before_install_and_holds_the_leader_until_settled() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        for cancel in ["none", "purge", "reload", "saturated"] {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("hj-queued-{}-{nonce}", std::process::id()));
-            std::fs::create_dir(&root).unwrap();
-            let (mut state, ctx, store) =
-                cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
-                    cfg.store_path = Some(root.clone());
-                    cfg.max_mem_bytes = 8 << 20;
-                    cfg.max_disk_bytes = 8 << 20;
-                    cfg.max_obj_bytes = 1 << 20;
-                });
-            let mutable = Arc::get_mut(&mut state).unwrap();
-            mutable.publications = Arc::new(publication::Publisher::new(true));
-            if cancel == "saturated" {
-                mutable.body_budget = Arc::new(BodyBufferBudget::new(1));
-            }
-            store.load_from_disk(|_| {});
-            let method = Method::GET;
-            let cc = page_cc(
-                &method,
-                "/public",
-                "https\nforum.example\n/public",
-                store.purge_epoch(),
-            );
-            let CacheOutcome::Miss(hash) = cache_lookup(&state, &ctx, &cc, None, false, None)
-            else {
-                panic!("expected miss");
-            };
-            let Enter::Leader(mut guard) = state.page_cache_inflight.enter(hash, 0) else {
-                panic!("expected leader");
-            };
-            guard.allow_publication();
-            let Enter::Follower(waiter) = state.page_cache_inflight.enter(hash, 0) else {
-                panic!("expected follower");
-            };
-            let mut leader = Some(guard);
-            // The only blocking thread is parked, so client progress cannot
-            // depend on disk work. Drop of the sender also releases on unwind.
-            let (release, hold) = std::sync::mpsc::channel::<()>();
-            let (started, ready) = tokio::sync::oneshot::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                let _ = started.send(());
-                let _ = hold.recv_timeout(Duration::from_secs(5));
-            });
-            ready.await.unwrap();
-            let mut r = Response::new(Body::Full(Bytes::from_static(b"public response")));
-            r.headers_mut().insert(
-                HDR_CACHE_CONTROL,
-                HeaderValue::from_static("public,max-age=600"),
-            );
-            r.headers_mut()
-                .insert(HDR_TAG, HeaderValue::from_static("queued"));
-            r.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-            let reply = cache_store_leading(&state, &ctx, &cc, r, &mut leader).await;
-            assert!(reply.headers().contains_key(ETAG));
-            assert!(!reply.headers().contains_key(HDR_TAG));
-            assert!(matches!(reply.body(),Body::Full(b) if b.as_ref()==b"public response"));
-            if cancel == "saturated" {
-                assert!(leader.is_some());
-                assert_eq!(store.entry_count(), 1);
-                drop(leader);
-            } else {
-                assert!(leader.is_none());
-                assert!(!waiter.is_completed());
-                assert!(state.body_budget.in_flight() > 0);
-                assert_eq!(store.entry_count(), 0);
-                if cancel == "purge" {
-                    store.purge_all();
-                }
-                if cancel == "reload" {
-                    store.activate_generation(state.generation + 1);
-                }
-            }
-            drop(release);
-            blocker.await.unwrap();
-            assert!(
-                state
-                    .publications
-                    .close_and_drain(Duration::from_secs(3))
-                    .await
-            );
-            assert!(waiter.is_completed());
-            assert_eq!(state.body_budget.in_flight(), 0);
-            assert_eq!(
-                store.entry_count(),
-                u64::from(matches!(cancel, "none" | "saturated"))
-            );
-            if cancel == "none" {
-                assert!(matches!(
-                    cache_lookup(&state, &ctx, &cc, None, false, None),
-                    CacheOutcome::Hit(_)
-                ));
-            }
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    });
-}
-
 /// A caller that keeps its flight to itself ends it on return, so its page is stored by then.
 #[tokio::test]
 async fn a_store_whose_flight_stays_with_the_caller_is_not_deferred() {
@@ -863,7 +762,6 @@ async fn observing_static_followers_never_changes_the_configured_threshold() {
     let (mut state, ctx, store) = cache_test_ctx();
     let mutable = Arc::get_mut(&mut state).unwrap();
     mutable.page_cache_admit_base = 2;
-    mutable.publications = Arc::new(publication::Publisher::new(true));
     let method = Method::GET;
     let cc = page_cc(
         &method,
@@ -875,21 +773,18 @@ async fn observing_static_followers_never_changes_the_configured_threshold() {
         panic!("expected miss")
     };
     assert_eq!(state.page_cache_admission.estimate(hash), 1);
-    let Enter::Leader(mut guard) = state.page_cache_inflight.enter(hash, 0) else {
+    let Enter::Leader(leader) = state.page_cache_inflight.enter(hash, 0) else {
         panic!("expected leader")
     };
     let Enter::Follower(follower) = state.page_cache_inflight.enter(hash, 0) else {
         panic!("expected follower")
     };
-    guard.allow_publication();
-    assert!(guard.offer_buffered_only());
-    let mut leader = Some(guard);
     let mut r = Response::new(Body::Full(Bytes::from_static(b"content")));
     r.headers_mut().insert(
         HDR_CACHE_CONTROL,
         HeaderValue::from_static("public,max-age=600"),
     );
-    let _ = cache_store_leading(&state, &ctx, &cc, r, &mut leader).await;
+    let _ = cache_store(&state, &ctx, &cc, r).await;
     assert_eq!(state.page_cache_admission.estimate(hash), 1);
     assert_eq!(store.entry_count(), 0);
     assert!(!follower.is_completed());
@@ -1452,10 +1347,38 @@ async fn a_stalled_reader_is_paced_while_the_body_budget_is_full() {
 /// client gets the identity back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streamed_fill_stores_the_zstd_stream_it_sent() {
+    verify_stored_stream(StreamCase::Ordinary).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StreamCase {
+    Ordinary,
+    Segmented,
+    Purged,
+    SplitErrorMarker,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segmented_publication_validates_original_bytes_and_honors_purges() {
+    for case in [
+        StreamCase::Segmented,
+        StreamCase::Purged,
+        StreamCase::SplitErrorMarker,
+    ] {
+        verify_stored_stream(case).await;
+    }
+}
+
+async fn verify_stored_stream(case: StreamCase) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = fill_chunks::UNJOINED.load(Relaxed);
     let (base, mut ctx, store) =
         cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
             cfg.stream_fill_vhosts = vec!["forum.example".into()];
             cfg.egress_at_rest_vhosts = vec!["forum.example".into()];
+            if case != StreamCase::Ordinary {
+                cfg.stream_fill_second_sighting_vhosts = vec!["forum.example".into()];
+            }
         });
     let registry =
         hj_compress::PageDictRegistry::new(std::collections::HashMap::new(), None).with_plain(3);
@@ -1480,7 +1403,30 @@ async fn streamed_fill_stores_the_zstd_stream_it_sent() {
     let method = Method::GET;
     let identity = "https\nforum.example\n/moon-zstd".to_string();
     let cc = page_cc(&method, "/moon-zstd", &identity, store.purge_epoch());
-    let (key_hash, feed, resp) = leading_stream(&state, &ctx, &cc).await;
+    let (key_hash, feed, resp) = if case == StreamCase::Ordinary {
+        leading_stream(&state, &ctx, &cc).await
+    } else {
+        assert!(matches!(
+            cache_lookup(&state, &ctx, &cc, None, false, None),
+            CacheOutcome::Miss(_)
+        ));
+        let CacheOutcome::Miss(key) = cache_lookup(&state, &ctx, &cc, None, false, None) else {
+            panic!("second sighting should still start a fill");
+        };
+        let Enter::Leader(mut guard) = state.page_cache_inflight.enter(key, 0) else {
+            panic!("expected a leader");
+        };
+        assert!(guard.track_stream(&state, &ctx.vhost_name));
+        let (feed, mut resp) = fed_page(None);
+        resp.extensions_mut()
+            .insert(hj_lsapi::slabs::StreamSlabs::default());
+        resp.headers_mut()
+            .append(HDR_TAG, HeaderValue::from_static("first"));
+        resp.headers_mut()
+            .append(HDR_TAG, HeaderValue::from_static("second"));
+        let resp = cache_store_leading(&state, &ctx, &cc, resp, &mut Some(guard)).await;
+        (key, feed, resp)
+    };
     assert_eq!(resp.headers()[CONTENT_ENCODING], "zstd");
     assert!(resp.headers().get(CONTENT_LENGTH).is_none());
     assert!(
@@ -1494,8 +1440,12 @@ async fn streamed_fill_stores_the_zstd_stream_it_sent() {
         panic!("the render is in flight");
     };
 
-    let head = DICT_CORPUS.repeat(2);
-    let rest = DICT_CORPUS.repeat(6);
+    let mut head = DICT_CORPUS.repeat(2);
+    let mut rest = DICT_CORPUS.repeat(6);
+    if case == StreamCase::SplitErrorMarker {
+        head.extend_from_slice(b"data-templ");
+        rest.splice(..0, b"ate=\"error\"".iter().copied());
+    }
     let page = [head.as_slice(), rest.as_slice()].concat();
     feed.send(Ok(Bytes::from(head.clone()))).unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), next_data(&mut body))
@@ -1503,6 +1453,11 @@ async fn streamed_fill_stores_the_zstd_stream_it_sent() {
         .expect("the head goes out while the backend is still writing")
         .unwrap();
     let mut sent = first.to_vec();
+    if case == StreamCase::Purged {
+        store.purge_tags(&["second"]);
+        store.maintenance(Duration::from_secs(90));
+        store.maintenance(Duration::from_secs(90));
+    }
     feed.send(Ok(Bytes::from(rest))).unwrap();
     drop(feed);
     while let Some(data) = next_data(&mut body).await {
@@ -1513,6 +1468,16 @@ async fn streamed_fill_stores_the_zstd_stream_it_sent() {
     tokio::time::timeout(Duration::from_secs(5), follower.wait())
         .await
         .expect("the leader is released after the store");
+    if case != StreamCase::Ordinary && publish_segments() {
+        assert!(fill_chunks::UNJOINED.load(Relaxed) >= before + page.len() as u64);
+    }
+    if matches!(case, StreamCase::Purged | StreamCase::SplitErrorMarker) {
+        assert!(matches!(
+            cache_lookup(&state, &ctx, &cc, None, false, None),
+            CacheOutcome::Miss(_)
+        ));
+        return;
+    }
     let CacheOutcome::Hit(hit) = cache_lookup(&state, &ctx, &cc, None, false, None) else {
         panic!("the streamed page is stored");
     };

@@ -90,7 +90,7 @@ fn read_settings(payload: &[u8], step: usize) -> Result<PeerSettings, H3Connecti
         fed += piece.len();
         // A remembered identifier took at least two payload bytes.
         assert!(
-            parser.seen.len() * 2 <= fed,
+            parser.remembered_ids() * 2 <= fed,
             "identifier set outgrew the payload"
         );
         result?;
@@ -121,7 +121,7 @@ fn read_control(wire: &[u8], step: usize) -> Control {
         if let Some(open) = &parser.settings {
             assert!(settings.is_none(), "SETTINGS state kept after its frame");
             assert!(
-                open.seen.len() * 2 <= fed.min(MAX_SETTINGS_PAYLOAD),
+                open.remembered_ids() * 2 <= fed.min(MAX_SETTINGS_PAYLOAD),
                 "identifier set outgrew the SETTINGS frame"
             );
         }

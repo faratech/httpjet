@@ -628,6 +628,7 @@ impl FixedTable {
 
 struct FixedSlot {
     slot: u32,
+    fd: RawFd,
     release: Option<fn(u32)>,
     table: Rc<FixedTable>,
 }
@@ -652,6 +653,9 @@ impl FixedFd {
     /// Install `fd` into fixed-file table slot `slot`. Fails with
     /// [`io::ErrorKind::ResourceBusy`] while an earlier registration of `slot` is
     /// still held.
+    ///
+    /// `fd` must stay open while a [`write_fixed`] or [`writev_fixed`] is awaited:
+    /// one that has to wait for a half-closed peer goes on with `fd` itself.
     pub fn register(slot: u32, fd: RawFd) -> io::Result<Self> {
         Self::register_inner(slot, fd, None)
     }
@@ -689,6 +693,7 @@ impl FixedFd {
         })?;
         Ok(Self(Rc::new(FixedSlot {
             slot,
+            fd,
             release,
             table,
         })))
@@ -698,6 +703,11 @@ impl FixedFd {
     #[inline]
     pub fn slot(&self) -> u32 {
         self.0.slot
+    }
+
+    #[inline]
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.0.fd
     }
 
     #[inline]
@@ -737,7 +747,7 @@ impl<T: crate::buf::IoBuf> OpAble for WriteFixed<T> {
     }
 }
 
-/// Submit an `IORING_OP_WRITE` targeting a registered fixed-file table `slot`
+/// Submit an `IORING_OP_SEND` targeting a registered fixed-file table `slot`
 /// (`IOSQE_FIXED_FILE`), avoiding kernel `fget`/`fdput` atomic refcount traffic.
 /// Cancellation-safe: `Op<WriteFixed<T>>` retains `buf` and the slot inside the
 /// driver slab until the kernel CQE completes even if the returned future is
@@ -752,10 +762,18 @@ pub async fn write_fixed<T: crate::buf::IoBuf>(
     }) {
         Ok(op) => {
             let complete = op.await;
-            (
-                complete.meta.result.map(|v| v.into_inner() as usize),
-                complete.data.buf,
-            )
+            let res = complete.meta.result.map(|v| v.into_inner() as usize);
+            if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                return wait_and_send_buf(
+                    fixed.raw_fd(),
+                    None,
+                    Some(fixed.share()),
+                    complete.data.buf,
+                    None,
+                )
+                .await;
+            }
+            (res, complete.data.buf)
         }
         Err(err) => {
             // `Op::submit_with` only fails on legacy/non-uring drivers, where
@@ -816,13 +834,277 @@ pub async fn writev_fixed<T: crate::buf::IoVecBuf>(
     }) {
         Ok(op) => {
             let complete = op.await;
-            (
-                complete.meta.result.map(|v| v.into_inner() as usize),
-                complete.data.buf,
-            )
+            let res = complete.meta.result.map(|v| v.into_inner() as usize);
+            if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                return wait_and_sendmsg_iov(
+                    fixed.raw_fd(),
+                    None,
+                    Some(fixed.share()),
+                    complete.data.buf,
+                    None,
+                )
+                .await;
+            }
+            (res, complete.data.buf)
         }
         Err(err) => {
             unreachable!("writev_fixed requires io_uring driver: {err}");
+        }
+    }
+}
+
+/// Events indicating a socket is genuinely writable or terminated (excluding `POLLRDHUP`).
+pub(crate) const WRITABLE_OR_ERROR_MASK: u32 =
+    (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) as u32;
+
+struct PollEpollIn {
+    ep: std::os::fd::OwnedFd,
+    _shared: Option<crate::driver::shared_fd::SharedFd>,
+    _fixed: Option<FixedFd>,
+}
+
+impl OpAble for PollEpollIn {
+    fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        use std::os::fd::AsRawFd;
+        opcode::PollAdd::new(types::Fd(self.ep.as_raw_fd()), libc::POLLIN as _).build()
+    }
+
+    #[cfg(any(feature = "legacy", feature = "poll-io"))]
+    fn legacy_interest(&self) -> Option<(crate::driver::ready::Direction, usize)> {
+        None
+    }
+
+    #[cfg(all(any(feature = "legacy", feature = "poll-io"), unix))]
+    fn legacy_call(&mut self) -> io::Result<crate::driver::op::MaybeFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "epoll readiness wait requires the io_uring driver",
+        ))
+    }
+}
+
+/// Wait for genuine `EPOLLOUT | EPOLLERR | EPOLLHUP` (excluding `EPOLLRDHUP`)
+/// on `fd` by watching a temporary `epoll` fd via `IORING_OP_POLL_ADD(POLLIN)`.
+///
+/// Linux `io_uring` unconditionally ORs `EPOLLRDHUP` (`IO_POLL_UNMASK`) into
+/// poll masks, causing write polls and blocked `IORING_OP_SENDMSG`/`WRITEV`
+/// operations on half-closed `O_NONBLOCK` sockets to wake immediately on peer
+/// FIN and complete with `POLLRDHUP` or `-EAGAIN`.
+async fn poll_writable_via_epoll(
+    fd: RawFd,
+    shared: Option<crate::driver::shared_fd::SharedFd>,
+    fixed: Option<FixedFd>,
+    cancel: Option<&crate::io::CancelHandle>,
+) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if cancel.is_some_and(crate::io::CancelHandle::canceled) {
+        return Err(crate::io::operation_canceled());
+    }
+    // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` returns a fresh owned fd or -1.
+    let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ep_raw >= 0` is exclusively owned by this function.
+    let ep = unsafe { OwnedFd::from_raw_fd(ep_raw) };
+    let mut ev = libc::epoll_event {
+        events: libc::EPOLLOUT as u32,
+        u64: 0,
+    };
+    // SAFETY: `ep` is live and `ev` is initialized. `EPOLLOUT` implicitly tracks
+    // `EPOLLERR | EPOLLHUP` and does NOT trigger on `EPOLLRDHUP`.
+    if unsafe { libc::epoll_ctl(ep.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `PollEpollIn` owns `ep` inside the `Op` so cancellation cannot close `ep`
+    // before the kernel reaps the cancelled `POLL_ADD` CQE.
+    let op = Op::submit_with(PollEpollIn {
+        ep,
+        _shared: shared,
+        _fixed: fixed,
+    })?;
+    let _guard = cancel.map(|c| c.clone().associate_op(op.op_canceller()));
+    let complete = op.await;
+    if cancel.is_some_and(crate::io::CancelHandle::canceled) {
+        return Err(crate::io::operation_canceled());
+    }
+    complete.meta.result.map(|_| ())
+}
+
+pub(crate) async fn poll_writable_via_epoll_shared(
+    shared: crate::driver::shared_fd::SharedFd,
+) -> io::Result<()> {
+    let fd = shared.raw_fd();
+    poll_writable_via_epoll(fd, Some(shared), None, None).await
+}
+
+async fn sleep_uring_timeout(
+    duration: std::time::Duration,
+    cancel: Option<&crate::io::CancelHandle>,
+) -> io::Result<()> {
+    if cancel.is_some_and(crate::io::CancelHandle::canceled) {
+        return Err(crate::io::operation_canceled());
+    }
+    let ts = Box::new(
+        types::Timespec::new()
+            .sec(duration.as_secs())
+            .nsec(duration.subsec_nanos()),
+    );
+    let op = Op::submit_with(PreciseTimeout { ts })?;
+    let _guard = cancel.map(|c| c.clone().associate_op(op.op_canceller()));
+    let _ = op.await;
+    if cancel.is_some_and(crate::io::CancelHandle::canceled) {
+        return Err(crate::io::operation_canceled());
+    }
+    Ok(())
+}
+
+/// Cold recovery path when an io_uring vectored socket write (`IORING_OP_SENDMSG` /
+/// `IORING_OP_WRITEV`) completes with `EAGAIN` on an `O_NONBLOCK` socket whose peer
+/// half-closed (`EPOLLRDHUP`). Waits for genuine `EPOLLOUT | EPOLLERR | EPOLLHUP`
+/// via `epoll` (zero `io-wq` threads, zero spinning) and sends with `MSG_DONTWAIT`.
+#[cold]
+pub(crate) async fn wait_and_sendmsg_iov<T: crate::buf::IoVecBuf>(
+    fd: RawFd,
+    shared: Option<crate::driver::shared_fd::SharedFd>,
+    fixed: Option<FixedFd>,
+    buf: T,
+    cancel: Option<&crate::io::CancelHandle>,
+) -> crate::BufResult<usize, T> {
+    const MAX_IOV: usize = 1024;
+    let count = buf.read_iovec_len().min(MAX_IOV);
+    if count == 0 {
+        return (Ok(0), buf);
+    }
+    let mut spurious_eagain = 0u32;
+    loop {
+        match poll_writable_via_epoll(
+            fd,
+            shared.clone(),
+            fixed.as_ref().map(FixedFd::share),
+            cancel,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+                ) =>
+            {
+                if let Err(cerr) =
+                    sleep_uring_timeout(std::time::Duration::from_millis(2), cancel).await
+                {
+                    return (Err(cerr), buf);
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
+                return (Err(io::ErrorKind::WouldBlock.into()), buf);
+            }
+            Err(err) => return (Err(err), buf),
+        }
+        loop {
+            // SAFETY: all-zero `libc::msghdr` is valid; `buf` owns `count` readable
+            // descriptors for this synchronous nonblocking call.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = buf.read_iovec_ptr().cast_mut();
+            msg.msg_iovlen = count as _;
+            let sent = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if sent >= 0 {
+                return (Ok(sent as usize), buf);
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    spurious_eagain = spurious_eagain.saturating_add(1);
+                    if spurious_eagain >= 2 {
+                        if let Err(cerr) =
+                            sleep_uring_timeout(std::time::Duration::from_millis(1), cancel).await
+                        {
+                            return (Err(cerr), buf);
+                        }
+                    }
+                    break;
+                }
+                _ => return (Err(err), buf),
+            }
+        }
+    }
+}
+
+/// Cold recovery path matching [`wait_and_sendmsg_iov`] for single-buffer socket writes.
+#[cold]
+pub(crate) async fn wait_and_send_buf<T: crate::buf::IoBuf>(
+    fd: RawFd,
+    shared: Option<crate::driver::shared_fd::SharedFd>,
+    fixed: Option<FixedFd>,
+    buf: T,
+    cancel: Option<&crate::io::CancelHandle>,
+) -> crate::BufResult<usize, T> {
+    let len = buf.bytes_init();
+    if len == 0 {
+        return (Ok(0), buf);
+    }
+    let mut spurious_eagain = 0u32;
+    loop {
+        match poll_writable_via_epoll(
+            fd,
+            shared.clone(),
+            fixed.as_ref().map(FixedFd::share),
+            cancel,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+                ) =>
+            {
+                if let Err(cerr) =
+                    sleep_uring_timeout(std::time::Duration::from_millis(2), cancel).await
+                {
+                    return (Err(cerr), buf);
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
+                return (Err(io::ErrorKind::WouldBlock.into()), buf);
+            }
+            Err(err) => return (Err(err), buf),
+        }
+        loop {
+            // SAFETY: `buf` owns `len` readable initialized bytes for this call.
+            let sent = unsafe {
+                libc::send(
+                    fd,
+                    buf.read_ptr().cast(),
+                    len,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if sent >= 0 {
+                return (Ok(sent as usize), buf);
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    spurious_eagain = spurious_eagain.saturating_add(1);
+                    if spurious_eagain >= 2 {
+                        if let Err(cerr) =
+                            sleep_uring_timeout(std::time::Duration::from_millis(1), cancel).await
+                        {
+                            return (Err(cerr), buf);
+                        }
+                    }
+                    break;
+                }
+                _ => return (Err(err), buf),
+            }
         }
     }
 }
@@ -852,10 +1134,15 @@ impl OpAble for PollFdWrite {
 
 /// Wait for `POLLOUT` readiness on a raw socket descriptor via `IORING_OP_POLL_ADD`.
 /// Caller must ensure `fd` remains open while the returned future is awaited.
+/// Falls back to an `epoll(EPOLLOUT)` wait if `io_uring` woke solely on `POLLRDHUP`.
 pub async fn poll_writable_fd(fd: RawFd) -> io::Result<()> {
     let op = Op::submit_with(PollFdWrite { fd })?;
     let complete = op.await;
-    complete.meta.result.map(|_| ())
+    match complete.meta.result {
+        Ok(mask) if (mask.fd() & WRITABLE_OR_ERROR_MASK) != 0 => Ok(()),
+        Ok(_) => poll_writable_via_epoll(fd, None, None, None).await,
+        Err(err) => Err(err),
+    }
 }
 
 /// High-resolution `IORING_OP_TIMEOUT` sleep that bypasses monoio's 1 ms
@@ -1102,7 +1389,11 @@ mod tests {
                 "the successor's peer received {got:?}"
             );
             let mut a_buf = [0u8; 16];
-            assert_eq!((&_a_peer).read(&mut a_buf).unwrap(), 4, "the write went to A");
+            assert_eq!(
+                (&_a_peer).read(&mut a_buf).unwrap(),
+                4,
+                "the write went to A"
+            );
             drop(fixed_b);
         });
     }

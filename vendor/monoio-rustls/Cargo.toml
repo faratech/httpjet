@@ -44,9 +44,6 @@ version = "0.2"
 [dependencies.monoio]
 version = "0.2.4"
 
-[dependencies.monoio-io-wrapper]
-version = "0.1.1"
-
 [dependencies.rustls]
 version = "~0.23.49"
 features = ["std"]
@@ -62,4 +59,3 @@ default = [
 ]
 logging = ["rustls/logging"]
 tls12 = ["rustls/tls12"]
-unsafe_io = ["monoio-io-wrapper/unsafe_io"]

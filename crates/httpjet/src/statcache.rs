@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use hj_core::HandlerError;
 use hj_rewrite::FileTests;
 
 /// Re-`statx` a given path at most once per this window.
@@ -131,6 +132,21 @@ pub struct StatCache {
     /// `(doc_root_hash, verdict)` for `!allow_symbol_link` PHP script checks,
     /// eliminating per-request `openat`/`fstat`/`close` walks on hot scripts.
     no_symlink: TtlMap<(u64, bool)>,
+    /// [`Self::look`], except in tests of a path that cannot be looked at.
+    pub(crate) look: fn(&Path) -> std::io::Result<Option<FileTests>>,
+    /// Optional test hook overriding the symlink check in [`Self::no_symlink_under_root`].
+    #[cfg(test)]
+    pub(crate) no_symlink_check: Option<fn(&Path, &Path) -> Option<std::io::Result<bool>>>,
+}
+
+/// What a look at a path `found`, `None` when the path names nothing usable. An error says
+/// nothing about the path: no memory, a failing disk, a file system that went away.
+pub(crate) fn unless_absent<T>(found: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match found.map_err(HandlerError::from_open) {
+        Ok(found) => Ok(Some(found)),
+        Err(HandlerError::Io(error)) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 impl StatCache {
@@ -141,52 +157,60 @@ impl StatCache {
             tests: TtlMap::new(ttl),
             plain: TtlMap::new(ttl),
             no_symlink: TtlMap::new(ttl),
+            look: Self::look,
+            #[cfg(test)]
+            no_symlink_check: None,
         }
     }
 
     /// Memoize a `!allow_symbol_link` verdict for `(doc_root, candidate)` for
-    /// one TTL, keyed by `candidate` plus a 64-bit hash of `doc_root`.
+    /// one TTL, keyed by `candidate` plus a 64-bit hash of `doc_root`. A candidate
+    /// that could not be looked at returns the error and is asked about again next time.
     pub fn no_symlink_under_root(
         &self,
         doc_root: &Path,
         candidate: &Path,
-        check: impl FnOnce(&Path, &Path) -> bool,
-    ) -> bool {
+        check: impl FnOnce(&Path, &Path) -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
+        let run_check = |root: &Path, cand: &Path| {
+            #[cfg(test)]
+            if let Some(hook) = self.no_symlink_check
+                && let Some(result) = hook(root, cand)
+            {
+                return result;
+            }
+            check(root, cand)
+        };
         if self.no_symlink.ttl.is_zero() {
-            return check(doc_root, candidate);
+            return run_check(doc_root, candidate);
         }
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         doc_root.hash(&mut hasher);
         let root_hash = hasher.finish();
-        match self.no_symlink.get(candidate) {
-            Ok((cached_root, verdict)) if cached_root == root_hash => verdict,
-            Ok(_) => {
-                let verdict = check(doc_root, candidate);
-                self.no_symlink
-                    .insert(candidate, (root_hash, verdict), true);
-                verdict
-            }
-            Err(present) => {
-                let verdict = check(doc_root, candidate);
-                self.no_symlink
-                    .insert(candidate, (root_hash, verdict), present);
-                verdict
-            }
-        }
+        let present = match self.no_symlink.get(candidate) {
+            Ok((cached_root, verdict)) if cached_root == root_hash => return Ok(verdict),
+            Ok(_) => true,
+            Err(present) => present,
+        };
+        let verdict = run_check(doc_root, candidate)?;
+        self.no_symlink
+            .insert(candidate, (root_hash, verdict), present);
+        Ok(verdict)
     }
 
-    /// File tests for `path`, re-`statx`-ing at most once per TTL.
-    /// `None` means the path does not exist (cached as such within the window).
-    pub fn tests(&self, path: &Path) -> Option<FileTests> {
+    /// File tests for `path`, re-`statx`-ing at most once per TTL. `None` means the path
+    /// does not exist (cached as such within the window). A path that could not be looked
+    /// at is an error, and asked about again next time.
+    pub fn tests(&self, path: &Path) -> std::io::Result<Option<FileTests>> {
         if self.tests.ttl.is_zero() {
-            return Self::stat(path);
+            return (self.look)(path);
         }
-        match self.tests.get(path) {
+        Ok(match self.tests.get(path) {
             Ok(tests) => tests,
             Err(_) if self.below_absent(path) => None,
             Err(present) => {
-                let tests = Self::stat(path);
+                let tests = (self.look)(path)?;
                 if tests.is_none() {
                     let covered_by_ancestor = self.note_absent_directory(path);
                     if present || !covered_by_ancestor {
@@ -197,7 +221,15 @@ impl StatCache {
                 }
                 tests
             }
-        }
+        })
+    }
+
+    /// Whether a regular file is at `path`. One that could not be looked at counts as a
+    /// file: opening it then says what is wrong. "Absent" would pick the next index file,
+    /// or take a script for a static file.
+    pub fn may_be_file(&self, path: &Path) -> bool {
+        self.tests(path)
+            .map_or(true, |found| found.is_some_and(|tests| tests.is_file))
     }
 
     /// Whether a directory above `path` was missing within the TTL. An application's routes
@@ -219,7 +251,10 @@ impl StatCache {
             let known = self.tests.get(above);
             let found = match known {
                 Ok(tests) => tests,
-                Err(_) => Self::stat(above),
+                Err(_) => match (self.look)(above) {
+                    Ok(tests) => tests,
+                    Err(_) => break,
+                },
             };
             if found.is_some() {
                 if let Err(present) = known {
@@ -258,17 +293,20 @@ impl StatCache {
     }
 
     /// `-f`/`-d`/`-s` follow a symlink; `-l` must see the link itself (lstat), or it
-    /// could never be true and a dangling link would read as absent.
-    fn stat(path: &Path) -> Option<FileTests> {
-        let lmd = std::fs::symlink_metadata(path).ok()?;
+    /// could never be true and a dangling link would read as absent. An error says nothing
+    /// about the path ([`HandlerError::from_open`]).
+    pub(crate) fn look(path: &Path) -> std::io::Result<Option<FileTests>> {
+        let Some(lmd) = unless_absent(std::fs::symlink_metadata(path))? else {
+            return Ok(None);
+        };
         if !lmd.file_type().is_symlink() {
-            return Some(FileTests::from_metadata(&lmd));
+            return Ok(Some(FileTests::from_metadata(&lmd)));
         }
-        let mut tests = std::fs::metadata(path)
+        let mut tests = unless_absent(std::fs::metadata(path))?
             .map(|md| FileTests::from_metadata(&md))
             .unwrap_or_default();
         tests.is_link = true;
-        Some(tests)
+        Ok(Some(tests))
     }
 }
 
@@ -287,6 +325,10 @@ mod tests {
         }
     }
 
+    fn found(cache: &StatCache, path: &Path) -> Option<FileTests> {
+        cache.tests(path).unwrap()
+    }
+
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -301,13 +343,13 @@ mod tests {
         let missing = dir.0.join("missing.txt");
 
         let c = StatCache::new(Duration::from_secs(60));
-        let t = c.tests(&file).expect("file exists");
+        let t = found(&c, &file).expect("file exists");
         assert!(t.is_file && t.is_nonempty);
-        assert!(c.tests(&missing).is_none());
+        assert!(found(&c, &missing).is_none());
 
         // Second lookups are served from cache (still correct).
-        assert!(c.tests(&file).unwrap().is_file);
-        assert!(c.tests(&missing).is_none());
+        assert!(found(&c, &file).unwrap().is_file);
+        assert!(found(&c, &missing).is_none());
     }
 
     #[test]
@@ -321,13 +363,11 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).unwrap();
 
         let c = StatCache::new(Duration::ZERO);
-        let t = c.tests(&dir.join("link")).expect("link exists");
+        let t = found(&c, &dir.join("link")).expect("link exists");
         assert!(t.is_link && t.is_file && t.is_nonempty);
-        let t = c
-            .tests(&dir.join("dangling"))
-            .expect("dangling link exists");
+        let t = found(&c, &dir.join("dangling")).expect("dangling link exists");
         assert!(t.is_link && !t.is_file && !t.is_dir);
-        assert!(!c.tests(&dir.join("target.txt")).unwrap().is_link);
+        assert!(!found(&c, &dir.join("target.txt")).unwrap().is_link);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -335,12 +375,12 @@ mod tests {
     fn full_map_reclaims_expired_entries_and_skips_long_keys() {
         let mut c = StatCache::new(Duration::from_millis(20));
         c.tests.cap = 3;
-        c.tests(Path::new("/nonexistent-statcache-a"));
-        c.tests(Path::new("/nonexistent-statcache-b"));
+        found(&c, Path::new("/nonexistent-statcache-a"));
+        found(&c, Path::new("/nonexistent-statcache-b"));
         // The two paths and the directory above them.
         assert_eq!(c.tests.map.len(), 3);
         std::thread::sleep(Duration::from_millis(40));
-        c.tests(Path::new("/nonexistent-statcache-c"));
+        found(&c, Path::new("/nonexistent-statcache-c"));
         assert!(
             c.tests
                 .map
@@ -349,7 +389,7 @@ mod tests {
         assert_eq!(c.tests.map.len(), 2);
 
         let long = std::path::PathBuf::from(format!("/{}", "x".repeat(2048)));
-        assert!(c.tests(&long).is_none());
+        assert!(found(&c, &long).is_none());
         assert!(!c.tests.map.contains_key(long.as_os_str()));
     }
 
@@ -360,26 +400,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let c = StatCache::new(Duration::from_millis(400));
-        assert!(c.tests(&dir.join("threads/a.1/page-2")).is_none());
+        assert!(found(&c, &dir.join("threads/a.1/page-2")).is_none());
         assert!(matches!(c.tests.get(&dir.join("threads")), Ok(None)));
         assert!(c.tests.get(&dir.join("threads/a.1")).is_err());
-        assert!(c.tests(&dir).unwrap().is_dir);
+        assert!(found(&c, &dir).unwrap().is_dir);
 
         std::fs::create_dir_all(dir.join("threads")).unwrap();
         std::fs::write(dir.join("threads/b.2"), b"x").unwrap();
         std::fs::write(dir.join("beside"), b"x").unwrap();
-        assert!(c.tests(&dir.join("beside")).unwrap().is_file);
+        assert!(found(&c, &dir.join("beside")).unwrap().is_file);
         assert!(
-            c.tests(&dir.join("threads/b.2")).is_none(),
+            found(&c, &dir.join("threads/b.2")).is_none(),
             "within the TTL"
         );
         std::thread::sleep(Duration::from_millis(450));
-        assert!(c.tests(&dir.join("threads/b.2")).unwrap().is_file);
-        assert!(c.tests(&dir.join("threads/c.3")).is_none());
-        assert!(c.tests(&dir.join("threads")).unwrap().is_dir);
+        assert!(found(&c, &dir.join("threads/b.2")).unwrap().is_file);
+        assert!(found(&c, &dir.join("threads/c.3")).is_none());
+        assert!(found(&c, &dir.join("threads")).unwrap().is_dir);
 
         // A long path of missing directories costs a few looks, not one per level.
-        assert!(c.tests(&dir.join("x/".repeat(50))).is_none());
+        assert!(found(&c, &dir.join("x/".repeat(50))).is_none());
         assert!(c.tests.map.len() < 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -423,8 +463,8 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let c = StatCache::new(Duration::from_secs(60));
         let slashed = std::path::PathBuf::from(format!("{}/", file.display()));
-        assert!(c.tests(&slashed).is_none());
-        assert!(c.tests(&file).unwrap().is_file);
+        assert!(found(&c, &slashed).is_none());
+        assert!(found(&c, &file).unwrap().is_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -434,10 +474,47 @@ mod tests {
         let file = dir.0.join("toggle.txt");
 
         let c = StatCache::new(Duration::ZERO);
-        assert!(c.tests(&file).is_none());
+        assert!(found(&c, &file).is_none());
         std::fs::write(&file, b"x").unwrap();
         // No TTL window → the very next call sees the new state.
-        assert!(c.tests(&file).unwrap().is_file);
+        assert!(found(&c, &file).unwrap().is_file);
+    }
+
+    #[test]
+    fn a_failure_to_look_is_not_remembered_as_an_answer() {
+        let (dir, file) = (Path::new("/srv/site"), Path::new("/srv/site/a/page.php"));
+        let disk_error = || std::io::Error::from_raw_os_error(5);
+        let a_file = |_: &Path| {
+            Ok(Some(FileTests {
+                is_file: true,
+                ..Default::default()
+            }))
+        };
+        let mut c = StatCache::new(Duration::from_secs(60));
+        c.look = |_| Err(std::io::Error::from_raw_os_error(5));
+        assert!(c.tests(file).is_err() && c.may_be_file(file));
+        c.look = a_file;
+        assert!(found(&c, file).unwrap().is_file);
+
+        // The name is missing and the directory above it cannot be looked at.
+        c.look = |p| match p.ends_with("page.php") {
+            true => Ok(None),
+            false => Err(std::io::Error::from_raw_os_error(5)),
+        };
+        let missing = Path::new("/srv/other/b/page.php");
+        assert!(found(&c, missing).is_none() && !c.may_be_file(missing));
+        c.look = a_file;
+        assert!(found(&c, &missing.with_file_name("sibling")).is_some());
+
+        assert!(
+            c.no_symlink_under_root(dir, file, |_, _| Err(disk_error()))
+                .is_err()
+        );
+        assert!(c.no_symlink_under_root(dir, file, |_, _| Ok(true)).unwrap());
+        assert!(
+            c.no_symlink_under_root(dir, file, |_, _| Err(disk_error()))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -459,10 +536,10 @@ mod tests {
             static_handler.verify_regular_file_no_symlinks(root, cand)
         };
 
-        assert!(cache.no_symlink_under_root(&dir, &file, check));
+        assert!(cache.no_symlink_under_root(&dir, &file, check).unwrap());
         assert_eq!(calls.get(), 1);
         // Warm hit within TTL does not invoke `check` (0 syscalls).
-        assert!(cache.no_symlink_under_root(&dir, &file, check));
+        assert!(cache.no_symlink_under_root(&dir, &file, check).unwrap());
         assert_eq!(calls.get(), 1);
 
         // Replace regular file with a symlink and wait past TTL.
@@ -470,7 +547,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &file).unwrap();
         std::thread::sleep(Duration::from_millis(35));
 
-        assert!(!cache.no_symlink_under_root(&dir, &file, check));
+        assert!(!cache.no_symlink_under_root(&dir, &file, check).unwrap());
         assert_eq!(calls.get(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);

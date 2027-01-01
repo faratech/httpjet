@@ -148,23 +148,14 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
 /// Bytes a nearby peer gets at once after a pause: 64 KiB, halved for every 2^`BURST_RTT_LOG` us
 /// of round trip, as Linux does for TCP segments (`tcp_tso_rtt_log`).
 fn near_burst(smoothed_rtt: Duration, window: u64) -> u64 {
-    match *BURST_RTT_LOG {
-        0 => 0,
-        log => 65_536u64
-            .checked_shr((smoothed_rtt.as_micros() >> log).min(64) as u32)
-            .unwrap_or(0)
-            .min(window),
-    }
+    65_536u64
+        .checked_shr((smoothed_rtt.as_micros() >> BURST_RTT_LOG).min(64) as u32)
+        .unwrap_or(0)
+        .min(window)
 }
 
-/// `HJ_QUIC_BURST_RTT_LOG`: 0 keeps the pacer's own small bursts.
-static BURST_RTT_LOG: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-    std::env::var("HJ_QUIC_BURST_RTT_LOG")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|log| *log < 32)
-        .unwrap_or(14)
-});
+/// The burst halves for every 16 ms of round trip.
+const BURST_RTT_LOG: u32 = 14;
 
 /// The burst interval
 ///

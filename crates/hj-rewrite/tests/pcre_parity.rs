@@ -7,6 +7,9 @@ use hj_rewrite::{
     RuleSet, evaluate,
 };
 
+mod common;
+use common::chain_header_ops;
+
 fn run(rules: &str, uri: &str, query: &str) -> RewriteOutcome {
     let rs = RuleSet::parse(rules).expect("parse");
     let mut input = RewriteInput::new(uri.to_string(), "/web/docroot").host("h.test");
@@ -153,13 +156,12 @@ fn if_and_header_expr_escaped_angle_brackets_are_literal() {
     )
     .unwrap();
     let names = |path: &str| -> Vec<String> {
-        headers
-            .response_headers_for_request(path, path, 200, &[])
+        chain_header_ops([&headers], path, None, path, 200, &[])
             .iter()
-            .map(|op| op.name().to_string())
+            .map(|op| op.name.clone())
             .collect()
     };
-    assert_eq!(names("/a<b"), ["X-Lt"]);
-    assert_eq!(names("/a>"), ["X-Gt"]);
+    assert_eq!(names("/a<b"), ["x-lt"]);
+    assert_eq!(names("/a>"), ["x-gt"]);
     assert!(names("/ab").is_empty(), "{:?}", names("/ab"));
 }

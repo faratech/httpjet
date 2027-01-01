@@ -1,8 +1,8 @@
-//! Legacy materialized-response histograms and correlated samples which also
-//! cover borrowed replays. QUIC completion means local transport acceptance.
+//! Correlated timing samples of materialized responses and borrowed replays, and the
+//! errors passed through from an upstream. QUIC completion means local transport
+//! acceptance.
 use super::*;
-use hj_core::{Body, Proto, Response, ResponseCompletion, ResponseEnd};
-use http_body_util::BodyExt;
+use hj_core::{Proto, Response, ResponseCompletion, ResponseEnd};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +15,6 @@ const DELIVERY_US: [u64; 31] = [
     4_194_304, 8_388_608,
 ];
 const BINS: usize = DELIVERY_US.len() + 1;
-const STRIDE: u64 = 256;
 
 #[derive(Default)]
 struct Distribution {
@@ -60,18 +59,6 @@ impl Distribution {
 }
 
 #[derive(Default)]
-struct PerProto {
-    queue: Distribution,
-    dispatch: Distribution,
-    body_ready: Distribution,
-    first_write: Distribution,
-    complete: Distribution,
-    buffered_write: Distribution,
-    buffered_complete: Distribution,
-    aborted: [AtomicU64; 2],
-}
-
-#[derive(Default)]
 struct ErrorCounts {
     server_errors: AtomicU64,
     unavailable: AtomicU64,
@@ -79,7 +66,6 @@ struct ErrorCounts {
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    timers: [PerProto; 3],
     paths: Box<[PathStats; 3]>,
     lsapi: ErrorCounts,
     proxy: ErrorCounts,
@@ -119,129 +105,12 @@ fn by_protocol<T>(items: &[T; 3], proto: Proto) -> &T {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Queued(Instant);
-
-#[inline]
-fn selected(n: u64) -> bool {
-    let round = n / STRIDE;
-    n % STRIDE == ((round.wrapping_mul(0x9e3779b97f4a7c15) >> 56) ^ 127)
-}
-
-#[inline]
-pub(crate) fn sample_enqueue() -> Option<Instant> {
-    thread_local! {static TICK: std::cell::Cell<u64>=const{std::cell::Cell::new(0)};}
-    TICK.with(|t| {
-        let n = t.get();
-        t.set(n.wrapping_add(1));
-        selected(n)
-    })
-    .then(Instant::now)
-}
-
 impl Telemetry {
     #[inline]
-    pub(crate) fn dequeued_at(&self, queued_at: Option<Instant>, proto: Proto) {
-        if let Some(at) = queued_at {
-            by_protocol(&self.delivery.timers, proto)
-                .queue
-                .observe(at.elapsed());
-        }
-    }
-
-    #[inline]
-    pub(crate) fn dequeued(&self, req: &mut hj_core::Request, proto: Proto) {
-        if !req.extensions().is_empty()
-            && let Some(q) = req.extensions_mut().remove::<Queued>()
-        {
-            by_protocol(&self.delivery.timers, proto)
-                .queue
-                .observe(q.0.elapsed());
-        }
-    }
-
-    #[inline]
-    pub(crate) fn measure_delivery(
-        self: &Arc<Self>,
-        proto: Proto,
-        start: Instant,
-        response: &mut Response,
-    ) {
+    pub(crate) fn note_upstream_error(&self, response: &Response) {
         if response.status().is_server_error() {
             self.delivery.upstream_error(response);
         }
-        let tick = by_protocol(&self.shard().delivery_eligible, proto).fetch_add(1, Relaxed);
-        if selected(tick) {
-            self.watch(proto, start, response);
-        }
-    }
-
-    #[cold]
-    fn watch(self: &Arc<Self>, proto: Proto, start: Instant, response: &mut Response) {
-        let timers = by_protocol(&self.delivery.timers, proto);
-        let ready_at = Instant::now();
-        let dispatch = ready_at.saturating_duration_since(start);
-        timers.dispatch.observe(dispatch);
-        // A selected stream may still be waiting on an upstream. Only time
-        // the remaining transport work when the entire body is available.
-        let buffered = match response.body() {
-            Body::Full(_) | Body::Empty => true,
-            Body::File(f) => f.cached.is_some(),
-            Body::Stream(_) => false,
-        };
-        match response.body_mut() {
-            Body::Stream(_) => {
-                if let Body::Stream(inner) = std::mem::replace(response.body_mut(), Body::Empty) {
-                    *response.body_mut() = Body::Stream(
-                        FirstBody {
-                            inner,
-                            sample: Some((self.clone(), proto, start)),
-                        }
-                        .boxed(),
-                    );
-                }
-            }
-            Body::Full(b) if !b.is_empty() => timers.body_ready.observe(dispatch),
-            Body::File(f) if f.cached.is_some() && f.len > 0 => timers.body_ready.observe(dispatch),
-            _ => {}
-        }
-        let t = self.clone();
-        ResponseCompletion::timed(move |end, write| {
-            let timers = by_protocol(&t.delivery.timers, proto);
-            if let Some(at) = write {
-                timers
-                    .first_write
-                    .observe(at.saturating_duration_since(start));
-                if buffered {
-                    timers
-                        .buffered_write
-                        .observe(at.saturating_duration_since(ready_at));
-                }
-            }
-            match end {
-                ResponseEnd::Complete => {
-                    let finished = Instant::now();
-                    timers
-                        .complete
-                        .observe(finished.saturating_duration_since(start));
-                    if buffered {
-                        timers
-                            .buffered_complete
-                            .observe(finished.saturating_duration_since(ready_at));
-                    }
-                }
-                ResponseEnd::Error | ResponseEnd::Cancelled => {
-                    let [error, cancelled] = &timers.aborted;
-                    let counter = if end == ResponseEnd::Cancelled {
-                        cancelled
-                    } else {
-                        error
-                    };
-                    counter.fetch_add(1, Relaxed);
-                }
-            }
-        })
-        .attach(response.extensions_mut());
     }
 
     pub(crate) fn split_encodings(&self, proto: Proto) -> &SplitEncodings {
@@ -287,72 +156,6 @@ impl Telemetry {
                     out,
                     "httpjet_split_accept_encoding_total{{proto=\"{label}\",path=\"{path}\"}} {count}"
                 );
-            }
-        }
-        out.push_str("# HELP httpjet_delivery_eligible_total Materialized handler responses eligible for delivery sampling.\n# TYPE httpjet_delivery_eligible_total counter\n# HELP httpjet_delivery_aborted_total Sampled transport failures and cancellations.\n# TYPE httpjet_delivery_aborted_total counter\n");
-        for (protocol, proto) in PROTO {
-            let n: u64 = self
-                .shards
-                .iter()
-                .map(|s| by_protocol(&s.0.delivery_eligible, protocol).load(Relaxed))
-                .sum();
-            let _ = writeln!(
-                out,
-                "httpjet_delivery_eligible_total{{proto=\"{proto}\"}} {n}"
-            );
-            let aborted = &by_protocol(&self.delivery.timers, protocol).aborted;
-            for (counter, reason) in aborted.iter().zip(["error", "cancelled"]) {
-                let _ = writeln!(
-                    out,
-                    "httpjet_delivery_aborted_total{{proto=\"{proto}\",reason=\"{reason}\"}} {}",
-                    counter.load(Relaxed)
-                );
-            }
-        }
-        for (k, help) in [
-            (
-                "queue",
-                "Bridge dispatch to handler start, including admission wait.",
-            ),
-            ("dispatch", "Handler start to response selected."),
-            (
-                "body_ready",
-                "Handler start to first nonempty in-memory body or stream data.",
-            ),
-            (
-                "first_write",
-                "Handler start to first H1 write, H2 header flush or H3 stream acceptance.",
-            ),
-            (
-                "complete",
-                "Handler start to successful transport completion.",
-            ),
-            (
-                "buffered_write",
-                "Fully buffered response selection to first transport write.",
-            ),
-            (
-                "buffered_complete",
-                "Fully buffered response selection to successful transport completion.",
-            ),
-        ] {
-            let name = format!("httpjet_delivery_{k}_seconds");
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help} Sampled 1 in {STRIDE}.\n# TYPE {name} histogram"
-            );
-            for (protocol, proto) in PROTO {
-                let t = by_protocol(&self.delivery.timers, protocol);
-                let dist = match k {
-                    "queue" => &t.queue,
-                    "dispatch" => &t.dispatch,
-                    "body_ready" => &t.body_ready,
-                    "first_write" => &t.first_write,
-                    "buffered_write" => &t.buffered_write,
-                    "buffered_complete" => &t.buffered_complete,
-                    _ => &t.complete,
-                };
-                dist.render(out, &name, proto);
             }
         }
     }
@@ -722,39 +525,10 @@ impl Telemetry {
     }
 }
 
-struct FirstBody {
-    inner: hj_core::StreamBody,
-    sample: Option<(Arc<Telemetry>, Proto, Instant)>,
-}
-impl http_body::Body for FirstBody {
-    type Data = bytes::Bytes;
-    type Error = hj_core::BoxError;
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let frame = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
-        if let std::task::Poll::Ready(Some(Ok(f))) = &frame
-            && f.data_ref().is_some_and(|b| !b.is_empty())
-            && let Some((t, proto, start)) = self.sample.take()
-        {
-            by_protocol(&t.delivery.timers, proto)
-                .body_ready
-                .observe(start.elapsed());
-        }
-        frame
-    }
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hj_core::Body;
     #[test]
     fn protocol_counters_and_bucket_edges_stay_distinct() {
         let items = [10, 20, 30];
@@ -811,7 +585,7 @@ mod tests {
     fn unchanged_upstream_errors_are_counted_without_sampling_or_guessing() {
         use hj_core::handler::UpstreamServerError::{Lsapi, Proxy};
         use http::StatusCode;
-        let telemetry = Arc::new(Telemetry::default());
+        let telemetry = Telemetry::default();
         for (status, source) in [
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -833,7 +607,7 @@ mod tests {
             if let Some(source) = source {
                 source.attach(r.extensions_mut());
             }
-            telemetry.measure_delivery(Proto::Http1, Instant::now(), &mut r);
+            telemetry.note_upstream_error(&r);
         }
         let mut out = String::new();
         telemetry.render_into(&mut out);
@@ -846,31 +620,6 @@ mod tests {
             assert!(out.contains(&format!(
                 "httpjet_upstream_{kind}_total{{source=\"{origin}\"}} {n}\n"
             )));
-        }
-    }
-
-    #[test]
-    fn buffered_transport_excludes_handler_wait_and_unfinished_streams() {
-        let telemetry = Arc::new(Telemetry::default());
-        let timers = by_protocol(&telemetry.delivery.timers, Proto::Http3);
-        let waited = Duration::from_secs(1);
-        for body in [Body::Empty, Body::Stream(hj_core::empty_incoming())] {
-            let mut r = Response::new(body);
-            telemetry.watch(Proto::Http3, Instant::now() - waited, &mut r);
-            let completion = r.extensions_mut().remove::<ResponseCompletion>().unwrap();
-            completion.mark_written();
-            completion.finish(ResponseEnd::Complete);
-        }
-        let count = |d: &Distribution| d.bins.iter().map(|c| c.load(Relaxed)).sum::<u64>();
-        assert_eq!(count(&timers.first_write), 2);
-        assert_eq!(count(&timers.complete), 2);
-        assert_eq!(count(&timers.buffered_write), 1);
-        assert_eq!(count(&timers.buffered_complete), 1);
-        for (all, ready) in [
-            (&timers.first_write, &timers.buffered_write),
-            (&timers.complete, &timers.buffered_complete),
-        ] {
-            assert!(all.nanos.load(Relaxed) >= ready.nanos.load(Relaxed) + 2_000_000_000);
         }
     }
 
@@ -1008,41 +757,5 @@ mod tests {
                 "{expected}"
             );
         }
-    }
-    #[test]
-    fn scope_counters_and_classification() {
-        let telemetry = Arc::new(Telemetry::default());
-        for end in [
-            ResponseEnd::Complete,
-            ResponseEnd::Error,
-            ResponseEnd::Cancelled,
-        ] {
-            let mut r = Response::new(Body::Full(bytes::Bytes::from_static(b"yes")));
-            telemetry.watch(Proto::Http2, Instant::now(), &mut r);
-            let c = r.extensions_mut().remove::<ResponseCompletion>().unwrap();
-            if end != ResponseEnd::Cancelled {
-                c.mark_written();
-                c.finish(end);
-            }
-        }
-        let mut out = String::new();
-        telemetry.render_into(&mut out);
-        for (tag, count) in [
-            ("dispatch", 3),
-            ("body_ready", 3),
-            ("first_write", 2),
-            ("complete", 1),
-            ("buffered_write", 2),
-            ("buffered_complete", 1),
-        ] {
-            assert!(out.contains(&format!(
-                "httpjet_delivery_{tag}_seconds_count{{proto=\"h2\"}} {count}\n"
-            )));
-        }
-        assert!(
-            out.contains("httpjet_delivery_aborted_total{proto=\"h2\",reason=\"cancelled\"} 1\n")
-        );
-        assert!(out.contains("httpjet_delivery_aborted_total{proto=\"h2\",reason=\"error\"} 1\n"));
-        assert_eq!((0..4096).filter(|&n| selected(n)).count(), 16);
     }
 }

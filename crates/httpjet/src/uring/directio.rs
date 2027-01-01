@@ -95,39 +95,17 @@ thread_local! {
     static TCP_FIXED_SLOTS: RefCell<FixedSlotBitmap> = const { RefCell::new(FixedSlotBitmap::empty()) };
 }
 
-fn tcp_recv_multi_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("HJ_TCP_RECV_MULTI").as_deref() != Some(std::ffi::OsStr::new("0"))
-    })
-}
-
-fn tcp_fixed_fd_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("HJ_TCP_FIXED_FD").as_deref() != Some(std::ffi::OsStr::new("0"))
-    })
-}
-
 /// Register the per-worker `ProvidedBufRing` and sparse fixed-file table for
-/// multishot TCP `IORING_OP_RECV`. Gracefully no-ops on unsupported kernels or
-/// when disabled via env kill switches.
+/// multishot TCP `IORING_OP_RECV`. Gracefully no-ops on unsupported kernels.
 pub(crate) fn init_tcp_buf_ring() {
-    if !tcp_recv_multi_enabled() {
-        return;
-    }
     // Small request heads use the first page of each receive buffer.
     // Preserve the full 8 KiB descriptor for uploads and pipelined reads.
-    let hot = if crate::memtrim::full_transport_reserve() {
-        TCP_BUF_RING_BUF_LEN
-    } else {
-        4096
-    };
+    const HOT: usize = 4096;
     match ProvidedBufRing::register_prefault(
         TCP_BUF_RING_ENTRIES,
         TCP_BUF_RING_BUF_LEN,
         TCP_BUF_RING_BGID,
-        hot,
+        HOT,
     ) {
         Ok(ring) => {
             TCP_BUF_RING.with(|cell| *cell.borrow_mut() = Some(ring));
@@ -137,7 +115,7 @@ pub(crate) fn init_tcp_buf_ring() {
         }
     }
     let slots = fixed_file_capacity(open_file_limit());
-    if tcp_fixed_fd_enabled() && register_fixed_files(slots).is_ok() {
+    if register_fixed_files(slots).is_ok() {
         TCP_FIXED_SLOTS.with(|cell| cell.borrow_mut().init(slots));
     }
 }
@@ -557,7 +535,6 @@ pub(crate) struct H1DirectWriteSocket {
     fixed_fd_attempted: bool,
     reads_completed: u32,
     writes_completed: u32,
-    direct_tasks: u8,
     inner: TcpStream,
     fd: RawFd,
 }
@@ -581,7 +558,6 @@ impl H1DirectWriteSocket {
             fixed_fd_attempted: false,
             reads_completed: 0,
             writes_completed: 0,
-            direct_tasks: direct_task_threshold(),
             inner,
             fd,
         }
@@ -667,29 +643,20 @@ unsafe fn send_now(fd: RawFd, ptr: *const u8, len: usize) -> isize {
     unsafe { libc::send(fd, ptr.cast(), len, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
 }
 
-fn direct_task_threshold() -> u8 {
-    static MAX: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| task_limit(std::env::var("HJ_H1_DIRECT_TASKS").ok().as_deref()))
-}
-
-fn task_limit(value: Option<&str>) -> u8 {
-    match value {
-        None if cfg!(target_arch = "x86_64") => 4,
-        Some(v) => v.parse().ok().filter(|n| *n <= 64).unwrap_or(0),
-        None => 0,
-    }
-}
+/// A small reply goes out at once when the dispatch batch has at most this many tasks; 0 queues
+/// all of them on the ring. Measured per architecture.
+const DIRECT_TASKS: usize = if cfg!(target_arch = "x86_64") { 4 } else { 0 };
 
 #[inline]
-fn use_ring(max: u8) -> bool {
-    max == 0 || !direct_small_write(max, monoio::ready_batch_size())
+fn use_ring() -> bool {
+    !direct_small_write(monoio::ready_batch_size())
 }
 
 /// The whole dispatch batch uses the same hint. Looking at the remaining
 /// queue here would let the last few writes jump ahead of earlier submissions.
 #[inline]
-fn direct_small_write(max: u8, ready: usize) -> bool {
-    ready != 0 && ready <= usize::from(max)
+fn direct_small_write(ready: usize) -> bool {
+    (1..=DIRECT_TASKS).contains(&ready)
 }
 
 impl AsyncWriteRent for H1DirectWriteSocket {
@@ -701,7 +668,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
             }
             if len <= RING_WRITE_MAX {
                 self.maybe_register_fixed_fd();
-                if self.fixed_fd_attempted && use_ring(self.direct_tasks) {
+                if self.fixed_fd_attempted && use_ring() {
                     return self.queue_write(buf).await;
                 }
             }
@@ -741,7 +708,7 @@ impl AsyncWriteRent for H1DirectWriteSocket {
             // Apply the same batch policy to a vectored TLS flush.
             if total <= RING_WRITE_MAX {
                 self.maybe_register_fixed_fd();
-                if self.fixed_fd_attempted && use_ring(self.direct_tasks) {
+                if self.fixed_fd_attempted && use_ring() {
                     return self.queue_writev(buf_vec).await;
                 }
             }
@@ -798,21 +765,37 @@ unsafe impl Split for H1DirectWriteSocket {}
 
 #[cfg(test)]
 #[test]
-fn small_write_policy_requires_a_light_active_batch() {
-    assert_eq!(
-        task_limit(None),
-        if cfg!(target_arch = "x86_64") { 4 } else { 0 }
-    );
-    for (input, expected) in [("0", 0), ("64", 64), ("65", 0), ("4", 4), ("invalid", 0)] {
-        assert_eq!(task_limit(Some(input)), expected);
+fn a_standing_receive_changes_over_only_after_a_full_run_of_doubts() {
+    let mut recv = StandingRecv::new(true);
+    assert!(recv.doubted(true), "the first quiet turn arms it");
+    for _ in 1..CHANGE_OVER {
+        assert!(!recv.doubted(true));
     }
-    assert!(use_ring(0));
-    assert!(!direct_small_write(0, 1));
-    assert!(!direct_small_write(4, 0));
-    assert!(direct_small_write(4, 1));
-    assert!(direct_small_write(4, 4));
-    assert!(!direct_small_write(4, 5));
-    assert!(!direct_small_write(64, usize::MAX));
+    assert!(!recv.doubted(false), "an interrupted run starts again");
+    for _ in 0..2 {
+        for _ in 1..CHANGE_OVER {
+            assert!(!recv.doubted(true));
+        }
+        assert!(recv.doubted(true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn small_write_policy_requires_a_light_active_batch() {
+    for (ready, direct) in [
+        (0, false),
+        (1, true),
+        (4, true),
+        (5, false),
+        (usize::MAX, false),
+    ] {
+        assert_eq!(
+            direct_small_write(ready),
+            direct && cfg!(target_arch = "x86_64"),
+            "{ready}"
+        );
+    }
 }
 
 impl AsRawFd for H1DirectWriteSocket {
@@ -834,6 +817,19 @@ fn a_descriptor_table_fits_the_open_file_limit() {
 }
 
 #[cfg(test)]
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+#[cfg(test)]
 #[test]
 fn small_h1_replies_are_batched_without_a_registered_descriptor() {
     use std::future::poll_fn;
@@ -846,8 +842,17 @@ fn small_h1_replies_are_batched_without_a_registered_descriptor() {
         let (server, _) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
         let mut socket = H1DirectWriteSocket::new(TcpStream::from_std(server).unwrap());
-        socket.direct_tasks = 0;
+        // Small replies go to the ring while more than `DIRECT_TASKS` tasks are ready.
+        for _ in 0..8 {
+            monoio::spawn(async {
+                loop {
+                    yield_once().await;
+                }
+            });
+        }
+        yield_once().await;
         for (reply, queued) in [("first", false), ("later", true), ("last.", true)] {
+            assert!(monoio::ready_batch_size() > DIRECT_TASKS, "{reply}");
             {
                 let mut write = std::pin::pin!(socket.write(reply.as_bytes()));
                 let mut pending = false;
@@ -996,19 +1001,6 @@ fn a_standing_receive_loses_nothing_when_its_ring_runs_out() {
 fn a_connection_changes_over_with_the_load_of_its_core_and_loses_nothing() {
     use std::cell::Cell;
     use std::io::Write;
-    use std::task::Poll;
-
-    async fn yield_once() {
-        let mut yielded = false;
-        std::future::poll_fn(|cx| {
-            if std::mem::replace(&mut yielded, true) {
-                return Poll::Ready(());
-            }
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
-    }
 
     let byte = |at: usize| (at % 251) as u8;
     let mut runtime = crate::uring::build_core_runtime().unwrap();
@@ -1105,6 +1097,232 @@ fn a_read_that_is_given_up_keeps_what_arrives_for_the_next() {
         let (n, buf) = socket.read(Vec::with_capacity(64)).await;
         assert_eq!((n.unwrap(), &buf[..]), (4, &b"late"[..]));
         drop(socket);
+        clear_tcp_buf_ring();
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn direct_write_socket_completes_writev_after_peer_half_close_and_detects_reset() {
+    use std::io::Read;
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
+
+    use monoio::buf::VecBuf;
+
+    let fill_once = |fd: RawFd| -> usize {
+        let chunk = vec![0x5Au8; 64 * 1024];
+        let mut filled = 0usize;
+        let mut size = chunk.len();
+        while size >= 1 {
+            loop {
+                // SAFETY: `chunk` holds `size` valid bytes and `fd` is a live stream socket.
+                let n = unsafe { send_now(fd, chunk.as_ptr(), size) };
+                if n > 0 {
+                    filled += n as usize;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("fill send failed: {err}");
+                }
+            }
+            size /= 2;
+        }
+        filled
+    };
+
+    let fill_half_closed_tcp = |server_fd: RawFd, client: &std::net::TcpStream| -> usize {
+        let mut filled = fill_once(server_fd);
+        client.shutdown(Shutdown::Write).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        filled += fill_once(server_fd);
+        filled
+    };
+
+    let mut runtime = crate::uring::build_core_runtime().unwrap();
+    runtime.block_on(async {
+        init_tcp_buf_ring();
+
+        // 1) Half-closed TCP peer draining late: DirectWriteSocket::writev (via writev_fixed)
+        //    and poll_writable_fd must wait for room instead of returning EAGAIN / POLLRDHUP.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let socket = DirectWriteSocket::new(
+            TcpStream::from_std(server).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        let _filled = fill_half_closed_tcp(socket.as_raw_fd(), &client);
+
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut total = 0usize;
+            let mut rbuf = vec![0u8; 256 * 1024];
+            loop {
+                let n = client.read(&mut rbuf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+
+        let poll_start = Instant::now();
+        monoio::time::timeout(
+            Duration::from_secs(5),
+            monoio::buf_ring::poll_writable_fd(socket.as_raw_fd()),
+        )
+        .await
+        .expect("poll_writable_fd timed out")
+        .expect("poll_writable_fd must wait for drain, not fail");
+        assert!(
+            poll_start.elapsed() >= Duration::from_millis(50),
+            "poll_writable_fd woke prematurely on POLLRDHUP ({:?})",
+            poll_start.elapsed()
+        );
+        // Drop and let drainer finish before starting the dedicated writev case below.
+        drop(socket);
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        let _ = drainer.join().unwrap();
+
+        // Dedicated writev_fixed + WireProgress case through DirectWriteSocket::writev.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut socket = DirectWriteSocket::new(
+            TcpStream::from_std(server).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        let filled = fill_half_closed_tcp(socket.as_raw_fd(), &client);
+
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut total = 0usize;
+            let mut rbuf = vec![0u8; 256 * 1024];
+            loop {
+                let n = client.read(&mut rbuf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+
+        let payload = VecBuf::from(vec![b"HEAD".to_vec(), vec![0xB7u8; 64 * 1024]]);
+        let (res, _) = socket.writev(payload).await;
+        let written = res.expect("DirectWriteSocket::writev must not return EAGAIN on half-close");
+        assert!(written > 0);
+        drop(socket);
+        // Let the driver unregister the retired fixed-file slot so the peer observes FIN/EOF.
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        let total = drainer.join().unwrap();
+        assert_eq!(total, filled + written);
+
+        // 2) UnixStream::writev on a filled, half-closed nonblocking Unix stream socket.
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let unix_filled = fill_once(ours.as_raw_fd());
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut unix_stream = monoio::net::UnixStream::from_std(ours).unwrap();
+        let unix_drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut total = 0usize;
+            let mut rbuf = vec![0u8; 256 * 1024];
+            loop {
+                let n = peer.read(&mut rbuf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        let (unix_res, _) = unix_stream
+            .writev(VecBuf::from(vec![
+                b"UNIX".to_vec(),
+                vec![0x7Eu8; 16 * 1024],
+            ]))
+            .await;
+        let unix_written =
+            unix_res.expect("UnixStream::writev must not return EAGAIN on half-close");
+        assert!(unix_written > 0);
+        drop(unix_stream);
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(unix_drainer.join().unwrap(), unix_filled + unix_written);
+
+        // 3) Half-closed TCP peer that does not read -> timeout cancels cleanly,
+        //    then TCP RST wakes promptly with BrokenPipe/ConnectionReset.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut socket = DirectWriteSocket::new(
+            TcpStream::from_std(server).unwrap(),
+            hj_h2::server::WireProgress::default(),
+        );
+        let _filled = fill_half_closed_tcp(socket.as_raw_fd(), &client);
+
+        let timed_out = monoio::time::timeout(
+            Duration::from_millis(80),
+            socket.writev(VecBuf::from(vec![vec![0x11u8; 64 * 1024]])),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "DirectWriteSocket::writev must remain pending while half-closed peer is not reading"
+        );
+
+        let resetter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: `linger` is a live `libc::linger` passed with its exact byte size.
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    std::ptr::from_ref(&linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+            drop(client);
+        });
+        let (rst_res, _) = monoio::time::timeout(
+            Duration::from_secs(2),
+            socket.writev(VecBuf::from(vec![vec![0xCCu8; 64 * 1024]])),
+        )
+        .await
+        .expect("peer RST must wake DirectWriteSocket::writev promptly");
+        assert!(
+            matches!(
+                rst_res,
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    )
+            ),
+            "expected BrokenPipe/ConnectionReset after RST, got {rst_res:?}"
+        );
+        drop(socket);
+        monoio::time::sleep(Duration::from_millis(20)).await;
+        resetter.join().unwrap();
         clear_tcp_buf_ring();
     });
 }

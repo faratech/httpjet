@@ -42,15 +42,7 @@ struct H2MemoHint {
 // template displaced by a younger one. A monotonically increasing scan
 // pays for the small initial table. Table size never determines validity.
 const HINT_START: usize = 64;
-
-fn hint_limit() -> usize {
-    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| match std::env::var("HJ_H2_HINT_LIMIT").as_deref() {
-        Ok("512") => 512,
-        Ok("2048") => 2048,
-        _ => 4096,
-    })
-}
+const HINT_LIMIT: usize = 4096;
 
 #[inline]
 fn hint_bucket(id: u64, len: usize) -> usize {
@@ -61,27 +53,22 @@ fn hint_bucket(id: u64, len: usize) -> usize {
 fn prepare_bucket<T>(
     table: &mut Vec<Option<T>>,
     id: u64,
-    limit: usize,
     identity: impl Fn(&T) -> u64,
     live: impl Fn(&T) -> bool,
 ) -> usize {
     let old = table.len();
     if old == 0 {
         table.resize_with(HINT_START, || None);
-    } else if old < limit
+    } else if old < HINT_LIMIT
         && let Some(previous) = table.get(hint_bucket(id, old)).and_then(Option::as_ref)
         && identity(previous) > id
-        && hint_bucket(identity(previous), limit) != hint_bucket(id, limit)
+        && hint_bucket(identity(previous), HINT_LIMIT) != hint_bucket(id, HINT_LIMIT)
         && live(previous)
     {
         // Reserve address space once a real collision has been observed.
         // Initialize only the next band. Sequential scans retain 64 slots.
-        static RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if old == HINT_START
-            && *RESERVE
-                .get_or_init(|| std::env::var_os("HJ_H2_HINT_SPACE").is_none_or(|v| v != "0"))
-        {
-            table.reserve_exact(limit - old);
+        if old == HINT_START {
+            table.reserve_exact(HINT_LIMIT - old);
         }
         // Old buckets have unique low bits. Each stays where it was or
         // moves to the corresponding new bucket in the upper half.
@@ -405,7 +392,7 @@ pub(crate) fn probe_borrowed_h2_memo(
         }
     }
     let mut probed_miss = false;
-    if let Some((hdrs, body)) = probe_borrowed_memo_inner(
+    if let Some((_, hdrs, body)) = probe_borrowed_memo_inner(
         state,
         listener,
         peer_ip,
@@ -421,6 +408,7 @@ pub(crate) fn probe_borrowed_h2_memo(
         None,
         None,
         Some(&mut probed_miss),
+        None,
     ) {
         visit(&hdrs, &body, None, false);
         BorrowedMemoOutcome::Hit
@@ -720,7 +708,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         *slot = None;
     }
     let mut probed_miss = false;
-    if let Some((hdrs, body)) = probe_borrowed_memo_inner(
+    if let Some((_, hdrs, body)) = probe_borrowed_memo_inner(
         state,
         listener,
         peer_ip,
@@ -736,6 +724,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
         hint_slot,
         None,
         Some(&mut probed_miss),
+        None,
     ) {
         visit(&hdrs, &body, None);
         BorrowedMemoOutcome::Hit
@@ -749,7 +738,7 @@ pub(crate) fn probe_borrowed_h1_memo_with_hint(
 const H3_RAW_MEMO_SLOTS: usize = 256;
 const H3_RAW_QPACK_MAX: usize = 3072;
 
-/// Thread-local 512-slot direct-mapped H3 memo hint keyed by exact validated raw
+/// Thread-local direct-mapped H3 memo hint keyed by exact validated raw
 /// QPACK field-section bytes (`raw_qpack == field`). Populated only AFTER full
 /// RFC 9114 QPACK decode + authorized `probe_borrowed_h3_memo` hit, allowing
 /// `drive_one_conn` to serve repeated H3 static/page-cache GETs directly with
@@ -798,9 +787,11 @@ fn hash_raw_qpack(raw: &[u8]) -> u64 {
 
 /// Zero-allocation synchronous H3 fast-memo probe directly from raw QPACK bytes.
 /// Invokes `visit` with borrowed `(&Arc<HeaderMap>, &Bytes)` inside the TLS
-/// borrow; returning `true` confirms the response was written/queued and records
-/// metrics, telemetry, and access logs. Any miss, expiry, or guard mismatch
-/// returns `false` so the caller falls through to the full RFC 9114 path.
+/// borrow. By then the client is charged, so `visit` has to answer it and
+/// return the HTTP status actually sent (200, or a refusal such as 500/503) so
+/// telemetry and the access log record that status. Any miss, expiry, or guard
+/// mismatch returns `false` so the caller falls through to the full RFC 9114
+/// path.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn h3_raw_memo_slot(raw_hash: u64, peer_ip: IpAddr) -> usize {
@@ -829,7 +820,7 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
         &Arc<http::HeaderMap>,
         &bytes::Bytes,
         Option<&[u8; HTTP_DATE_BYTES]>,
-    ) -> bool,
+    ) -> u16,
 ) -> bool {
     if raw_qpack.is_empty()
         || raw_qpack.len() > H3_RAW_QPACK_MAX
@@ -885,6 +876,12 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
             }
             return false;
         }
+        let Some(body) = hint.body.upgrade() else {
+            if let Some(batch) = &hint.batch {
+                batch.flush();
+            }
+            return false;
+        };
         let (date_sec, changed) = hj_core::http_date_sec_if_changed(now, hint.date_sec);
         if let Some(new_date) = changed {
             if let Some((prefix, ts_off)) = hint.log_prefix.as_ref() {
@@ -923,14 +920,9 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
             }
             return false;
         }
-        let Some(body) = hint.body.upgrade() else {
-            return false;
-        };
-        if !visit(&hint.headers, &body, hint.date_override.as_ref()) {
-            return false;
-        }
+        let status = visit(&hint.headers, &body, hint.date_override.as_ref());
         page_core::note_requests(1);
-        if throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
+        if status == 200 && throttle_disabled && (hint.log.is_none() || hint.log_prefix.is_some()) {
             hint.batch
                 .get_or_insert_with(|| {
                     ReplayBatch::new(
@@ -947,29 +939,48 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
                 })
                 .hit(now);
         } else {
-            state
-                .metrics
-                .fast_memo_hits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(page) = hint.page.as_ref() {
+            if status != 200
+                && let Some(batch) = &hint.batch
+            {
+                batch.flush();
+            }
+            if status == 200 {
                 state
-                    .telemetry
-                    .record_cache_hit_idx(hint.peer_is_loopback, hint.vhost_idx);
-                crate::lscache::record_response_memo_hit_codec(
-                    state,
-                    page.key_hash,
-                    page.variant_codec,
-                );
+                    .metrics
+                    .fast_memo_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(page) = hint.page.as_ref() {
+                    state
+                        .telemetry
+                        .record_cache_hit_idx(hint.peer_is_loopback, hint.vhost_idx);
+                    crate::lscache::record_response_memo_hit_codec(
+                        state,
+                        page.key_hash,
+                        page.variant_codec,
+                    );
+                }
             }
             state
                 .telemetry
-                .record_replay(Proto::Http3, 200, hint.vhost_idx);
+                .record_replay(Proto::Http3, status, hint.vhost_idx);
             if let Some(log) = hint.log.as_ref()
-                && let Some((prefix, _)) = hint.log_prefix.as_ref()
+                && let Some((prefix, ts_off)) = hint.log_prefix.as_ref()
             {
                 let req_id = hj_core::reqid::next().as_u64();
                 let prefix = prefix.borrow();
-                record_prefixed_access_line(log, hint.log_chunk_slot, now, &prefix, req_id);
+                if status == 200 {
+                    record_prefixed_access_line(log, hint.log_chunk_slot, now, &prefix, req_id);
+                } else {
+                    record_prefixed_access_line_with_status(
+                        log,
+                        hint.log_chunk_slot,
+                        now,
+                        &prefix,
+                        *ts_off,
+                        status,
+                        req_id,
+                    );
+                }
             }
         }
         true
@@ -978,8 +989,13 @@ pub(crate) fn probe_borrowed_h3_raw_memo(
 
 /// Synchronous borrowed fast-memo probe for HTTP/3 requests on-core.
 /// Returns `(hit, probed_miss)` so the caller can skip a redundant second
-/// memo probe inside `fast_serve_uring` when the table was already probed.
-#[allow(clippy::too_many_arguments)]
+/// memo probe inside `fast_serve_uring_local` when the table was already probed.
+///
+/// When `refuse_status` returns `Some(status)` (for example 500 for the peer's
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` or 503 for an exhausted egress budget),
+/// telemetry and the access log record that refused status with no body bytes,
+/// cache-hit counters are skipped, and no raw-memo hint is seeded.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn probe_borrowed_h3_memo(
     state: &ServerState,
     listener: &str,
@@ -992,7 +1008,11 @@ pub(crate) fn probe_borrowed_h3_memo(
     uri: &http::Uri,
     headers: &http::HeaderMap,
     raw_qpack: Option<&[u8]>,
-) -> (Option<(Arc<http::HeaderMap>, bytes::Bytes)>, bool) {
+    refuse_status: Option<&dyn Fn(&Arc<http::HeaderMap>, &bytes::Bytes) -> Option<StatusCode>>,
+) -> (
+    Option<(StatusCode, Arc<http::HeaderMap>, bytes::Bytes)>,
+    bool,
+) {
     let mut probed_miss = false;
     let hit = probe_borrowed_memo_inner(
         state,
@@ -1010,11 +1030,12 @@ pub(crate) fn probe_borrowed_h3_memo(
         None,
         raw_qpack,
         Some(&mut probed_miss),
+        refuse_status,
     );
     (hit, probed_miss)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn probe_borrowed_memo_inner(
     state: &ServerState,
     listener: &str,
@@ -1031,7 +1052,8 @@ fn probe_borrowed_memo_inner(
     h1_hint_out: Option<&mut Option<H1MemoHint>>,
     raw_qpack: Option<&[u8]>,
     probed_miss: Option<&mut bool>,
-) -> Option<(Arc<http::HeaderMap>, bytes::Bytes)> {
+    refuse_status: Option<&dyn Fn(&Arc<http::HeaderMap>, &bytes::Bytes) -> Option<StatusCode>>,
+) -> Option<(StatusCode, Arc<http::HeaderMap>, bytes::Bytes)> {
     #[cfg(feature = "otel")]
     if crate::otel::enabled() {
         return None;
@@ -1233,7 +1255,10 @@ fn probe_borrowed_memo_inner(
     {
         return None;
     }
-    let vhost_idx = if let Some(idx) = cached_vhost_idx {
+    let refused = refuse_status.and_then(|check| check(&hit.headers, &hit.body));
+    let vhost_idx = if refused.is_some() {
+        cached_vhost_idx.unwrap_or_else(|| state.telemetry.vhost_idx(vhost_name))
+    } else if let Some(idx) = cached_vhost_idx {
         state
             .metrics
             .fast_memo_hits
@@ -1290,9 +1315,16 @@ fn probe_borrowed_memo_inner(
         date_sec,
         req_id,
         log,
-        200,
-        Some(hit.body.len() as u64),
+        refused.map_or(200, |s| s.as_u16()),
+        Some(if refused.is_some() {
+            0
+        } else {
+            hit.body.len() as u64
+        }),
     );
+    if let Some(status) = refused {
+        return Some((status, hit.headers, bytes::Bytes::new()));
+    }
     if let Some(slot) = h1_hint_out {
         let log_prefix = log_owned.as_deref().and_then(|logger| {
             build_memo_log_prefix(
@@ -1355,7 +1387,6 @@ fn probe_borrowed_memo_inner(
             let slot_idx = prepare_bucket(
                 &mut table,
                 template_id,
-                hint_limit(),
                 |h| h.template_id,
                 |h| h.expires > req_start && h.body.strong_count() > 0,
             );
@@ -1451,7 +1482,7 @@ fn probe_borrowed_memo_inner(
             });
         }
     }
-    Some((hit.headers, (*hit.body).clone()))
+    Some((StatusCode::OK, hit.headers, (*hit.body).clone()))
 }
 
 pub(crate) async fn reclaim_idle_memos() {
@@ -1551,7 +1582,7 @@ mod hint_tests {
         for (previous, live) in [(65, false), (4097, true), (2, true)] {
             table.fill(None);
             table[hint_bucket(previous, HINT_START)] = Some(previous);
-            let i = prepare_bucket(&mut table, 1, 4096, |id| *id, |_| live);
+            let i = prepare_bucket(&mut table, 1, |id| *id, |_| live);
             assert_eq!(table.len(), HINT_START);
             assert_eq!(i, 1);
         }
@@ -1560,9 +1591,9 @@ mod hint_tests {
     #[test]
     fn direct_index_grows_on_reuse_and_keeps_every_live_slot_reachable() {
         let mut table = Vec::new();
-        const CAP: usize = 4096;
+        const CAP: usize = HINT_LIMIT;
         let put = |values: &mut Vec<Option<u64>>, id| {
-            let i = prepare_bucket(values, id, CAP, |v| *v, |_| true);
+            let i = prepare_bucket(values, id, |v| *v, |_| true);
             values[i] = Some(id);
         };
         for id in 1..=16384 {
@@ -1654,5 +1685,128 @@ mod hint_tests {
         assert_eq!(&*prefix, &*expected_t1);
         logger.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clf_prefix_status_rewrite_matches_rendered_error_line() {
+        let formats = [
+            hj_log::LogFormat::Common,
+            hj_log::LogFormat::Combined,
+            hj_log::LogFormat::CombinedHost,
+            hj_log::LogFormat::Headers(hj_log::LOG_VHOST),
+        ];
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("canon.test"),
+        );
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("probe/1.0"),
+        );
+        let uri: http::Uri = "/page.txt?a=1".parse().unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let t0 = 1_700_000_000u64;
+        let now = std::time::Instant::now();
+        for (idx, format) in formats.into_iter().enumerate() {
+            for (body_idx, body_len) in [0u64, 4096u64].into_iter().enumerate() {
+                let dir = std::env::temp_dir().join(format!(
+                    "hj-clf-status-test-{}-{idx}-{body_idx}-{}",
+                    std::process::id(),
+                    hj_core::reqid::next().as_u64()
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let log_path = dir.join("access.log");
+                let logger = Arc::new(hj_log::AccessLogger::spawn(
+                    log_path.clone(),
+                    format,
+                    10 * 1024 * 1024,
+                    1,
+                    false,
+                ));
+                let (prefix, ts_off) = build_memo_log_prefix(
+                    &logger,
+                    ip,
+                    false,
+                    Proto::Http3,
+                    &http::Method::GET,
+                    &uri,
+                    &headers,
+                    t0,
+                    200,
+                    body_len,
+                )
+                .unwrap();
+                for status in [500u16, 503u16] {
+                    let req_id = 0x0123_4567_89ab_cdef;
+                    record_prefixed_access_line_with_status(
+                        &logger,
+                        usize::MAX,
+                        now,
+                        &prefix,
+                        ts_off,
+                        status,
+                        req_id,
+                    );
+                    flush_access_chunks();
+                }
+                logger.as_ref().clone().shutdown().await;
+                let written = std::fs::read_to_string(&log_path).unwrap();
+                let mut expected = Vec::new();
+                for status in [500u16, 503u16] {
+                    hj_log::AccessLine {
+                        client_ip: ip,
+                        ts: std::time::UNIX_EPOCH + std::time::Duration::from_secs(t0),
+                        method: "GET",
+                        path: uri.path(),
+                        query: uri.query(),
+                        protocol: "HTTP/3",
+                        status,
+                        bytes: 0,
+                        referer: None,
+                        user_agent: (format.header_mask() & 2 != 0)
+                            .then_some(b"probe/1.0".as_slice()),
+                        host: (format.header_mask() & 4 != 0).then_some(b"canon.test".as_slice()),
+                        remote_user: None,
+                        request_id: Some(0x0123_4567_89ab_cdef),
+                        peer_unix: false,
+                    }
+                    .render_into(&mut expected, format);
+                }
+                assert_eq!(
+                    written.as_bytes(),
+                    expected.as_slice(),
+                    "format={format:?} body_len={body_len}"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        // Also verify escaped quotes and backslashes inside the request line cannot confuse the span.
+        let mut escaped = Vec::new();
+        hj_log::AccessLine {
+            client_ip: ip,
+            ts: std::time::UNIX_EPOCH + std::time::Duration::from_secs(t0),
+            method: "GET",
+            path: "/a\"b\\c",
+            query: None,
+            protocol: "HTTP/3",
+            status: 200,
+            bytes: 123,
+            referer: None,
+            user_agent: None,
+            host: None,
+            remote_user: None,
+            request_id: Some(0),
+            peer_unix: false,
+        }
+        .render_into(&mut escaped, hj_log::LogFormat::Common);
+        escaped.truncate(escaped.len() - 17);
+        let ts_off = escaped
+            .windows(6)
+            .position(|w| w == b" - - [")
+            .map(|p| p + 6)
+            .unwrap() as u16;
+        let (start, end) = clf_status_bytes_span(&escaped, ts_off).unwrap();
+        assert_eq!(&escaped[start..end], b"200 123");
     }
 }

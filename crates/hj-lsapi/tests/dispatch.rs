@@ -513,11 +513,12 @@ async fn assert_out_of_order_packet_is_bad_gateway(ptype: PacketType, tag: &str)
         put_packet(&mut out, PacketType::RespEnd, b"");
         s.write_all(&out).await.unwrap();
         s.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Open until the handler has answered: it must not need the close.
+        s
     });
 
     let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(2)));
-    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(2));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(10));
     let req = http::Request::builder()
         .method("GET")
         .uri("/index.php")
@@ -526,10 +527,7 @@ async fn assert_out_of_order_packet_is_bad_gateway(ptype: PacketType, tag: &str)
         .unwrap();
     let mut c = ctx("/web/test");
 
-    let result = tokio::time::timeout(Duration::from_millis(250), handler.handle(&mut c, req))
-        .await
-        .expect("an out-of-order packet must fail immediately");
-    match result {
+    match handler.handle(&mut c, req).await {
         Err(HandlerError::BadGateway(message)) => {
             assert!(message.contains("before headers"), "{message}");
         }
@@ -538,7 +536,7 @@ async fn assert_out_of_order_packet_is_bad_gateway(ptype: PacketType, tag: &str)
     }
     assert_eq!(pool.idle_count(), 0, "failed connection must not re-pool");
 
-    server_task.await.unwrap();
+    drop(server_task.await.unwrap());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -564,11 +562,12 @@ async fn assert_pre_header_terminator_is_bad_gateway(ptype: PacketType, tag: &st
         put_packet(&mut out, ptype, b"");
         s.write_all(&out).await.unwrap();
         s.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Open until the handler has answered: it must not need the close.
+        s
     });
 
     let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(2)));
-    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(2));
+    let handler = Lsapi::new(pool.clone()).read_timeout(Duration::from_secs(10));
     let req = http::Request::builder()
         .method("GET")
         .uri("/index.php")
@@ -577,10 +576,7 @@ async fn assert_pre_header_terminator_is_bad_gateway(ptype: PacketType, tag: &st
         .unwrap();
     let mut c = ctx("/web/test");
 
-    let result = tokio::time::timeout(Duration::from_millis(250), handler.handle(&mut c, req))
-        .await
-        .expect("pre-header terminator must fail immediately");
-    match result {
+    match handler.handle(&mut c, req).await {
         Err(HandlerError::BadGateway(message)) => {
             assert!(message.contains("ended before headers"));
         }
@@ -589,7 +585,7 @@ async fn assert_pre_header_terminator_is_bad_gateway(ptype: PacketType, tag: &st
     }
     assert_eq!(pool.idle_count(), 0, "failed connection must not re-pool");
 
-    server_task.await.unwrap();
+    drop(server_task.await.unwrap());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1125,90 +1121,6 @@ async fn bad_supervisor_returns_503_fast() {
     let _ = ticker.await;
     let _ = sup.drain().await;
     let _ = std::fs::remove_file(&sock);
-}
-
-#[tokio::test]
-async fn queued_request_is_not_counted_in_flight() {
-    // #47 (part 1): the Tier-2 in-flight clock must start when the request is COMMITTED to
-    // lsphp (after pool.acquire), NOT at handler entry. A request blocked in pool.acquire()
-    // (no free slot) is merely queued — not being processed by a worker — and must NOT be
-    // counted, else a pool-acquire backlog could make the monitor SIGKILL a healthy worker.
-    // We hold the pool's only permit, fire a request (which then blocks in acquire), and assert
-    // inflight().len()==0 while it is queued. Pre-fix the guard was begun at handler entry, so
-    // len() would be 1 here.
-    let path = tmp_sock("inflight-queue");
-    let p2 = path.clone();
-    let server = tokio::spawn(async move {
-        let listener = UnixListener::bind(&p2).unwrap();
-        // Accept the connection backing the manually-held permit; just hold it open.
-        let (_held, _) = listener.accept().await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    });
-
-    // A fresh (NotStarted, never-started) supervisor is NOT Bad, so the handler proceeds to
-    // acquire instead of fast-failing 503. Cancel the ticker immediately so on_tick never tries
-    // to start the dummy command (which would flip the supervisor to Bad). Current-thread test
-    // runtime => the ticker is not polled until our next await, by which point it is cancelled.
-    let sup = Arc::new(LsphpSupervisor::new(SupervisorConfig {
-        command: PathBuf::from("/nonexistent/lsphp-xyz"),
-        socket_path: path.clone(),
-        children: 1,
-        max_requests: 0,
-        env: vec![],
-        backlog: 8,
-        user: String::new(),
-        group: String::new(),
-        start_timeout: Duration::from_millis(50),
-        limits: Default::default(),
-        min_restart_interval: Duration::from_secs(1800),
-        max_restart_backoff: Duration::from_secs(30),
-        jail: Default::default(),
-        socket_source: Default::default(),
-        retry_timeout: Duration::ZERO,
-    }));
-    let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(5)));
-    let (monitor, ticker) = Monitor::spawn(MonitorConfig::new(sup.clone(), pool.clone()));
-    let token = monitor.cancel_token();
-    token.cancel();
-    let inflight = monitor.inflight();
-    let handler = Arc::new(
-        Lsapi::new(pool.clone())
-            .monitor(monitor)
-            .read_timeout(Duration::from_secs(5)),
-    );
-
-    // Hold the only permit; with max_conns=1 the request below blocks in acquire().
-    let held = pool.acquire().await.expect("hold the only permit");
-    assert_eq!(inflight.len(), 0, "nothing committed to lsphp yet");
-
-    let h = handler.clone();
-    let req_task = tokio::spawn(async move {
-        let req = http::Request::builder()
-            .method("GET")
-            .uri("/index.php")
-            .header("Host", "test")
-            .body(empty_incoming())
-            .unwrap();
-        let mut c = ctx("/web/test");
-        h.handle(&mut c, req).await
-    });
-
-    // Let the request reach (and block in) pool.acquire().
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(
-        inflight.len(),
-        0,
-        "#47p1: a request queued for a pool slot must NOT be counted in-flight"
-    );
-
-    // The invariant is verified; cancel the queued request and release the permit.
-    req_task.abort();
-    let _ = req_task.await;
-    drop(held);
-    let _ = ticker.await;
-    let _ = server.await;
-    let _ = sup.drain().await;
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]
@@ -2763,7 +2675,13 @@ async fn inline_tail_retires_a_worker_superseded_mid_tail() {
     };
     let dir = private_dir("tail-retire");
     let fake = dir.join("lsphp");
-    std::fs::copy(&python, &fake).unwrap();
+    // A child makes the copy: a writable descriptor here could be inherited by another
+    // test's child and leave the program busy when it is started.
+    let copied = std::process::Command::new("cp")
+        .arg(&python)
+        .arg(&fake)
+        .status();
+    assert!(copied.unwrap().success());
     let socket = dir.join("php.sock");
     let generation = dir.join("lsphp.generation");
     let writer = ExternalGenerationWriter::open_or_create(&generation).unwrap();
@@ -4168,71 +4086,6 @@ async fn stalled_upload_still_times_out() {
     let _ = std::fs::remove_file(path);
 }
 
-/// #660 follow-up: the Tier-2 in-flight clock starts when the upload finishes, so a
-/// slow but progressing upload cannot age into the hung-worker kill.
-#[tokio::test]
-async fn progressing_upload_is_not_counted_in_flight() {
-    let path = tmp_sock("inflight-upload");
-    let listener = UnixListener::bind(&path).unwrap();
-    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-    let server_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let (_, begin) = read_packet(&mut stream).await.unwrap();
-        seen_tx.send(()).unwrap();
-        let mut body = vec![0; req_body_len_from_begin(&begin) as usize];
-        stream.read_exact(&mut body).await.unwrap();
-        let mut out = BytesMut::new();
-        put_packet(
-            &mut out,
-            PacketType::RespHeader,
-            &resp_header_body(200, &[("Content-Length", "2")]),
-        );
-        put_packet(&mut out, PacketType::RespStream, b"ok");
-        put_packet(&mut out, PacketType::RespEnd, b"");
-        stream.write_all(&out).await.unwrap();
-    });
-    let sup = Arc::new(LsphpSupervisor::new(SupervisorConfig {
-        command: PathBuf::from("/nonexistent/lsphp-inflight-upload"),
-        socket_path: path.clone(),
-        children: 1,
-        max_requests: 0,
-        env: vec![],
-        backlog: 8,
-        user: String::new(),
-        group: String::new(),
-        start_timeout: Duration::from_millis(50),
-        limits: Default::default(),
-        min_restart_interval: Duration::from_secs(1800),
-        max_restart_backoff: Duration::from_secs(30),
-        jail: Default::default(),
-        socket_source: Default::default(),
-        retry_timeout: Duration::ZERO,
-    }));
-    let pool = Arc::new(LsapiPool::new(&path, 1, Duration::from_secs(1)));
-    let (monitor, ticker) = Monitor::spawn(MonitorConfig::new(sup.clone(), pool.clone()));
-    let token = monitor.cancel_token();
-    token.cancel();
-    let _ = ticker.await;
-    let inflight = monitor.inflight();
-    let handler = Lsapi::new(pool).monitor(monitor);
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/upload.php")
-        .header("Host", "test")
-        .header("Content-Length", "6")
-        .body(dripping_body(6, Duration::from_millis(50), false))
-        .unwrap();
-    let request = tokio::spawn(async move { handler.handle(&mut ctx("/web/test"), req).await });
-    seen_rx.await.unwrap();
-    assert!(
-        inflight.oldest_age().is_none(),
-        "upload time counted toward the Tier-2 hung-worker clock"
-    );
-    assert_eq!(request.await.unwrap().expect("ok").status(), 200);
-    server_task.await.unwrap();
-    let _ = std::fs::remove_file(path);
-}
-
 async fn get(handler: &Lsapi, uri: &str) -> Result<hj_core::Response, HandlerError> {
     let req = http::Request::builder()
         .method("GET")
@@ -5324,18 +5177,15 @@ async fn resume(
         .expect("the slot held since the request was sent");
     let backend_writer = backend_end.try_clone().unwrap();
     std::thread::spawn(move || backend(backend_writer));
-    let sent = tokio::spawn(async move {
+    // Blocking with a timeout: non-blocking mode would also apply to the writer's clone,
+    // whose large writes then fail on a machine with small socket buffers.
+    let sent = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let timeout = Duration::from_millis(300);
+        backend_end.set_read_timeout(Some(timeout)).unwrap();
         let mut unexpected = 0usize;
         let mut buf = [0u8; 256];
-        backend_end.set_nonblocking(true).unwrap();
-        let mut peer = tokio::net::UnixStream::from_std(backend_end).unwrap();
-        while let Ok(n) = tokio::time::timeout(Duration::from_millis(300), peer.read(&mut buf))
-            .await
-            .unwrap_or(Ok(0))
-        {
-            if n == 0 {
-                break;
-            }
+        while let Ok(n @ 1..) = (&backend_end).read(&mut buf) {
             unexpected += n;
         }
         unexpected

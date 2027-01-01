@@ -17,7 +17,6 @@ mod mod_access;
 mod parse;
 pub use parse::HeaderCompatibilityDiagnostic;
 pub use parse::allowed_echo_header;
-pub use parse::chain_cookie_env_is_pure_suffix;
 mod php;
 mod scope_index;
 
@@ -42,8 +41,8 @@ pub(crate) use scope_index::{build_access_index, build_header_index};
 /// written under, so the consumer can apply it only to matching paths.
 ///
 /// Note: this is the *parsed record*. The per-request, value-interpolated view
-/// the pipeline consumes is [`crate::HeaderOp`] (produced by
-/// [`Htaccess::response_headers`]).
+/// the pipeline consumes is [`crate::PreparedHeaderOp`] (produced by
+/// [`crate::for_each_response_header_with_request`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeaderDirective {
     pub(crate) action: HeaderAction,
@@ -961,6 +960,9 @@ pub struct Htaccess {
     /// The rewrite rules (RewriteEngine/Base/Cond/Rule), including those inside
     /// recognized vendor blocks.
     pub rules: RuleSet,
+    /// Line of the first `RewriteRule` inside `<Files*>`, `<Directory*>` or `<If>`. Such a
+    /// rule is not limited to what the section matches.
+    pub rewrite_in_section: Option<usize>,
     /// `Header` ops in source order (each carries its enclosing scope).
     pub(crate) headers: Vec<HeaderDirective>,
     /// Late request mutations in source order.
@@ -1017,11 +1019,6 @@ pub struct Htaccess {
     /// `eval_cookie_env(None)`: a pure function of the parsed rules, computed
     /// once (`None` = not computed, evaluate live).
     pub(crate) cookie_env_absent: Option<Result<Vec<(String, String)>, &'static str>>,
-    /// True iff every `SetEnvIf` reading `Cookie` is unscoped and no subsequent
-    /// non-`Cookie` `SetEnvIf` in this file assigns or reads any variable assigned
-    /// by an earlier `Cookie` `SetEnvIf` — so evaluating non-`Cookie` `SetEnvIf`s
-    /// once and overlaying `cookie_env(cookie)` per request is byte-identical.
-    pub(crate) cookie_env_pure_suffix: bool,
     /// `CacheLookup [public|private] on|off` — `Some(true/false)` if present in
     /// this directory's file (last one wins). Drives the origin page cache.
     pub(crate) cache_lookup: Option<bool>,
@@ -1062,15 +1059,12 @@ pub struct Htaccess {
     /// True iff any `H2EarlyHints off` directive is present in this file.
     /// An all-`on` chain can skip scope matching because suppression is impossible.
     pub(crate) has_h2_early_hints_off: bool,
-    /// True iff `headers` is non-empty. Lets [`apply_response_headers`] skip the
-    /// per-request `response_headers` call (and its `Vec` alloc) for chain
-    /// entries (subdirectory `.htaccess` files) that carry no `Header` ops.
+    /// True iff `headers` is non-empty, so a response skips the chain entries
+    /// (subdirectory `.htaccess` files) that carry no `Header` ops.
     pub has_resp_op: bool,
     /// Minimum and maximum `merge_phase` among `headers` (0 = directory-wide only).
     pub(crate) min_resp_header_phase: u8,
     pub(crate) max_resp_header_phase: u8,
-    /// True iff `headers` have non-decreasing `merge_phase` in source order.
-    pub(crate) resp_headers_monotonic: bool,
     pub(crate) has_echo: bool,
     pub(crate) has_note: bool,
     pub(crate) has_dynamic_header_values: bool,
@@ -1106,9 +1100,6 @@ pub struct Htaccess {
     /// against `request_path` and merge-joined with the URL-independent `header_memo`
     /// so high-cardinality request URLs never poison non-`expr` header memo hits.
     pub(crate) expr_header_indices: Box<[u16]>,
-    /// Some header directive has an `expr=` matcher, the only one that reads the requested
-    /// URL. Without one the pages of a front controller share a single memo entry.
-    pub(crate) header_memo_by_url: bool,
 }
 
 /// Precomputed sorted header-vary inputs for a single `.htaccess` file.

@@ -49,9 +49,6 @@ crates/hj-pagecache/src/diskstore.rs expect_used 7
 crates/hj-pagecache/src/diskstore.rs indexing_slicing 14
 crates/hj-pagecache/src/diskstore.rs unwrap_used 11
 crates/hj-pagecache/src/key.rs indexing_slicing 1
-crates/hj-pagecache/src/metablob.rs expect_used 2
-crates/hj-pagecache/src/metablob.rs indexing_slicing 8
-crates/hj-pagecache/src/metablob.rs unwrap_used 3
 crates/hj-pagecache/src/shared_paths.rs indexing_slicing 2
 crates/hj-pagecache/src/store.rs expect_used 3
 crates/hj-pagecache/src/store.rs indexing_slicing 24

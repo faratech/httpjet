@@ -68,16 +68,6 @@ impl ResponseCompletion {
             trace,
         }))
     }
-    /// Observe the first successful transport write without retaining the
-    /// response through cancellation. Attach after constructing the completion.
-    pub fn timed(callback: impl FnOnce(ResponseEnd, Option<Instant>) + Send + 'static) -> Self {
-        let time = Arc::new(OnceLock::new());
-        let read = time.clone();
-        Self::with_clock(Some(time), None, move |end, _| {
-            callback(end, read.get().copied())
-        })
-    }
-
     pub(crate) fn traced(trace: crate::timing::Trace) -> Self {
         let first = Arc::new(OnceLock::new());
         Self::with_clock(Some(first.clone()), Some(trace.clone()), move |end, _| {
@@ -161,6 +151,7 @@ mod tests {
     fn timing_keeps_existing_observers_and_reports_first_write_once() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let mut ext = http::Extensions::new();
+        let start = Instant::now();
         let log = events.clone();
         ResponseCompletion::counting(move |end, bytes| {
             assert_eq!(bytes, Some(3));
@@ -169,12 +160,16 @@ mod tests {
         .attach(&mut ext);
         for _ in 0..2 {
             let log = events.clone();
-            ResponseCompletion::timed(move |end, at| log.lock().unwrap().push((end, at)))
-                .attach(&mut ext);
+            crate::timing::Trace::new(start, move |end, times| {
+                log.lock().unwrap().push((end, times.first_write));
+            })
+            .completion()
+            .attach(&mut ext);
         }
         let done = ext.remove::<ResponseCompletion>().unwrap();
         done.mark_written();
-        let first = done.first_write_clock().unwrap().get().copied();
+        let first = done.first_write_clock().unwrap().get();
+        let first = first.map(|at| at.duration_since(start));
         assert!(first.is_some());
         done.mark_written();
         done.add_sent(3);

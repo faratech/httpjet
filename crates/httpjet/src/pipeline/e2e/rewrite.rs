@@ -1313,3 +1313,79 @@ async fn r14_setenv_is_visible_to_rewrite_env_conditions() {
     assert_eq!(body_bytes(resp.into_body()).as_ref(), b"on\n");
     std::fs::remove_dir_all(root).ok();
 }
+
+/// The usual front controller sends everything that is not a file to one page. A file that
+/// the server could not look at (a failing disk, a mount that went away, no memory) is not
+/// "not a file": its visitors must not get the front page, and a cache must not keep it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_cannot_be_looked_at_is_not_an_absent_one() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static ERRNO: AtomicI32 = AtomicI32::new(0);
+    let root = temp_root("rewrite-unreadable");
+    std::fs::write(root.join("page.txt"), b"page").unwrap();
+    std::fs::write(root.join("front.txt"), b"front").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        // Rules that read the query keep every outcome in the memo, errors too.
+        "RewriteEngine On\n\
+         RewriteCond %{QUERY_STRING} ^never$\n\
+         RewriteRule . - [F]\n\
+         RewriteCond %{REQUEST_FILENAME} !-f\n\
+         RewriteRule . /front.txt [L]\n",
+    )
+    .unwrap();
+    let mut state = build_state_htaccess(root.clone());
+    let mut stats = crate::statcache::StatCache::new(std::time::Duration::from_secs(60));
+    stats.look = |path| match ERRNO.load(Ordering::Relaxed) {
+        errno if errno != 0 && path.ends_with("page.txt") => {
+            Err(std::io::Error::from_raw_os_error(errno))
+        }
+        _ => crate::statcache::StatCache::look(path),
+    };
+    Arc::get_mut(&mut state).unwrap().stat_cache = Arc::new(stats);
+    let answer = async |path: &str| {
+        let response = run(&state, get(CANON_HOST, path, None)).await;
+        (response.status().as_u16(), body_bytes(response.into_body()))
+    };
+    for (errno, status) in [(12, 503), (5, 500), (107, 500)] {
+        ERRNO.store(errno, Ordering::Relaxed);
+        for _ in 0..3 {
+            let request = get(CANON_HOST, "/page.txt", None);
+            assert!(fast_serve_req(&state, &request).await.is_none(), "{errno}");
+            assert_eq!(answer("/page.txt").await.0, status, "{errno}");
+        }
+    }
+    assert_eq!(answer("/none.txt").await, (200, "front".into()));
+    ERRNO.store(0, Ordering::Relaxed);
+    assert_eq!(answer("/page.txt").await, (200, "page".into()));
+    remove_root(root);
+}
+
+/// Kept on purpose: a `RewriteRule` inside `<Files>`, `<FilesMatch>` or `<If>` runs for
+/// every URL of the folder. Apache calls such rules unsupported, and sites were set up with
+/// what happens here. `<IfModule>` has nothing to do with the URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_rule_inside_a_section_runs_for_the_whole_folder() {
+    for section in [
+        "<Files \"a.bak\">",
+        "<FilesMatch \"\\.bak$\">",
+        "<If \"%{REQUEST_URI} =~ /\\.bak$/\">",
+        "<IfModule mod_rewrite.c>",
+    ] {
+        let root = temp_root("rewrite-in-section");
+        std::fs::write(root.join("page.txt"), b"page").unwrap();
+        std::fs::write(root.join("a.bak"), b"old").unwrap();
+        let name = section[1..].split([' ', '>']).next().unwrap();
+        std::fs::write(
+            root.join(".htaccess"),
+            format!("RewriteEngine On\n{section}\nRewriteRule .* - [F]\n</{name}>\n"),
+        )
+        .unwrap();
+        let state = build_state_htaccess(root.clone());
+        for path in ["/a.bak", "/page.txt"] {
+            let response = run(&state, get(CANON_HOST, path, None)).await;
+            assert_eq!(response.status(), 403, "{section} {path}");
+        }
+        remove_root(root);
+    }
+}

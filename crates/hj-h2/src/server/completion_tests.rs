@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn bulk_framing_headroom_preserves_small_batches_and_is_reserved_once() {
     let mut out = OutQueue {
-        data_remaining: Some(64 * 1024),
+        data_remaining: 64 * 1024,
         reserve_headroom_on_bulk: true,
         ..OutQueue::default()
     };
@@ -21,6 +21,14 @@ use hj_core::{Body, ResponseCompletion, ResponseEnd};
 use std::sync::{Arc, Mutex};
 
 type Events = Arc<Mutex<Vec<ResponseEnd>>>;
+
+/// Flushes with the production writer.
+async fn flush<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    q: &mut OutQueue,
+) -> std::io::Result<()> {
+    monoio_flush(&mut transport::Transport(w), q).await
+}
 
 #[test]
 fn a_stream_keeps_only_a_matching_shared_content_length() {
@@ -215,8 +223,6 @@ fn canonical_link_replays_and_preconnect_keeps_its_interim_block() {
     let mut decoder = Decoder::new(4096, 65536);
     let canonical = "</style.css>; rel=\"canonical\"";
     let preconnect = "<https://static.example>; rel=preconnect";
-    let enabled =
-        std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref() != Some(std::ffi::OsStr::new("0"));
     let mut stream_id = 1;
     for with_hint in [false, true] {
         let mut headers = http::HeaderMap::new();
@@ -294,7 +300,7 @@ fn canonical_link_replays_and_preconnect_keeps_its_interim_block() {
         }
         assert_eq!(
             encoder.replay_shared_response(&shared).is_some(),
-            enabled && !with_hint
+            !with_hint
         );
     }
 }
@@ -465,7 +471,6 @@ fn body_error_reports_error_once() {
     assert_eq!(*events.lock().unwrap(), vec![ResponseEnd::Error]);
 }
 
-#[cfg(feature = "monoio")]
 #[test]
 fn blocked_flush_cannot_spend_unwritten_bytes_as_progress() {
     use monoio::buf::{IoBuf, IoVecBuf};
@@ -499,7 +504,6 @@ fn blocked_flush_cannot_spend_unwritten_bytes_as_progress() {
             bounded_paced_flush(
                 &mut Stalled,
                 &mut q,
-                None,
                 &mut None,
                 Some(Duration::from_millis(80)),
                 &mut timer,
@@ -514,7 +518,6 @@ fn blocked_flush_cannot_spend_unwritten_bytes_as_progress() {
     });
 }
 
-#[cfg(feature = "monoio")]
 #[test]
 fn flush_renews_only_for_new_transport_progress() {
     use std::cell::Cell;
@@ -575,7 +578,6 @@ fn flush_renews_only_for_new_transport_progress() {
 
 /// A receiver that opens its window in large steps acknowledges in bursts, which can all
 /// fall early in a window.
-#[cfg(feature = "monoio")]
 #[test]
 fn acknowledgements_count_wherever_in_the_window_they_arrive() {
     use std::time::Duration;
@@ -606,7 +608,6 @@ fn acknowledgements_count_wherever_in_the_window_they_arrive() {
 
 /// A write into a large send buffer completes only once about a third of it has drained.
 /// A peer that reads all along, only not that fast, is not stalled; one that reads nothing is.
-#[cfg(feature = "monoio")]
 #[test]
 fn a_reader_draining_a_large_send_buffer_is_not_cut_off() {
     use std::io::Read;
@@ -661,7 +662,6 @@ fn a_reader_draining_a_large_send_buffer_is_not_cut_off() {
                 bounded_paced_flush(
                     &mut stream,
                     &mut q,
-                    None,
                     &mut None,
                     Some(window),
                     &mut FlushTimer::default(),
@@ -687,7 +687,6 @@ fn a_reader_draining_a_large_send_buffer_is_not_cut_off() {
     assert!(took < window * 3, "{took:?}");
 }
 
-#[cfg(feature = "monoio")]
 #[test]
 fn monoio_flush_completes_only_after_writing_final_batch() {
     use std::io::Read;
@@ -717,7 +716,7 @@ fn monoio_flush_completes_only_after_writing_final_batch() {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (mut out, _, _, events) = prepare(Body::Empty);
         assert!(events.lock().unwrap().is_empty());
-        monoio_flush(&mut stream, &mut out, None).await.unwrap();
+        monoio_flush(&mut stream, &mut out).await.unwrap();
         assert_eq!(*events.lock().unwrap(), vec![ResponseEnd::Complete]);
     });
     client.join().unwrap();
@@ -745,7 +744,6 @@ fn adjacent_inline_frames_share_one_segment() {
     assert_eq!(out.total_bytes(), 10 + big_len);
 }
 
-#[cfg(feature = "monoio")]
 #[test]
 fn monoio_flush_reuses_bounded_metadata_and_releases_bodies() {
     use std::io::Read;
@@ -793,7 +791,7 @@ fn monoio_flush_reuses_bounded_metadata_and_releases_bodies() {
             out.frames(|b| b.extend_from_slice(b"H"));
             out.body(Bytes::from_owner(TrackedBody(dropped.clone())));
             out.frames(|b| b.extend_from_slice(b"T"));
-            monoio_flush(&mut stream, &mut out, None).await.unwrap();
+            monoio_flush(&mut stream, &mut out).await.unwrap();
             assert_eq!(dropped.load(Ordering::Relaxed), iteration);
             assert!(out.is_empty() && out.write_backings.is_empty() && out.write_spans.is_empty());
             assert!(out.segs.capacity() > 0 && out.segs.capacity() <= RETAINED_FLUSH_METADATA);
@@ -819,17 +817,19 @@ fn monoio_flush_reuses_bounded_metadata_and_releases_bodies() {
         for _ in 0..over {
             out.segs.push(Seg::Body(Bytes::from_static(b"x")));
         }
-        monoio_flush(&mut stream, &mut out, None).await.unwrap();
+        monoio_flush(&mut stream, &mut out).await.unwrap();
         assert_eq!(out.segs.capacity(), 0);
         assert_eq!(out.write_backings.capacity(), 0);
         assert_eq!(out.write_spans.capacity(), 0);
 
-        // Above IOV_MAX takes the coalescing fallback under the same bound.
+        // More segments than one vectored write takes: the rest follows in a second write.
         for _ in 0..1025 {
             out.segs.push(Seg::Body(Bytes::from_static(b"y")));
         }
-        monoio_flush(&mut stream, &mut out, None).await.unwrap();
+        monoio_flush(&mut stream, &mut out).await.unwrap();
         assert_eq!(out.segs.capacity(), 0);
+        assert_eq!(out.write_backings.capacity(), 0);
+        assert_eq!(out.write_spans.capacity(), 0);
     });
     client.join().unwrap();
 }
@@ -858,8 +858,6 @@ mod borrowed_h2_wire_regressions {
             http::HeaderValue::from_static("retained"),
         );
         let mut shared = Arc::new(headers);
-        let replay_enabled =
-            std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref() != Some(std::ffi::OsStr::new("0"));
         for (index, table_size) in [4096, 4096, 4096, 4096, 0, 0, 4096, 4096, 4096]
             .into_iter()
             .enumerate()
@@ -967,16 +965,14 @@ mod borrowed_h2_wire_regressions {
                 assert!(events.lock().unwrap().is_empty());
             }
             if index == 2 || index == 8 {
-                assert_eq!(
+                assert!(
                     encoder.replay_shared_response(&shared).is_some(),
-                    replay_enabled,
                     "the no-hint stable borrowed response must reach header replay"
                 );
             }
         }
     }
 
-    #[cfg(feature = "monoio")]
     fn visible_frame(stream: &mut std::net::TcpStream) -> (FrameHeader, Vec<u8>) {
         use std::io::{Read, Write};
         loop {
@@ -1010,7 +1006,6 @@ mod borrowed_h2_wire_regressions {
         }
     }
 
-    #[cfg(feature = "monoio")]
     fn final_head(stream: &mut std::net::TcpStream, decoder: &mut Decoder, sid: u32, ended: bool) {
         let (header, payload) = visible_frame(stream);
         assert_eq!((header.kind, header.stream_id), (frame::kind::HEADERS, sid));
@@ -1027,7 +1022,6 @@ mod borrowed_h2_wire_regressions {
         assert_eq!(statuses, ["200"]);
     }
 
-    #[cfg(feature = "monoio")]
     fn ping_without_data(stream: &mut std::net::TcpStream, value: u8) {
         use std::io::Write;
         let mut bytes = Vec::new();
@@ -1042,14 +1036,11 @@ mod borrowed_h2_wire_regressions {
         assert_eq!(payload, [value; 8]);
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn borrowed_h2_native_windows_resume_and_received_reset_cancel_bulk() {
         use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        // The optional spare-core dispatch deliberately omits this synchronous hook.
-        let _occupied: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
         let calls = Arc::new(AtomicUsize::new(0));
         let hits = Arc::new(AtomicUsize::new(0));
         let body: Vec<u8> = (0..98304).map(|i| (i % 251) as u8).collect();
@@ -1199,7 +1190,6 @@ mod borrowed_h2_wire_regressions {
                 },
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -1220,13 +1210,12 @@ mod borrowed_h2_wire_regressions {
         );
     }
 
-    #[cfg(all(feature = "monoio", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn borrowed_memo_batch_replays_103_early_hints_across_streams() {
         use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        let _occupied: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
         let hits = Arc::new(AtomicUsize::new(0));
         let committed = Arc::new(AtomicUsize::new(0));
         let body = Bytes::from_static(b"early-hints-body");
@@ -1350,7 +1339,6 @@ mod borrowed_h2_wire_regressions {
                 move |_request: Request| std::future::ready(Response::new(Body::Empty)),
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -1371,12 +1359,12 @@ mod borrowed_h2_wire_regressions {
         );
     }
 
-    #[cfg(all(feature = "monoio", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn active_memo_batch_replays_multi_frame_direct_emit_and_overflow_to_outstream() {
         use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
-        let _occupied: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1546,7 +1534,6 @@ mod borrowed_h2_wire_regressions {
                 move |_request: Request| std::future::ready(Response::new(Body::Empty)),
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -1570,9 +1557,6 @@ mod borrowed_h2_wire_regressions {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_empty_replayed_response_takes_its_early_window_credit() {
-    if std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref() == Some(std::ffi::OsStr::new("0")) {
-        return;
-    }
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_LENGTH,
@@ -1620,5 +1604,307 @@ fn an_empty_replayed_response_takes_its_early_window_credit() {
             );
         }
         assert!(encoder.replay_shared_response(&headers).is_some());
+    }
+}
+
+fn h2_client_request_wire(path: &[u8]) -> Vec<u8> {
+    let mut wire = crate::conn::PREFACE.to_vec();
+    let big = i32::MAX as u32;
+    crate::frame::write_settings(
+        &mut wire,
+        &[(crate::frame::settings::INITIAL_WINDOW_SIZE, big)],
+    );
+    crate::frame::write_window_update(&mut wire, 0, big - 65535);
+    crate::frame::write_settings_ack(&mut wire);
+    let mut enc = Encoder::new();
+    let mut block = Vec::new();
+    enc.begin_block(&mut block);
+    enc.encode_header(&mut block, ":method", b"GET");
+    enc.encode_header(&mut block, ":scheme", b"http");
+    enc.encode_header(&mut block, ":authority", b"example.test");
+    enc.encode_header(&mut block, ":path", path);
+    crate::frame::write_frame(
+        &mut wire,
+        crate::frame::kind::HEADERS,
+        crate::frame::flags::END_HEADERS | crate::frame::flags::END_STREAM,
+        1,
+        &block,
+    );
+    wire
+}
+
+/// Regression for Bug 58: a client that half-closes (`shutdown(SHUT_WR)`) while a large
+/// HTTP/2 download is blocked on the TCP send buffer must still receive the complete
+/// response with `END_STREAM`, both for buffered (static) and streamed (proxied) bodies.
+#[test]
+fn half_closed_large_buffered_and_streamed_h2_downloads_complete() {
+    use http_body_util::BodyExt;
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::time::Duration;
+
+    const BODY_LEN: usize = 8 << 20;
+    const CHUNK_LEN: usize = 64 * 1024;
+
+    for streamed in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.write_all(&h2_client_request_wire(b"/big")).unwrap();
+            // Let the server fill the loopback TCP send+recv buffers (~2.7 MiB) so its
+            // io_uring writev parks waiting for room, then half-close our sending side.
+            std::thread::sleep(Duration::from_millis(200));
+            stream.shutdown(Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+
+            let mut raw = Vec::with_capacity(BODY_LEN + 64 * 1024);
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+
+            let mut pos = 0usize;
+            let mut body_bytes = 0usize;
+            let mut end_stream = false;
+            while pos + crate::frame::FrameHeader::LEN <= raw.len() {
+                let hdr = crate::frame::FrameHeader::parse(&raw[pos..]).unwrap();
+                let payload_start = pos + crate::frame::FrameHeader::LEN;
+                let payload_end = payload_start + hdr.length as usize;
+                assert!(
+                    payload_end <= raw.len(),
+                    "truncated frame (streamed={streamed}, body_bytes={body_bytes})"
+                );
+                if hdr.kind == crate::frame::kind::DATA && hdr.stream_id == 1 {
+                    body_bytes += hdr.length as usize;
+                    end_stream |= (hdr.flags & crate::frame::flags::END_STREAM) != 0;
+                }
+                pos = payload_end;
+            }
+            (body_bytes, end_stream)
+        });
+
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let server_res = runtime.block_on(async {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let cfg = Config {
+                send_stall_timeout: Some(Duration::from_secs(10)),
+                conn_idle_timeout: Some(Duration::from_secs(10)),
+                ..Config::default()
+            };
+            serve_local_with_prefix(
+                stream,
+                Vec::new(),
+                move |_req: Request| async move {
+                    let body = if streamed {
+                        let chunks = (0..BODY_LEN / CHUNK_LEN).map(|i| {
+                            Ok::<_, hj_core::BoxError>(http_body::Frame::data(Bytes::from(vec![
+                                (i as u8).wrapping_add(1);
+                                CHUNK_LEN
+                            ])))
+                        });
+                        Body::Stream(
+                            http_body_util::StreamBody::new(futures_util::stream::iter(chunks))
+                                .boxed(),
+                        )
+                    } else {
+                        Body::Full(Bytes::from(vec![b'x'; BODY_LEN]))
+                    };
+                    let mut resp = Response::new(body);
+                    resp.headers_mut().insert(
+                        http::header::CONTENT_LENGTH,
+                        BODY_LEN.to_string().parse().unwrap(),
+                    );
+                    resp
+                },
+                cfg,
+                None,
+            )
+            .await
+        });
+        let (body_bytes, end_stream) = client.join().unwrap();
+        assert!(
+            server_res.is_ok(),
+            "server must complete half-closed download cleanly (streamed={streamed}): {server_res:?}"
+        );
+        assert_eq!(
+            body_bytes, BODY_LEN,
+            "client must receive full body (streamed={streamed})"
+        );
+        assert!(
+            end_stream,
+            "client must receive END_STREAM (streamed={streamed})"
+        );
+    }
+}
+
+/// A half-closed peer that stops reading must still be terminated by `send_stall_timeout`
+/// without spinning, and a half-closed peer that resets the connection must terminate
+/// immediately with an I/O error.
+#[test]
+fn half_closed_stalled_and_reset_h2_peers_terminate_promptly() {
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    const BODY_LEN: usize = 8 << 20;
+
+    fn thread_cpu_ms() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid writable `libc::timespec`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0);
+        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+    }
+
+    // 1) Stalled half-closed peer: never reads -> must time out without busy-spinning.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(&h2_client_request_wire(b"/stall"))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            stream.shutdown(Shutdown::Write).unwrap();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let window = Duration::from_millis(300);
+        let wall_start = Instant::now();
+        let cpu_before = thread_cpu_ms();
+        let res = runtime.block_on(async {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let cfg = Config {
+                send_stall_timeout: Some(window),
+                conn_idle_timeout: Some(Duration::from_secs(10)),
+                tcp_fd: Some(stream.as_raw_fd()),
+                ..Config::default()
+            };
+            serve_local_with_prefix(
+                stream,
+                Vec::new(),
+                |_req: Request| {
+                    std::future::ready(Response::new(Body::Full(Bytes::from(vec![b'z'; BODY_LEN]))))
+                },
+                cfg,
+                None,
+            )
+            .await
+        });
+        let cpu_used = thread_cpu_ms().saturating_sub(cpu_before);
+        let wall = wall_start.elapsed();
+        let _ = stop_tx.send(());
+        client.join().unwrap();
+
+        let err = res.expect_err("stalled half-closed peer must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "got {err:?}");
+        assert!(wall < Duration::from_secs(3), "took too long: {wall:?}");
+        assert!(
+            cpu_used < 150,
+            "stalled half-closed peer must not busy-spin (cpu={cpu_used}ms, wall={wall:?})"
+        );
+    }
+
+    // 2) Half-closed peer that sends TCP RST -> must fail promptly, well before stall timeout.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.write_all(&h2_client_request_wire(b"/rst")).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            stream.shutdown(Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: `linger` is a live `libc::linger` passed with its exact byte size.
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    std::ptr::from_ref(&linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+            drop(stream);
+        });
+
+        let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let wall_start = Instant::now();
+        let res = runtime.block_on(async {
+            let listener = monoio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let cfg = Config {
+                send_stall_timeout: Some(Duration::from_secs(10)),
+                conn_idle_timeout: Some(Duration::from_secs(10)),
+                tcp_fd: Some(stream.as_raw_fd()),
+                ..Config::default()
+            };
+            serve_local_with_prefix(
+                stream,
+                Vec::new(),
+                |_req: Request| {
+                    std::future::ready(Response::new(Body::Full(Bytes::from(vec![b'r'; BODY_LEN]))))
+                },
+                cfg,
+                None,
+            )
+            .await
+        });
+        let wall = wall_start.elapsed();
+        client.join().unwrap();
+
+        let err = res.expect_err("peer RST must fail the connection");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "must not fail with spurious EAGAIN: {err:?}"
+        );
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "expected BrokenPipe/ConnectionReset after RST, got {err:?}"
+        );
+        assert!(
+            wall < Duration::from_secs(3),
+            "RST detection stalled: {wall:?}"
+        );
     }
 }

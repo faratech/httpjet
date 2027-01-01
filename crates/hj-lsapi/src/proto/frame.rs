@@ -1,148 +1,120 @@
-//! LSAPI wire frames: the [`LsapiFrame`] type, the [`LsapiCodec`]
-//! ([`Encoder`]/[`Decoder`]) that adds/strips the 8-byte packet header, and the
-//! RESP_HEADER parser ([`RespHeader`] / [`parse_resp_header`]).
+//! LSAPI response packets: the packet header check ([`parse_packet_header`]), the rules for
+//! what may precede the response head ([`before_head`]), and the RESP_HEADER parser
+//! ([`RespHeader`] / [`parse_resp_header`]).
 //!
 //! The packet *builders* (BEGIN_REQUEST assembly) live in [`super::builder`];
 //! the shared constants + [`PacketType`] come from the parent [`super`] module.
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio_util::codec::{Decoder, Encoder};
+use bytes::Bytes;
 
 use super::*;
 
-/// A raw LSAPI frame: a type plus an already-assembled body (the body does NOT
-/// include the 8-byte packet header — the codec adds/strips that).
+/// The 8-byte header every LSAPI packet starts with, checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHead {
+    pub ptype: PacketType,
+    /// The length of the whole packet, these 8 bytes included.
+    pub len: usize,
+    /// How this packet's integers are read, its length included. lsphp writes them
+    /// host-native (LE on every arch we run on) and flags them with this host's
+    /// LSAPI_ENDIAN, so they are swapped ONLY on a true cross-endian mismatch (never for
+    /// a co-located lsphp): see [`HOST_LSAPI_ENDIAN`].
+    pub little_endian: bool,
+}
+
+/// Check a packet header. Every LSAPI reader goes through this one.
+pub fn parse_packet_header(header: &[u8; PACKET_HEADER_LEN]) -> Result<PacketHead, &'static str> {
+    let [b0, b1, ptype, flag, len @ ..] = *header;
+    if [b0, b1] != [VERSION_B0, VERSION_B1] {
+        return Err("lsapi bad magic");
+    }
+    let little_endian = flag & ENDIAN_BIT == HOST_LSAPI_ENDIAN;
+    let len = if little_endian {
+        u32::from_le_bytes(len)
+    } else {
+        u32::from_be_bytes(len)
+    } as usize;
+    if !(PACKET_HEADER_LEN..=MAX_PACKET_LEN).contains(&len) {
+        return Err("lsapi implausible packet length");
+    }
+    let ptype = PacketType::from_u8(ptype).ok_or("lsapi unknown packet type")?;
+    Ok(PacketHead {
+        ptype,
+        len,
+        little_endian,
+    })
+}
+
+/// What a packet that arrives before the response head means to the request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BeforeHead {
+    /// RESP_HEADER: the response begins.
+    Head,
+    /// The worker behind the connection names itself.
+    Pid(u32),
+    /// PHP error output, to be logged.
+    Stderr,
+    /// An acknowledgement: read on.
+    Ack,
+    /// lsphp closed a kept-alive connection between two requests. lsapilib does that when
+    /// more workers are busy than it allows, so it has not read the request just sent: it may
+    /// be sent again on a fresh connection.
+    Retired,
+    /// The script may have run, so the request fails for good and the socket is closed.
+    Fail(&'static str),
+}
+
+/// Judge a packet that arrives before the response head, for both LSAPI clients.
+/// `first_packet`: nothing was read for this request before it. `reused`: the connection
+/// already served a request. `accept_pid` starts out true: only the first STDERR packet, and
+/// only ahead of an acknowledgement, can carry the worker's PID.
+pub fn before_head(
+    ptype: PacketType,
+    body: &[u8],
+    first_packet: bool,
+    reused: bool,
+    accept_pid: &mut bool,
+) -> BeforeHead {
+    match ptype {
+        PacketType::RespHeader => BeforeHead::Head,
+        PacketType::StderrStream => match lsapi_worker_pid(body) {
+            Some(pid) if std::mem::take(accept_pid) => BeforeHead::Pid(pid),
+            _ => {
+                *accept_pid = false;
+                BeforeHead::Stderr
+            }
+        },
+        PacketType::ReqReceived => {
+            *accept_pid = false;
+            BeforeHead::Ack
+        }
+        PacketType::ConnClose if first_packet && reused => BeforeHead::Retired,
+        PacketType::RespEnd | PacketType::ConnClose => {
+            BeforeHead::Fail("lsapi response ended before headers")
+        }
+        PacketType::InternalError => BeforeHead::Fail("lsapi internal error"),
+        // Body bytes or a request-side packet ahead of the header mean the peer is out of
+        // step. Skipping one delivered a clean 200 missing its first chunk.
+        PacketType::RespStream | PacketType::BeginRequest | PacketType::AbortRequest => {
+            BeforeHead::Fail("lsapi response packet before headers")
+        }
+    }
+}
+
+fn lsapi_worker_pid(body: &[u8]) -> Option<u32> {
+    let pid = body.strip_prefix(b"\0PID")?.try_into().ok()?;
+    u32::try_from(i32::from_ne_bytes(pid))
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+/// A received LSAPI packet: a type plus its whole body (without the 8-byte packet header).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LsapiFrame {
     pub ptype: PacketType,
     pub body: Bytes,
-    /// The sender's `m_flag` (endianness bit) from the packet header, retained so the
-    /// body's int32/u16 fields are decoded with the SAME endianness convention the length
-    /// was — see [`RespHeader::parse_flagged`]. Outbound/synthetic frames default to this
-    /// host's endianness (what the encoder writes), so a round-trip stays consistent.
-    pub flag: u8,
-}
-
-impl LsapiFrame {
-    pub fn new(ptype: PacketType, body: impl Into<Bytes>) -> Self {
-        LsapiFrame {
-            ptype,
-            body: body.into(),
-            flag: HOST_LSAPI_ENDIAN,
-        }
-    }
-
-    /// A header-only control frame (RESP_END, ABORT_REQUEST, CONN_CLOSE, ...).
-    pub fn control(ptype: PacketType) -> Self {
-        LsapiFrame {
-            ptype,
-            body: Bytes::new(),
-            flag: HOST_LSAPI_ENDIAN,
-        }
-    }
-}
-
-/// `tokio_util` codec for the LSAPI wire format. Encodes [`LsapiFrame`]s (adding
-/// the 8-byte header with a little-endian length that includes the header) and
-/// decodes inbound packets (honoring the sender's endianness flag for the length).
-#[derive(Debug, Default, Clone)]
-pub struct LsapiCodec {
-    /// `(total_len, m_flag)` of the in-progress packet once the header is parsed, else
-    /// `None`. The flag is retained so the emitted frame carries the sender's endianness.
-    expected: Option<(usize, u8)>,
-}
-
-impl LsapiCodec {
-    pub fn new() -> Self {
-        LsapiCodec { expected: None }
-    }
-
-    /// Write an 8-byte packet header (little-endian length, header-inclusive).
-    fn put_header(dst: &mut BytesMut, ptype: PacketType, total_len: usize) {
-        dst.put_u8(VERSION_B0);
-        dst.put_u8(VERSION_B1);
-        dst.put_u8(ptype as u8);
-        // m_flag = this host's LSAPI_ENDIAN (BIG on aarch64) so lsphp does not
-        // byte-swap our request length; the length bytes stay host-native (LE on
-        // every arch httpjet targets).
-        dst.put_u8(HOST_LSAPI_ENDIAN);
-        dst.put_u32_le(total_len as u32);
-    }
-}
-
-impl Encoder<LsapiFrame> for LsapiCodec {
-    type Error = std::io::Error;
-
-    fn encode(&mut self, item: LsapiFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let total = PACKET_HEADER_LEN + item.body.len();
-        dst.reserve(total);
-        LsapiCodec::put_header(dst, item.ptype, total);
-        dst.extend_from_slice(&item.body);
-        Ok(())
-    }
-}
-
-impl Decoder for LsapiCodec {
-    type Item = LsapiFrame;
-    type Error = std::io::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let (total, flag) = match self.expected {
-            Some(t) => t,
-            None => {
-                if src.len() < PACKET_HEADER_LEN {
-                    return Ok(None);
-                }
-                if src[0] != VERSION_B0 || src[1] != VERSION_B1 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "LSAPI: bad packet magic",
-                    ));
-                }
-                let flag = src[3];
-                let len_bytes = [src[4], src[5], src[6], src[7]];
-                // lsphp writes the length host-native (LE on every arch we run on)
-                // and flags it with this host's LSAPI_ENDIAN. Swap ONLY on a true
-                // cross-endian mismatch (never for a co-located lsphp).
-                let total = if flag & ENDIAN_BIT == HOST_LSAPI_ENDIAN {
-                    u32::from_le_bytes(len_bytes)
-                } else {
-                    u32::from_be_bytes(len_bytes)
-                } as usize;
-                if !(PACKET_HEADER_LEN..=MAX_PACKET_LEN).contains(&total) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("LSAPI: implausible packet length {total}"),
-                    ));
-                }
-                self.expected = Some((total, flag));
-                (total, flag)
-            }
-        };
-
-        if src.len() < total {
-            src.reserve(total - src.len());
-            return Ok(None);
-        }
-
-        // We have a whole packet. Validate type from the header byte we left in place.
-        let type_byte = src[2];
-        let ptype = PacketType::from_u8(type_byte).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("LSAPI: unknown packet type {type_byte}"),
-            )
-        })?;
-
-        let mut packet = src.split_to(total);
-        packet.advance(PACKET_HEADER_LEN);
-        self.expected = None;
-        Ok(Some(LsapiFrame {
-            ptype,
-            body: packet.freeze(),
-            flag,
-        }))
-    }
+    /// How the body's int32/u16 fields are read: see [`PacketHead::little_endian`].
+    pub little_endian: bool,
 }
 
 /// A parsed RESP_HEADER: the HTTP status code and the response header lines
@@ -262,8 +234,7 @@ pub fn parse_resp_header_into(
     })
 }
 
-/// and we always emit little-endian. (Use [`RespHeader::parse_flagged`] when you
-/// still have the raw header flag byte.)
+/// and we always emit little-endian.
 pub fn parse_resp_header(body: &[u8], little_endian: bool) -> std::io::Result<RespHeader> {
     let mut headers = Vec::new();
     let (status, _) = parse_resp_header_into(body, little_endian, |hn, hv| {
@@ -273,104 +244,101 @@ pub fn parse_resp_header(body: &[u8], little_endian: bool) -> std::io::Result<Re
     Ok(RespHeader { status, headers })
 }
 
-impl RespHeader {
-    /// Parse from a frame's body using the original packet flag byte. The endianness
-    /// convention MUST match the length decode in the codec: lsphp writes the body's
-    /// int32/u16 fields host-native (LE on every arch httpjet runs on) and stamps the
-    /// flag with its own `LSAPI_ENDIAN`, so a flag that EQUALS this host's endianness
-    /// means "no swap → read LE". (Comparing to `ENDIAN_LITTLE` instead would mis-decode
-    /// on aarch64, whose `LSAPI_ENDIAN` is BIG even though the bytes are physically LE.)
-    pub fn parse_flagged(body: &[u8], flag: u8) -> std::io::Result<RespHeader> {
-        parse_resp_header(body, flag & ENDIAN_BIT == HOST_LSAPI_ENDIAN)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::{BufMut, BytesMut};
 
     #[test]
-    fn codec_roundtrips_a_control_frame() {
-        let mut codec = LsapiCodec::new();
-        let mut buf = BytesMut::new();
-        codec
-            .encode(LsapiFrame::control(PacketType::RespEnd), &mut buf)
-            .unwrap();
-        // header-only packet: 8 bytes, length field == 8 LE.
-        assert_eq!(buf.len(), 8);
-        assert_eq!(&buf[..2], b"LS");
-        assert_eq!(buf[2], PacketType::RespEnd as u8);
-        assert_eq!(buf[3], HOST_LSAPI_ENDIAN);
-        assert_eq!(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]), 8);
-
-        let mut dcodec = LsapiCodec::new();
-        let frame = dcodec.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(frame.ptype, PacketType::RespEnd);
-        assert!(frame.body.is_empty());
-        assert!(buf.is_empty());
+    fn a_packet_header_is_checked_before_its_body_is_read() {
+        let header = |magic: &[u8; 2], ptype: u8, flag: u8, len: [u8; 4]| {
+            let mut header = [0; PACKET_HEADER_LEN];
+            header[..2].copy_from_slice(magic);
+            header[2..4].copy_from_slice(&[ptype, flag]);
+            header[4..].copy_from_slice(&len);
+            parse_packet_header(&header)
+        };
+        // lsphp on this host flags its little-endian packets with its own LSAPI_ENDIAN,
+        // which is BIG on aarch64 (#1304); only the other flag swaps the bytes.
+        let cross = HOST_LSAPI_ENDIAN ^ ENDIAN_BIT;
+        let max = MAX_PACKET_LEN as u32;
+        for len in [8, 9, 0x0102, max] {
+            for ptype in 1..=9 {
+                let head = |little_endian| PacketHead {
+                    ptype: PacketType::from_u8(ptype).unwrap(),
+                    len: len as usize,
+                    little_endian,
+                };
+                let native = header(b"LS", ptype, HOST_LSAPI_ENDIAN, len.to_le_bytes());
+                assert_eq!(native, Ok(head(true)));
+                let swapped = header(b"LS", ptype, cross, len.to_be_bytes());
+                assert_eq!(swapped, Ok(head(false)));
+            }
+        }
+        let reject = |magic, ptype, len: u32| {
+            header(magic, ptype, HOST_LSAPI_ENDIAN, len.to_le_bytes()).unwrap_err()
+        };
+        for len in [0, 7, max + 1, u32::MAX] {
+            assert_eq!(reject(b"LS", 4, len), "lsapi implausible packet length");
+        }
+        for ptype in [0, 10, 255] {
+            assert_eq!(reject(b"LS", ptype, 8), "lsapi unknown packet type");
+        }
+        for magic in [b"LT", b"XS", b"\0\0"] {
+            assert_eq!(reject(magic, 4, 8), "lsapi bad magic");
+        }
+        // A little-endian length under the other flag is not silently accepted.
+        assert!(header(b"LS", 4, cross, 8u32.to_le_bytes()).is_err());
     }
 
     #[test]
-    fn codec_roundtrips_a_stream_frame() {
-        let payload = b"hello lsapi body".to_vec();
-        let mut codec = LsapiCodec::new();
-        let mut buf = BytesMut::new();
-        codec
-            .encode(
-                LsapiFrame::new(PacketType::RespStream, payload.clone()),
-                &mut buf,
-            )
-            .unwrap();
-        assert_eq!(buf.len(), 8 + payload.len());
-        let mut dcodec = LsapiCodec::new();
-        let frame = dcodec.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(frame.ptype, PacketType::RespStream);
-        assert_eq!(&frame.body[..], &payload[..]);
+    fn packets_before_the_head_mean_the_same_to_every_client() {
+        use BeforeHead::*;
+        let ended = Fail("lsapi response ended before headers");
+        let out_of_step = Fail("lsapi response packet before headers");
+        for first in [false, true] {
+            for reused in [false, true] {
+                let judge = |ptype| before_head(ptype, b"", first, reused, &mut true);
+                assert_eq!(judge(PacketType::RespHeader), Head);
+                assert_eq!(judge(PacketType::StderrStream), Stderr);
+                assert_eq!(judge(PacketType::ReqReceived), Ack);
+                assert_eq!(judge(PacketType::RespEnd), ended);
+                // Only a kept-alive connection closed before anything came back shows
+                // that the request was not read (#1197).
+                let close = if first && reused { &Retired } else { &ended };
+                assert_eq!(&judge(PacketType::ConnClose), close);
+                assert_eq!(
+                    judge(PacketType::InternalError),
+                    Fail("lsapi internal error")
+                );
+                assert_eq!(judge(PacketType::RespStream), out_of_step);
+                assert_eq!(judge(PacketType::BeginRequest), out_of_step);
+                assert_eq!(judge(PacketType::AbortRequest), out_of_step);
+            }
+        }
     }
 
     #[test]
-    fn codec_handles_partial_then_complete() {
-        let payload = b"abcdefghij".to_vec();
-        let mut enc = LsapiCodec::new();
-        let mut full = BytesMut::new();
-        enc.encode(
-            LsapiFrame::new(PacketType::StderrStream, payload.clone()),
-            &mut full,
-        )
-        .unwrap();
-
-        let mut dec = LsapiCodec::new();
-        // feed header only
-        let mut partial = BytesMut::from(&full[..8]);
-        assert!(dec.decode(&mut partial).unwrap().is_none());
-        // feed a couple body bytes
-        partial.extend_from_slice(&full[8..12]);
-        assert!(dec.decode(&mut partial).unwrap().is_none());
-        // feed the rest
-        partial.extend_from_slice(&full[12..]);
-        let frame = dec.decode(&mut partial).unwrap().unwrap();
-        assert_eq!(frame.ptype, PacketType::StderrStream);
-        assert_eq!(&frame.body[..], &payload[..]);
-    }
-
-    #[test]
-    fn codec_decodes_big_endian_length_flag() {
-        // Hand-build a big-endian RESP_STREAM packet from a cross-endian peer. Its flag is the
-        // opposite of this host's LSAPI_ENDIAN, not ENDIAN_BIG: aarch64's own flag is BIG.
-        let body = b"BE";
-        let total: u32 = 8 + body.len() as u32;
-        let mut buf = BytesMut::new();
-        buf.put_u8(VERSION_B0);
-        buf.put_u8(VERSION_B1);
-        buf.put_u8(PacketType::RespStream as u8);
-        buf.put_u8(HOST_LSAPI_ENDIAN ^ ENDIAN_BIT);
-        buf.put_u32(total); // BufMut::put_u32 is big-endian
-        buf.extend_from_slice(body);
-
-        let mut dec = LsapiCodec::new();
-        let frame = dec.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(frame.ptype, PacketType::RespStream);
-        assert_eq!(&frame.body[..], body);
+    fn only_the_first_stderr_packet_can_name_the_worker() {
+        let pid = |pid: i32| {
+            let mut body = *b"\0PID\0\0\0\0";
+            body[4..].copy_from_slice(&pid.to_ne_bytes());
+            body
+        };
+        let stderr = |body: &[u8], accept_pid: &mut bool| {
+            before_head(PacketType::StderrStream, body, true, true, accept_pid)
+        };
+        let accept = &mut true;
+        assert_eq!(stderr(&pid(1234), accept), BeforeHead::Pid(1234));
+        assert_eq!(stderr(&pid(1234), accept), BeforeHead::Stderr);
+        for not_a_pid in [&pid(0)[..], &pid(-1), b"\0PIDshort", b"stderr!"] {
+            let accept = &mut true;
+            assert_eq!(stderr(not_a_pid, accept), BeforeHead::Stderr);
+            assert_eq!(stderr(&pid(1234), accept), BeforeHead::Stderr);
+        }
+        let accept = &mut true;
+        before_head(PacketType::ReqReceived, b"", true, true, accept);
+        assert_eq!(stderr(&pid(1234), accept), BeforeHead::Stderr);
     }
 
     #[test]
@@ -459,54 +427,5 @@ mod tests {
         assert_eq!(parsed.headers.len(), 2);
         assert_eq!(parsed.headers[0].0.as_str(), "location");
         assert_eq!(parsed.headers[0].1.as_bytes(), b"/caf\xe9.php");
-    }
-
-    #[test]
-    fn parse_flagged_honors_host_endianness_not_literal_little() {
-        // A RESP_HEADER body as lsphp writes it: host-native (LE on every arch we run on).
-        let mut body = BytesMut::new();
-        body.put_i32_le(1); // m_cntHeaders
-        body.put_i32_le(200); // m_status
-        let line = "X-Test: ok";
-        body.put_u16_le((line.len() + 1) as u16);
-        body.extend_from_slice(line.as_bytes());
-        body.put_u8(0);
-
-        // A frame flagged with THIS host's endianness decodes the host-native (LE) body —
-        // mirroring the codec's length decode, which also compares to HOST_LSAPI_ENDIAN.
-        let h = RespHeader::parse_flagged(&body, HOST_LSAPI_ENDIAN).unwrap();
-        assert_eq!(h.status, 200);
-        assert_eq!(h.headers.len(), 1);
-        assert_eq!(h.headers[0].0.as_str(), "x-test");
-        assert_eq!(h.headers[0].1, "ok");
-
-        // A genuinely cross-endian peer flag flips the decode to big-endian: the LE body then
-        // reads as an implausible count (an error), proving the flag is honored, not ignored.
-        // (Before the fix, parse_flagged compared to ENDIAN_LITTLE and would mis-handle aarch64.)
-        let cross = HOST_LSAPI_ENDIAN ^ ENDIAN_BIT;
-        assert!(RespHeader::parse_flagged(&body, cross).is_err());
-    }
-
-    #[test]
-    fn full_begin_request_roundtrips_through_codec() {
-        let env = vec![
-            ("REQUEST_METHOD".to_string(), "POST".to_string()),
-            ("SCRIPT_FILENAME".to_string(), "/x/y.php".to_string()),
-            ("SCRIPT_NAME".to_string(), "/y.php".to_string()),
-            ("QUERY_STRING".to_string(), String::new()),
-        ];
-        let body = build_begin_request_body(&env, b"payload".len() as i32);
-        let mut codec = LsapiCodec::new();
-        let mut buf = BytesMut::new();
-        codec
-            .encode(
-                LsapiFrame::new(PacketType::BeginRequest, body.clone()),
-                &mut buf,
-            )
-            .unwrap();
-        let mut dec = LsapiCodec::new();
-        let frame = dec.decode(&mut buf).unwrap().unwrap();
-        assert_eq!(frame.ptype, PacketType::BeginRequest);
-        assert_eq!(frame.body, body);
     }
 }

@@ -6,6 +6,9 @@
 
 use hj_rewrite::{AccessDecision, AccessSubject, Htaccess};
 
+mod common;
+use common::header_ops;
+
 fn subject() -> AccessSubject<'static> {
     AccessSubject {
         client_ip: Some("203.0.113.9".parse().unwrap()),
@@ -121,8 +124,8 @@ fn slash_delimited_if_regex_is_modelled() {
     let h =
         Htaccess::parse("<If \"%{REQUEST_URI} =~ /^\\/docs/\">\nHeader set X-Docs yes\n</If>\n")
             .unwrap();
-    assert_eq!(h.response_headers("/docs/a", 200, &[]).len(), 1);
-    assert!(h.response_headers("/other", 200, &[]).is_empty());
+    assert_eq!(header_ops(&h, "/docs/a", 200, &[]).len(), 1);
+    assert!(header_ops(&h, "/other", 200, &[]).is_empty());
 }
 
 #[test]

@@ -155,7 +155,7 @@ pub(super) enum FrameOutcome {
     /// responses still receive WINDOW_UPDATE / RST_STREAM and can finish.
     PeerGoaway,
     /// Peer granted send-window credit (WINDOW_UPDATE). `stream_id == 0` = connection-level.
-    /// The send state lives in `serve`, so window changes surface here.
+    /// The send state lives in the connection loop, so window changes surface here.
     WindowUpdate {
         stream_id: u32,
         increment: u32,
@@ -164,7 +164,7 @@ pub(super) enum FrameOutcome {
     /// its in-flight outgoing body so no further frames are sent on the dead id.
     ResetStream(u32),
     /// Peer changed SETTINGS_INITIAL_WINDOW_SIZE (§6.9.2): every active stream's send
-    /// window must shift by this (signed) delta. Applied to `outstreams` in `serve`.
+    /// window must shift by this (signed) delta. Applied to `outstreams` by the connection loop.
     /// Peer SETTINGS changed INITIAL_WINDOW_SIZE: `(net_delta, max_intermediate_delta)`.
     /// Tracking the high-water mark catches intermediate `> 2^31 - 1` overflows
     /// when a single SETTINGS frame carries multiple INITIAL_WINDOW_SIZE entries (#1317).
@@ -194,7 +194,7 @@ pub(super) fn process_frame<S, F>(
 ) -> FrameOutcome
 where
     S: Fn(Request) -> F,
-    F: Future<Output = Response> + Send + 'static,
+    F: Future<Output = Response> + 'static,
 {
     process_frame_with_ready(
         hdr,
@@ -214,21 +214,13 @@ where
         None,
         None,
         None,
-        |fut| {
-            if super::spare_cores() {
-                super::TaggedInner::Spawned(super::AbortOnDrop(tokio::spawn(fut)))
-            } else {
-                super::TaggedInner::Inline(fut)
-            }
-        },
-        None,
     )
 }
 
-/// Like [`process_frame`], but when `ready_out` is `Some` (and inline execution is active),
-/// polls each completed request's future once inline before allocating `AbortHandle` +
-/// `FuturesUnordered` + `inflight_sids`. Immediate on-core hits (fast-memo, page-cache,
-/// cached static) resolve directly into `ready_out` with zero cancellation-handle allocations.
+/// Like [`process_frame`], but when `ready_out` is `Some`, polls each completed request's
+/// future once inline before allocating `AbortHandle` + `FuturesUnordered` + `inflight_sids`.
+/// Immediate on-core hits (fast-memo, page-cache, cached static) resolve directly into
+/// `ready_out` with zero cancellation-handle allocations.
 pub(super) struct BatchSeed {
     pub(super) template_id: u64,
     pub(super) resp_start: usize,
@@ -250,7 +242,7 @@ pub(super) struct InlineSendCtx<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn process_frame_with_ready<S, F, Sp>(
+pub(super) fn process_frame_with_ready<S, F>(
     hdr: FrameHeader,
     payload: &[u8],
     streams: &mut FxHashMap<u32, StreamState>,
@@ -268,13 +260,10 @@ pub(super) fn process_frame_with_ready<S, F, Sp>(
     mut ready_out: Option<&mut Vec<(u32, bool, super::ReadyResponse)>>,
     borrowed_probe: Option<&super::BorrowedMemoProbe>,
     mut inline_send: Option<InlineSendCtx<'_>>,
-    wrap_inflight: Sp,
-    outgoing: Option<&FxHashMap<u32, super::state::OutStream>>,
 ) -> FrameOutcome
 where
     S: Fn(Request) -> F,
     F: Future<Output = Response> + 'static,
-    Sp: Fn(hj_core::Recycled<F>) -> super::TaggedInner<F>,
 {
     macro_rules! goaway {
         ($code:expr_2021) => {{
@@ -332,6 +321,7 @@ where
             if streams.get(&$sid).is_some_and(|st| st.streaming.is_some()) {
                 rst!($sid, error_code::ENHANCE_YOUR_CALM);
             }
+            recv.note_dispatched($sid);
             let client_open = $client_open;
             let mut block = Vec::with_capacity(8);
             enc.encode_header(&mut block, ":status", $status);
@@ -378,6 +368,7 @@ where
                 out.frames(|b| {
                     super::send::write_field_block(b, $sid, flags::END_STREAM, &block, max_frame)
                 });
+                recv.note_dispatched($sid);
                 rst!($sid, error_code::NO_ERROR);
             }
         }};
@@ -412,38 +403,54 @@ where
             let mut st = $st;
             recv.no_progress_frames = 0; // a dispatched request is forward progress
             recv.release_stream(&st);
-            if st.content_length.is_some_and(|cl| cl != st.received_body_len() as u64) {
+            if st
+                .content_length
+                .is_some_and(|cl| cl != st.received_body_len() as u64)
+            {
                 // §8.1.2.6: declared content-length must equal the DATA bytes received.
                 // `rst!` also drops the stream's early WINDOW_UPDATE credit.
                 rst!($sid, error_code::PROTOCOL_ERROR);
             } else if let Some(mut input) = st.streaming.take() {
-                let capacity = recv.per_conn_request_body.saturating_sub(recv.total_buffered);
-                if matches!(input.finish(st.trailers.take().map(|fields| *fields), capacity), Err(super::streaming::InputError::Resource)) {
+                let capacity = recv
+                    .per_conn_request_body
+                    .saturating_sub(recv.total_buffered);
+                if matches!(
+                    input.finish(st.trailers.take().map(|fields| *fields), capacity),
+                    Err(super::streaming::InputError::Resource)
+                ) {
                     rst!($sid, error_code::ENHANCE_YOUR_CALM);
                 }
             } else {
                 // §8.3.1: a HEAD response carries the GET's headers but never a body — captured
                 // here so the writer sends headers-only regardless of what the handler returns.
                 let is_head = st.method.as_ref() == Some(&http::Method::HEAD);
-                recv.header_count_hint =
-                    (st.headers.len() + usize::from(st.authority.is_some())).min(HEADER_COUNT_HINT_MAX);
+                recv.header_count_hint = (st.headers.len() + usize::from(st.authority.is_some()))
+                    .min(HEADER_COUNT_HINT_MAX);
                 match build_request(st) {
                     Ok(mut req) => {
-                        if req.method() == http::Method::POST && hj_core::grpc::is_grpc(req.headers()) {
+                        if req.method() == http::Method::POST
+                            && hj_core::grpc::is_grpc(req.headers())
+                        {
                             let deadline = match hj_core::grpc::timeout(req.headers()) {
-                                Ok(timeout) => timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout)),
+                                Ok(timeout) => timeout.and_then(|timeout| {
+                                    std::time::Instant::now().checked_add(timeout)
+                                }),
                                 Err(_) => reject_too_large!($sid, "400", false),
                             };
-                            recv.streaming.get_or_insert_with(Default::default).active.insert($sid, deadline);
-                            if let Some(deadline) = deadline { req.extensions_mut().insert(hj_core::grpc::Deadline(deadline)); }
+                            recv.streaming
+                                .get_or_insert_with(Default::default)
+                                .track($sid, deadline);
+                            if let Some(deadline) = deadline {
+                                req.extensions_mut()
+                                    .insert(hj_core::grpc::Deadline(deadline));
+                            }
                         }
+                        recv.note_dispatched($sid);
                         let fut = service(req);
                         let sid = $sid;
                         let mut fut = hj_core::Recycled::new(fut);
                         let mut inline_ready = false;
-                        if !super::spare_cores()
-                            && let Some(ready) = ready_out.as_deref_mut()
-                        {
+                        if let Some(ready) = ready_out.as_deref_mut() {
                             let waker = std::task::Waker::noop();
                             let mut cx = std::task::Context::from_waker(waker);
                             if let std::task::Poll::Ready(resp) =
@@ -454,12 +461,11 @@ where
                             }
                         }
                         if !inline_ready {
-                            let inner = wrap_inflight(fut);
-                            let (tagged, abort) = super::Tagged::cancellable(sid, is_head, inner);
+                            let (tagged, abort) = super::Tagged::cancellable(sid, is_head, fut);
                             inflight.push(tagged);
                             // Retain the stream's cancellation handle until its future drains.
-                            // RST_STREAM removes and fires it immediately, dropping inline work
-                            // and aborting spawned work instead of merely discarding a late response.
+                            // RST_STREAM removes and fires it immediately, dropping the work
+                            // instead of merely discarding a late response.
                             inflight_sids.insert(sid, abort);
                         }
                     }
@@ -528,7 +534,8 @@ where
                         .extensions_mut()
                         .insert(hj_core::grpc::Deadline(deadline));
                 }
-                let future = wrap_inflight(hj_core::Recycled::new(service(request)));
+                recv.note_dispatched($sid);
+                let future = hj_core::Recycled::new(service(request));
                 let (tagged, abort) = super::Tagged::cancellable($sid, false, future);
                 inflight.push(tagged);
                 inflight_sids.insert($sid, abort);
@@ -799,7 +806,6 @@ where
                         .filter(|(id, state)| {
                             state.streaming.is_some()
                                 && (inflight_sids.contains_key(*id)
-                                    || outgoing.is_some_and(|outgoing| outgoing.contains_key(*id))
                                     || inline_send.as_ref().is_some_and(|context| {
                                         context.outstreams.contains_key(*id)
                                     }))
@@ -835,14 +841,11 @@ where
                 // checks above remain authoritative. An exact stable block
                 // already has unchanged HPACK state and a validated empty body.
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                if borrowed_probe.is_some() && !super::spare_cores() {
+                if borrowed_probe.is_some() {
                     #[cfg(target_arch = "x86_64")]
                     let borrowed = recv.stable_request.borrowed(dec, block);
                     #[cfg(target_arch = "aarch64")]
-                    let borrowed = recv
-                        .sampled_request
-                        .as_ref()
-                        .and_then(|sample| sample.borrowed(dec, block, sid));
+                    let borrowed = recv.sampled_request.borrowed(dec, block, sid);
                     if let Some((mut head, hint)) = borrowed
                         && let Some(probe) = borrowed_probe
                         && let Some(ready) = ready_out.as_deref_mut()
@@ -869,12 +872,6 @@ where
                                     let has_hints = !hints.is_empty();
                                     let hint_cap = if has_hints { 9 + hints.len() } else { 0 };
                                     let total = body.len();
-                                    #[cfg(feature = "monoio")]
-                                    if let Some(timing) = out.timing.as_mut()
-                                        && total <= 2048
-                                    {
-                                        timing.short_ready();
-                                    }
                                     if total == 0 {
                                         let mut resp_start = 0usize;
                                         let mut second_hdr_off = 0usize;
@@ -1123,6 +1120,7 @@ where
                                     );
                                 }
                             }
+                            recv.note_dispatched(sid);
                             recv.header_count_hint = hint;
                             recv.no_progress_frames = 0;
                             return FrameOutcome::Continue;
@@ -1140,23 +1138,14 @@ where
                 #[cfg(target_arch = "x86_64")]
                 let decoded = recv.stable_request.decode(dec, &mut st, block, hint, sid);
                 #[cfg(target_arch = "aarch64")]
-                let decoded = {
-                    if let Some(sampled) = recv.sampled_request.as_mut() {
-                        sampled.decode(dec, &mut st, block, hint, sid)
-                    } else {
-                        st.headers = http::HeaderMap::with_capacity(hint);
-                        decode_block_from(dec, &mut st, block)
-                    }
-                };
+                let decoded = recv.sampled_request.decode(dec, &mut st, block, hint, sid);
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let decoded = decode_block_from(dec, &mut st, block);
                 if borrowed_probe.is_some() {
                     #[cfg(target_arch = "x86_64")]
                     recv.stable_request.prepare_borrowed_latest();
                     #[cfg(target_arch = "aarch64")]
-                    if let Some(sampled) = recv.sampled_request.as_mut() {
-                        sampled.prepare_borrowed_latest();
-                    }
+                    recv.sampled_request.prepare_borrowed_latest();
                 }
                 match decoded {
                     Decoded::Ok => {
@@ -1904,7 +1893,9 @@ impl StableRequestHead {
     }
 }
 
-/// ARM request-head reuse with bounded work on changing header blocks.
+/// ARM request-head reuse with bounded work on changing header blocks. A connection
+/// starts with the short templates; the first request outside their rules drops them
+/// for one sample with spaced attempts.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(super) struct SampledRequestHead {
     short: Option<Box<StableRequestHead>>,
@@ -1919,7 +1910,7 @@ pub(super) struct SampledRequestHead {
 impl Default for SampledRequestHead {
     fn default() -> Self {
         Self {
-            short: None,
+            short: Some(Box::default()),
             wire: [0; STABLE_HEAD_BYTES],
             len: 0,
             revision: 0,
@@ -1960,20 +1951,6 @@ impl SampledRequestHead {
             return None;
         }
         head.borrowed()
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    pub(super) fn configured() -> Option<Self> {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| match std::env::var("HJ_H2_REQUEST_REPLAY").as_deref() {
-            Ok("0") => 0,
-            Ok("1") => 1,
-            _ => 4,
-        });
-        (mode != 0).then(|| Self {
-            short: (mode == 4).then(Box::default),
-            ..Self::default()
-        })
     }
 
     fn decode(
@@ -2512,7 +2489,7 @@ mod pseudo_header_tests {
     #[test]
     fn borrowed_h2_sampled_arm_view_uses_real_benchmark_headers() {
         let (mut decoder, block) = borrowed_benchmark_fixture();
-        let mut sampled = SampledRequestHead::default();
+        let mut sampled = single_sample();
         for sid in [1, 3] {
             assert!(matches!(
                 sampled.decode(&mut decoder, &mut StreamState::default(), &block, 4, sid),
@@ -2547,7 +2524,7 @@ mod pseudo_header_tests {
         let q1_repeat = b"\x82\x87\xbe\x04\x0b/api?page=1";
         let q2_repeat = b"\x82\x87\xbe\x04\x0b/api?page=2";
         let _ = q_dec.decode_octets(q1, |_, _| {});
-        let mut q_sampled = SampledRequestHead::default();
+        let mut q_sampled = single_sample();
         for sid in [1, 3] {
             assert!(matches!(
                 q_sampled.decode(&mut q_dec, &mut StreamState::default(), q1_repeat, 4, sid),
@@ -2696,10 +2673,49 @@ mod pseudo_header_tests {
         assert!(cached.latest_template().is_none());
     }
 
+    fn single_sample() -> SampledRequestHead {
+        SampledRequestHead {
+            short: None,
+            ..SampledRequestHead::default()
+        }
+    }
+
+    #[test]
+    fn arm_connections_start_with_short_templates_and_leave_them_for_one_sample() {
+        let mut decoder = Decoder::new(4096, 8192);
+        let mut sampled = SampledRequestHead::default();
+        decoder
+            .decode_octets(b"\x41\x0bfirst.local", |_, _| {})
+            .unwrap();
+        let mut decode = |sampled: &mut SampledRequestHead, block: &[u8], sid| {
+            let mut state = StreamState::default();
+            assert!(matches!(
+                sampled.decode(&mut decoder, &mut state, block, 4, sid),
+                Decoded::Ok
+            ));
+            sampled.prepare_borrowed_latest();
+            assert!(sampled.borrowed(&decoder, b"\x82", sid).is_none());
+            sampled.borrowed(&decoder, block, sid).is_some()
+        };
+        let plain: [&[u8]; 2] = [b"\x82\x87\x04\x06/stuff\xbe", b"\x82\x87\x04\x06/other\xbe"];
+        for (sid, block) in [(3, plain[0]), (5, plain[1]), (7, plain[0]), (9, plain[1])] {
+            decode(&mut sampled, block, sid);
+        }
+        // Both stay replayable: one sample could hold only the last.
+        assert!(decode(&mut sampled, plain[0], 11) && decode(&mut sampled, plain[1], 13));
+
+        let query = b"\x82\x87\x04\x08/stuff?a\xbe";
+        decode(&mut sampled, query, 15);
+        assert!(sampled.short.is_none());
+        decode(&mut sampled, query, 17);
+        assert!(decode(&mut sampled, query, 19));
+        assert!(!decode(&mut sampled, plain[0], 21));
+    }
+
     #[test]
     fn sampled_request_reuse_preserves_revision_and_skips_repeated_misses() {
         let mut decoder = Decoder::new(4096, 8192);
-        let mut sampled = SampledRequestHead::default();
+        let mut sampled = single_sample();
         let block = b"\x82\x87\x04\x06/stuff\xbe";
         decoder
             .decode_octets(b"\x41\x0bfirst.local", |_, _| {})

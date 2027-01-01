@@ -25,13 +25,12 @@ use hj_core::{Body, Proto, Recycled, Request, Response};
 use crate::lscache::after_reply::{self, AfterReply};
 use crate::serving_generation::RequestGeneration;
 
-/// Route-only evidence must never imply that request policy was checked.
+/// What a serving core hands to the pipeline with a request it declined.
 #[derive(Clone)]
 pub(crate) enum PreparedPrefix {
     Checked(CheckedPrefix),
     /// A completed PHP GET, paired with the request's single-use LsapiResume.
     Rendered(crate::pipeline::RenderedPage),
-    Route(crate::pipeline::early_route::EarlyRoute),
     /// A percent-decoded path from a declined H2 probe. Policy still runs in full.
     Decoded(crate::pipeline::DecodedPath),
 }
@@ -88,8 +87,6 @@ pub(crate) struct BridgeCtx {
     /// Pre-validated routing + ACL + real-IP prefix carried from the monoio
     /// fast path into Tokio `handle_inner` when declining post-prefix.
     pub prepared_prefix: Option<Recycled<PreparedPrefix>>,
-    /// Sideband bridge-queue sample timestamp (replaces `req.extensions_mut()` `Queued`).
-    pub queued_at: Option<std::time::Instant>,
     /// Sideband correlated path trace (replaces `req.extensions_mut()` `Trace`).
     pub trace: Option<hj_core::timing::Trace>,
     /// Sideband on-core LSAPI execution outcome (avoids `req.extensions_mut()` on rendered pages).
@@ -138,7 +135,6 @@ impl BridgeCtx {
             tls: None,
             request_generation: None,
             prepared_prefix: None,
-            queued_at: None,
             trace: None,
             lsapi_resume: None,
             response_budget: connection_response_budget(),
@@ -164,7 +160,6 @@ impl BridgeCtx {
             tls: None,
             request_generation: None,
             prepared_prefix: None,
-            queued_at: None,
             trace: None,
             lsapi_resume: None,
             response_budget: connection_response_budget(),
@@ -181,25 +176,50 @@ pub(crate) enum BridgeBody {
     /// A pinned file/range retained across the runtime boundary. Produced only
     /// when the H1 writer can use `sendfile(2)` (plain TCP or TLS 1.3 kTLS).
     File(hj_core::FileBody),
-    /// Incremental chunks from the tokio forwarder. `len` is `Some` when the total length
-    /// is known up front (a `Body::File`) so H1 can emit `Content-Length`; `None` ⇒ H1
-    /// frames it `Transfer-Encoding: chunked`. An `Err(())` item signals a mid-stream
-    /// upstream error AFTER headers were sent — the transport aborts the response
-    /// (connection close / RST_STREAM) rather than finishing it cleanly.
+    /// Incremental items from the tokio forwarder. `len` is the total length when it is known
+    /// up front. `trailers` is set when the body may end in [`StreamItem::Trailers`]: H1 then
+    /// frames it `Transfer-Encoding: chunked` even if the length is known.
     Stream {
-        rx: mpsc::Receiver<Result<Bytes, ()>>,
+        rx: mpsc::Receiver<StreamItem>,
         len: Option<u64>,
-    },
-    /// HTTP proxy frames preserve the terminal trailer section.
-    Frames {
-        rx: mpsc::Receiver<Result<StreamFrame, ()>>,
-        len: Option<u64>,
+        trailers: bool,
     },
 }
 
-pub(crate) struct StreamFrame {
-    pub(super) frame: http_body::Frame<Bytes>,
-    pub(super) trailer_lease: Option<ResponseLease>,
+/// One item of a [`BridgeBody::Stream`]. The channel closes at the end of the body.
+pub(crate) enum StreamItem {
+    Data(Bytes),
+    /// The trailer section, always the last item.
+    Trailers(Box<StreamTrailers>),
+    /// The backend failed after the head was sent: the transport aborts the response
+    /// (connection close / RST_STREAM) rather than finishing it cleanly.
+    Abort,
+}
+
+pub(crate) struct StreamTrailers {
+    pub(super) fields: http::HeaderMap,
+    pub(super) lease: ResponseLease,
+}
+
+#[cfg(test)]
+impl StreamItem {
+    /// The item as a chunk of data; `Err` is an abort.
+    pub(crate) fn data(self) -> Result<Bytes, ()> {
+        match self {
+            Self::Data(data) => Ok(data),
+            Self::Trailers(_) => panic!("trailers in a body without them"),
+            Self::Abort => Err(()),
+        }
+    }
+
+    pub(crate) fn trailers(fields: http::HeaderMap) -> Self {
+        let lease = ResponseBudget {
+            global: connection_response_budget(),
+            connection: connection_response_budget(),
+        }
+        .lease();
+        Self::Trailers(Box::new(StreamTrailers { fields, lease }))
+    }
 }
 
 /// A response handed back across the runtime boundary.
@@ -286,7 +306,6 @@ impl Future for PendingReply {
 }
 
 struct BridgeReq {
-    age_slot: u8,
     /// Reported by [`pages_wait`] until it is taken from the finishing queue.
     counted: bool,
     req: Request,
@@ -534,7 +553,6 @@ struct ShardMasks {
 
 #[repr(align(64))]
 struct WorkerShard {
-    ages: Option<Box<turns::Ages>>,
     rx: flume::Receiver<BridgeReq>,
     queued: AtomicUsize,
     idle: AtomicUsize,
@@ -552,14 +570,6 @@ impl WorkerShard {
         tx: &flume::Sender<BridgeReq>,
         job: BridgeReq,
     ) -> Option<BridgeReq> {
-        let job = {
-            let mut job = job;
-            job.age_slot = self
-                .ages
-                .as_ref()
-                .map_or(turns::NO_SLOT, |ages| ages.offer(std::time::Instant::now()));
-            job
-        };
         let prev = self.queued.fetch_add(1, Ordering::SeqCst);
         if prev == 0
             && let Some(masks) = &self.masks
@@ -569,17 +579,14 @@ impl WorkerShard {
         match tx.try_send(job) {
             Ok(()) => None,
             Err(flume::TrySendError::Full(job) | flume::TrySendError::Disconnected(job)) => {
-                self.taken(&job);
+                self.taken();
                 Some(job)
             }
         }
     }
 
     #[inline]
-    fn taken(&self, job: &BridgeReq) {
-        if let Some(ages) = &self.ages {
-            ages.take(job.age_slot);
-        }
+    fn taken(&self) {
         let depth = self.queued.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(depth > 0);
         if depth == 1
@@ -627,12 +634,40 @@ fn pop_ready(shards: &[WorkerShard], cursor: &mut usize) -> Option<BridgeReq> {
         if shard.queued.load(Ordering::SeqCst) != 0
             && let Ok(job) = shard.rx.try_recv()
         {
-            shard.taken(&job);
+            shard.taken();
             *cursor = at;
             return Some(job);
         }
     }
     None
+}
+
+/// Wait for a job in the worker's own queue. `None`: look at every queue before parking again.
+///
+/// That is what `steal_wake` asks for, and what a worker owes that was woken for a job somebody
+/// else took. While that job was coming, [`wake_spare_worker`] passed this worker over, so
+/// another queue can hold one nobody was woken for. Its own queue can too: (flume 0.12) a
+/// woken `RecvFut` puts its waker back only after it has released the empty queue.
+async fn next_job<T>(
+    own: &flume::Receiver<T>,
+    mut steal_wake: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> Option<Result<T, flume::RecvError>> {
+    use std::task::Poll;
+    let mut recv = own.recv_async();
+    let mut waited = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(job) = std::pin::Pin::new(&mut recv).poll(cx) {
+            return Poll::Ready(Some(job));
+        }
+        // Take the wakeup even when leaving anyway. Dropped unread it goes to the next parked
+        // worker of the shard, and with nothing to do it would go round them for ever.
+        let asked = steal_wake.as_mut().poll(cx).is_ready();
+        if asked || std::mem::replace(&mut waited, true) {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// Wake one parked worker, preferably of another shard than `from`, to look for work queued
@@ -669,15 +704,6 @@ fn waiting(quic: bool) -> &'static AtomicUsize {
 /// Whether rendered pages wait for a pipeline worker.
 pub(crate) fn pages_wait(quic: bool) -> bool {
     waiting(quic).load(Ordering::Relaxed) != 0
-}
-
-/// Let a running worker claim an approved HTTP/2 page before assigning
-/// it to a parked task. Only the handoff of an already executed GET can
-/// use this shortcut. Normal requests still use the per-worker queues.
-pub(crate) fn h2_page_fifo() -> bool {
-    static FIFO: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !std::env::var("HJ_H2_PAGE_FIFO").is_ok_and(|v| v == "0"));
-    *FIFO
 }
 
 impl Finishing {
@@ -777,7 +803,7 @@ impl WorkerPool {
         // A parked worker may itself wait to be scheduled. For pages whose
         // only remaining work is finalization, let the next running worker
         // take the oldest one instead of handing it to a particular task.
-        if prepared && req.ctx.proto == Proto::Http2 && h2_page_fifo() {
+        if prepared && req.ctx.proto == Proto::Http2 {
             return self.enqueue_finish(req, start);
         }
         let sent_idx = 'sent: {
@@ -915,12 +941,7 @@ impl Bridge {
 
     /// Send `req` (+ its connection context) to the tokio side-runtime and await
     /// the buffered response. `None` if the side-runtime is gone.
-    pub(crate) async fn dispatch(
-        &self,
-        mut req: Request,
-        mut ctx: BridgeCtx,
-    ) -> Option<BridgeResp> {
-        ctx.queued_at = crate::telemetry::delivery::sample_enqueue();
+    pub(crate) async fn dispatch(&self, mut req: Request, ctx: BridgeCtx) -> Option<BridgeResp> {
         if let Some(t) = ctx.trace.as_ref().or_else(|| {
             if req.extensions().is_empty() {
                 None
@@ -986,7 +1007,6 @@ impl Bridge {
         }
         let (rtx, rrx) = reply_channel();
         let bridge_req = BridgeReq {
-            age_slot: turns::NO_SLOT,
             counted: false,
             req,
             ctx,
@@ -1057,29 +1077,20 @@ pub(crate) fn bridge_resp_to_response(r: BridgeResp) -> Response {
     let body = match r.body {
         BridgeBody::Full(b) => Body::Full(b),
         BridgeBody::File(f) => Body::File(f),
-        BridgeBody::Frames { rx, len } => {
-            if let Some(length) = len {
-                headers.insert(
-                    http::header::CONTENT_LENGTH,
-                    http::HeaderValue::from(length),
-                );
+        BridgeBody::Stream { rx, len, .. } => {
+            // A known-length stream keeps its Content-Length: the exact size hint tells
+            // the h2 framer the header is truthful.
+            if let Some(n) = len {
+                headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(n));
             }
             Body::Stream(
-                FrameChannelBody {
+                ChannelBody {
                     rx,
                     remaining: len,
                     trailer_lease: None,
                 }
                 .boxed(),
             )
-        }
-        BridgeBody::Stream { rx, len } => {
-            // A known-length stream (an uncached file) keeps its Content-Length:
-            // the exact size hint tells the h2 framer the header is truthful.
-            if let Some(n) = len {
-                headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(n));
-            }
-            Body::Stream(ChannelBody { rx, remaining: len }.boxed())
         }
     };
     let mut resp = http::Response::new(body);
@@ -1096,14 +1107,16 @@ pub(crate) fn bridge_resp_to_response(r: BridgeResp) -> Response {
 
 /// A response body the monoio side reconstructs from the bridge's chunk channel for the
 /// H2/H3 framers (which re-frame a `Response` themselves). The tokio forwarder polls the
-/// REAL upstream body and sends frames here; `mpsc::Receiver::poll_recv` is
-/// runtime-agnostic, so this is safe to poll on the monoio executor. An `Err(())` item
+/// REAL upstream body and sends its items here; `mpsc::Receiver::poll_recv` is
+/// runtime-agnostic, so this is safe to poll on the monoio executor. An abort
 /// surfaces as a body error, which the h2/h3 stack turns into a stream reset.
 struct ChannelBody {
-    rx: mpsc::Receiver<Result<Bytes, ()>>,
+    rx: mpsc::Receiver<StreamItem>,
     /// Bytes still owed when the total is known (the forwarder aborts a short
-    /// body with an error item, so the count never undershoots silently).
+    /// body, so the count never undershoots silently).
     remaining: Option<u64>,
+    /// Charge of the trailers, held until the body is dropped.
+    trailer_lease: Option<ResponseLease>,
 }
 
 impl http_body::Body for ChannelBody {
@@ -1115,13 +1128,17 @@ impl http_body::Body for ChannelBody {
     ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         use std::task::Poll;
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(b))) => {
+            Poll::Ready(Some(StreamItem::Data(b))) => {
                 if let Some(r) = self.remaining.as_mut() {
                     *r = r.saturating_sub(b.len() as u64);
                 }
                 Poll::Ready(Some(Ok(http_body::Frame::data(b))))
             }
-            Poll::Ready(Some(Err(()))) => {
+            Poll::Ready(Some(StreamItem::Trailers(trailers))) => {
+                self.trailer_lease = Some(trailers.lease);
+                Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers.fields))))
+            }
+            Poll::Ready(Some(StreamItem::Abort)) => {
                 Poll::Ready(Some(Err("bridged upstream body error".into())))
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -1134,48 +1151,6 @@ impl http_body::Body for ChannelBody {
             Some(n) => http_body::SizeHint::with_exact(n),
             None => http_body::SizeHint::default(),
         }
-    }
-}
-
-struct FrameChannelBody {
-    rx: mpsc::Receiver<Result<StreamFrame, ()>>,
-    remaining: Option<u64>,
-    trailer_lease: Option<ResponseLease>,
-}
-
-impl http_body::Body for FrameChannelBody {
-    type Data = Bytes;
-    type Error = hj_core::BoxError;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        use std::task::Poll;
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(envelope))) => {
-                if let Some(data) = envelope.frame.data_ref()
-                    && let Some(remaining) = self.remaining.as_mut()
-                {
-                    *remaining = remaining.saturating_sub(data.len() as u64);
-                }
-                if envelope.trailer_lease.is_some() {
-                    self.trailer_lease = envelope.trailer_lease;
-                }
-                Poll::Ready(Some(Ok(envelope.frame)))
-            }
-            Poll::Ready(Some(Err(()))) => {
-                Poll::Ready(Some(Err("bridged upstream frame error".into())))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.remaining
-            .map(http_body::SizeHint::with_exact)
-            .unwrap_or_default()
     }
 }
 
@@ -1561,7 +1536,7 @@ async fn send_full(
 /// Wait for `bytes` on the connection's share, then on the server-wide budget, so a
 /// connection whose streams stall waits on itself. `None` once the receiver is gone.
 async fn reserve_queue_bytes(
-    tx: &mpsc::Sender<Result<Bytes, ()>>,
+    tx: &mpsc::Sender<StreamItem>,
     budget: &ResponseBudget,
     bytes: usize,
 ) -> Option<ResponseLease> {
@@ -1577,38 +1552,58 @@ async fn reserve_queue_bytes(
     reserved.then_some(lease)
 }
 
+/// What a backend frame becomes once it is charged.
+enum PulledFrame {
+    Data(Bytes),
+    Trailers(http::HeaderMap),
+}
+
+impl PulledFrame {
+    fn charge(&self) -> u64 {
+        match self {
+            Self::Data(data) => data.len() as u64,
+            // The map and the encoded copy the transport makes of it.
+            Self::Trailers(fields) => fields
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
+                .sum::<usize>()
+                .saturating_mul(2) as u64,
+        }
+    }
+}
+
 /// Queue one already-pulled frame. `Err` ends the stream: the receiver is gone, or the
 /// frame was refused and the abort is already queued in its place.
-async fn send_leased_chunk(
-    tx: &mpsc::Sender<Result<Bytes, ()>>,
+async fn send_frame(
+    tx: &mpsc::Sender<StreamItem>,
     budget: &ResponseBudget,
-    data: Bytes,
+    frame: PulledFrame,
 ) -> Result<(), ()> {
-    if data.is_empty() {
+    if matches!(&frame, PulledFrame::Data(data) if data.is_empty()) {
         return Ok(());
     }
     let permit = tx.reserve().await.map_err(|_| ())?;
-    send_leased(permit, tx, budget, budget.lease(), data).await
+    send_leased(permit, tx, budget, budget.lease(), frame).await
 }
 
-/// Charge `data` and queue it into the slot `permit` holds. The upstream has already
+/// Charge `frame` and queue it into the slot `permit` holds. The upstream has already
 /// allocated this frame, so server-wide pressure refuses rather than waits: the frame
 /// is released and the slot carries the abort instead. The connection's own share
 /// (`lease` may already hold a claim on it) waits for the connection's other streams
 /// to drain.
 async fn send_leased(
-    permit: mpsc::Permit<'_, Result<Bytes, ()>>,
-    tx: &mpsc::Sender<Result<Bytes, ()>>,
+    permit: mpsc::Permit<'_, StreamItem>,
+    tx: &mpsc::Sender<StreamItem>,
     budget: &ResponseBudget,
     mut lease: ResponseLease,
-    data: Bytes,
+    frame: PulledFrame,
 ) -> Result<(), ()> {
     // Reserve the whole frame: splitting Bytes would pin its entire allocation
     // behind every slice and release accounting before the allocation dies.
-    let n = data.len() as u64;
+    let n = frame.charge();
     if !lease.global.reserve(n) {
-        drop(data);
-        permit.send(Err(()));
+        drop(frame);
+        permit.send(StreamItem::Abort);
         return Err(());
     }
     let share = budget.connection_share(n);
@@ -1628,8 +1623,40 @@ async fn send_leased(
             return Err(());
         }
     }
-    permit.send(Ok(leased_bytes(data, lease)));
+    permit.send(match frame {
+        PulledFrame::Data(data) => StreamItem::Data(leased_bytes(data, lease)),
+        PulledFrame::Trailers(fields) => {
+            StreamItem::Trailers(Box::new(StreamTrailers { fields, lease }))
+        }
+    });
     Ok(())
+}
+
+/// Hand over the head of a streamed response and open the channel its body follows on.
+fn start_stream(
+    mut parts: http::response::Parts,
+    resp: ReplyTo,
+    bw_rate: Option<u64>,
+    depth: usize,
+    len: Option<u64>,
+    trailers: bool,
+) -> mpsc::Sender<StreamItem> {
+    let status = parts.status;
+    observe_response_head(&mut parts, status);
+    let (tx, rx) = mpsc::channel(depth);
+    let _ = resp.send(BridgeResp {
+        suppress_h2_hints: parts
+            .extensions
+            .get::<hj_core::SuppressH2EarlyHints>()
+            .is_some(),
+        completion: take_response_completion(&mut parts.extensions),
+        status,
+        headers: strip_framing(parts.headers),
+        shared_headers: None,
+        body: BridgeBody::Stream { rx, len, trailers },
+        bw_rate,
+    });
+    tx
 }
 
 /// Try a small range directly against the kernel page cache. The caller has
@@ -1703,25 +1730,7 @@ async fn forward_file(
             }
         },
     };
-    let status = parts.status;
-    observe_response_head(&mut parts, status);
-    let headers = strip_framing(parts.headers);
-    let (tx, rrx) = mpsc::channel(FILE_READ_AHEAD);
-    let _ = resp.send(BridgeResp {
-        suppress_h2_hints: parts
-            .extensions
-            .get::<hj_core::SuppressH2EarlyHints>()
-            .is_some(),
-        completion: take_response_completion(&mut parts.extensions),
-        status: parts.status,
-        headers,
-        shared_headers: None,
-        body: BridgeBody::Stream {
-            rx: rrx,
-            len: Some(len),
-        },
-        bw_rate,
-    });
+    let tx = start_stream(parts, resp, bw_rate, FILE_READ_AHEAD, Some(len), false);
     let _ = rustix::fs::fadvise(
         &file,
         start,
@@ -1756,14 +1765,17 @@ async fn forward_file(
                 Ok(piece) if (1..=want).contains(&piece.len) => {
                     let n = piece.len;
                     lease.release((want - n) as u64);
-                    permit.send(Ok(leased_bytes(Bytes::from_owner(piece), lease)));
+                    permit.send(StreamItem::Data(leased_bytes(
+                        Bytes::from_owner(piece),
+                        lease,
+                    )));
                     at += n as u64;
                     remaining -= n as u64;
                 }
                 // Short file (truncated since stat) or a failed read: Content-Length is already
                 // committed, so signal an abort rather than finish a short body under it.
                 _ => {
-                    permit.send(Err(()));
+                    permit.send(StreamItem::Abort);
                     return;
                 }
             }
@@ -1889,11 +1901,11 @@ fn is_grpc_content_type(headers: &http::HeaderMap) -> bool {
 /// progressive body from its first byte; everything else (including non-SSE, non-gRPC
 /// `ForwardTrailers` responses) buffers up to `STREAM_THRESHOLD` (so small dynamic/proxied
 /// responses stay `Full` + byte-identical when no trailers arrive) and switches cleanly to
-/// incremental delivery (`Stream` or `Frames`) if a trailer arrives or bytes exceed the cap.
+/// incremental delivery if a trailer arrives or bytes exceed the cap.
 /// An error BEFORE the switch is a clean 502; after it, the stream is aborted. A receiver
 /// that goes away while buffering drops the body at once.
 async fn forward_stream(
-    mut parts: http::response::Parts,
+    parts: http::response::Parts,
     mut s: hj_core::StreamBody,
     mut resp: ReplyTo,
     bw_rate: Option<u64>,
@@ -1909,45 +1921,17 @@ async fn forward_stream(
         .extensions
         .get::<hj_compress::ProgressiveBody>()
         .is_some();
-    if forward_trailers && (unbuffered || progressive || is_grpc_content_type(&parts.headers)) {
-        let length = declared_stream_len(&parts.headers);
-        let status = parts.status;
-        observe_response_head(&mut parts, status);
-        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
-        let headers = strip_framing(parts.headers);
-        let _ = resp.send(BridgeResp {
-            suppress_h2_hints: parts
-                .extensions
-                .get::<hj_core::SuppressH2EarlyHints>()
-                .is_some(),
-            completion: take_response_completion(&mut parts.extensions),
-            status,
-            headers,
-            shared_headers: None,
-            body: BridgeBody::Frames { rx, len: length },
+    if unbuffered || (forward_trailers && (progressive || is_grpc_content_type(&parts.headers))) {
+        let len = declared_stream_len(&parts.headers).filter(|_| forward_trailers);
+        let tx = start_stream(
+            parts,
+            resp,
             bw_rate,
-        });
-        pump_frames(s, tx, body_budget, length).await;
-        return;
-    }
-    if !forward_trailers && unbuffered {
-        let status = parts.status;
-        observe_response_head(&mut parts, status);
-        let headers = strip_framing(parts.headers);
-        let (tx, rrx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
-        let _ = resp.send(BridgeResp {
-            suppress_h2_hints: parts
-                .extensions
-                .get::<hj_core::SuppressH2EarlyHints>()
-                .is_some(),
-            completion: take_response_completion(&mut parts.extensions),
-            status: parts.status,
-            headers,
-            shared_headers: None,
-            body: BridgeBody::Stream { rx: rrx, len: None },
-            bw_rate,
-        });
-        pump_body(s, tx, body_budget).await;
+            STREAM_CHANNEL_DEPTH,
+            len,
+            forward_trailers,
+        );
+        pump_stream(s, tx, body_budget, len, forward_trailers).await;
         return;
     }
     // A progressive body (a page-cache miss stored while it streams) switches at its first
@@ -1989,7 +1973,7 @@ async fn forward_stream(
     };
     let pace = early.is_some();
     let mut deadline = None;
-    let mut first_trailers: Option<http_body::Frame<Bytes>> = None;
+    let mut first_trailers: Option<http::HeaderMap> = None;
     loop {
         // Let a complete burst retain the buffered error contract. Once we
         // have useful bytes, a stall on an opted-in route starts delivery.
@@ -2000,45 +1984,40 @@ async fn forward_stream(
             _ = async { if let Some(at)=deadline {tokio::time::sleep_until(at).await;} }, if deadline.is_some() => None,
         };
         let data = match next {
-            Some(Some(Ok(frame))) => {
-                if forward_trailers && frame.is_trailers() {
-                    if let Some(trailers) = frame.trailers_ref()
-                        && (expected.is_some_and(|n| n != acc.len() as u64)
-                            || hj_core::trailers::validate_trailers(trailers, 64 * 1024).is_err())
+            Some(Some(Ok(frame))) => match pulled_frame(frame, forward_trailers) {
+                Some(PulledFrame::Trailers(trailers)) => {
+                    if expected.is_some_and(|n| n != acc.len() as u64)
+                        || hj_core::trailers::validate_trailers(&trailers, MAX_TRAILERS).is_err()
                     {
                         let _ = resp.send(bad_gateway_for(parts));
                         return;
                     }
-                    first_trailers = Some(frame);
+                    first_trailers = Some(trailers);
                     Bytes::new()
-                } else {
-                    match frame.into_data() {
-                        Ok(d) if !d.is_empty() => {
-                            skipped_frames = 0;
-                            let total = acc.len().saturating_add(d.len());
-                            if expected.is_some_and(|n| total as u64 > n) {
-                                let _ = resp.send(bad_gateway_for(parts));
-                                return;
-                            }
-                            if total <= threshold {
-                                acc.extend_from_slice(&d);
-                                if pace && deadline.is_none() && expected != Some(total as u64) {
-                                    deadline = Some(
-                                        tokio::time::Instant::now()
-                                            + std::time::Duration::from_millis(1),
-                                    );
-                                }
-                                continue;
-                            }
-                            d
-                        }
-                        Ok(_) | Err(_) => {
-                            yield_after_skipped_frame(&mut skipped_frames).await;
-                            continue;
-                        }
-                    }
                 }
-            }
+                Some(PulledFrame::Data(d)) => {
+                    skipped_frames = 0;
+                    let total = acc.len().saturating_add(d.len());
+                    if expected.is_some_and(|n| total as u64 > n) {
+                        let _ = resp.send(bad_gateway_for(parts));
+                        return;
+                    }
+                    if total <= threshold {
+                        acc.extend_from_slice(&d);
+                        if pace && deadline.is_none() && expected != Some(total as u64) {
+                            deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_millis(1),
+                            );
+                        }
+                        continue;
+                    }
+                    d
+                }
+                None => {
+                    yield_after_skipped_frame(&mut skipped_frames).await;
+                    continue;
+                }
+            },
             Some(Some(Err(_))) => {
                 let _ = resp.send(bad_gateway_for(parts));
                 return;
@@ -2054,86 +2033,45 @@ async fn forward_stream(
             }
             None => Bytes::new(),
         };
-        if forward_trailers {
-            let length = declared_stream_len(&parts.headers);
-            let status = parts.status;
-            observe_response_head(&mut parts, status);
-            let in_hand = (acc.len() + data.len()) as u64;
-            let headers = strip_framing(parts.headers);
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
-            let _ = resp.send(BridgeResp {
-                suppress_h2_hints: parts
-                    .extensions
-                    .get::<hj_core::SuppressH2EarlyHints>()
-                    .is_some(),
-                completion: take_response_completion(&mut parts.extensions),
-                status,
-                headers,
-                shared_headers: None,
-                body: BridgeBody::Frames { rx, len: length },
-                bw_rate,
-            });
-            if acc.is_empty() {
-                hj_core::BODY_BUFS.give_buf(acc, hj_core::BODY_BUF_CAP);
-            } else if send_leased_frame(&tx, body_budget, http_body::Frame::data(freeze(acc)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if !data.is_empty()
-                && send_leased_frame(&tx, body_budget, http_body::Frame::data(data))
-                    .await
-                    .is_err()
-            {
-                return;
-            }
-            if let Some(trailers) = first_trailers {
-                let _ = send_leased_frame(&tx, body_budget, trailers).await;
-                return;
-            }
-            pump_frames(
-                s,
-                tx,
-                body_budget,
-                length.map(|n| n.saturating_sub(in_hand)),
-            )
-            .await;
-            return;
-        }
-        let status = parts.status;
-        observe_response_head(&mut parts, status);
         let in_hand = (acc.len() + data.len()) as u64;
         let len = declared_stream_len(&parts.headers)
             .filter(|declared| *declared >= in_hand && threshold != 0);
-        let headers = strip_framing(parts.headers);
-        let (tx, rrx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
-        let _ = resp.send(BridgeResp {
-            suppress_h2_hints: parts
-                .extensions
-                .get::<hj_core::SuppressH2EarlyHints>()
-                .is_some(),
-            completion: take_response_completion(&mut parts.extensions),
-            status,
-            headers,
-            shared_headers: None,
-            body: BridgeBody::Stream { rx: rrx, len },
+        let tx = start_stream(
+            parts,
+            resp,
             bw_rate,
-        });
+            STREAM_CHANNEL_DEPTH,
+            len,
+            forward_trailers,
+        );
         // Progressive replies already own their first frame. Skip creating
         // a Bytes owner and a second send future for the empty prefix.
         if acc.is_empty() {
             hj_core::BODY_BUFS.give_buf(acc, hj_core::BODY_BUF_CAP);
-        } else if send_leased_chunk(&tx, body_budget, freeze(acc))
+        } else if send_frame(&tx, body_budget, PulledFrame::Data(freeze(acc)))
             .await
             .is_err()
         {
             return;
         }
-        if send_leased_chunk(&tx, body_budget, data).await.is_err() {
+        if send_frame(&tx, body_budget, PulledFrame::Data(data))
+            .await
+            .is_err()
+        {
             return;
         }
-        pump_body_bounded(s, tx, body_budget, len.map(|n| n - in_hand)).await;
+        if let Some(trailers) = first_trailers {
+            let _ = send_frame(&tx, body_budget, PulledFrame::Trailers(trailers)).await;
+            return;
+        }
+        pump_stream(
+            s,
+            tx,
+            body_budget,
+            len.map(|n| n - in_hand),
+            forward_trailers,
+        )
+        .await;
         return;
     }
 }
@@ -2156,25 +2094,32 @@ pub(crate) fn declared_stream_len(headers: &http::HeaderMap) -> Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// Pump the remaining frames of a stream body into the chunk channel until EOF, an error
-/// (→ `Err(())` abort), or the drainer drops the receiver (client gone).
-async fn pump_body(
-    s: hj_core::StreamBody,
-    tx: mpsc::Sender<Result<Bytes, ()>>,
-    body_budget: &ResponseBudget,
-) {
-    pump_body_bounded(s, tx, body_budget, None).await;
+/// The largest trailer section passed on.
+const MAX_TRAILERS: usize = 64 * 1024;
+
+/// The part of a backend frame that is passed on. `None` is a frame without one: empty
+/// DATA, or a trailer section the response does not forward.
+fn pulled_frame(frame: http_body::Frame<Bytes>, forward_trailers: bool) -> Option<PulledFrame> {
+    match frame.into_data() {
+        Ok(data) => (!data.is_empty()).then_some(PulledFrame::Data(data)),
+        Err(frame) if forward_trailers => frame.into_trailers().ok().map(PulledFrame::Trailers),
+        Err(_) => None,
+    }
 }
 
-/// [`pump_body`] for a response sent with a `Content-Length`: exactly `remaining` more
-/// bytes go out. Anything the body yields beyond that is dropped, and a body that ends
-/// short is an abort (`Err(())`), so the client never takes a truncated download for a
-/// complete one.
-async fn pump_body_bounded(
+/// Pump the remaining frames of a stream body into the channel until EOF, an error (an
+/// abort), or the drainer drops the receiver (client gone).
+///
+/// `remaining` is what is left of a declared length, and exactly that many bytes go out. A
+/// body that ends short is an abort, so the client never takes a truncated download for a
+/// complete one. What a body yields beyond its length is dropped; one that forwards
+/// trailers is aborted instead, because its end is no longer where the trailers belong.
+async fn pump_stream(
     mut s: hj_core::StreamBody,
-    tx: mpsc::Sender<Result<Bytes, ()>>,
+    tx: mpsc::Sender<StreamItem>,
     body_budget: &ResponseBudget,
     mut remaining: Option<u64>,
+    forward_trailers: bool,
 ) {
     use http_body_util::BodyExt;
     let claim = body_budget.connection_share(FRAME_CLAIM);
@@ -2195,178 +2140,62 @@ async fn pump_body_bounded(
         if !claimed {
             return;
         }
-        let data = loop {
+        let mut frame = loop {
             let frame = tokio::select! {
                 frame = s.frame() => frame,
                 _ = tx.closed() => return,
             };
             match frame {
-                Some(Ok(frame)) => match frame.into_data() {
-                    Ok(d) if !d.is_empty() => {
+                Some(Ok(frame)) => match pulled_frame(frame, forward_trailers) {
+                    Some(frame) => {
                         skipped_frames = 0;
-                        break d;
+                        break frame;
                     }
-                    Ok(_) | Err(_) => yield_after_skipped_frame(&mut skipped_frames).await,
+                    None => yield_after_skipped_frame(&mut skipped_frames).await,
                 },
                 Some(Err(_)) => {
-                    permit.send(Err(()));
+                    permit.send(StreamItem::Abort);
                     return;
                 }
                 None => {
                     if remaining.is_some_and(|left| left > 0) {
-                        permit.send(Err(()));
+                        permit.send(StreamItem::Abort);
                     }
                     return;
                 }
             }
         };
-        let mut data = data;
         let mut last = false;
-        if let Some(left) = remaining.as_mut() {
-            if data.len() as u64 >= *left {
-                data.truncate(*left as usize);
+        match &mut frame {
+            PulledFrame::Data(data) => {
+                if let Some(left) = remaining.as_mut() {
+                    if forward_trailers && data.len() as u64 > *left {
+                        permit.send(StreamItem::Abort);
+                        return;
+                    }
+                    last = !forward_trailers && data.len() as u64 >= *left;
+                    data.truncate(usize::try_from(*left).unwrap_or(usize::MAX));
+                    *left -= data.len() as u64;
+                    if data.is_empty() {
+                        return;
+                    }
+                }
+            }
+            PulledFrame::Trailers(fields) => {
+                if remaining.is_some_and(|left| left != 0)
+                    || hj_core::trailers::validate_trailers(fields, MAX_TRAILERS).is_err()
+                {
+                    permit.send(StreamItem::Abort);
+                    return;
+                }
                 last = true;
             }
-            *left -= data.len() as u64;
         }
-        if data.is_empty() {
-            return;
-        }
-        if send_leased(permit, &tx, body_budget, lease, data)
+        if send_leased(permit, &tx, body_budget, lease, frame)
             .await
             .is_err()
             || last
         {
-            return;
-        }
-    }
-}
-
-async fn send_leased_frame(
-    tx: &mpsc::Sender<Result<StreamFrame, ()>>,
-    budget: &ResponseBudget,
-    frame: http_body::Frame<Bytes>,
-) -> Result<(), ()> {
-    let permit = tx.reserve().await.map_err(|_| ())?;
-    let bytes = if let Some(data) = frame.data_ref() {
-        data.len()
-    } else if let Some(trailers) = frame.trailers_ref() {
-        trailers
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
-            .sum::<usize>()
-            .saturating_mul(2)
-    } else {
-        permit.send(Err(()));
-        return Err(());
-    };
-    let mut lease = budget.lease();
-    if !lease.global.reserve(bytes as u64) {
-        permit.send(Err(()));
-        return Err(());
-    }
-    let claimed = tokio::select! {
-        result = lease.connection.reserve_wait(budget.connection_share(bytes as u64)) => result,
-        _ = tx.closed() => false,
-    };
-    if !claimed {
-        return Err(());
-    }
-    let envelope = match frame.into_data() {
-        Ok(data) => StreamFrame {
-            frame: http_body::Frame::data(leased_bytes(data, lease)),
-            trailer_lease: None,
-        },
-        Err(frame) => StreamFrame {
-            frame,
-            trailer_lease: Some(lease),
-        },
-    };
-    permit.send(Ok(envelope));
-    Ok(())
-}
-
-async fn pump_frames(
-    mut body: hj_core::StreamBody,
-    tx: mpsc::Sender<Result<StreamFrame, ()>>,
-    budget: &ResponseBudget,
-    mut remaining: Option<u64>,
-) {
-    use http_body_util::BodyExt;
-    let mut skipped = 0;
-    loop {
-        let Ok(permit) = tx.reserve().await else {
-            return;
-        };
-        let next = tokio::select! { value = body.frame() => value, _ = tx.closed() => return };
-        let frame = match next {
-            Some(Ok(frame)) => frame,
-            Some(Err(_)) => {
-                permit.send(Err(()));
-                return;
-            }
-            None => {
-                if remaining.is_some_and(|bytes| bytes != 0) {
-                    permit.send(Err(()));
-                }
-                return;
-            }
-        };
-        let terminal = frame.is_trailers();
-        let bytes = if let Some(data) = frame.data_ref() {
-            if data.is_empty() {
-                yield_after_skipped_frame(&mut skipped).await;
-                continue;
-            }
-            if let Some(left) = remaining.as_mut() {
-                if data.len() as u64 > *left {
-                    permit.send(Err(()));
-                    return;
-                }
-                *left -= data.len() as u64;
-            }
-            data.len()
-        } else if let Some(trailers) = frame.trailers_ref() {
-            if remaining.is_some_and(|bytes| bytes != 0)
-                || hj_core::trailers::validate_trailers(trailers, 64 * 1024).is_err()
-            {
-                permit.send(Err(()));
-                return;
-            }
-            trailers
-                .iter()
-                .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 64)
-                .sum::<usize>()
-                .saturating_mul(2)
-        } else {
-            permit.send(Err(()));
-            return;
-        };
-        let mut lease = budget.lease();
-        if !lease.global.reserve(bytes as u64) {
-            permit.send(Err(()));
-            return;
-        }
-        let claimed = tokio::select! {
-            result = lease.connection.reserve_wait(budget.connection_share(bytes as u64)) => result,
-            _ = tx.closed() => false,
-        };
-        if !claimed {
-            return;
-        }
-        let envelope = match frame.into_data() {
-            Ok(data) => StreamFrame {
-                frame: http_body::Frame::data(leased_bytes(data, lease)),
-                trailer_lease: None,
-            },
-            Err(frame) => StreamFrame {
-                frame,
-                trailer_lease: Some(lease),
-            },
-        };
-        permit.send(Ok(envelope));
-        skipped = 0;
-        if terminal {
             return;
         }
     }
@@ -2453,7 +2282,7 @@ where
 const PERSISTENT_BRIDGE_WORKERS: usize = 96;
 
 #[path = "bridge_turn.rs"]
-pub(crate) mod turns;
+mod turns;
 #[cfg(test)]
 use turns::BRIDGE_TURN;
 use turns::BridgeTurn;
@@ -2508,7 +2337,6 @@ where
         let (tx, rx) = flume::bounded::<BridgeReq>(per_shard_cap);
         senders.push(tx);
         shard_vec.push(WorkerShard {
-            ages: turn.bounded().then(|| Box::new(turns::Ages::new())),
             rx,
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
@@ -2521,7 +2349,6 @@ where
     let (finish, rx) = flume::bounded::<BridgeReq>(FINISHING_CAP);
     let finishing = Arc::new(Finishing {
         jobs: WorkerShard {
-            ages: None,
             rx,
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
@@ -2568,7 +2395,7 @@ where
                 }
             }
             loop {
-                turn.advance(&shards, &mut next, &runtime).await;
+                turn.begin_bridge_job(&runtime).await;
                 let job = if let Some(job) = take_next(&mut next) {
                     job
                 } else {
@@ -2583,17 +2410,14 @@ where
                     if let Some(job) = take_next(&mut next) {
                         job
                     } else {
-                        tokio::select! {
-                            biased;
-                            res = home_shard.rx.recv_async() => match res {
-                                Ok(job) => {
-                                    home_shard.taken(&job);
-                                    next = (home + 1) % shards.len();
-                                    job
-                                }
-                                Err(_) => break,
-                            },
-                            () = &mut notified => continue,
+                        match next_job(&home_shard.rx, notified).await {
+                            Some(Ok(job)) => {
+                                home_shard.taken();
+                                next = (home + 1) % shards.len();
+                                job
+                            }
+                            Some(Err(_)) => break,
+                            None => continue,
                         }
                     }
                 };
@@ -2606,7 +2430,6 @@ where
                 {
                     wake_spare_worker(&shards, home);
                 }
-                turn.claimed();
                 if job.resp.is_closed() {
                     continue;
                 }
@@ -2633,7 +2456,6 @@ where
                     (response, after_reply::take(request))
                 };
                 if let Some(response) = response {
-                    turn.response(&response);
                     forward_response_with_budget(response, resp, direct_file, &budget, &mut after)
                         .await;
                 }
@@ -2725,7 +2547,7 @@ where
             {
                 for shard in backlog_shards.iter() {
                     for job in shard.rx.drain() {
-                        shard.taken(&job);
+                        shard.taken();
                         drop(spill(job, &rt));
                     }
                 }
@@ -3212,7 +3034,6 @@ mod tests {
                 tls: None,
                 request_generation: None,
                 prepared_prefix: None,
-                queued_at: None,
                 trace: None,
                 lsapi_resume: None,
                 response_budget: connection_response_budget(),
@@ -3223,7 +3044,7 @@ mod tests {
             match resp.body {
                 BridgeBody::Full(b) => assert_eq!(&b[..], b"bridged /hello"),
                 BridgeBody::Stream { .. } => panic!("small response must stay Full"),
-                BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+                BridgeBody::File(_) => {
                     panic!("small response must not become File")
                 }
             }
@@ -3541,6 +3362,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .data()
             .unwrap();
         assert_eq!(chunk, "event after head");
         drop(feed);
@@ -3596,16 +3418,16 @@ mod tests {
         let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(12));
         let conn = one_connection(&budget);
         let (tx, mut rx) = mpsc::channel(8);
-        send_leased_chunk(&tx, &conn, Bytes::from(vec![1; 8]))
+        send_frame(&tx, &conn, PulledFrame::Data(Bytes::from(vec![1; 8])))
             .await
             .unwrap();
-        let data = rx.recv().await.unwrap().unwrap();
+        let data = rx.recv().await.unwrap().data().unwrap();
         let alias = data.slice(0..1);
         drop(data);
         assert_eq!(budget.in_flight(), 8);
         assert_eq!(conn.connection.in_flight(), 8);
         assert!(
-            send_leased_chunk(&tx, &conn, Bytes::from(vec![2; 8]))
+            send_frame(&tx, &conn, PulledFrame::Data(Bytes::from(vec![2; 8])))
                 .await
                 .is_err()
         );
@@ -3613,11 +3435,11 @@ mod tests {
         assert_eq!(budget.in_flight(), 0);
         assert_eq!(conn.connection.in_flight(), 0);
         assert!(
-            send_leased_chunk(&tx, &conn, Bytes::from(vec![3; 13]))
+            send_frame(&tx, &conn, PulledFrame::Data(Bytes::from(vec![3; 13])))
                 .await
                 .is_err()
         );
-        send_leased_chunk(&tx, &conn, Bytes::from(vec![4; 12]))
+        send_frame(&tx, &conn, PulledFrame::Data(Bytes::from(vec![4; 12])))
             .await
             .unwrap();
         assert_eq!(budget.in_flight(), 12);
@@ -3672,65 +3494,170 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_stream_queue_leaves_the_next_frame_with_the_upstream() {
-        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(8));
-        let conn = one_connection(&budget);
-        let (tx, mut rx) = mpsc::channel(1);
-        send_leased_chunk(&tx, &conn, Bytes::from(vec![0; 8]))
-            .await
-            .unwrap();
-        let alive = Arc::new(AtomicUsize::new(1));
-        let body = tracked_stream(&alive);
-        let pump = tokio::spawn({
-            let conn = conn.clone();
-            async move { pump_body(body, tx, &conn).await }
-        });
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
+        for trailers in [false, true] {
+            let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(8));
+            let conn = one_connection(&budget);
+            let (tx, mut rx) = mpsc::channel(1);
+            send_frame(&tx, &conn, PulledFrame::Data(Bytes::from(vec![0; 8])))
+                .await
+                .unwrap();
+            let alive = Arc::new(AtomicUsize::new(1));
+            let body = tracked_stream(&alive);
+            let pump = tokio::spawn({
+                let conn = conn.clone();
+                async move { pump_stream(body, tx, &conn, None, trailers).await }
+            });
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                alive.load(Ordering::SeqCst),
+                1,
+                "a full queue must not pull (and hold uncharged) the next upstream frame"
+            );
+            assert!(!pump.is_finished());
+            drop(rx.recv().await.unwrap().data().unwrap());
+            assert_eq!(&rx.recv().await.unwrap().data().unwrap()[..], b"overflow");
+            assert!(rx.recv().await.is_none());
+            pump.await.unwrap();
+            assert_eq!(alive.load(Ordering::SeqCst), 0);
+            assert_eq!(budget.in_flight(), 0);
+            assert_eq!(budget.rejected(), 0);
         }
-        assert_eq!(
-            alive.load(Ordering::SeqCst),
-            1,
-            "a full queue must not pull (and hold uncharged) the next upstream frame"
-        );
-        assert!(!pump.is_finished());
-        drop(rx.recv().await.unwrap().unwrap());
-        assert_eq!(&rx.recv().await.unwrap().unwrap()[..], b"overflow");
-        assert!(rx.recv().await.is_none());
-        pump.await.unwrap();
-        assert_eq!(alive.load(Ordering::SeqCst), 0);
-        assert_eq!(budget.in_flight(), 0);
-        assert_eq!(budget.rejected(), 0);
     }
 
     #[tokio::test]
     async fn stream_frame_refused_by_the_budget_is_released_and_aborts() {
-        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(8));
-        let mut hog = hj_core::budget::BodyBufferLease::new(budget.clone());
-        assert!(hog.reserve(8));
-        let (tx, mut rx) = mpsc::channel(1);
-        let alive = Arc::new(AtomicUsize::new(1));
+        for trailers in [false, true] {
+            let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(8));
+            let mut hog = hj_core::budget::BodyBufferLease::new(budget.clone());
+            assert!(hog.reserve(8));
+            let (tx, mut rx) = mpsc::channel(1);
+            let alive = Arc::new(AtomicUsize::new(1));
+            let conn = one_connection(&budget);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                pump_stream(tracked_stream(&alive), tx, &conn, None, trailers),
+            )
+            .await
+            .expect("a refused frame aborts instead of waiting for budget");
+            assert_eq!(
+                alive.load(Ordering::SeqCst),
+                0,
+                "the refused frame is freed"
+            );
+            assert!(rx.recv().await.unwrap().data().is_err());
+            assert!(rx.recv().await.is_none());
+            assert_eq!(budget.rejected(), 1);
+            assert_eq!(
+                conn.connection.in_flight(),
+                0,
+                "the refused frame's claim is freed"
+            );
+            drop(hog);
+            assert_eq!(budget.in_flight(), 0);
+        }
+    }
+
+    fn checksum(value: &'static str) -> http::HeaderMap {
+        let mut fields = http::HeaderMap::new();
+        fields.insert("x-checksum", http::HeaderValue::from_static(value));
+        fields
+    }
+
+    /// What a body of `data` frames and `trailers` becomes on the channel.
+    async fn pumped(
+        data: &[&'static str],
+        trailers: Option<http::HeaderMap>,
+        remaining: Option<u64>,
+        forward_trailers: bool,
+    ) -> Vec<String> {
+        use http_body_util::BodyExt;
+        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 20));
         let conn = one_connection(&budget);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            pump_body(tracked_stream(&alive), tx, &conn),
-        )
-        .await
-        .expect("a refused frame aborts instead of waiting for budget");
-        assert_eq!(
-            alive.load(Ordering::SeqCst),
-            0,
-            "the refused frame is freed"
-        );
-        assert!(rx.recv().await.unwrap().is_err());
-        assert!(rx.recv().await.is_none());
-        assert_eq!(budget.rejected(), 1);
-        assert_eq!(
-            conn.connection.in_flight(),
-            0,
-            "the refused frame's claim is freed"
-        );
-        drop(hog);
+        let (tx, mut rx) = mpsc::channel(8);
+        let body = VecStream {
+            frames: data.iter().map(|data| Bytes::from(*data)).collect(),
+            err_at_end: false,
+        }
+        .with_trailers(async move { trailers.map(Ok) })
+        .boxed();
+        pump_stream(body, tx, &conn, remaining, forward_trailers).await;
+        let mut items = Vec::new();
+        while let Some(item) = rx.recv().await {
+            items.push(match item {
+                StreamItem::Data(data) => String::from_utf8(data.to_vec()).unwrap(),
+                StreamItem::Trailers(trailers) => {
+                    assert!(budget.in_flight() > 0, "queued trailers are charged");
+                    format!("trailers {:?}", trailers.fields["x-checksum"])
+                }
+                StreamItem::Abort => "abort".into(),
+            });
+        }
         assert_eq!(budget.in_flight(), 0);
+        assert_eq!(conn.connection.in_flight(), 0);
+        items
+    }
+
+    #[tokio::test]
+    async fn a_stream_keeps_its_length_rules_with_and_without_trailers() {
+        let sum = || Some(checksum("ok"));
+        for (data, remaining, forwarded, plain) in [
+            (
+                &["ab", "", "cd"][..],
+                Some(4),
+                &["ab", "cd", "trailers \"ok\""][..],
+                &["ab", "cd"][..],
+            ),
+            (
+                &["ab", "cd"],
+                None,
+                &["ab", "cd", "trailers \"ok\""],
+                &["ab", "cd"],
+            ),
+            // Short: never taken for a complete body.
+            (&["ab"], Some(4), &["ab", "abort"], &["ab", "abort"]),
+            // Long: cut at the length, or refused if the end must carry trailers.
+            (&["ab", "cde"], Some(4), &["ab", "abort"], &["ab", "cd"]),
+            (&["abcde"], Some(4), &["abort"], &["abcd"]),
+            (&["a"], Some(0), &["abort"], &[]),
+        ] {
+            assert_eq!(pumped(data, sum(), remaining, true).await, forwarded);
+            assert_eq!(pumped(data, sum(), remaining, false).await, plain);
+        }
+        assert_eq!(pumped(&["ab"], None, Some(2), true).await, ["ab"]);
+        let mut forbidden = checksum("ok");
+        forbidden.insert("content-length", http::HeaderValue::from_static("2"));
+        assert_eq!(
+            pumped(&["ab"], Some(forbidden), None, true).await,
+            ["ab", "abort"]
+        );
+    }
+
+    /// An idle stream holds a claim and no frame, so the streams one HTTP/2 or HTTP/3
+    /// connection may open cannot exhaust its share while their backends say nothing.
+    #[tokio::test]
+    async fn idle_streams_leave_room_in_the_connections_share() {
+        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(1 << 30));
+        let conn = one_connection(&budget);
+        let mut streams = Vec::new();
+        for _ in 0..256 {
+            let (feed, body) = hj_core::channel::Channel::new(1);
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+            let conn = conn.clone();
+            let pump =
+                tokio::spawn(async move { pump_stream(body.boxed(), tx, &conn, None, true).await });
+            streams.push((feed, rx, pump));
+        }
+        wait_for_in_flight(&conn.connection, 256 * FRAME_CLAIM).await;
+        assert!(conn.connection.in_flight() <= CONNECTION_RESPONSE_MEM / 2);
+        assert_eq!(budget.in_flight(), 0);
+        for (feed, rx, pump) in streams {
+            drop(rx);
+            pump.await.unwrap();
+            drop(feed);
+        }
+        assert_eq!(conn.connection.in_flight(), 0);
     }
 
     fn forward_full(body: Body, budget: &ResponseBudget) -> PendingReply {
@@ -3986,10 +3913,7 @@ mod tests {
         path: &std::path::Path,
         len: u64,
         budget: &ResponseBudget,
-    ) -> (
-        tokio::task::JoinHandle<()>,
-        mpsc::Receiver<Result<Bytes, ()>>,
-    ) {
+    ) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<StreamItem>) {
         let response = http::Response::new(Body::File(hj_core::FileBody {
             path: path.to_path_buf(),
             file: None,
@@ -4002,7 +3926,10 @@ mod tests {
             let budget = budget.clone();
             async move { forward(response, tx, &budget).await }
         });
-        let BridgeBody::Stream { rx, len: Some(n) } = rx.await.unwrap().body else {
+        let BridgeBody::Stream {
+            rx, len: Some(n), ..
+        } = rx.await.unwrap().body
+        else {
             panic!("a large uncached file must stream with its length");
         };
         assert_eq!(n, len);
@@ -4019,23 +3946,10 @@ mod tests {
         .unwrap_or_else(|_| panic!("in_flight stuck at {} (want {n})", budget.in_flight()));
     }
 
-    async fn settled_in_flight(budget: &hj_core::budget::BodyBufferBudget) -> u64 {
-        let mut last = u64::MAX;
-        for _ in 0..200 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            let now = budget.in_flight();
-            if now == last && now != 0 {
-                return now;
-            }
-            last = now;
-        }
-        last
-    }
-
-    async fn drain_len(mut rx: mpsc::Receiver<Result<Bytes, ()>>) -> usize {
+    async fn drain_len(mut rx: mpsc::Receiver<StreamItem>) -> usize {
         let mut total = 0;
         while let Some(chunk) = rx.recv().await {
-            let chunk = chunk.expect("file stream must not abort");
+            let chunk = chunk.data().expect("file stream must not abort");
             assert!(chunk.iter().all(|&b| b == 0x5a));
             total += chunk.len();
         }
@@ -4053,7 +3967,12 @@ mod tests {
             let conn = one_connection(&budget);
             streams.push(start_file_stream(&path, LEN as u64, &conn).await);
         }
-        let pinned = settled_in_flight(&budget).await;
+        for (_, rx) in &streams {
+            while rx.len() < FILE_READ_AHEAD {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        let pinned = budget.in_flight();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(budget.in_flight(), pinned, "undrained streams stop reading");
         assert!(
@@ -4089,7 +4008,7 @@ mod tests {
         ));
         let (a_task, a_rx) = start_file_stream(&path, LEN as u64, &one_connection(&budget)).await;
         let (b_task, b_rx) = start_file_stream(&path, LEN as u64, &one_connection(&budget)).await;
-        assert_eq!(settled_in_flight(&budget).await, 2 * FILE_PIECE as u64);
+        wait_for_in_flight(&budget, 2 * FILE_PIECE as u64).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             tokio::join!(drain_len(a_rx), drain_len(b_rx))
@@ -4123,7 +4042,7 @@ mod tests {
         let mut pulled = Vec::new();
         for (_, rx) in &mut streams {
             if let Ok(chunk) = rx.try_recv() {
-                pulled.push(chunk.unwrap());
+                pulled.push(chunk.data().unwrap());
             }
         }
         assert!(!pulled.is_empty());
@@ -4198,7 +4117,7 @@ mod tests {
                     let Some(chunk) = rx.recv().await else {
                         break;
                     };
-                    let chunk = chunk.expect("file stream must not abort");
+                    let chunk = chunk.data().expect("file stream must not abort");
                     peak.fetch_max(conn.connection.in_flight(), Ordering::SeqCst);
                     total += chunk.len();
                     pending = Some(chunk);
@@ -4237,20 +4156,26 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut frames = vec![Bytes::new(); READY_FRAME_YIELD_INTERVAL + 1];
         frames.push(Bytes::from_static(b"payload"));
-        let mut pump = Box::pin(pump_body(frames_stream(frames), tx, &conn));
+        let mut pump = Box::pin(pump_stream(frames_stream(frames), tx, &conn, None, false));
 
         assert!(
             matches!(poll_once(pump.as_mut()), Poll::Pending),
             "a long ready empty run must yield before its payload"
         );
         pump.await;
-        assert_eq!(rx.recv().await.unwrap().unwrap(), "payload");
+        assert_eq!(rx.recv().await.unwrap().data().unwrap(), "payload");
         assert!(rx.recv().await.is_none());
 
         let (tx, mut rx) = mpsc::channel(8);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            pump_body(frames_stream(vec![Bytes::new(); 10_000]), tx, &conn),
+            pump_stream(
+                frames_stream(vec![Bytes::new(); 10_000]),
+                tx,
+                &conn,
+                None,
+                false,
+            ),
         )
         .await
         .expect("a finite empty run reaches EOF");
@@ -4271,15 +4196,19 @@ mod tests {
         let global = Arc::new(hj_core::budget::BodyBufferBudget::new(MIB as u64));
         let conn = connection_of(&global, FRAME_CLAIM);
         let (a_tx, mut a_rx) = mpsc::channel(8);
-        send_leased_chunk(&a_tx, &conn, Bytes::from(vec![1; FRAME_CLAIM as usize]))
-            .await
-            .unwrap();
+        send_frame(
+            &a_tx,
+            &conn,
+            PulledFrame::Data(Bytes::from(vec![1; FRAME_CLAIM as usize])),
+        )
+        .await
+        .unwrap();
         let alive = Arc::new(AtomicUsize::new(1));
         let (b_tx, mut b_rx) = mpsc::channel(8);
         let pump = tokio::spawn({
             let conn = conn.clone();
             let body = tracked_stream(&alive);
-            async move { pump_body(body, b_tx, &conn).await }
+            async move { pump_stream(body, b_tx, &conn, None, false).await }
         });
         for _ in 0..16 {
             tokio::task::yield_now().await;
@@ -4289,8 +4218,8 @@ mod tests {
             1,
             "a stream on a full connection must not pull its next upstream frame"
         );
-        drop(a_rx.recv().await.unwrap().unwrap());
-        assert_eq!(&b_rx.recv().await.unwrap().unwrap()[..], b"overflow");
+        drop(a_rx.recv().await.unwrap().data().unwrap());
+        assert_eq!(&b_rx.recv().await.unwrap().data().unwrap()[..], b"overflow");
         assert!(b_rx.recv().await.is_none());
         pump.await.unwrap();
         assert_eq!(conn.connection.in_flight(), 0);
@@ -4311,9 +4240,9 @@ mod tests {
         ]);
         let pump = tokio::spawn({
             let conn = conn.clone();
-            async move { pump_body(body, tx, &conn).await }
+            async move { pump_stream(body, tx, &conn, None, false).await }
         });
-        let first = rx.recv().await.unwrap().unwrap();
+        let first = rx.recv().await.unwrap().data().unwrap();
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -4324,10 +4253,10 @@ mod tests {
             "the second frame waits for its claim instead of being pulled"
         );
         drop(first);
-        let second = rx.recv().await.unwrap().unwrap();
+        let second = rx.recv().await.unwrap().data().unwrap();
         assert_eq!(second.len(), 200 * 1024);
         drop(second);
-        let third = rx.recv().await.unwrap().unwrap();
+        let third = rx.recv().await.unwrap().data().unwrap();
         assert_eq!(third.len(), 300 * 1024);
         assert_eq!(
             conn.connection.in_flight(),
@@ -4348,14 +4277,18 @@ mod tests {
         let global = Arc::new(hj_core::budget::BodyBufferBudget::new(MIB as u64));
         let conn = connection_of(&global, 128 * 1024);
         let (a_tx, mut a_rx) = mpsc::channel(8);
-        send_leased_chunk(&a_tx, &conn, Bytes::from(vec![1; 60 * 1024]))
-            .await
-            .unwrap();
+        send_frame(
+            &a_tx,
+            &conn,
+            PulledFrame::Data(Bytes::from(vec![1; 60 * 1024])),
+        )
+        .await
+        .unwrap();
         let (b_tx, mut b_rx) = mpsc::channel(8);
         let pump = tokio::spawn({
             let conn = conn.clone();
             let body = frames_stream(vec![Bytes::from(vec![2; 100 * 1024])]);
-            async move { pump_body(body, b_tx, &conn).await }
+            async move { pump_stream(body, b_tx, &conn, None, false).await }
         });
         for _ in 0..16 {
             tokio::task::yield_now().await;
@@ -4374,8 +4307,8 @@ mod tests {
             160 * 1024,
             "the pulled frame stays charged server-wide"
         );
-        drop(a_rx.recv().await.unwrap().unwrap());
-        let b = b_rx.recv().await.unwrap().unwrap();
+        drop(a_rx.recv().await.unwrap().data().unwrap());
+        let b = b_rx.recv().await.unwrap().data().unwrap();
         assert_eq!(b.len(), 100 * 1024);
         assert_eq!(conn.connection.in_flight(), 100 * 1024);
         drop(b);
@@ -4404,10 +4337,13 @@ mod tests {
         assert!(!Arc::ptr_eq(&ctx.response_budget, &other.response_budget));
         assert_eq!(ctx.response_budget.capacity(), CONNECTION_RESPONSE_MEM);
         let resp = bridge.dispatch(test_request(1), ctx.clone()).await.unwrap();
-        let BridgeBody::Stream { mut rx, len: None } = resp.body else {
+        let BridgeBody::Stream {
+            mut rx, len: None, ..
+        } = resp.body
+        else {
             panic!("an event stream is forwarded incrementally");
         };
-        let chunk = rx.recv().await.unwrap().unwrap();
+        let chunk = rx.recv().await.unwrap().data().unwrap();
         assert!(rx.recv().await.is_none());
         assert_eq!(ctx.response_budget.in_flight(), 1024);
         assert_eq!(other.response_budget.in_flight(), 0);
@@ -4473,10 +4409,10 @@ mod tests {
                     assert_eq!(reply.headers[http::header::CONTENT_LENGTH], "4");
                     assert_eq!(bytes, "DATA");
                 }
-                BridgeBody::Stream { mut rx, len } => {
+                BridgeBody::Stream { mut rx, len, .. } => {
                     assert!(!reply.headers.contains_key(http::header::CONTENT_LENGTH));
                     assert_eq!(len, Some(4));
-                    assert_eq!(rx.recv().await.unwrap().unwrap(), "DATA");
+                    assert_eq!(rx.recv().await.unwrap().data().unwrap(), "DATA");
                     assert!(rx.recv().await.is_none());
                 }
                 _ => panic!("unexpected direct egress"),
@@ -4551,12 +4487,12 @@ mod tests {
             !resp.headers.contains_key(http::header::CONTENT_LENGTH),
             "the transport frames the response from `len`, not from a copied header"
         );
-        let BridgeBody::Stream { mut rx, len } = resp.body else {
+        let BridgeBody::Stream { mut rx, len, .. } = resp.body else {
             panic!("a body over the threshold is streamed");
         };
         let (mut received, mut aborted) = (0u64, false);
         while let Some(item) = rx.recv().await {
-            match item {
+            match item.data() {
                 Ok(chunk) => received += chunk.len() as u64,
                 Err(()) => aborted = true,
             }
@@ -4682,10 +4618,10 @@ mod tests {
         }
     }
 
-    async fn drain(mut rx: mpsc::Receiver<Result<Bytes, ()>>) -> Result<Vec<u8>, ()> {
+    async fn drain(mut rx: mpsc::Receiver<StreamItem>) -> Result<Vec<u8>, ()> {
         let mut out = Vec::new();
         while let Some(item) = rx.recv().await {
-            out.extend_from_slice(&item?);
+            out.extend_from_slice(&item.data()?);
         }
         Ok(out)
     }
@@ -4718,7 +4654,7 @@ mod tests {
         match run_forward(r).await.body {
             BridgeBody::Full(b) => assert_eq!(&b[..], b"hello world"),
             BridgeBody::Stream { .. } => panic!("sub-threshold stream must buffer to Full"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("stream must not become File")
             }
         }
@@ -4759,7 +4695,7 @@ mod tests {
         let r = stream_resp(vec![big.clone(), tail.clone()], false, None);
         let resp = run_forward(r).await;
         match resp.body {
-            BridgeBody::Stream { rx, len } => {
+            BridgeBody::Stream { rx, len, .. } => {
                 assert_eq!(
                     len, None,
                     "a switched Body::Stream is chunked (no Content-Length)"
@@ -4770,7 +4706,7 @@ mod tests {
                 assert_eq!(&got[big.len()..], &tail[..]);
             }
             BridgeBody::Full(_) => panic!("over-threshold stream must switch to Stream"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("stream must not become File")
             }
         }
@@ -4809,11 +4745,11 @@ mod tests {
             .await
             .expect("head is sent before the backend finishes")
             .unwrap();
-        let BridgeBody::Stream { mut rx, len } = resp.body else {
+        let BridgeBody::Stream { mut rx, len, .. } = resp.body else {
             panic!("a progressive body streams");
         };
         assert_eq!(len, None);
-        assert_eq!(rx.recv().await.unwrap().unwrap(), "<head>");
+        assert_eq!(rx.recv().await.unwrap().data().unwrap(), "<head>");
         feed.send(Bytes::from_static(b"<body>")).await.unwrap();
         drop(feed);
         assert_eq!(drain(rx).await.unwrap(), b"<body>");
@@ -4828,12 +4764,12 @@ mod tests {
             Some("text/event-stream"),
         );
         match run_forward(r).await.body {
-            BridgeBody::Stream { rx, len } => {
+            BridgeBody::Stream { rx, len, .. } => {
                 assert_eq!(len, None);
                 assert_eq!(drain(rx).await.unwrap(), b"data: 1\n\n");
             }
             BridgeBody::Full(_) => panic!("SSE must stream immediately, not buffer"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => panic!("SSE must not become File"),
+            BridgeBody::File(_) => panic!("SSE must not become File"),
         }
     }
 
@@ -4892,16 +4828,16 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let BridgeBody::Stream { mut rx, len } = resp.body else {
+            let BridgeBody::Stream { mut rx, len, .. } = resp.body else {
                 panic!("expected streaming");
             };
             assert_eq!(len, Some(8));
-            assert_eq!(rx.recv().await.unwrap().unwrap().as_ref(), b"abcd");
+            assert_eq!(rx.recv().await.unwrap().data().unwrap().as_ref(), b"abcd");
             if !tail.is_empty() {
                 feed.send(Bytes::copy_from_slice(tail)).await.unwrap();
             }
             drop(feed);
-            let result = rx.recv().await.unwrap();
+            let result = rx.recv().await.unwrap().data();
             if tail.is_empty() {
                 assert!(result.is_err());
             } else {
@@ -4941,13 +4877,13 @@ mod tests {
             .await
             .expect("head is sent while the upstream is still producing")
             .unwrap();
-        let BridgeBody::Stream { mut rx, len } = resp.body else {
+        let BridgeBody::Stream { mut rx, len, .. } = resp.body else {
             panic!("a proxied unknown-length body streams");
         };
         assert_eq!(len, None);
-        assert_eq!(rx.recv().await.unwrap().unwrap(), "OggS-1");
+        assert_eq!(rx.recv().await.unwrap().data().unwrap(), "OggS-1");
         feed.send(Bytes::from_static(b"OggS-2")).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap(), "OggS-2");
+        assert_eq!(rx.recv().await.unwrap().data().unwrap(), "OggS-2");
         drop(feed);
         assert!(rx.recv().await.is_none());
         pump.await.unwrap();
@@ -5059,7 +4995,7 @@ mod tests {
         match resp.body {
             BridgeBody::Full(b) => assert_eq!(&b[..], b"upstream body truncated\n"),
             BridgeBody::Stream { .. } => panic!("pre-header error must be a buffered 502"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("stream error must not become File")
             }
         }
@@ -5077,7 +5013,7 @@ mod tests {
                 );
             }
             BridgeBody::Full(_) => panic!("over-threshold stream must switch to Stream"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("stream must not become File")
             }
         }
@@ -5104,7 +5040,7 @@ mod tests {
             .body(Body::File(f))
             .unwrap();
         match run_forward(resp).await.body {
-            BridgeBody::Stream { rx, len } => {
+            BridgeBody::Stream { rx, len, .. } => {
                 assert_eq!(
                     len,
                     Some(1 << 20),
@@ -5116,7 +5052,7 @@ mod tests {
                 );
             }
             BridgeBody::Full(_) => panic!("an uncached Body::File must stream via forward_file"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("non-direct forwarding must stream files")
             }
         }
@@ -5171,12 +5107,12 @@ mod tests {
             .body(Body::File(f))
             .unwrap();
         match run_forward(resp).await.body {
-            BridgeBody::Stream { rx, len } => {
+            BridgeBody::Stream { rx, len, .. } => {
                 assert_eq!(len, Some(data.len() as u64));
                 assert_eq!(drain(rx).await.expect("clean stream"), data);
             }
             BridgeBody::Full(_) => panic!("an uncached Body::File must stream via forward_file"),
-            BridgeBody::File(_) | BridgeBody::Frames { .. } => {
+            BridgeBody::File(_) => {
                 panic!("non-direct forwarding must stream files")
             }
         }
@@ -5217,7 +5153,10 @@ mod tests {
                     hj_core::budget::DEFAULT_BODY_BUFFER_MEM,
                 )));
                 let task = tokio::spawn(async move { forward(resp, tx, &budget).await });
-                let BridgeBody::Stream { rx, len: Some(n) } = reply.await.unwrap().body else {
+                let BridgeBody::Stream {
+                    rx, len: Some(n), ..
+                } = reply.await.unwrap().body
+                else {
                     panic!("an uncached file must stream with its length");
                 };
                 assert_eq!(n, len);
@@ -5229,11 +5168,115 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A worker woken for a job that a sibling has taken must still be woken for the next one.
+    #[test]
+    fn a_job_sent_while_a_robbed_worker_parks_again_is_not_left_behind() {
+        use std::task::Poll;
+        const ROUNDS: usize = 20_000;
+        let (tx, rx) = flume::bounded::<usize>(8);
+        let wake = tokio::sync::Notify::new();
+        let parked = AtomicUsize::new(0);
+        let sent = AtomicUsize::new(0);
+        let until = |counter: &AtomicUsize, round| {
+            let mut spins = 0u32;
+            while counter.load(Ordering::SeqCst) < round {
+                spins += 1;
+                if spins.is_multiple_of(1024) {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for round in 1..=ROUNDS {
+                    until(&parked, round);
+                    tx.send(0).unwrap();
+                    let stolen = rx.try_recv().is_ok();
+                    for _ in 0..round % 64 {
+                        std::hint::spin_loop();
+                    }
+                    if stolen {
+                        tx.send(round).unwrap();
+                    }
+                    sent.store(round, Ordering::SeqCst);
+                }
+            });
+            let mut left = 0;
+            for round in 1..=ROUNDS {
+                let woken = Arc::new(Woken::default());
+                let waker = std::task::Waker::from(Arc::clone(&woken));
+                let mut cx = std::task::Context::from_waker(&waker);
+                'parked: while rx.try_recv().is_err() {
+                    let notified = std::pin::pin!(wake.notified());
+                    let mut next = std::pin::pin!(next_job(&rx, notified));
+                    if next.as_mut().poll(&mut cx).is_ready() {
+                        break;
+                    }
+                    parked.store(round, Ordering::SeqCst);
+                    for spins in 1u32.. {
+                        if spins.is_multiple_of(1024) {
+                            std::thread::yield_now();
+                        }
+                        let all_sent = sent.load(Ordering::SeqCst) == round;
+                        if woken.0.swap(false, Ordering::SeqCst) {
+                            match next.as_mut().poll(&mut cx) {
+                                Poll::Ready(Some(_)) => break 'parked,
+                                Poll::Ready(None) => continue 'parked,
+                                Poll::Pending => {}
+                            }
+                        } else if all_sent {
+                            left += 1;
+                            break 'parked;
+                        }
+                    }
+                }
+                until(&sent, round);
+                while rx.try_recv().is_ok() {}
+            }
+            assert_eq!(left, 0, "jobs left in the queue of a parked worker");
+        });
+    }
+
+    /// Passed on by each worker that finds nothing, one wakeup would keep a shard awake for ever.
+    #[test]
+    fn a_steal_wakeup_ends_at_the_worker_that_finds_nothing() {
+        use std::task::{Context, Poll, Waker};
+        let (_tx, rx) = flume::bounded::<usize>(1);
+        let wake = tokio::sync::Notify::new();
+        let worker = || async {
+            let mut notified = std::pin::pin!(wake.notified());
+            notified.as_mut().enable();
+            next_job(&rx, notified).await
+        };
+        let (mut first, mut second) = (Box::pin(worker()), Box::pin(worker()));
+        let woken = [0; 2].map(|_| Arc::new(Woken::default()));
+        let wakers = woken.clone().map(Waker::from);
+        let mut cx = wakers.each_ref().map(Context::from_waker);
+        assert!(first.as_mut().poll(&mut cx[0]).is_pending());
+        assert!(second.as_mut().poll(&mut cx[1]).is_pending());
+
+        wake.notify_one();
+        assert!(woken[0].0.load(Ordering::SeqCst));
+        assert_eq!(first.as_mut().poll(&mut cx[0]), Poll::Ready(None));
+        assert!(!woken[1].0.load(Ordering::SeqCst), "passed on without need");
+        wake.notify_one();
+        assert!(woken[1].0.load(Ordering::SeqCst));
+        assert_eq!(second.as_mut().poll(&mut cx[1]), Poll::Ready(None));
+    }
+
     #[tokio::test]
     async fn pooled_queue_depth_is_restored_on_rejection_and_dequeue() {
         let (tx, rx) = flume::bounded(1);
         let shard = WorkerShard {
-            ages: Some(Box::new(turns::Ages::new())),
             rx,
             queued: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
@@ -5243,7 +5286,6 @@ mod tests {
         };
         let admission = BridgeAdmission::fixed(2);
         let create = |seq| BridgeReq {
-            age_slot: turns::NO_SLOT,
             counted: false,
             req: test_request(seq),
             ctx: test_ctx(),
@@ -5311,17 +5353,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pooled_bridge_yields_before_taking_another_batch() {
         let runtime = tokio::runtime::Handle::current().metrics();
-        let mut turn = BridgeTurn::configured(runtime.num_workers(), "4");
-        for _ in 0..3 {
-            for _ in turn.taken..BRIDGE_TURN {
+        let mut turn = BridgeTurn::Counted { taken: 0 };
+        for before in [0, 1, 1] {
+            for _ in before..BRIDGE_TURN {
                 let mut start = Box::pin(turn.begin_bridge_job(&runtime));
                 assert!(poll_once(start.as_mut()).is_ready());
             }
-            assert_eq!(turn.taken, BRIDGE_TURN);
             let mut start = Box::pin(turn.begin_bridge_job(&runtime));
             assert!(poll_once(start.as_mut()).is_pending());
             start.await;
-            assert_eq!(turn.taken, 1);
+            assert!(matches!(turn, BridgeTurn::Counted { taken: 1 }));
         }
     }
 
@@ -5356,7 +5397,6 @@ mod tests {
                 *waiting.lock().unwrap() = Some(rx);
                 let pool = bridge.workers.as_ref().unwrap();
                 let job = BridgeReq {
-                    age_slot: turns::NO_SLOT,
                     counted: false,
                     req: test_request(0),
                     ctx: test_ctx(),
@@ -5397,7 +5437,6 @@ mod tests {
             let (resp, rx) = reply_channel();
             pending.push(rx);
             let job = BridgeReq {
-                age_slot: turns::NO_SLOT,
                 counted: false,
                 req: test_request(id),
                 ctx: test_ctx(),
@@ -5696,7 +5735,6 @@ mod tests {
         fn send(&self, shard: usize, seq: usize) -> PendingReply {
             let (resp, reply) = reply_channel();
             let job = BridgeReq {
-                age_slot: turns::NO_SLOT,
                 counted: false,
                 req: test_request(seq),
                 ctx: test_ctx(),
@@ -5727,7 +5765,6 @@ mod tests {
         let submit = |seq| {
             let (resp, reply) = reply_channel();
             let job = BridgeReq {
-                age_slot: turns::NO_SLOT,
                 counted: false,
                 req: rendered_request(seq),
                 ctx: BridgeCtx {
@@ -5756,7 +5793,6 @@ mod tests {
         let permits = BridgeAdmission::fixed(8);
         for seq in 0..3 {
             let job = BridgeReq {
-                age_slot: turns::NO_SLOT,
                 counted: false,
                 req: rendered_request(seq),
                 ctx: BridgeCtx {
@@ -5777,7 +5813,7 @@ mod tests {
             .rx
             .try_iter()
             .map(|mut job| {
-                parked.pool.finishing.jobs.taken(&job);
+                parked.pool.finishing.jobs.taken();
                 let counted = job.counted;
                 Finishing::uncount(&mut job);
                 counted
@@ -5792,7 +5828,6 @@ mod tests {
         let (tx, rx) = flume::bounded(1);
         let queue = Finishing {
             jobs: WorkerShard {
-                ages: None,
                 rx,
                 queued: AtomicUsize::new(0),
                 idle: AtomicUsize::new(0),
@@ -5804,7 +5839,6 @@ mod tests {
         };
         let admission = BridgeAdmission::fixed(4);
         let job = || BridgeReq {
-            age_slot: turns::NO_SLOT,
             counted: false,
             req: rendered_request(0),
             ctx: BridgeCtx {
@@ -5916,6 +5950,65 @@ mod tests {
         wake_spare_worker(&fixture.pool.shards, 0);
         let _also_slow = fixture.send(1, 2);
         answered(leftover).await;
+    }
+
+    /// Three parked workers each have a job coming when three others finish and take those
+    /// jobs. Nobody was woken for a fourth, in the queue of a busy worker.
+    #[tokio::test]
+    async fn robbed_workers_look_at_every_queue_before_they_park_again() {
+        let first = Arc::new(tokio::sync::Semaphore::new(0));
+        let second = Arc::new(tokio::sync::Semaphore::new(0));
+        let admission = BridgeAdmission::fixed(8);
+        let budget = Arc::new(hj_core::budget::BodyBufferBudget::new(65536));
+        let bridge = spawn_pooled_on_current_with_budget(admission.clone(), budget.clone(), {
+            let (first, second) = (first.clone(), second.clone());
+            move |req: Request, _ctx: BridgeCtx| {
+                let (first, second) = (first.clone(), second.clone());
+                async move {
+                    match req.uri().path() {
+                        "/bridge-test/0" => {}
+                        "/bridge-test/1" => first.acquire().await.unwrap().forget(),
+                        "/bridge-test/2" => second.acquire().await.unwrap().forget(),
+                        _ => std::future::pending::<()>().await,
+                    }
+                    hj_core::text_response(http::StatusCode::OK, "ok")
+                }
+            }
+        });
+        let fixture = ParkedPool {
+            pool: bridge.workers.clone().unwrap(),
+            admission: admission.clone(),
+            budget,
+            _bridge: bridge.clone(),
+        };
+        fixture.settle(8).await;
+        // Workers 3 and 7 stay busy. Workers 4, 5 and 6 get two jobs each.
+        let mut held = vec![fixture.send(3, 9), fixture.send(7, 9)];
+        held.extend((4..7).map(|shard| fixture.send(shard, 1)));
+        fixture.settle(3).await;
+        held.extend((4..7).map(|shard| fixture.send(shard, 2)));
+        let active = || admission.gate.active.load(Ordering::SeqCst);
+        first.add_permits(3);
+        while active() != 5 {
+            tokio::task::yield_now().await;
+        }
+        // Past the end of their turn, they yield between the second job and the next look.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        second.add_permits(3);
+        while active() != 2 {
+            tokio::task::yield_now().await;
+        }
+
+        BRIDGE_SHARD_RR.with(|c| c.set(0));
+        let send = |seq| {
+            let mut reply = Box::pin(bridge.dispatch(test_request(seq), test_ctx()));
+            assert!(poll_once(reply.as_mut()).is_pending());
+            reply
+        };
+        let _slow = [send(9), send(9), send(9)];
+        let quick = send(0);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), quick).await;
+        assert!(reply.is_ok(), "a job waits beside parked workers");
     }
 
     /// The next parked worker can be one of the same shard.

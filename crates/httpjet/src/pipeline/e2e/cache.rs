@@ -949,7 +949,7 @@ async fn h2_early_miss_hands_off_decoded_bytes_and_still_runs_the_rewrite_chain(
     );
     assert!(matches!(
         prefix.as_deref(),
-        Some(PreparedPrefix::Decoded(_) | PreparedPrefix::Route(_))
+        Some(PreparedPrefix::Decoded(_))
     ));
     let response = super::handle_inner(
         state,
@@ -1162,16 +1162,6 @@ async fn cookieless_route_the_cache_cannot_hold_bridges_before_the_prefix() {
     let before = rewrites(&state);
     assert!(fast_serve_get(&state, "/threads/a.1/").await.is_none());
     assert!(rewrites(&state) > before, "off runs the prefix");
-    assert_eq!(reasons(&state)["early_cache_absent"], 0);
-
-    // Shadow: same path, the decision is only counted.
-    state
-        .early_bridge
-        .set_mode(crate::pipeline::early_bridge::Mode::Shadow);
-    let before = rewrites(&state);
-    assert!(fast_serve_get(&state, "/threads/a.2/").await.is_none());
-    assert!(rewrites(&state) > before, "shadow still runs the prefix");
-    assert_eq!(state.early_bridge.predicted_snapshot()[1].1, 1);
     assert_eq!(reasons(&state)["early_cache_absent"], 0);
 
     // On: nothing on-core can serve it, so it bridges without running the prefix.
@@ -1907,24 +1897,23 @@ async fn resident_range_rechecks_each_request_and_keeps_both_body_leases() {
         "127.0.0.1:80".parse().unwrap(),
         Proto::Http2,
     );
-    let serve =
-        async |req: &Request| super::fast_serve_uring(&state, LISTENER, &conn, req, false).await;
-    let range = request("bytes=2-5");
-    assert!(serve(&range).await.is_none());
+    let serve = async |value: &str| serve_on_core(&state, &conn, request(value)).await;
+    let range = "bytes=2-5";
+    assert!(serve(range).await.is_none());
     let first = run(&state, request("bytes=0-3")).await;
     assert_eq!(first.status(), 206);
     let etag = first.headers()[header::ETAG].clone();
-    assert!(serve(&range).await.is_none(), "no successful read yet");
+    assert!(serve(range).await.is_none(), "no successful read yet");
     let (tx, rx) = crate::uring::bridge::reply_channel();
     forward_response(first, tx, false).await;
     let first = rx.await.unwrap();
     if !matches!(first.body, BridgeBody::Full(_)) {
         // A filesystem without RWF_NOWAIT must leave dispatch unchanged.
-        assert!(serve(&range).await.is_none());
+        assert!(serve(range).await.is_none());
         std::fs::remove_dir_all(root).unwrap();
         return;
     }
-    let response = serve(&range).await.unwrap();
+    let response = serve(range).await.unwrap();
     assert_eq!(response.status(), 206);
     assert_eq!(response.headers()[header::ETAG], etag);
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
@@ -1947,29 +1936,25 @@ async fn resident_range_rechecks_each_request_and_keeps_both_body_leases() {
     direct.direct_file_egress = true;
     direct.proto = Proto::Http1;
     assert!(
-        super::fast_serve_uring(&state, LISTENER, &direct, &range, false)
+        serve_on_core(&state, &direct, request(range))
             .await
             .is_none()
     );
     let mut busy = conn.clone();
     busy.response_budget = Arc::new(hj_core::budget::BodyBufferBudget::new(3));
-    assert!(
-        super::fast_serve_uring(&state, LISTENER, &busy, &range, false)
-            .await
-            .is_none()
-    );
+    assert!(serve_on_core(&state, &busy, request(range)).await.is_none());
     assert_eq!(busy.response_budget.rejected(), 0);
     assert_eq!(state.body_budget.in_flight(), 0);
     for value in ["bytes=0-65536", "bytes=0-1,4-6", "bytes=1-0"] {
-        assert!(serve(&request(value)).await.is_none());
+        assert!(serve(value).await.is_none());
     }
     write_file("new.bin", b"abcdefghijk");
     std::fs::rename(root.join("new.bin"), root.join("movie.bin")).unwrap();
     let mut old = request("bytes=2-5");
     old.headers_mut().insert(header::IF_RANGE, etag);
-    assert!(serve(&old).await.is_none());
+    assert!(serve_on_core(&state, &conn, old).await.is_none());
     assert_eq!(
-        body_bytes(serve(&range).await.unwrap().into_body()),
+        body_bytes(serve(range).await.unwrap().into_body()),
         b"cdef"[..]
     );
     std::fs::remove_dir_all(root).unwrap();
@@ -2145,6 +2130,40 @@ async fn static_cache_promotion_reads_the_selected_descriptor_for_full_range_and
     );
 
     std::fs::remove_dir_all(root).ok();
+}
+
+/// A static file is kept in the static store, not in the page cache or its file tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_static_file_never_enters_the_page_cache() {
+    let root = temp_root("static-own-store");
+    std::fs::write(root.join("app.css"), vec![b'a'; 4096]).unwrap();
+    let tier = temp_root("static-own-store-tier");
+    let store = Arc::new(hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+        store_path: Some(tier.clone()),
+        max_disk_bytes: 8 << 20,
+        hot_mem_bytes: 8 << 20,
+        ..Default::default()
+    }));
+    store.load_from_disk(|_| {});
+    let state = build_state_inner(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        Some(store.clone()),
+        None,
+        |_| {},
+    );
+    for _ in 0..2 {
+        let response = run(&state, get(CANON_HOST, "/app.css", None)).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(body_bytes(response.into_body()).len(), 4096);
+    }
+    assert_eq!(state.static_cache.stats().entries, 1);
+    let pages = store.stats();
+    assert_eq!((pages.entries, pages.disk_bytes), (0, 0));
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(tier).unwrap();
 }
 
 /// Upstream that renders the RAW request-target it received, cacheable for 60 s — the shape of

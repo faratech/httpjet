@@ -92,7 +92,7 @@ pub(super) fn apply_set_env_scoped(
     query: &str,
     scope_basename: Option<&str>,
 ) -> Result<(), &'static str> {
-    apply_set_env_iter_with_headers_inner(
+    apply_set_env_iter_with_headers(
         ctx,
         chain.iter().map(AsRef::as_ref),
         req.method().as_str(),
@@ -100,42 +100,7 @@ pub(super) fn apply_set_env_scoped(
         path,
         query,
         scope_basename,
-        false,
     )
-}
-
-/// Evaluate only the cookie-independent `SetEnv`/`UnsetEnv` + non-`Cookie`
-/// `SetEnvIf` assignments for `prefix_memo::store` (runs at most once per 1 s TTL).
-pub(super) fn eval_non_cookie_set_env_scoped(
-    ctx_template: &ReqCtx,
-    chain: &[Arc<Htaccess>],
-    req: &Request,
-    path: &str,
-    query: &str,
-    scope_basename: Option<&str>,
-) -> Result<Vec<(String, String)>, &'static str> {
-    let mut scratch = ctx_template.clone();
-    scratch.env.clear();
-    // No rule can write this value, so one that touches the variable always shows.
-    scratch.set_env("HTTP_ACCEPT_ENCODING", "\0");
-    super::seed_server_env(&mut scratch);
-    let seeded = scratch.env.clone();
-    apply_set_env_iter_with_headers_inner(
-        &mut scratch,
-        chain.iter().map(AsRef::as_ref),
-        req.method().as_str(),
-        req.headers(),
-        path,
-        query,
-        scope_basename,
-        true,
-    )?;
-    // The caller replays only what follows the seeded entries, on top of a fresh seed. A
-    // rule that removed or changed one (`UnsetEnv HTTPS`) cannot be expressed that way.
-    if !scratch.env.starts_with(&seeded) {
-        return Err("SetEnv changes a server-seeded variable");
-    }
-    Ok(scratch.env.split_off(seeded.len()))
 }
 
 /// Merge the chain's `SetEnv`/`UnsetEnv` (mod_env) and then its `SetEnvIf`
@@ -149,31 +114,6 @@ pub(super) fn apply_set_env_iter_with_headers<'a, I>(
     path: &str,
     query: &str,
     scope_basename: Option<&str>,
-) -> Result<(), &'static str>
-where
-    I: Clone + Iterator<Item = &'a Htaccess>,
-{
-    apply_set_env_iter_with_headers_inner(
-        ctx,
-        chain,
-        method,
-        headers,
-        path,
-        query,
-        scope_basename,
-        false,
-    )
-}
-
-fn apply_set_env_iter_with_headers_inner<'a, I>(
-    ctx: &mut ReqCtx,
-    chain: I,
-    method: &str,
-    headers: &http::HeaderMap,
-    path: &str,
-    query: &str,
-    scope_basename: Option<&str>,
-    skip_cookie: bool,
 ) -> Result<(), &'static str>
 where
     I: Clone + Iterator<Item = &'a Htaccess>,
@@ -266,11 +206,7 @@ where
                 env_lookup: Some(HeaderLookup(&env_lookup)),
                 ..attrs
             };
-            if skip_cookie {
-                ht.eval_set_env_non_cookie(&attrs)?
-            } else {
-                ht.eval_set_env(&attrs)?
-            }
+            ht.eval_set_env(&attrs)?
         };
         for (k, v) in assignments {
             apply_env_assignment(ctx, k, v, "SetEnvIf");
@@ -829,7 +765,6 @@ fn apply_header(
 mod tests {
     use super::super::rewrite_glue::resolved_rel_path;
     use super::*;
-    use hj_rewrite::HeaderOp;
 
     #[test]
     fn expires_decision_attaches_only_to_static_cacheable_statuses() {
@@ -873,33 +808,8 @@ mod tests {
         }
     }
 
-    /// Fold a string [`HeaderOp`] through [`apply_header`], parsing its name here.
-    fn apply_header_op(resp: &mut Response, op: &HeaderOp) {
-        let Ok(name) = http::HeaderName::from_bytes(op.name().as_bytes()) else {
-            return;
-        };
-        if let HeaderOp::RegexEdit {
-            name: _,
-            value,
-            edit,
-            all,
-        } = op
-        {
-            edit.apply(resp.headers_mut(), &name, value, *all).unwrap();
-            return;
-        }
-        let (kind, value) = match op {
-            HeaderOp::Set { value, .. } => (HeaderOpKind::Set, value.as_str()),
-            HeaderOp::SetIfEmpty { value, .. } => (HeaderOpKind::SetIfEmpty, value.as_str()),
-            HeaderOp::Add { value, .. } => (HeaderOpKind::Add, value.as_str()),
-            HeaderOp::Append { value, .. } | HeaderOp::Edit { value, .. } => {
-                (HeaderOpKind::Append, value.as_str())
-            }
-            HeaderOp::Merge { value, .. } => (HeaderOpKind::Merge, value.as_str()),
-            HeaderOp::Unset { .. } => (HeaderOpKind::Unset, ""),
-            HeaderOp::RegexEdit { .. } => return,
-        };
-        apply_header(resp, kind, &name, value, None);
+    fn apply_op(resp: &mut Response, kind: HeaderOpKind, name: &str, value: &str) {
+        apply_header(resp, kind, &name.parse().unwrap(), value, None);
     }
 
     #[test]
@@ -937,13 +847,7 @@ mod tests {
         response
             .headers_mut()
             .append(http::header::SET_COOKIE, "second=b".parse().unwrap());
-        apply_header_op(
-            &mut response,
-            &HeaderOp::Append {
-                name: "Set-Cookie".into(),
-                value: "third=c".into(),
-            },
-        );
+        apply_op(&mut response, HeaderOpKind::Append, "Set-Cookie", "third=c");
         let cookies: Vec<_> = response
             .headers()
             .get_all(http::header::SET_COOKIE)
@@ -960,13 +864,7 @@ mod tests {
         response
             .headers_mut()
             .append("x-list", "second".parse().unwrap());
-        apply_header_op(
-            &mut response,
-            &HeaderOp::Edit {
-                name: "X-List".into(),
-                value: "third".into(),
-            },
-        );
+        apply_op(&mut response, HeaderOpKind::Append, "X-List", "third");
         assert_eq!(
             response.headers()["x-list"].as_bytes(),
             b"\xff, second, third"
@@ -980,19 +878,18 @@ mod tests {
             http::header::VARY,
             "Origin, Accept-Encoding".parse().unwrap(),
         );
-        let merge = |value: &str| HeaderOp::Merge {
-            name: "Vary".into(),
-            value: value.into(),
+        let merge = |resp: &mut Response, value: &str| {
+            apply_op(resp, HeaderOpKind::Merge, "Vary", value);
         };
-        apply_header_op(&mut response, &merge("Accept-Encoding"));
+        merge(&mut response, "Accept-Encoding");
         assert_eq!(response.headers()["vary"], "Origin, Accept-Encoding");
-        apply_header_op(&mut response, &merge("Cookie"));
+        merge(&mut response, "Cookie");
         assert_eq!(
             response.headers()["vary"],
             "Origin, Accept-Encoding, Cookie"
         );
         let mut empty = http::Response::new(hj_core::Body::Empty);
-        apply_header_op(&mut empty, &merge("Accept-Encoding"));
+        merge(&mut empty, "Accept-Encoding");
         assert_eq!(empty.headers()["vary"], "Accept-Encoding");
     }
 
@@ -1205,36 +1102,6 @@ mod tests {
         assert!(!access_deny_dir(&acl, docroot, "/assets/app.js"));
     }
 
-    /// A rule that removes the seeded `HTTPS` once made the routed-prefix memo's store
-    /// panic, and one that changes it was undone by the next hit.
-    #[test]
-    fn non_cookie_env_declines_rules_that_change_a_seeded_variable() {
-        let ctx = super::super::tests::bare_ctx_for_headers();
-        assert!(ctx.is_tls);
-        let req = http::Request::builder()
-            .uri("/page")
-            .body(hj_core::empty_incoming())
-            .unwrap();
-        let env_for = |rule: &str| {
-            let chain = [Arc::new(Htaccess::parse(rule).unwrap())];
-            eval_non_cookie_set_env_scoped(&ctx, &chain, &req, "/page", "", None)
-        };
-        assert_eq!(
-            env_for("SetEnv APP live\n").unwrap(),
-            [("APP".to_string(), "live".to_string())]
-        );
-        for rule in [
-            "UnsetEnv HTTPS\n",
-            "UnsetEnv HTTPS\nSetEnv APP live\n",
-            "SetEnvIf Request_URI ^/ !HTTPS\n",
-            "SetEnv HTTPS off\n",
-            "UnsetEnv HTTP_ACCEPT_ENCODING\n",
-            "SetEnv HTTP_ACCEPT_ENCODING identity\n",
-        ] {
-            assert!(env_for(rule).is_err(), "{rule:?}");
-        }
-    }
-
     #[test]
     fn seed_server_env_gates_hsts_on_tls_only() {
         // The live .htaccess: `Header set Strict-Transport-Security ... env=HTTPS`.
@@ -1319,52 +1186,23 @@ mod tests {
         );
 
         // Append concatenates onto every existing value.
-        apply_header_op(
-            &mut resp,
-            &HeaderOp::Append {
-                name: "Vary".into(),
-                value: "Accept-Encoding".into(),
-            },
-        );
+        apply_op(&mut resp, HeaderOpKind::Append, "Vary", "Accept-Encoding");
         assert_eq!(
             resp.headers().get("vary").unwrap(),
             "Accept, Origin, Accept-Encoding"
         );
 
         // Set replaces.
-        apply_header_op(
-            &mut resp,
-            &HeaderOp::Set {
-                name: "X-Cache".into(),
-                value: "HIT".into(),
-            },
-        );
+        apply_op(&mut resp, HeaderOpKind::Set, "X-Cache", "HIT");
         assert_eq!(resp.headers().get("x-cache").unwrap(), "HIT");
 
         // Add appends a new line (multi-valued).
-        apply_header_op(
-            &mut resp,
-            &HeaderOp::Add {
-                name: "Set-Cookie".into(),
-                value: "a=1".into(),
-            },
-        );
-        apply_header_op(
-            &mut resp,
-            &HeaderOp::Add {
-                name: "Set-Cookie".into(),
-                value: "b=2".into(),
-            },
-        );
+        apply_op(&mut resp, HeaderOpKind::Add, "Set-Cookie", "a=1");
+        apply_op(&mut resp, HeaderOpKind::Add, "Set-Cookie", "b=2");
         assert_eq!(resp.headers().get_all("set-cookie").iter().count(), 2);
 
         // Unset removes.
-        apply_header_op(
-            &mut resp,
-            &HeaderOp::Unset {
-                name: "X-Cache".into(),
-            },
-        );
+        apply_op(&mut resp, HeaderOpKind::Unset, "X-Cache", "");
         assert!(!resp.headers().contains_key("x-cache"));
     }
 
@@ -1409,44 +1247,44 @@ mod tests {
         assert_eq!(resp.headers().get("x-early").unwrap(), "late-only");
     }
 
-    /// The fold before #982, verbatim: every op's name and value parsed from strings.
-    fn legacy_apply_header_op(resp: &mut Response, op: &HeaderOp) {
+    /// The fold before #982: the name and value parsed from strings.
+    fn legacy_apply_header_op(
+        resp: &mut Response,
+        kind: HeaderOpKind,
+        name: &str,
+        value: &str,
+        edit: Option<&hj_rewrite::HeaderEdit>,
+    ) {
         use http::header::{HeaderName, HeaderValue};
-        let name = match HeaderName::from_bytes(op.name().as_bytes()) {
-            Ok(n) => n,
-            Err(_) => return,
-        };
+        let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
         let headers = resp.headers_mut();
-        match op {
-            HeaderOp::RegexEdit {
-                value, edit, all, ..
-            } => {
-                edit.apply(headers, &name, value, *all).unwrap();
+        match kind {
+            HeaderOpKind::Edit | HeaderOpKind::EditAll => {
+                let all = kind == HeaderOpKind::EditAll;
+                edit.unwrap().apply(headers, &name, value, all).unwrap();
             }
-            HeaderOp::Unset { .. } => {
+            HeaderOpKind::Unset => {
                 headers.remove(&name);
             }
-            HeaderOp::SetIfEmpty { value, .. } => {
+            HeaderOpKind::SetIfEmpty => {
                 if !headers.contains_key(&name)
                     && let Ok(v) = HeaderValue::from_str(value)
                 {
                     headers.insert(&name, v);
                 }
             }
-            HeaderOp::Set { value, .. } => {
+            HeaderOpKind::Set => {
                 if let Ok(v) = HeaderValue::from_str(value) {
                     headers.insert(&name, v);
                 }
             }
-            HeaderOp::Add { value, .. } => {
+            HeaderOpKind::Add => {
                 if let Ok(v) = HeaderValue::from_str(value) {
                     headers.append(&name, v);
                 }
             }
-            HeaderOp::Append { value, .. }
-            | HeaderOp::Edit { value, .. }
-            | HeaderOp::Merge { value, .. } => {
-                if matches!(op, HeaderOp::Merge { .. })
+            HeaderOpKind::Append | HeaderOpKind::Merge => {
+                if kind == HeaderOpKind::Merge
                     && headers.get_all(&name).iter().any(|v| {
                         v.as_bytes()
                             .split(|&b| b == b',')
@@ -1534,16 +1372,27 @@ mod tests {
                     .unwrap_or(request_path);
                 for status in [200, 301, 404, 500] {
                     let mut legacy = backend_response(status);
-                    for op in hj_rewrite::chain_response_headers(
+                    hj_rewrite::for_each_response_header_with_request(
                         chain.iter().map(AsRef::as_ref),
                         rel_path,
                         target,
                         request_path,
                         status,
                         &ctx.env,
-                    ) {
-                        legacy_apply_header_op(&mut legacy, &op);
-                    }
+                        None,
+                        |op| {
+                            if let hj_rewrite::PreparedResponseOp::Mutation(op) = op {
+                                let name = op.name.as_str();
+                                legacy_apply_header_op(
+                                    &mut legacy,
+                                    op.kind,
+                                    name,
+                                    &op.value,
+                                    op.edit,
+                                );
+                            }
+                        },
+                    );
                     let mut prepared = backend_response(status);
                     apply_response_headers_for_target(
                         &ctx,

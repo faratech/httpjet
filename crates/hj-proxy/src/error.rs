@@ -23,6 +23,9 @@ pub(crate) enum ProxyError {
     /// upstream's health: never counted toward its breaker.
     #[error("upstream dial share in use")]
     DialBusy,
+    /// The process-wide budget of concurrent dials is in use. Not counted either.
+    #[error("global proxy dial budget exhausted")]
+    DialBudget,
     #[error("{0}")]
     Other(String),
 }
@@ -40,7 +43,9 @@ impl ProxyError {
             | ProxyError::Handshake(_)
             | ProxyError::Request(_)
             | ProxyError::CircuitOpen => HandlerError::BadGateway(self.to_string()),
-            ProxyError::Other(_) => HandlerError::BadGateway(self.to_string()),
+            ProxyError::DialBudget | ProxyError::Other(_) => {
+                HandlerError::BadGateway(self.to_string())
+            }
             ProxyError::DialBusy => HandlerError::ServiceUnavailable,
         }
     }

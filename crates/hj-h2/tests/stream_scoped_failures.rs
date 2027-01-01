@@ -5,12 +5,12 @@
 use hj_core::Request;
 use hj_h2::frame::{self, FrameHeader};
 use hj_h2::hpack::Encoder;
-use hj_h2::server::{Config, serve};
+use hj_h2::server::Config;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod common;
-use common::read_frame;
+use common::{read_frame, serve};
 
 async fn collect_frames<R: AsyncReadExt + Unpin>(r: &mut R) -> Vec<(FrameHeader, Vec<u8>)> {
     let mut seen = Vec::new();
@@ -168,9 +168,13 @@ async fn non_token_header_name_is_a_stream_error() {
 
 #[tokio::test]
 async fn goaway_last_stream_id_never_increases_after_graceful_goaway() {
-    let service = |_req: Request| async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        hj_core::text_response(http::StatusCode::OK, "ok")
+    let (started, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let service = move |_req: Request| {
+        started.send(()).unwrap();
+        async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            hj_core::text_response(http::StatusCode::OK, "ok")
+        }
     };
     let (mut client, server) = tokio::io::duplex(64 * 1024);
     let tok = tokio_util::sync::CancellationToken::new();
@@ -190,9 +194,12 @@ async fn goaway_last_stream_id_never_increases_after_graceful_goaway() {
         &b,
     );
     client.write_all(&f).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    reached.recv().await.unwrap();
     tok.cancel();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut frames = Vec::new();
+    while goaway_ids(&frames).is_empty() {
+        frames.push(read_frame(&mut client).await.expect("a graceful GOAWAY"));
+    }
     // Stream 3 races the graceful GOAWAY(1); then a connection error (bad PING length).
     let mut f = Vec::new();
     let b = req_block(&mut enc, "GET", &[]);
@@ -205,7 +212,7 @@ async fn goaway_last_stream_id_never_increases_after_graceful_goaway() {
     );
     frame::write_frame(&mut f, frame::kind::PING, 0, 0, &[0; 7]);
     client.write_all(&f).await.unwrap();
-    let frames = collect_frames(&mut client).await;
+    frames.extend(collect_frames(&mut client).await);
     drop(client);
     let _ = srv.await;
     let ids = goaway_ids(&frames);

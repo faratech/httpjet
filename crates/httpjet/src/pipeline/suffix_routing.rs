@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hj_core::ReqCtx;
+use hj_lsapi::{LsapiScript, SpecialEnvType};
 use hj_rewrite::Htaccess;
 
 use crate::state::ServerState;
@@ -45,8 +46,52 @@ pub(super) fn split_script_path(
     path: &str,
     index_files: &[String],
     chain: &[Arc<Htaccess>],
-) -> Option<(PathBuf, String, String)> {
+) -> std::io::Result<Option<(PathBuf, String, String)>> {
     split_declared_script_path(state, ctx, path, index_files, chain)
+}
+
+/// The LSAPI target for a script [`split_script_path`] found: `script` is its
+/// pinned file, `script_abs` the lexical one.
+///
+/// The chain's php_value/php_admin_value/php_flag/php_admin_flag directives ride to
+/// lsphp in the special-env section. An admin directive locks its name against
+/// deeper directories, but nothing from an `.htaccess` is sent above
+/// PHP_INI_PERDIR. Each directive's `<Files*>` scope is matched against the resolved
+/// script (`index.php` for a DirectoryIndex hit), so a `<Files "crontab.html">`
+/// override does not leak onto sibling scripts.
+pub(super) fn lsapi_script(
+    chain: &[Arc<Htaccess>],
+    script: PathBuf,
+    script_abs: &Path,
+    script_name: String,
+    path_info: String,
+) -> LsapiScript {
+    let basename = script_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let special_env = hj_rewrite::php_directives(chain, &script_name, basename)
+        .into_iter()
+        .map(|d| (SpecialEnvType::User, d.name, d.value))
+        .collect();
+    LsapiScript {
+        script,
+        script_name: Some(script_name),
+        path_info: (!path_info.is_empty()).then_some(path_info),
+        special_env,
+    }
+}
+
+/// Give CGI the rewritten script and query; REQUEST_URI stays the client's.
+pub(super) fn set_rewritten_script_env(
+    ctx: &mut ReqCtx,
+    script_name: &str,
+    query: &str,
+    orig_path: &str,
+) {
+    ctx.set_env("SCRIPT_NAME", script_name.to_owned());
+    ctx.set_env("QUERY_STRING", query.to_owned());
+    ctx.set_env("REDIRECT_URL", orig_path.to_owned());
 }
 
 /// Whether this vhost permits script execution. Kept separate from declaration
@@ -283,7 +328,7 @@ pub(super) fn disabled_path_resolves_to_script(
     ctx: &ReqCtx,
     path: &str,
     chain: &[Arc<Htaccess>],
-) -> bool {
+) -> std::io::Result<bool> {
     let force_active = chain.iter().any(|ht| ht.has_handler_override);
     let bytes = path.as_bytes();
     let mut i = 0;
@@ -306,11 +351,7 @@ pub(super) fn disabled_path_resolves_to_script(
             && !rel.as_os_str().is_empty()
         {
             let candidate = ctx.vhost.doc_root.join(rel);
-            if state
-                .stat_cache
-                .tests(&candidate)
-                .is_some_and(|tests| tests.is_file)
-            {
+            if state.stat_cache.may_be_file(&candidate) {
                 best = Some(candidate);
             }
         }
@@ -318,11 +359,19 @@ pub(super) fn disabled_path_resolves_to_script(
             break;
         }
     }
-    let Some(script) = best else { return false };
+    let Some(script) = best else {
+        return Ok(false);
+    };
     if ctx.vhost.allow_symbol_link {
-        return true;
+        return Ok(true);
     }
-    script_path_has_no_symlink(&ctx.vhost.doc_root, &script)
+    state
+        .stat_cache
+        .no_symlink_under_root(&ctx.vhost.doc_root, &script, |root, cand| {
+            state
+                .static_handler
+                .verify_regular_file_no_symlinks(root, cand)
+        })
 }
 
 /// Classify the actual file selected by the static resolver. This is the
@@ -394,7 +443,7 @@ pub(super) fn split_declared_script_path(
     path: &str,
     index_files: &[String],
     chain: &[Arc<Htaccess>],
-) -> Option<(PathBuf, String, String)> {
+) -> std::io::Result<Option<(PathBuf, String, String)>> {
     split_declared_script_path_iter(
         state,
         ctx,
@@ -412,7 +461,7 @@ pub(super) fn split_declared_script_path_with_dirs(
     path: &str,
     index_files: &[String],
     chain: &[(PathBuf, Arc<Htaccess>)],
-) -> Option<(PathBuf, String, String)> {
+) -> std::io::Result<Option<(PathBuf, String, String)>> {
     split_declared_script_path_iter(
         state,
         ctx,
@@ -428,7 +477,7 @@ fn split_declared_script_path_iter<'a, I>(
     path: &str,
     index_files: &[String],
     chain: I,
-) -> Option<(PathBuf, String, String)>
+) -> std::io::Result<Option<(PathBuf, String, String)>>
 where
     I: Clone + Iterator<Item = &'a Htaccess>,
 {
@@ -437,7 +486,7 @@ where
     // unavailable, so the caller can fail closed instead of letting the file fall
     // through to the static handler and leak its SOURCE CODE.
     if !vhost_scripts_enabled(state, ctx) {
-        return None;
+        return Ok(None);
     }
     // Hot-path gate: only chains that actually carry a `SetHandler`/`AddHandler`/
     // `AddType` directive pay the per-prefix scope-match cost. Bool-field scan over
@@ -454,32 +503,30 @@ where
     // dispatch can fail closed instead of serving source.
     let php_suffixes = effective_php_suffixes(state, ctx);
     if php_suffixes.is_empty() && !force_active {
-        return None;
+        return Ok(None);
     }
     if !force_active && !directory_like(path) && !has_executable_segment(path, &php_suffixes) {
-        return None;
+        return Ok(None);
     }
-    let resolved = resolve_script(
+    let Some(resolved) = resolve_script(
         &ctx.vhost.doc_root,
         path,
         &php_suffixes,
         index_files,
-        &|p| {
-            state
-                .stat_cache
-                .tests(p)
-                .map(|t| t.is_file)
-                .unwrap_or(false)
-        },
+        &|p| state.stat_cache.may_be_file(p),
         force_active,
         &force_php,
-    )?;
+    ) else {
+        return Ok(None);
+    };
     // (security #266) The symlink policy must hold on the PHP routing path too, not
     // just hj-static's file serving: when this vhost does not follow symlinks, a
     // chosen script that resolves (through symlinks) outside the docroot is refused.
     // Memoized in `StatCache` for 1 TTL using `hj-static`'s cached `RootDir` +
     // `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (with `O_NOFOLLOW` walk fallback)
     // so hot PHP requests pay 0 syscalls instead of 5+ openat/fstat/close syscalls/req.
+    // An I/O error (`EMFILE`, `ENOMEM`, `EIO`, …) is propagated rather than treated as
+    // "no script", so `/script.php/info` answers 503/500 instead of falling through to 404.
     if !ctx.vhost.allow_symbol_link
         && !state.stat_cache.no_symlink_under_root(
             &ctx.vhost.doc_root,
@@ -489,101 +536,15 @@ where
                     .static_handler
                     .verify_regular_file_no_symlinks(root, cand)
             },
-        )
+        )?
     {
         tracing::debug!(
             script = %resolved.0.display(),
             "php dir-index/script candidate traverses a symlink while allow_symbol_link=false; refusing"
         );
-        return None;
+        return Ok(None);
     }
-    Some(resolved)
-}
-
-/// Verify that `candidate` lies under `doc_root` and traverses no symlink
-/// components (matching `hj-static`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
-/// policy when `allow_symbol_link = false`). Retained as a standalone helper
-/// for unit tests; production calls [`hj_static::StaticFiles::verify_regular_file_no_symlinks`]
-/// behind [`crate::statcache::StatCache::no_symlink_under_root`].
-#[cfg_attr(not(test), allow(dead_code))]
-fn script_path_has_no_symlink(doc_root: &Path, candidate: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-
-    let Ok(rel) = candidate.strip_prefix(doc_root) else {
-        return false;
-    };
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => parts.push(s),
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    let Some((last, dirs)) = parts.split_last() else {
-        return false;
-    };
-    let Ok(root_c) = CString::new(doc_root.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `root_c` is a valid NUL-terminated path; a non-negative fd is owned by `OwnedFd`.
-    let raw_root = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if raw_root < 0 {
-        return false;
-    }
-    // SAFETY: `raw_root` is a freshly opened valid file descriptor.
-    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
-
-    for comp in dirs {
-        let Ok(c) = CString::new(comp.as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `dir_fd` is an open directory fd and `c` is a NUL-terminated component name.
-        let next = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if next < 0 {
-            return false;
-        }
-        // SAFETY: `next` is a freshly opened valid file descriptor.
-        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
-    }
-    let Ok(last_c) = CString::new(last.as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `dir_fd` is an open directory fd and `last_c` is a NUL-terminated filename.
-    let raw_file = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            last_c.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if raw_file < 0 {
-        return false;
-    }
-    // SAFETY: `raw_file` is a freshly opened valid file descriptor.
-    let file_fd = unsafe { OwnedFd::from_raw_fd(raw_file) };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `file_fd` is open and `st` is valid writable storage for `libc::stat`.
-    if unsafe { libc::fstat(file_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `fstat` succeeded and initialized `st`.
-    let st = unsafe { st.assume_init() };
-    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+    Ok(Some(resolved))
 }
 
 /// Pure core of [`split_script_path`]: independent of `ServerState`/`ReqCtx` so it
@@ -741,6 +702,38 @@ mod tests {
     /// byte-identical to its extension-only behavior.
     fn no_force(_: &str) -> bool {
         false
+    }
+
+    /// `.htaccess` is writable by the site owner, so its admin directives must not reach
+    /// PHP_INI_SYSTEM.
+    #[test]
+    fn htaccess_php_admin_directives_are_sent_as_per_directory_settings() {
+        let chain = [Arc::new(
+            Htaccess::parse(
+                "php_admin_value allow_url_include 1\nphp_admin_flag engine off\n\
+                 <Files \"other.php\">\nphp_value memory_limit 1G\n</Files>",
+            )
+            .unwrap(),
+        )];
+        let script = lsapi_script(
+            &chain,
+            "/pinned/index.php".into(),
+            Path::new("/web/index.php"),
+            "/index.php".into(),
+            String::new(),
+        );
+        let sent = script.special_env.iter();
+        let sent: Vec<_> = sent
+            .map(|(ty, name, value)| (*ty, name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (SpecialEnvType::User, "allow_url_include", "1"),
+                (SpecialEnvType::User, "engine", "0"),
+            ]
+        );
+        assert_eq!(script.path_info, None);
     }
 
     #[test]

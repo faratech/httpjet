@@ -100,6 +100,12 @@ pub(crate) fn coarse_now() -> Instant {
     COARSE_NOW.with(|c| c.get().unwrap_or_else(Instant::now))
 }
 
+/// Put this core's clock to `at` until its sweeper sets it again.
+#[cfg(test)]
+pub(crate) fn set_coarse_now(at: Instant) {
+    COARSE_NOW.with(|c| c.set(Some(at)));
+}
+
 /// Reusable per-connection deadline slot: allocated once on first pending poll
 /// and updated in-place across keep-alive reads/writes without `TABLE` free-list
 /// churn or `Waker::clone`/`drop` when the same connection task re-arms it.
@@ -307,95 +313,6 @@ impl Drop for Slot {
     }
 }
 
-/// One write's deadline. Registered on the write's first pending poll and removed on
-/// drop.
-pub(crate) struct Deadline {
-    at: Instant,
-    slot: Option<usize>,
-}
-
-impl Deadline {
-    pub(crate) fn new(at: Instant) -> Self {
-        Deadline { at, slot: None }
-    }
-
-    /// Whether the sweeper found the deadline passed.
-    pub(crate) fn expired(&self) -> bool {
-        self.slot.is_some_and(|slot| {
-            TABLE.with(|t| {
-                t.borrow()
-                    .entries
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|e| e.expired)
-            })
-        })
-    }
-
-    /// The write is pending: wake `waker` once the deadline passes.
-    pub(crate) fn arm(&mut self, waker: &Waker) {
-        TABLE.with(|t| {
-            let mut t = t.borrow_mut();
-            if let Some(entry) = self
-                .slot
-                .and_then(|slot| t.entries.get_mut(slot))
-                .and_then(Option::as_mut)
-            {
-                if !entry.waker.will_wake(waker) {
-                    entry.waker = waker.clone();
-                }
-                return;
-            }
-            let entry = Some(Entry {
-                deadline: self.at,
-                waker: waker.clone(),
-                expired: false,
-                active: true,
-                armed_pos: UNARMED,
-            });
-            let free = t.free.pop();
-            let slot = match free.and_then(|slot| Some((slot, t.entries.get_mut(slot)?))) {
-                Some((slot, free)) => {
-                    *free = entry;
-                    slot
-                }
-                None => {
-                    t.entries.push(entry);
-                    t.entries.len() - 1
-                }
-            };
-            self.slot = Some(slot);
-            t.live += 1;
-            t.push_armed(slot);
-            t.note_deadline(self.at);
-            if !t.sweeping {
-                t.sweeping = true;
-                COARSE_NOW.with(|c| c.set(Some(Instant::now())));
-                monoio::spawn(sweep());
-            }
-        });
-    }
-}
-
-impl Drop for Deadline {
-    fn drop(&mut self) {
-        let Some(slot) = self.slot else {
-            return;
-        };
-        // The table outlives every Deadline on this thread except during thread teardown.
-        let _ = TABLE.try_with(|t| {
-            let mut t = t.borrow_mut();
-            if let Some(entry) = t.entries.get_mut(slot)
-                && let Some(old) = entry.take()
-            {
-                t.remove_armed_pos(old.armed_pos);
-                t.free.push(slot);
-                t.live -= 1;
-            }
-        });
-    }
-}
-
 async fn sweep() {
     loop {
         monoio::time::sleep(SWEEP_EVERY).await;
@@ -452,7 +369,8 @@ mod tests {
 
     async fn under(deadline: Duration, work: impl Future<Output = ()>) -> bool {
         let mut work = pin!(work);
-        let mut watch = Deadline::new(Instant::now() + deadline);
+        let at = Instant::now() + deadline;
+        let mut watch = Slot::default();
         std::future::poll_fn(|cx| {
             if watch.expired() {
                 return Poll::Ready(false);
@@ -460,7 +378,7 @@ mod tests {
             match work.as_mut().poll(cx) {
                 Poll::Ready(()) => Poll::Ready(true),
                 Poll::Pending => {
-                    watch.arm(cx.waker());
+                    watch.arm(at, cx.waker());
                     Poll::Pending
                 }
             }

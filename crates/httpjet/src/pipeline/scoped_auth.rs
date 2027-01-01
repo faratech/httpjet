@@ -1,11 +1,10 @@
 //! One auth boundary shared by requested, rewritten, and filesystem resources.
 
+use super::login_check::{self, Refusal};
 use super::*;
+use hj_core::HandlerError;
 use hj_rewrite::AuthRealm;
 
-// Bound work before spawn_blocking. The owned permit stays in the closure even
-// if the requesting future is cancelled, so queued/running verification counts.
-const AUTH_CONCURRENCY: usize = 8;
 /// Roots beyond the docroot where an `AuthUserFile` may live (`--auth-user-file-roots`),
 /// set once at startup.
 static EXTRA_AUTH_USER_FILE_ROOTS: std::sync::OnceLock<Vec<std::path::PathBuf>> =
@@ -21,191 +20,36 @@ fn auth_user_file_roots() -> Vec<std::path::PathBuf> {
         .cloned()
         .unwrap_or_default()
 }
-static AUTH_WORK: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(AUTH_CONCURRENCY)));
-static AUTH_QUEUE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
-pub(super) async fn auth_permit() -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
-    auth_permit_from(&AUTH_WORK, &AUTH_QUEUE).await
+
+/// The accounts of an `AuthUserFile`.
+#[derive(Debug, Clone)]
+struct UserFile {
+    path: std::path::PathBuf,
+    doc_root: std::path::PathBuf,
 }
 
-/// Verification workers one vhost may hold at once: a tenant realm with costly
-/// hashes (bcrypt cost 14 takes about a second) must leave workers for the rest.
-const AUTH_PER_VHOST: usize = AUTH_CONCURRENCY / 2;
-static AUTH_BY_VHOST: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Wait (as briefly as for a worker) for one of `vhost`'s verification shares.
-pub(super) async fn vhost_auth_share(
-    vhost: &str,
-) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
-    let shares = AUTH_BY_VHOST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(vhost.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(AUTH_PER_VHOST)))
-        .clone();
-    tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        shares.acquire_owned(),
-    )
-    .await
-    .map_err(|_| auth_busy())?
-    .map_err(|_| auth_busy())
-}
-async fn auth_permit_from(
-    work: &Arc<tokio::sync::Semaphore>,
-    queue: &Arc<tokio::sync::Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
-    let _queue = queue.clone().try_acquire_owned().map_err(|_| auth_busy())?;
-    tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        work.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| auth_busy())?
-    .map_err(|_| auth_busy())
-}
-const AUTH_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-/// Unverified attempts (failures plus those still in flight) one client may hold
-/// per window.
-const AUTH_RATE_ATTEMPTS: u32 = 32;
-const AUTH_RATE_CLIENTS: usize = 1024;
-/// A browser fetching a protected page's assets in parallel queues behind its own
-/// slot rather than failing; beyond this many it is refused.
-const AUTH_PENDING_PER_CLIENT: u32 = 16;
-const AUTH_CLIENT_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// The address a client is accounted under. An IPv6 host has its whole /64 to send
-/// from, so every address in one is the same client: rotating through them must not
-/// mint a fresh attempt allowance and verification slot each time.
-fn rate_key(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip.to_canonical() {
-        std::net::IpAddr::V6(v6) => {
-            std::net::IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into())
-        }
-        v4 => v4,
+impl UserFile {
+    fn open(&self) -> Result<std::fs::File, hj_rewrite::auth::AuthFileError> {
+        hj_rewrite::auth::open_user_file(&self.path, &self.doc_root, &auth_user_file_roots())
     }
 }
 
-/// Per-client Basic-auth accounting. An attempt is charged when admitted, before
-/// any work permit or hash, and refunded only when it authenticates. A client
-/// verifies one credential at a time, so it never holds more than one of the
-/// shared work permits.
-#[derive(Default)]
-pub(crate) struct AuthLimiter(std::sync::Mutex<AuthRate>);
-
-#[derive(Default)]
-struct AuthRate {
-    clients: std::collections::HashMap<std::net::IpAddr, ClientAttempts>,
-}
-
-struct ClientAttempts {
-    start: std::time::Instant,
-    attempts: u32,
-    pending: u32,
-    slot: Arc<tokio::sync::Semaphore>,
-}
-
-impl AuthRate {
-    /// Charge one attempt by `ip`; `None` refuses it. The returned slot admits one
-    /// verification per client at a time.
-    fn admit(
-        &mut self,
-        ip: std::net::IpAddr,
-        now: std::time::Instant,
-    ) -> Option<Arc<tokio::sync::Semaphore>> {
-        let ip = rate_key(ip);
-        self.clients.retain(|_, client| {
-            if now.duration_since(client.start) < AUTH_RATE_WINDOW {
-                return true;
-            }
-            client.start = now;
-            client.attempts = client.pending;
-            client.pending > 0
-        });
-        if !self.clients.contains_key(&ip) && self.clients.len() >= AUTH_RATE_CLIENTS {
-            // A full table evicts its stalest idle client instead of refusing every
-            // client it has not seen yet.
-            let idle = self
-                .clients
-                .iter()
-                .filter(|(_, client)| client.pending == 0)
-                .min_by_key(|(_, client)| client.start)
-                .map(|(ip, _)| *ip)?;
-            self.clients.remove(&idle);
-        }
-        let client = self.clients.entry(ip).or_insert_with(|| ClientAttempts {
-            start: now,
-            attempts: 0,
-            pending: 0,
-            slot: Arc::new(tokio::sync::Semaphore::new(1)),
-        });
-        if client.attempts >= AUTH_RATE_ATTEMPTS || client.pending >= AUTH_PENDING_PER_CLIENT {
-            return None;
-        }
-        client.attempts += 1;
-        client.pending += 1;
-        Some(client.slot.clone())
+impl login_check::Accounts for UserFile {
+    fn check(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> Result<Option<String>, hj_rewrite::auth::AuthFileError> {
+        hj_rewrite::auth::verify_credentials(&self.path, self.open()?, user, password)
     }
 
-    fn finish(&mut self, ip: std::net::IpAddr, verified: bool) {
-        if let Some(client) = self.clients.get_mut(&rate_key(ip)) {
-            client.pending = client.pending.saturating_sub(1);
-            if verified {
-                client.attempts = client.attempts.saturating_sub(1);
-            }
-        }
+    fn has(&self, user: &str, hash: &str) -> bool {
+        self.open()
+            .is_ok_and(|file| hj_rewrite::auth::user_has_hash(&self.path, file, user, hash))
     }
 }
 
-/// One admitted attempt. However the request ends, dropping it settles the
-/// charge: refunded if it authenticated, kept otherwise.
-pub(super) struct AuthAttempt {
-    limiter: Arc<AuthLimiter>,
-    ip: std::net::IpAddr,
-    slot: Arc<tokio::sync::Semaphore>,
-    verified: bool,
-}
-
-impl AuthAttempt {
-    pub(super) fn admit(limiter: &Arc<AuthLimiter>, ip: std::net::IpAddr) -> Option<Self> {
-        let slot = limiter
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .admit(ip, std::time::Instant::now())?;
-        Some(AuthAttempt {
-            limiter: limiter.clone(),
-            ip,
-            slot,
-            verified: false,
-        })
-    }
-
-    pub(super) fn authenticated(&mut self) {
-        self.verified = true;
-    }
-
-    pub(super) async fn client_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
-        tokio::time::timeout(AUTH_CLIENT_SLOT_WAIT, self.slot.clone().acquire_owned())
-            .await
-            .map_err(|_| auth_busy())?
-            .map_err(|_| auth_busy())
-    }
-}
-
-impl Drop for AuthAttempt {
-    fn drop(&mut self) {
-        self.limiter
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish(self.ip, self.verified);
-    }
-}
-fn auth_busy() -> Response {
+pub(super) fn auth_busy() -> Response {
     let mut response = error_page(StatusCode::SERVICE_UNAVAILABLE);
     response.headers_mut().insert(
         http::header::RETRY_AFTER,
@@ -250,12 +94,9 @@ where
     if !chain.clone().any(Htaccess::has_auth) {
         return Ok(());
     }
-    let lexical = ctx.vhost.doc_root.join(path.trim_start_matches('/'));
-    let canonical = ctx
-        .vhost
-        .doc_root
-        .canonicalize()
-        .ok()
+    let root = &ctx.vhost.doc_root;
+    let lexical = root.join(path.trim_start_matches('/'));
+    let canonical = checked(ctx, root, root.canonicalize())?
         .map(|root| root.join(path.trim_start_matches('/')));
     let names = [
         Some(lexical.to_string_lossy()),
@@ -291,36 +132,16 @@ where
         // Every named user pays the same hash and `Require user` applies after it,
         // so the response time does not reveal whom the realm admits.
         let member = realm.user_satisfies(&user);
-        let Some(mut attempt) = AuthAttempt::admit(&state.auth_limiter, ctx.client_ip) else {
-            return Err(auth_busy());
+        let accounts = UserFile {
+            path: realm.user_file.clone(),
+            doc_root: ctx.vhost.doc_root.clone(),
         };
-        let slot = attempt.client_slot().await?;
-        let share = vhost_auth_share(&ctx.vhost_name).await?;
-        let permit = auth_permit().await?;
-        let user_file = realm.user_file.clone();
-        let doc_root = ctx.vhost.doc_root.clone();
-        let roots = auth_user_file_roots();
-        let checked_user = user.clone();
-        let verdict = tokio::task::spawn_blocking(move || {
-            let _permits = (permit, slot, share);
-            let verdict =
-                hj_rewrite::auth::open_user_file(&user_file, &doc_root, &roots).and_then(|file| {
-                    hj_rewrite::auth::verify_credentials(&user_file, file, &checked_user, &password)
-                });
-            if member && matches!(verdict, Ok(true)) {
-                attempt.authenticated();
-            }
-            verdict
-        })
-        .await
-        .unwrap_or(Ok(false));
-        let valid = match verdict {
-            Ok(valid) => valid && member,
-            Err(error) => {
-                tracing::error!(request_id = %ctx.request_id, %error, "Basic auth refused");
-                return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
-            }
-        };
+        let valid = login_check::check(state, ctx, accounts, &user, &password, member)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::TooMany | Refusal::Busy => auth_busy(),
+                Refusal::Broken => error_page(StatusCode::INTERNAL_SERVER_ERROR),
+            })?;
         if valid {
             ctx.set_env(hj_lsapi::cgi::AUTH_USER_ENV, user);
             authenticated.push(realm);
@@ -395,9 +216,10 @@ async fn enforce_resource_under(
             request.method,
             &access_ctx,
         ),
-        Err(reason) => {
-            tracing::error!(request_id = %ctx.request_id, reason, "target SetEnvIf evaluation failed closed");
-            return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
+        Err(error) => {
+            let status = error.status();
+            tracing::error!(request_id = %ctx.request_id, status = status.as_u16(), cause = %error, "target SetEnvIf evaluation failed closed");
+            return Err(error_page(status));
         }
     };
     if denied {
@@ -454,11 +276,11 @@ impl LastEnforced {
         request_path: &str,
         authenticated: &mut Vec<AuthRealm>,
     ) -> Result<(), Response> {
-        if let Some(relative) = relative_to_doc_root(ctx, target) {
+        if let Some(relative) = relative_to_doc_root(ctx, target)? {
             let path = format!("/{}", relative.to_string_lossy());
             self.resource(state, ctx, request, &path, request_path, authenticated)
                 .await?;
-        } else if let Some((root, path)) = outside_context_root(ctx, target) {
+        } else if let Some((root, path)) = outside_context_root(ctx, target)? {
             enforce_resource_under(
                 state,
                 ctx,
@@ -478,43 +300,51 @@ impl LastEnforced {
 /// Apache `Alias` does. A file served from there is governed by the access files of
 /// that directory tree, which the URL-path chain under the docroot never reads.
 /// Returns the context's directory and the target's path beneath it.
-fn outside_context_root(ctx: &ReqCtx, target: &Path) -> Option<(PathBuf, String)> {
-    ctx.vhost
+fn outside_context_root(
+    ctx: &ReqCtx,
+    target: &Path,
+) -> Result<Option<(PathBuf, String)>, Response> {
+    let mut deepest: Option<(PathBuf, String)> = None;
+    let locations = ctx
+        .vhost
         .contexts
         .iter()
         .filter(|context| context.kind == hj_config::ContextKind::Static)
-        .filter_map(|context| context.location.as_deref())
-        .filter_map(|location| {
-            let relative = match target.strip_prefix(location) {
-                Ok(relative) => relative.to_path_buf(),
-                Err(_) => target
-                    .strip_prefix(location.canonicalize().ok()?)
-                    .ok()?
-                    .to_path_buf(),
-            };
+        .filter_map(|context| context.location.as_deref());
+    for location in locations {
+        let Some(relative) = relative_to(ctx, location, target)? else {
+            continue;
+        };
+        let (root, name) = if relative.as_os_str().is_empty() {
             // A context that names one file is governed by that file's directory.
-            if relative.as_os_str().is_empty() {
-                let root = location.parent()?.to_path_buf();
-                let name = location.file_name()?.to_string_lossy().into_owned();
-                return Some((root, format!("/{name}")));
-            }
-            Some((
-                location.to_path_buf(),
-                format!("/{}", relative.to_string_lossy()),
-            ))
-        })
-        .max_by_key(|(root, _)| root.as_os_str().len())
+            let (Some(root), Some(name)) = (location.parent(), location.file_name()) else {
+                continue;
+            };
+            (root, Path::new(name))
+        } else {
+            (location, relative.as_path())
+        };
+        if deepest
+            .as_ref()
+            .is_none_or(|(deepest, _)| root.as_os_str().len() >= deepest.as_os_str().len())
+        {
+            deepest = Some((root.to_path_buf(), format!("/{}", name.to_string_lossy())));
+        }
+    }
+    Ok(deepest)
 }
 
-fn relative_to_doc_root(ctx: &ReqCtx, target: &Path) -> Option<PathBuf> {
-    if let Ok(relative) = target.strip_prefix(&ctx.vhost.doc_root) {
-        return Some(relative.to_path_buf());
+fn relative_to_doc_root(ctx: &ReqCtx, target: &Path) -> Result<Option<PathBuf>, Response> {
+    relative_to(ctx, &ctx.vhost.doc_root, target)
+}
+
+/// The path of `target` beneath `root`, which may be reached through a symlink.
+fn relative_to(ctx: &ReqCtx, root: &Path, target: &Path) -> Result<Option<PathBuf>, Response> {
+    if let Ok(relative) = target.strip_prefix(root) {
+        return Ok(Some(relative.to_path_buf()));
     }
-    let canonical_root = ctx.vhost.doc_root.canonicalize().ok()?;
-    target
-        .strip_prefix(canonical_root)
-        .ok()
-        .map(Path::to_path_buf)
+    let real = checked(ctx, root, root.canonicalize())?;
+    Ok(real.and_then(|real| target.strip_prefix(real).ok().map(Path::to_path_buf)))
 }
 
 pub(super) async fn enforce_target(
@@ -540,7 +370,7 @@ pub(super) async fn enforce_listing_target(
     htaccess_enabled: bool,
 ) -> Result<(), Response> {
     let relative =
-        relative_to_doc_root(ctx, target).ok_or_else(|| error_page(StatusCode::FORBIDDEN))?;
+        relative_to_doc_root(ctx, target)?.ok_or_else(|| error_page(StatusCode::FORBIDDEN))?;
     if !htaccess_enabled {
         return Ok(());
     }
@@ -566,15 +396,11 @@ pub(super) fn static_candidates(
         None => (&ctx.vhost.doc_root, rel),
     };
     let lexical = root.join(rel);
-    if path.ends_with('/') && state.stat_cache.tests(&lexical).is_some_and(|t| t.is_dir) {
+    let is_dir = || matches!(state.stat_cache.tests(&lexical), Ok(Some(found)) if found.is_dir);
+    if path.ends_with('/') && is_dir() {
         for index in effective_index_files(state, ctx, chain) {
             let candidate = lexical.join(index);
-            if hj_static::safe_index_name(index)
-                && state
-                    .stat_cache
-                    .tests(&candidate)
-                    .is_some_and(|t| t.is_file)
-            {
+            if hj_static::safe_index_name(index) && state.stat_cache.may_be_file(&candidate) {
                 return vec![(format!("{path}{index}"), candidate)];
             }
         }
@@ -620,32 +446,22 @@ pub(super) fn target_has_auth(
 ) -> (bool, Option<std::time::Instant>) {
     // Called on rewritten `cur_path`, whose `<Files>`/`<FilesMatch>` scopes were NOT
     // evaluated by `access_policy(orig_path)`, so never skip `opened_target_policy`.
-    let policy = target_policy_inner(state, ctx, request, path, chain, false);
+    let policy = target_policy(state, ctx, request, path, chain, false);
     (policy.protected, policy.deadline)
 }
 
 /// [`target_has_auth`] with the memo verdict and the resolved targets. The access
 /// part reads `ctx.client_ip` and `ctx.env`, so call it after both are final.
-/// `orig_env_unchanged` may only be `true` when `path` is `orig_path` AND rewrite
-/// rules did not add/change any `[E=...]` env vars since `access_denied` ran.
+/// `env_settled` says that the caller already judged `path` by the access rules of `chain`,
+/// and that no variable those rules could read was set after that. A target that is the file
+/// at `path` itself is then not judged again.
 pub(super) fn target_policy(
     state: &ServerState,
     ctx: &ReqCtx,
     request: ResourceRequest<'_>,
     path: &str,
     chain: &[Arc<Htaccess>],
-    orig_env_unchanged: bool,
-) -> TargetPolicy {
-    target_policy_inner(state, ctx, request, path, chain, orig_env_unchanged)
-}
-
-fn target_policy_inner(
-    state: &ServerState,
-    ctx: &ReqCtx,
-    request: ResourceRequest<'_>,
-    path: &str,
-    chain: &[Arc<Htaccess>],
-    orig_already_checked: bool,
+    env_settled: bool,
 ) -> TargetPolicy {
     let mut policy = TargetPolicy {
         memo_ok: true,
@@ -659,20 +475,34 @@ fn target_policy_inner(
         return policy;
     }
     let indexes = effective_index_files(state, ctx, chain);
-    let script = split_script_path(state, ctx, path, indexes, chain);
+    let script = match split_script_path(state, ctx, path, indexes, chain) {
+        Ok(script) => script,
+        Err(_) => {
+            policy.protected = true;
+            return policy;
+        }
+    };
     let is_script = script.is_some();
     let candidates = if let Some((script, _, _)) = script {
         vec![(path.to_owned(), script)]
     } else {
         static_candidates(state, ctx, path, chain)
     };
-    let req_lexical = orig_already_checked.then(|| {
+    let req_lexical = env_settled.then(|| {
         ctx.vhost
             .doc_root
             .join(resolved_rel_path(path).trim_start_matches('/'))
     });
     for (_, lexical) in candidates {
-        let opened = opened_target(state, &lexical).ok();
+        let opened = match opened_target(state, &lexical).map_err(HandlerError::from_open) {
+            Ok(target) => Some(target),
+            // Its rules are unknown: dispatch() looks again, or says that it cannot.
+            Err(HandlerError::Io(_)) => {
+                policy.protected = true;
+                return policy;
+            }
+            Err(_) => None,
+        };
         let same_as_req = req_lexical
             .as_ref()
             .is_some_and(|rl| opened.as_ref() == Some(rl));
@@ -779,14 +609,26 @@ fn opened_target_policy(
     request_path: &str,
     target: &Path,
 ) -> Option<CheckedTarget> {
-    let (root, resource, url) = match relative_to_doc_root(ctx, target) {
-        Some(rel) => {
+    let found = match relative_to_doc_root(ctx, target) {
+        Ok(Some(rel)) => {
             let resource = format!("/{}", rel.to_string_lossy());
-            (ctx.vhost.doc_root.clone(), resource.clone(), resource)
+            let root = ctx.vhost.doc_root.clone();
+            Ok(Some((root, resource.clone(), resource)))
         }
-        None => {
-            let (root, resource) = outside_context_root(ctx, target)?;
-            (root, resource, request_path.to_owned())
+        Ok(None) => outside_context_root(ctx, target)
+            .map(|found| found.map(|(root, resource)| (root, resource, request_path.to_owned()))),
+        Err(refusal) => Err(refusal),
+    };
+    let (root, resource, url) = match found {
+        Ok(found) => found?,
+        // Its rules are unknown: dispatch() looks again, or says that it cannot.
+        Err(_) => {
+            return Some(CheckedTarget {
+                protected: true,
+                denied: false,
+                memo_ok: false,
+                until: std::time::Instant::now(),
+            });
         }
     };
     let (entries, until) = state.rewrite_cache.load_chain_with_dirs_and_deadline(
@@ -914,150 +756,10 @@ pub(super) async fn enforce_mapped_resources(
     for (resource, target) in static_candidates(state, ctx, path, chain) {
         last.resource(state, ctx, request, &resource, original, authenticated)
             .await?;
-        if let Ok(resolved) = opened_target(state, &target) {
+        if let Some(resolved) = checked_target(state, ctx, &target)? {
             last.target(state, ctx, request, &resolved, original, authenticated)
                 .await?;
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-    fn ip(text: &str) -> std::net::IpAddr {
-        text.parse().unwrap()
-    }
-
-    #[tokio::test]
-    async fn one_vhost_leaves_a_verification_worker_for_the_others() {
-        let mut held = Vec::new();
-        for _ in 0..AUTH_PER_VHOST {
-            held.push(vhost_auth_share("costly.example").await.ok().unwrap());
-        }
-        let started = std::time::Instant::now();
-        assert!(vhost_auth_share("costly.example").await.is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert!(vhost_auth_share("other.example").await.is_ok());
-        held.pop();
-        assert!(vhost_auth_share("costly.example").await.is_ok());
-    }
-
-    #[test]
-    fn auth_attempts_are_charged_before_verification_and_refunded_on_success() {
-        let mut rate = AuthRate::default();
-        let now = std::time::Instant::now();
-        let client = ip("192.0.2.1");
-        for _ in 0..AUTH_PENDING_PER_CLIENT {
-            assert!(rate.admit(client, now).is_some());
-        }
-        assert!(
-            rate.admit(client, now).is_none(),
-            "in-flight attempts count before any hash completes"
-        );
-        for _ in 0..AUTH_PENDING_PER_CLIENT {
-            rate.finish(client, false);
-        }
-        // Failures stay charged, and the IPv4-mapped form is the same client.
-        for _ in AUTH_PENDING_PER_CLIENT..AUTH_RATE_ATTEMPTS {
-            assert!(rate.admit(ip("::ffff:192.0.2.1"), now).is_some());
-            rate.finish(ip("::ffff:192.0.2.1"), false);
-        }
-        assert!(rate.admit(client, now).is_none());
-        let user = ip("192.0.2.2");
-        for _ in 0..4 * AUTH_RATE_ATTEMPTS {
-            assert!(rate.admit(user, now).is_some(), "successes are refunded");
-            rate.finish(user, true);
-        }
-        assert!(rate.admit(client, now + AUTH_RATE_WINDOW).is_some());
-    }
-
-    #[test]
-    fn ipv6_addresses_in_one_slash_64_are_one_client() {
-        let mut rate = AuthRate::default();
-        let now = std::time::Instant::now();
-        for n in 0..AUTH_RATE_ATTEMPTS {
-            let rotated = ip(&format!("2001:db8:1:2::{n:x}"));
-            assert!(rate.admit(rotated, now).is_some());
-            rate.finish(rotated, false);
-        }
-        assert!(
-            rate.admit(ip("2001:db8:1:2:ffff::1"), now).is_none(),
-            "a new address in the same /64 is the same client"
-        );
-        assert_eq!(rate.clients.len(), 1);
-        assert!(rate.admit(ip("2001:db8:1:3::1"), now).is_some());
-    }
-
-    #[test]
-    fn a_full_auth_table_does_not_lock_out_new_clients() {
-        let mut rate = AuthRate::default();
-        let now = std::time::Instant::now();
-        for n in 1..=AUTH_RATE_CLIENTS as u32 {
-            let client = std::net::IpAddr::V4(n.into());
-            for _ in 0..AUTH_RATE_ATTEMPTS {
-                assert!(rate.admit(client, now).is_some());
-                rate.finish(client, false);
-            }
-        }
-        assert_eq!(rate.clients.len(), AUTH_RATE_CLIENTS);
-        assert!(rate.admit(ip("198.51.100.1"), now).is_some());
-        assert!(rate.clients.len() <= AUTH_RATE_CLIENTS);
-        let tracked = *rate
-            .clients
-            .keys()
-            .find(|tracked| **tracked != ip("198.51.100.1"))
-            .unwrap();
-        assert!(
-            rate.admit(tracked, now).is_none(),
-            "a blocked client stays blocked"
-        );
-    }
-
-    #[test]
-    fn one_client_verifies_one_credential_at_a_time() {
-        let mut rate = AuthRate::default();
-        let now = std::time::Instant::now();
-        let first = rate.admit(ip("192.0.2.1"), now).unwrap();
-        let second = rate.admit(ip("::ffff:192.0.2.1"), now).unwrap();
-        let other = rate.admit(ip("192.0.2.9"), now).unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!Arc::ptr_eq(&first, &other));
-        assert_eq!(first.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn cancelled_verification_retains_its_work_reservation() {
-        let work = Arc::new(tokio::sync::Semaphore::new(1));
-        let queue = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = auth_permit_from(&work, &queue)
-            .await
-            .unwrap_or_else(|_| panic!("free work slot"));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-        let request = tokio::spawn(async move {
-            tokio::task::spawn_blocking(move || {
-                let _ = started_tx.send(());
-                let _ = release_rx.recv();
-                drop(permit);
-                let _ = finished_tx.send(());
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        request.abort();
-        let busy = auth_permit_from(&work, &queue).await.unwrap_err();
-        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(busy.headers()[http::header::RETRY_AFTER], "1");
-        let queued = queue.clone().try_acquire_owned().unwrap();
-        assert_eq!(
-            auth_permit_from(&work, &queue).await.unwrap_err().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        drop(queued);
-        release_tx.send(()).unwrap();
-        finished_rx.await.unwrap();
-        assert!(auth_permit_from(&work, &queue).await.is_ok());
-    }
 }

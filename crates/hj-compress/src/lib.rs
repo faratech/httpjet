@@ -666,7 +666,6 @@ impl Compress {
                         return;
                     }
                 };
-                let declared = resp.headers_mut().remove(CONTENT_LENGTH);
                 let stream = if proxied {
                     // #866 streams this body unbuffered; batching here would hold a
                     // sub-32 KiB burst until EOF (#889).
@@ -675,17 +674,6 @@ impl Compress {
                     stream.flush_fast_html()
                 } else if progressive {
                     stream.flush_first_when_idle()
-                } else {
-                    stream
-                };
-                static KNOWN_SIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let stream = if enc == Encoding::Zstd
-                    && *KNOWN_SIZE.get_or_init(|| {
-                        std::env::var_os("HJ_ZSTD_SIZE_HINT").is_some_and(|v| v == "1")
-                    })
-                    && let Some(bytes) = declared.and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                {
-                    stream.with_size_hint(bytes)
                 } else {
                     stream
                 };

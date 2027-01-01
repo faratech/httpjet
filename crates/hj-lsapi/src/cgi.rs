@@ -163,14 +163,24 @@ pub struct CgiEnvBuilder<'a> {
 /// A request header bound for lsphp's header block, with its well-known index
 /// slot resolved once: the name mapping and both builder passes all need it.
 pub(crate) struct WireField<'r> {
-    pub(crate) name: Cow<'r, str>,
+    pub(crate) name: &'r str,
     pub(crate) value: Cow<'r, str>,
     pub(crate) known: Option<usize>,
 }
 
+impl<'r> WireField<'r> {
+    fn new(name: &'r str, value: Cow<'r, str>) -> Self {
+        WireField {
+            name,
+            value,
+            known: crate::proto::known_header_index(name),
+        }
+    }
+}
+
 impl crate::proto::WireHeader for WireField<'_> {
     fn name(&self) -> &str {
-        &self.name
+        self.name
     }
     fn value(&self) -> &str {
         &self.value
@@ -191,8 +201,6 @@ impl crate::proto::WireHeader for WireField<'_> {
     }
 }
 
-/// Populate a caller-owned `Vec` with the CGI env entries using stack
-/// scratch, allowing repeated bodyless requests to reuse one TLS `Vec`.
 impl<'a> CgiEnvBuilder<'a> {
     pub fn new(script_filename: &'a Path) -> Self {
         CgiEnvBuilder {
@@ -278,60 +286,27 @@ impl<'a> CgiEnvBuilder<'a> {
     where
         'a: 'r,
     {
-        self.build_inner(req, ctx, content_length, None)
+        let mut env = Vec::with_capacity(24 + req.headers().len());
+        self.build_inner_into(req, ctx, content_length, None, &mut env, None);
+        env
     }
 
-    /// Populate a caller-owned `Vec` with the CGI env entries using stack
-    /// scratch, allowing repeated bodyless requests to reuse one TLS `Vec`.
-    pub fn build_with_content_length_scratch_into<'r>(
+    /// Fill caller-owned `Vec`s with the CGI env and the LSAPI header block of one request,
+    /// in one walk over its headers, formatting numbers and addresses into `scratch`.
+    pub(crate) fn build_with_headers_into<'r>(
         self,
         req: &'r Request,
         ctx: &'r ReqCtx,
         content_length: Option<&'r str>,
         scratch: &'r mut CgiStackScratch,
-        out: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
+        env: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
+        wire: &mut Vec<WireField<'r>>,
     ) where
         'a: 'r,
     {
-        out.clear();
-        let _ = self.build_inner_into(req, ctx, content_length, Some(scratch), out, false);
-    }
-
-    /// Like [`Self::build_with_content_length_scratch_into`], but omits the
-    /// invariant tail (`HTTP_ACCEPT_ENCODING`, `base_env`, `SERVER_PROTOCOL`,
-    /// `HTTPS`, `REQUEST_SCHEME`, `REDIRECT_STATUS`) when no inbound header or
-    /// `ctx.env` entry can interact with it, returning `true` so the caller can
-    /// append a pre-encoded static wire tail in one copy. Returns `false` if the
-    /// full env table was emitted into `out`.
-    pub fn build_prefix_for_preencoded_tail_into<'r>(
-        self,
-        req: &'r Request,
-        ctx: &'r ReqCtx,
-        content_length: Option<&'r str>,
-        scratch: &'r mut CgiStackScratch,
-        out: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
-    ) -> bool
-    where
-        'a: 'r,
-    {
-        out.clear();
-        self.build_inner_into(req, ctx, content_length, Some(scratch), out, true)
-    }
-
-    fn build_inner<'r>(
-        self,
-        req: &'r Request,
-        ctx: &'r ReqCtx,
-        content_length: Option<&'r str>,
-        scratch: Option<&'r mut CgiStackScratch>,
-    ) -> Vec<(Cow<'r, str>, Cow<'r, str>)>
-    where
-        'a: 'r,
-    {
-        let mut env: Vec<(Cow<'r, str>, Cow<'r, str>)> =
-            Vec::with_capacity(24 + req.headers().len());
-        let _ = self.build_inner_into(req, ctx, content_length, scratch, &mut env, false);
-        env
+        env.clear();
+        wire.clear();
+        self.build_inner_into(req, ctx, content_length, Some(scratch), env, Some(wire));
     }
 
     fn build_inner_into<'r>(
@@ -341,9 +316,8 @@ impl<'a> CgiEnvBuilder<'a> {
         content_length: Option<&'r str>,
         mut scratch: Option<&'r mut CgiStackScratch>,
         env: &mut Vec<(Cow<'r, str>, Cow<'r, str>)>,
-        skip_static_tail: bool,
-    ) -> bool
-    where
+        mut wire: Option<&mut Vec<WireField<'r>>>,
+    ) where
         'a: 'r,
     {
         let min_cap = 24 + req.headers().len();
@@ -535,13 +509,6 @@ impl<'a> CgiEnvBuilder<'a> {
             env.push((Cow::Borrowed("CONTENT_LENGTH"), Cow::Borrowed(cl)));
         }
 
-        // All request headers as HTTP_*. Content-Type/Length are intentionally
-        // duplicated here too (PHP & CGI both expect that). Iterate distinct header
-        // NAMES (`keys()`) and pull each name's values with `get_all` — the `http`
-        // HeaderMap already groups repeated headers, so this de-dups for free with
-        // NO per-request HashMap allocation (the former O(1) map only existed to
-        // avoid an O(n^2) linear scan over the env vec). `http_var_name` still runs
-        // once per distinct name; the common single-value header stays borrowed.
         const SEEN_AE: u8 = 1 << 0;
         const SEEN_PROTO: u8 = 1 << 1;
         const SEEN_HTTPS: u8 = 1 << 2;
@@ -560,119 +527,67 @@ impl<'a> CgiEnvBuilder<'a> {
         }
         let mut seen_flags: u8 = 0;
 
+        // All request headers as HTTP_*, and each of them in the LSAPI header block `wire`.
+        // Content-Type/Length are intentionally duplicated here too (PHP & CGI both expect
+        // that). The map yields the values of a repeated name one after the other.
         let mut have_host = false;
-        let headers_map = req.headers();
-        if headers_map.keys_len() == headers_map.len() {
-            // Fast path (no duplicate header names): iterate the flat HeaderMap
-            // entries directly with zero `get_all` hash lookups.
-            for (name, first_hv) in headers_map.iter() {
-                let nm = name.as_str();
-                if !header_forwardable(nm, ctx.forwarding_trusted) {
-                    continue;
-                }
-                if content_length.is_some() && name == http::header::CONTENT_LENGTH {
-                    continue;
-                }
-                if self.header_block && header_block_registers_copy(nm) {
-                    continue;
-                }
-                let first: Cow<'r, str> = match first_hv.to_str() {
-                    Ok(v) => Cow::Borrowed(v),
-                    Err(_) => Cow::Owned(String::from_utf8_lossy(first_hv.as_bytes()).into_owned()),
-                };
-                let is_host = nm.eq_ignore_ascii_case("host");
-                let value: Cow<'r, str> = if is_host {
-                    match first {
-                        Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
-                        Cow::Owned(s) => {
-                            host_without_default_port(&s, ctx.is_tls).to_owned().into()
-                        }
-                    }
-                } else {
-                    first
-                };
-                have_host |= is_host;
-                if nm.eq_ignore_ascii_case("accept-encoding") {
-                    seen_flags |= SEEN_AE;
-                }
-                env.push((http_var_name(nm), value));
+        let mut headers = req.headers().iter().peekable();
+        while let Some((name, first)) = headers.next() {
+            let nm = name.as_str();
+            // A synthesized concrete length replaces every inbound Content-Length, malformed
+            // and repeated values included: it is added below.
+            if !header_forwardable(nm, ctx.forwarding_trusted)
+                || (content_length.is_some() && *name == http::header::CONTENT_LENGTH)
+            {
+                continue;
             }
-        } else {
-            for name in headers_map.keys() {
-                let nm = name.as_str();
-                if !header_forwardable(nm, ctx.forwarding_trusted) {
-                    continue;
+            let mut to_wire = |value: &Cow<'r, str>| {
+                if let Some(wire) = wire.as_deref_mut() {
+                    wire.push(WireField::new(nm, value.clone()));
                 }
-                // A buffered chunked request has a synthesized concrete length.
-                // Ignore every inbound Content-Length value (including malformed or
-                // repeated values) and add the authoritative override below.
-                if content_length.is_some() && name == http::header::CONTENT_LENGTH {
-                    continue;
-                }
-                // Accept both UTF-8 and raw bytes (obs-text per RFC 7230). Borrow the
-                // common UTF-8 case (zero-alloc); only a non-UTF-8 value (lossy) or a
-                // repeated header allocates — restoring the pre-43a5aa7 borrow-first path
-                // that the "lossy-only" rewrite regressed to a Vec<String>+clone per header
-                // on every PHP request (#130).
-                let mut values = headers_map.get_all(name).iter();
-                let Some(first_hv) = values.next() else {
-                    continue;
+            };
+            let mut value = header_text(first);
+            to_wire(&value);
+            // Drop the scheme-default port from HTTP_HOST so it matches SERVER_NAME and
+            // XenForo's port-less boardUrl (else a `:443` host triggers an XF canonical 301
+            // the page cache mistakes for a self-redirect).
+            let is_host = *name == http::header::HOST;
+            if is_host {
+                value = match value {
+                    Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
+                    Cow::Owned(s) => Cow::Owned(host_without_default_port(&s, ctx.is_tls).into()),
                 };
-                let second_hv = values.next();
-                if second_hv.is_none() && self.header_block && header_block_registers_copy(nm) {
-                    continue;
-                }
-                let first: Cow<'r, str> = match first_hv.to_str() {
-                    Ok(v) => Cow::Borrowed(v),
-                    Err(_) => Cow::Owned(String::from_utf8_lossy(first_hv.as_bytes()).into_owned()),
-                };
-                let is_host = nm.eq_ignore_ascii_case("host");
-                // Drop the scheme-default port from HTTP_HOST so it matches SERVER_NAME
-                // and XenForo's port-less boardUrl (else a `:443` host triggers an XF
-                // canonical 301 the page cache mistakes for a self-redirect).
-                let first: Cow<'r, str> = if is_host {
-                    match first {
-                        Cow::Borrowed(s) => Cow::Borrowed(host_without_default_port(s, ctx.is_tls)),
-                        Cow::Owned(s) => {
-                            host_without_default_port(&s, ctx.is_tls).to_owned().into()
-                        }
-                    }
-                } else {
-                    first
-                };
-                // Common case: a single value -> use as-is (borrowed). Repeated header
-                // -> join with ", " like CGI does (allocates only then).
-                let value: Cow<'r, str> = match second_hv {
-                    None => first,
-                    Some(second_hv) => {
-                        // Cookie crumbs join with `; ` (RFC 9113 §8.2.3), the form every
-                        // cookie parser splits on (#671).
-                        let sep = if nm.eq_ignore_ascii_case("cookie") {
-                            "; "
-                        } else {
-                            ", "
-                        };
-                        let mut joined = String::with_capacity(first.len() + 8);
-                        joined.push_str(&first);
-                        for hv in std::iter::once(second_hv).chain(values) {
-                            joined.push_str(sep);
-                            match hv.to_str() {
-                                Ok(v) => joined.push_str(v),
-                                Err(_) => joined.push_str(&String::from_utf8_lossy(hv.as_bytes())),
-                            }
-                        }
-                        Cow::Owned(joined)
-                    }
-                };
-                have_host |= is_host;
-                if nm.eq_ignore_ascii_case("accept-encoding") {
-                    seen_flags |= SEEN_AE;
-                }
-                env.push((http_var_name(nm), value));
             }
+            // A repeated header is joined like CGI does. Cookie crumbs join with `; `
+            // (RFC 9113 §8.2.3), the form every cookie parser splits on (#671).
+            let mut repeated = false;
+            while let Some((_, next)) = headers.next_if(|(next, _)| *next == name) {
+                repeated = true;
+                let next = header_text(next);
+                to_wire(&next);
+                let separator = if *name == http::header::COOKIE {
+                    "; "
+                } else {
+                    ", "
+                };
+                let joined = value.to_mut();
+                joined.push_str(separator);
+                joined.push_str(&next);
+            }
+            if !repeated && self.header_block && header_block_registers_copy(nm) {
+                continue;
+            }
+            have_host |= is_host;
+            if *name == http::header::ACCEPT_ENCODING {
+                seen_flags |= SEEN_AE;
+            }
+            env.push((http_var_name(nm), value));
         }
-        if let Some(cl) = content_length {
-            env.push((Cow::Borrowed("HTTP_CONTENT_LENGTH"), Cow::Borrowed(cl)));
+        if let Some(length) = content_length {
+            env.push((Cow::Borrowed("HTTP_CONTENT_LENGTH"), Cow::Borrowed(length)));
+            if let Some(wire) = wire {
+                wire.push(WireField::new("content-length", Cow::Borrowed(length)));
+            }
         }
 
         // HTTP/2 and HTTP/3 clients send the `:authority` pseudo-header instead of a
@@ -720,33 +635,19 @@ impl<'a> CgiEnvBuilder<'a> {
 
         // Env set by rewrite [E=...] flags (exposed as $_SERVER in PHP too).
         // Borrowed from `ctx.env` (lives as long as `ctx`).
-        let mut any_ctx_env_kept = false;
         for (k, v) in &ctx.env {
             if k == AUTH_USER_ENV {
-                any_ctx_env_kept = true;
                 upsert(env, Cow::Borrowed("REMOTE_USER"), Cow::Borrowed(v.as_str()));
                 upsert(env, Cow::Borrowed("AUTH_TYPE"), Cow::Borrowed("Basic"));
                 continue;
             }
             if ctx_env_override_denied(k) || k == "HTTP_ACCEPT_ENCODING" {
-                // `HTTP_ACCEPT_ENCODING` is always forced to `"identity"` below
-                // (and in `PreencodedEnvTail`), so skipping the real value
-                // snapshotted in `ctx.env` for `hj-compress` keeps the
-                // pre-encoded tail active on ~99.9% of requests.
+                // `HTTP_ACCEPT_ENCODING` is always forced to `"identity"` below; the
+                // real value snapshotted in `ctx.env` is for `hj-compress`.
                 continue;
             }
-            any_ctx_env_kept = true;
             seen_flags |= special_env_bit(k);
             upsert(env, Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()));
-        }
-
-        if skip_static_tail
-            && self.header_block
-            && self.extra.is_empty()
-            && seen_flags == 0
-            && !any_ctx_env_kept
-        {
-            return true;
         }
 
         // Tell PHP the client accepts only identity: both PHP-side compressors key
@@ -810,7 +711,6 @@ impl<'a> CgiEnvBuilder<'a> {
         if seen_flags & SEEN_REDIRECT == 0 {
             env.push((Cow::Borrowed("REDIRECT_STATUS"), Cow::Borrowed("200")));
         }
-        false
     }
 }
 
@@ -1004,6 +904,15 @@ fn http_var_name(header: &str) -> Cow<'static, str> {
         }
     }
     Cow::Owned(s)
+}
+
+/// A header value as text. Bytes that are not UTF-8 (obs-text, RFC 7230) are replaced; only
+/// those values allocate (#130).
+fn header_text(value: &http::HeaderValue) -> Cow<'_, str> {
+    match value.to_str() {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(value.as_bytes()),
+    }
 }
 
 fn host_header<'r>(req: &'r Request) -> Option<&'r str> {

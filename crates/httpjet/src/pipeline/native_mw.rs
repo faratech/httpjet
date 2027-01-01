@@ -4,25 +4,26 @@
 //!   `spa_fallback` (skips proxy routes & file extensions), proxy `strip_prefix`
 //! - F2: Declarative CORS (with automatic `204` `OPTIONS` preflight before auth,
 //!   deduplicated `Vary: Origin`)
-//! - F3: Declarative HTTP Basic Auth (async `client_slot` + `spawn_blocking` bcrypt
-//!   + htpasswd + brute-force limiter)
+//! - F3: Declarative HTTP Basic Auth (bcrypt + htpasswd, checked through [`login_check`])
 //! - F4: Custom static `error_pages` and opt-in HTML-escaped, percent-encoded,
 //!   symlink-confined `autoindex` (with trailing-slash `301` redirect)
 //! - F5: Built-in `health_path` readiness endpoint (`/healthz`)
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use bytes::Bytes;
 use dashmap::DashMap;
 use hj_core::config::{BasicAuthConfig, ContextKind, CorsConfig, RedirectRule, VHostConfig};
-use hj_core::{Body, ReqCtx, Request, Response};
+use hj_core::{Body, HandlerError, ReqCtx, Request, Response};
+use hj_rewrite::FileStamp;
+use hj_rewrite::auth::AuthFileError;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 
+use super::login_check::{self, Refusal};
 use crate::state::ServerState;
 
 const MAX_STATIC_PAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -127,7 +128,7 @@ pub(crate) async fn pre_dispatch(
         return Some(build_cors_preflight(rule, &allowed, req));
     }
 
-    // F3: Declarative Basic Auth (async client_slot + spawn_blocking bcrypt)
+    // F3: Declarative Basic Auth
     if !vh.basic_auth.is_empty() {
         for rule in &vh.basic_auth {
             if rule.matches_path(path)
@@ -316,7 +317,8 @@ pub(crate) async fn post_dispatch(
         && let Some(ref fallback) = vh.spa_fallback
         && is_get_or_head
         && is_spa_candidate_path(vh, req_path)
-        && let Some(fallback_resp) = serve_confined_file(
+    {
+        match serve_confined_file(
             &vh.doc_root,
             fallback,
             vh.allow_symbol_link,
@@ -324,8 +326,15 @@ pub(crate) async fn post_dispatch(
             *method == Method::HEAD,
         )
         .await
-    {
-        resp = fallback_resp;
+        {
+            Ok(fallback_resp) => resp = fallback_resp,
+            // The route exists, so a 404 that a cache keeps would be wrong.
+            Err(error @ HandlerError::Io(_)) => {
+                tracing::warn!(vhost = %ctx.vhost_name, path = %fallback, cause = %error, "5xx serving error");
+                resp = super::error_page(error.status());
+            }
+            Err(_) => {}
+        }
     }
 
     // F4: Custom static error pages (preserving the original error status code and
@@ -334,7 +343,7 @@ pub(crate) async fn post_dispatch(
     let status_code = resp.status().as_u16();
     if status_code >= 400
         && let Some(err_path) = vh.error_pages.get(&status_code)
-        && let Some(mut err_resp) = serve_confined_file(
+        && let Ok(mut err_resp) = serve_confined_file(
             &vh.doc_root,
             err_path,
             vh.allow_symbol_link,
@@ -628,45 +637,24 @@ async fn check_basic_auth(
     if let Some(decoded) = creds
         && let Some((user, pass)) = decoded.split_once(':')
     {
-        let Some(mut attempt) =
-            super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ctx.client_ip)
-        else {
-            count_deny();
-            return Err(http::Response::builder()
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .header(header::RETRY_AFTER, "1")
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Body::Full(Bytes::from_static(b"Too Many Requests\n")))
-                .unwrap_or_else(|_| empty_status_resp(StatusCode::TOO_MANY_REQUESTS)));
+        let accounts = RuleAccounts {
+            users: rule.users.clone(),
+            htpasswd_file: rule.htpasswd_file.clone(),
         };
-        let permits = async {
-            Ok::<_, Response>((
-                attempt.client_slot().await?,
-                super::scoped_auth::vhost_auth_share(&ctx.vhost_name).await?,
-                super::scoped_auth::auth_permit().await?,
-            ))
-        }
-        .await
-        .inspect_err(|_| {
+        let checked = login_check::check(state, ctx, accounts, user, pass, true).await;
+        let ok = checked.map_err(|refusal| {
             count_deny();
-        })?;
-        let user = user.to_string();
-        let pass = pass.to_string();
-        let users = rule.users.clone();
-        let htpasswd_file = rule.htpasswd_file.clone();
-        let ok = tokio::task::spawn_blocking(move || {
-            // Held by the hash, not by the request: a client that gives up must not
-            // free its slot while the work it started still runs.
-            let _permits = permits;
-            let ok = verify_basic(&user, &pass, &users, htpasswd_file.as_deref());
-            if ok {
-                attempt.authenticated();
+            match refusal {
+                Refusal::TooMany => http::Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "1")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::Full(Bytes::from_static(b"Too Many Requests\n")))
+                    .unwrap_or_else(|_| empty_status_resp(StatusCode::TOO_MANY_REQUESTS)),
+                Refusal::Busy => super::scoped_auth::auth_busy(),
+                Refusal::Broken => super::error_page(StatusCode::INTERNAL_SERVER_ERROR),
             }
-            ok
-        })
-        .await
-        .unwrap_or(false);
-
+        })?;
         if ok {
             state
                 .metrics
@@ -691,33 +679,74 @@ async fn check_basic_auth(
         .unwrap_or_else(|_| empty_status_resp(StatusCode::UNAUTHORIZED)))
 }
 
-fn verify_basic(
-    user: &str,
-    pass: &str,
-    users: &[(String, String)],
-    htpasswd_file: Option<&Path>,
-) -> bool {
-    let mut matched_user = false;
-    let mut cost = None;
-    let file_entries = htpasswd_file.and_then(load_htpasswd_cached);
-    for (u, hash) in users
-        .iter()
-        .chain(file_entries.iter().flat_map(|e| e.iter()))
-    {
-        cost = cost.max(bcrypt_cost(hash));
-        if u == user {
-            matched_user = true;
-            if verify_bcrypt_hash(pass, hash) {
-                return true;
+/// The accounts of a `[[basic_auth]]` rule: its own users, then those of its file.
+#[derive(Debug, Clone)]
+struct RuleAccounts {
+    users: Vec<(String, String)>,
+    htpasswd_file: Option<PathBuf>,
+}
+
+impl RuleAccounts {
+    fn file_users(&self) -> Result<Arc<UserList>, AuthFileError> {
+        let Some(path) = &self.htpasswd_file else {
+            return Ok(Arc::default());
+        };
+        load_htpasswd_cached(path).map_err(|source| AuthFileError::Unreadable {
+            path: path.clone(),
+            source,
+        })
+    }
+}
+
+impl login_check::Accounts for RuleAccounts {
+    fn check(&self, user: &str, password: &str) -> Result<Option<String>, AuthFileError> {
+        let in_file = self.file_users();
+        for (_, hash) in &self.users {
+            if let Some(cost) = hj_rewrite::auth::bcrypt_cost(hash)
+                && cost > hj_rewrite::auth::MAX_BCRYPT_COST
+            {
+                return Err(AuthFileError::BcryptCostTooHigh {
+                    path: PathBuf::from("[[basic_auth]]"),
+                    cost,
+                });
             }
         }
+        if let Ok(entries) = &in_file {
+            for (_, hash) in entries.iter() {
+                if let Some(cost) = hj_rewrite::auth::bcrypt_cost(hash)
+                    && cost > hj_rewrite::auth::MAX_BCRYPT_COST
+                {
+                    return Err(AuthFileError::BcryptCostTooHigh {
+                        path: self
+                            .htpasswd_file
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("[[basic_auth]]")),
+                        cost,
+                    });
+                }
+            }
+        }
+        let bcrypt_only = self
+            .users
+            .iter()
+            .chain(in_file.iter().flat_map(|l| l.iter()))
+            .filter(|(_, hash)| hj_rewrite::auth::is_bcrypt(hash))
+            .map(|(user, hash)| (user.as_str(), hash.as_str()));
+        match hj_rewrite::auth::check_password(bcrypt_only, user, password) {
+            Some(hash) => Ok(Some(hash.to_owned())),
+            // Without the file nobody knows whether this login is wrong.
+            None => in_file.map(|_| None),
+        }
     }
-    // An unknown user is verified against a hash of the realm's own cost, so
-    // the response time does not tell known from unknown users.
-    if !matched_user && let Some(dummy) = dummy_bcrypt_hash(cost.unwrap_or(10)) {
-        let _ = verify_bcrypt_hash(pass, &dummy);
+
+    fn has(&self, user: &str, hash: &str) -> bool {
+        let in_file = self.file_users();
+        let mut all = self
+            .users
+            .iter()
+            .chain(in_file.iter().flat_map(|l| l.iter()));
+        all.any(|(listed, stored)| listed == user && stored == hash)
     }
-    false
 }
 
 /// Whether `name` was sent more than once. httpjet judges the first field while
@@ -726,57 +755,12 @@ pub(super) fn repeated_field(req: &Request, name: &str) -> bool {
     req.headers().get_all(name).iter().nth(1).is_some()
 }
 
-/// The highest cost the unknown-user dummy verify is run at: one typo'd or hostile
-/// htpasswd line must not make every unknown-user attempt a multi-second hash.
-const MAX_DUMMY_BCRYPT_COST: u32 = 14;
-
-/// The cost of a well-formed (60-byte) `$2a$`/`$2b$`/`$2y$` bcrypt hash, at most
-/// [`MAX_DUMMY_BCRYPT_COST`].
-fn bcrypt_cost(hash: &str) -> Option<u32> {
-    if hash.len() != 60 {
-        return None;
-    }
-    let rest = hash
-        .strip_prefix("$2a$")
-        .or_else(|| hash.strip_prefix("$2b$"))
-        .or_else(|| hash.strip_prefix("$2y$"))?;
-    rest.get(..2)?
-        .parse::<u32>()
-        .ok()
-        .filter(|cost| (4..=31).contains(cost))
-        .map(|cost| cost.min(MAX_DUMMY_BCRYPT_COST))
-}
-
-/// One bcrypt hash per cost, made once on first use; a first use at one cost does
-/// not hold up verifications at another.
-fn dummy_bcrypt_hash(cost: u32) -> Option<Arc<str>> {
-    type Slot = Arc<OnceLock<Option<Arc<str>>>>;
-    static DUMMIES: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Slot>>> =
-        OnceLock::new();
-    let slot = Arc::clone(
-        DUMMIES
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(cost)
-            .or_default(),
-    );
-    slot.get_or_init(|| {
-        bcrypt::hash("httpjet-unknown-user", cost)
-            .ok()
-            .map(Arc::from)
-    })
-    .clone()
-}
-
-fn verify_bcrypt_hash(password: &str, hash: &str) -> bool {
-    bcrypt::verify(password, hash).unwrap_or(false)
-}
+/// User names and their hashes.
+type UserList = Vec<(String, String)>;
 
 struct CachedHtpasswd {
-    modified: Option<SystemTime>,
-    len: u64,
-    entries: Arc<Vec<(String, String)>>,
+    stamp: FileStamp,
+    entries: Arc<UserList>,
 }
 
 fn htpasswd_cache() -> &'static DashMap<PathBuf, CachedHtpasswd> {
@@ -784,61 +768,66 @@ fn htpasswd_cache() -> &'static DashMap<PathBuf, CachedHtpasswd> {
     CACHE.get_or_init(DashMap::new)
 }
 
-fn load_htpasswd_cached(path: &Path) -> Option<Arc<Vec<(String, String)>>> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok();
-    let len = meta.len();
+/// The users in `path`: none if there is no such file. Every other failure is an error,
+/// because it says nothing about who is listed.
+fn load_htpasswd_cached(path: &Path) -> std::io::Result<Arc<UserList>> {
+    use std::io::ErrorKind;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Arc::default());
+        }
+        Err(e) => return Err(e),
+    };
+    let stamp = FileStamp::from(&file.metadata()?);
     if let Some(cached) = htpasswd_cache().get(path)
-        && cached.modified == modified
-        && cached.len == len
+        && cached.stamp == stamp
     {
-        return Some(Arc::clone(&cached.entries));
+        return Ok(Arc::clone(&cached.entries));
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut parsed = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((u, hash)) = line.split_once(':') {
-            parsed.push((u.to_string(), hash.to_string()));
-        }
-    }
+    let parsed: UserList = hj_rewrite::auth::read_htpasswd(file)?
+        .into_iter()
+        .map(|entry| (entry.user, entry.hash))
+        .collect();
     let entries = Arc::new(parsed);
     htpasswd_cache().insert(
         path.to_path_buf(),
         CachedHtpasswd {
-            modified,
-            len,
+            stamp,
             entries: Arc::clone(&entries),
         },
     );
-    Some(entries)
+    Ok(entries)
 }
 
 /// Safely resolve `rel_uri` under `doc_root`, refusing both lexical `..`
 /// traversal AND symlink escapes outside `doc_root` when `!allow_symlink`.
-fn safe_confined_path(doc_root: &Path, rel_uri: &str, allow_symlink: bool) -> Option<PathBuf> {
+fn safe_confined_path(
+    doc_root: &Path,
+    rel_uri: &str,
+    allow_symlink: bool,
+) -> Result<PathBuf, HandlerError> {
     let trimmed = rel_uri.trim_start_matches('/');
     let mut rel = PathBuf::new();
     for comp in Path::new(trimmed).components() {
         match comp {
             Component::Normal(seg) => rel.push(seg),
             Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HandlerError::NotFound);
+            }
         }
     }
     let joined = doc_root.join(rel);
     if !allow_symlink {
-        let canon_root = std::fs::canonicalize(doc_root).ok()?;
-        let canon_target = std::fs::canonicalize(&joined).ok()?;
+        let canon_root = std::fs::canonicalize(doc_root).map_err(HandlerError::from_open)?;
+        let canon_target = std::fs::canonicalize(&joined).map_err(HandlerError::from_open)?;
         if !canon_target.starts_with(&canon_root) {
-            return None;
+            return Err(HandlerError::NotFound);
         }
-        return Some(canon_target);
+        return Ok(canon_target);
     }
-    Some(joined)
+    Ok(joined)
 }
 
 async fn serve_confined_file(
@@ -847,7 +836,7 @@ async fn serve_confined_file(
     allow_symlink: bool,
     status: StatusCode,
     head_only: bool,
-) -> Option<Response> {
+) -> Result<Response, HandlerError> {
     let doc_root = doc_root.to_path_buf();
     let rel_uri = rel_uri.to_string();
     let (content_type, len, body) = tokio::task::spawn_blocking(move || {
@@ -862,10 +851,10 @@ async fn serve_confined_file(
         if !allow_symlink {
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let file = opts.open(&target).ok()?;
-        let meta = file.metadata().ok()?;
+        let file = opts.open(&target).map_err(HandlerError::from_open)?;
+        let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > MAX_STATIC_PAGE_BYTES {
-            return None;
+            return Err(HandlerError::NotFound);
         }
         let content_type = match target.extension().and_then(|e| e.to_str()) {
             Some("html" | "htm") => "text/html; charset=utf-8",
@@ -882,24 +871,23 @@ async fn serve_confined_file(
         } else {
             let mut bytes = Vec::with_capacity(len as usize);
             file.take(MAX_STATIC_PAGE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
+                .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_STATIC_PAGE_BYTES {
-                return None;
+                return Err(HandlerError::NotFound);
             }
             Body::Full(Bytes::from(bytes))
         };
-        Some((content_type, len, body))
+        Ok((content_type, len, body))
     })
     .await
-    .ok()??;
+    .map_err(|error| HandlerError::Other(error.to_string()))??;
 
     http::Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, len.to_string())
         .body(body)
-        .ok()
+        .map_err(|error| HandlerError::Other(error.to_string()))
 }
 
 fn html_escape(s: &str) -> String {
@@ -964,7 +952,16 @@ pub(super) async fn try_render_autoindex(
         let mut truncated = false;
         use std::os::unix::ffi::OsStrExt;
         use rustix::fs::{AtFlags, Dir, FileType, statat};
-        for (seen, entry) in Dir::read_from(&*directory.0).ok()?.flatten().enumerate() {
+        let entries = match Dir::read_from(&*directory.0) {
+            Ok(entries) => entries,
+            // The directory is there and may be listed: a 404 would be wrong.
+            Err(errno) => {
+                let error = HandlerError::Io(errno.into());
+                tracing::warn!(dir = %dir.display(), cause = %error, "5xx serving error");
+                return Some(super::error_page(error.status()));
+            }
+        };
+        for (seen, entry) in entries.flatten().enumerate() {
             // Counted per entry read, hidden or not: each costs a stat and a rule check.
             if seen >= AUTOINDEX_MAX_ENTRIES {
                 truncated = true;
@@ -1042,7 +1039,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
-    use std::time::SystemTime;
 
     fn ctx_with_vhost(vh: VHostConfig) -> ReqCtx {
         ReqCtx {
@@ -1058,7 +1054,7 @@ mod tests {
             env: Vec::new(),
             local_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 80)),
             peer_port: 12345,
-            request_time: SystemTime::now(),
+            request_time: std::time::SystemTime::now(),
             request_id: hj_core::reqid::next(),
             tls: None,
             peer_unix: false,
@@ -1121,6 +1117,35 @@ mod tests {
         assert_eq!(hdrs.get_all(header::VARY).iter().count(), 1);
     }
 
+    /// A route whose page cannot be opened for lack of descriptors is not a missing route.
+    #[tokio::test]
+    async fn an_unopenable_spa_fallback_is_not_a_404() {
+        if crate::uring::tests::ran_in_child(
+            "pipeline::native_mw::tests::an_unopenable_spa_fallback_is_not_a_404",
+        ) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("hj-spa-fds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<h1>SPA</h1>").unwrap();
+        let ctx = ctx_with_vhost(VHostConfig {
+            doc_root: dir.clone(),
+            spa_fallback: Some("/index.html".into()),
+            ..Default::default()
+        });
+        let serve = async || {
+            let missing = super::super::error_page(StatusCode::NOT_FOUND);
+            let resp = post_dispatch(&ctx, &Method::GET, "/app/settings", None, missing).await;
+            resp.status()
+        };
+        let held = crate::uring::tests::leave_descriptors(0);
+        let without = serve().await;
+        drop(held);
+        assert_eq!(without, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(serve().await, StatusCode::OK);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn spa_fallback_error_pages_symlink_and_autoindex_work() {
         let dir = std::env::temp_dir().join(format!("hj-native-mw-{}", hj_core::reqid::next()));
@@ -1134,7 +1159,7 @@ mod tests {
         let _ = std::os::unix::fs::symlink(&outside, dir.join("escape.txt"));
 
         // S1: Symlink escaping doc_root is refused when allow_symbol_link == false.
-        assert!(safe_confined_path(&dir, "/escape.txt", false).is_none());
+        assert!(safe_confined_path(&dir, "/escape.txt", false).is_err());
 
         // S5: Directory without trailing slash returns 301 to /sub/.
         let acl = default_acl();
@@ -1230,10 +1255,6 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
-
-        let hash = bcrypt::hash("s3cr3t", 4).unwrap();
-        assert!(verify_bcrypt_hash("s3cr3t", &hash));
-        assert!(!verify_bcrypt_hash("wrong", &hash));
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
@@ -1379,7 +1400,60 @@ mod tests {
         std::fs::write(&p, "alice:$2y$04$aaa\nbob:$2y$04$bbb\n").unwrap();
         let e3 = load_htpasswd_cached(&p).unwrap();
         assert_eq!(e3.len(), 2);
+        // So does a change that keeps the length and the modification time, as made by
+        // `cp -p`, `rsync -t` or a deploy tree with fixed timestamps.
+        let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::fs::write(&p, "alice:$2y$04$aaa\nbob:$2y$04$ccc\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let e4 = load_htpasswd_cached(&p).unwrap();
+        assert_eq!(e4[1].1, "$2y$04$ccc", "bob's old password still works");
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The time of a refused login must not tell who is listed.
+    #[test]
+    fn a_wrong_password_costs_the_same_for_every_user() {
+        use login_check::Accounts as _;
+        let costly = bcrypt::hash("pw", 9).unwrap();
+        let accounts = RuleAccounts {
+            users: vec![
+                ("costly".into(), costly.clone()),
+                ("cheap".into(), bcrypt::hash("pw", 4).unwrap()),
+                ("broken".into(), "$2y$09$cut".into()),
+                ("not-base64".into(), format!("{}!", &costly[..59])),
+                (
+                    "unsupported".into(),
+                    "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=".into(),
+                ),
+            ],
+            htpasswd_file: None,
+        };
+        // CPU time of this thread: a busy machine does not change it much.
+        let spent = |user: &str| {
+            let now = || {
+                let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+                std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+            };
+            let start = now();
+            assert!(accounts.check(user, "wrong").unwrap().is_none());
+            now() - start
+        };
+        let costly = spent("costly");
+        for user in ["nobody", "cheap", "broken", "not-base64", "unsupported"] {
+            let took = spent(user);
+            assert!(took > costly / 3, "{user}: {took:?}, costly: {costly:?}");
+        }
+        for user in ["costly", "cheap"] {
+            assert!(accounts.check(user, "pw").unwrap().is_some());
+        }
+        assert!(accounts.check("broken", "pw").unwrap().is_none());
+        let sha = accounts.check("unsupported", "password").unwrap();
+        assert!(sha.is_none(), "a rule takes bcrypt hashes only");
     }
 
     #[test]
@@ -1508,52 +1582,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// #1489: a client that gives up must keep its slot until the hash it started
-    /// has finished, or it can keep every blocking thread busy.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cancelled_basic_auth_check_keeps_its_slot_until_the_hash_ends() {
-        let (state, dir, rule, ctx) = auth_fixture(10);
-        let ip = ctx.client_ip;
-        let alice = format!("Basic {}", B64_STD.encode("alice:pw"));
-        let request = authorized(&[&alice]);
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(5),
-                check_basic_auth(&state, &ctx, &request, &rule),
-            )
-            .await
-            .is_err(),
-            "the hash must outlast the client for this test to mean anything"
-        );
-        let next = super::super::scoped_auth::AuthAttempt::admit(&state.auth_limiter, ip).unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(1), next.client_slot())
-                .await
-                .is_err(),
-            "the abandoned hash must still hold the client's slot"
-        );
-        assert!(next.client_slot().await.is_ok());
+    /// Out of descriptors or memory, or with a broken disk, the server cannot know who is
+    /// listed in the file. A 401 would say that the password is wrong.
+    #[tokio::test]
+    async fn a_password_file_that_cannot_be_read_is_not_an_empty_one() {
+        let (state, dir, mut rule, ctx) = auth_fixture(4);
+        let mut asked = async |file: PathBuf, login: &str| {
+            rule.htpasswd_file = Some(file);
+            let request = authorized(&[&format!("Basic {}", B64_STD.encode(login))]);
+            let answer = check_basic_auth(&state, &ctx, &request, &rule).await;
+            answer.map_or_else(|refused| refused.status(), |()| StatusCode::OK)
+        };
+        let good = dir.join("users");
+        std::fs::write(&good, format!("bob:{}\n", bcrypt::hash("pw", 4).unwrap())).unwrap();
+        assert_eq!(asked(good, "bob:pw").await, StatusCode::OK);
+        // A folder opens and does not read, for root too.
+        let unreadable = dir.clone();
+        for (login, status) in [
+            ("bob:pw", StatusCode::INTERNAL_SERVER_ERROR),
+            ("alice:no", StatusCode::INTERNAL_SERVER_ERROR),
+            // Listed in the rule itself.
+            ("alice:pw", StatusCode::OK),
+        ] {
+            assert_eq!(asked(unreadable.clone(), login).await, status, "{login}");
+        }
+        let absent = dir.join("absent");
+        assert_eq!(asked(absent, "bob:pw").await, StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Every part of a page carries the login, and a browser asks for all of them at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_requests_with_one_login_are_all_let_in() {
+        let (state, dir, rule, ctx) = auth_fixture(6);
+        let alice = format!("Basic {}", B64_STD.encode("alice:pw"));
+        let asked: Vec<_> = (0..100)
+            .map(|_| {
+                let (state, rule, ctx) = (state.clone(), rule.clone(), ctx.clone());
+                let request = authorized(&[&alice]);
+                tokio::spawn(async move {
+                    check_basic_auth(&state, &ctx, &request, &rule)
+                        .await
+                        .is_ok()
+                })
+            })
+            .collect();
+        for request in asked {
+            assert!(request.await.unwrap());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_user_taken_off_the_rule_is_refused_at_once() {
+        let (state, dir, mut rule, ctx) = auth_fixture(4);
+        let alice = format!("Basic {}", B64_STD.encode("alice:pw"));
+        for allowed in [true, true, false] {
+            if !allowed {
+                rule.users[0].1 = bcrypt::hash("new", 4).unwrap();
+            }
+            let answer = check_basic_auth(&state, &ctx, &authorized(&[&alice]), &rule).await;
+            assert_eq!(answer.is_ok(), allowed);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `[[basic_auth]]` must refuse bcrypt costs above `MAX_BCRYPT_COST` (14) before hashing,
+    /// matching `.htaccess` realms (preventing both timing leaks and worker-pool exhaustion),
+    /// and parse `htpasswd_file` with the same `read_htpasswd` rules as `httpjet check`.
+    #[tokio::test]
+    async fn basic_auth_refuses_bcrypt_cost_above_limit_and_trims_htpasswd() {
+        let (state, dir, mut rule, ctx) = auth_fixture(4);
+        let sample_tail = &bcrypt::hash("pw", 4).unwrap()[7..];
+        let cost31 = format!("$2y$31${sample_tail}");
+        let cost15 = format!("$2y$15${sample_tail}");
+
+        // Inline cost > 14 must return 500 immediately without running 2^31 rounds.
+        let mut inline_high = rule.clone();
+        inline_high.users.push(("slow".into(), cost31.clone()));
+        let auth = format!("Basic {}", B64_STD.encode("slow:wrong"));
+        let start = std::time::Instant::now();
+        let resp = check_basic_auth(&state, &ctx, &authorized(&[&auth]), &inline_high)
+            .await
+            .expect_err("cost 31 inline hash must be rejected");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        // File-backed cost > 14 must also return 500 immediately.
+        let high_file = dir.join("high.htpasswd");
+        std::fs::write(&high_file, format!("high:{cost15}\n")).unwrap();
+        rule.htpasswd_file = Some(high_file);
+        let auth = format!("Basic {}", B64_STD.encode("high:wrong"));
+        let start = std::time::Instant::now();
+        let resp = check_basic_auth(&state, &ctx, &authorized(&[&auth]), &rule)
+            .await
+            .expect_err("cost 15 file hash must be rejected");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        // Spaces around ':' in htpasswd_file match `hj_rewrite::auth::read_htpasswd`.
+        let spaced = dir.join("spaced.htpasswd");
+        std::fs::write(
+            &spaced,
+            format!("bob : {}\n", bcrypt::hash("pw", 4).unwrap()),
+        )
+        .unwrap();
+        rule.htpasswd_file = Some(spaced);
+        let bob = format!("Basic {}", B64_STD.encode("bob:pw"));
+        assert!(
+            check_basic_auth(&state, &ctx, &authorized(&[&bob]), &rule)
+                .await
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `safe_confined_path` must map filesystem errors through `HandlerError::from_open`
+    /// rather than collapsing every error to `NotFound` (404).
     #[test]
-    fn dummy_verify_uses_the_realms_bcrypt_cost() {
-        let well_formed = |prefix: &str| format!("{prefix}{}", "a".repeat(53));
-        assert_eq!(bcrypt_cost(&well_formed("$2y$12$")), Some(12));
-        assert_eq!(bcrypt_cost(&well_formed("$2b$04$")), Some(4));
+    fn safe_confined_path_preserves_open_error_mapping() {
+        let dir = std::env::temp_dir().join(format!("hj-confined-err-{}", hj_core::reqid::next()));
+        let outside =
+            std::env::temp_dir().join(format!("hj-confined-out-{}", hj_core::reqid::next()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.html"), b"ok").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape.txt")).unwrap();
+        // A symlink loop produces ELOOP even as root, which `HandlerError::from_open`
+        // maps to Forbidden (403), not NotFound (404).
+        std::os::unix::fs::symlink("loop_b", dir.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink("loop_a", dir.join("loop_b")).unwrap();
+
         assert_eq!(
-            bcrypt_cost(&well_formed("$2b$31$")),
-            Some(MAX_DUMMY_BCRYPT_COST)
+            safe_confined_path(&dir, "/ok.html", false).unwrap(),
+            dir.join("ok.html").canonicalize().unwrap()
         );
+        assert!(matches!(
+            safe_confined_path(&dir, "/loop_a", false),
+            Err(HandlerError::Forbidden)
+        ));
+        assert!(matches!(
+            safe_confined_path(&dir.join("loop_a"), "/ok.html", false),
+            Err(HandlerError::Forbidden)
+        ));
+        assert!(matches!(
+            safe_confined_path(&dir, "/missing.html", false),
+            Err(HandlerError::NotFound)
+        ));
+        assert!(matches!(
+            safe_confined_path(&dir, "/../outside", false),
+            Err(HandlerError::NotFound)
+        ));
+        assert!(matches!(
+            safe_confined_path(&dir, "/escape.txt", false),
+            Err(HandlerError::NotFound)
+        ));
         assert_eq!(
-            bcrypt_cost("$2y$31$garbage"),
-            None,
-            "a malformed line sets no cost"
+            safe_confined_path(&dir, "/escape.txt", true).unwrap(),
+            dir.join("escape.txt")
         );
-        assert_eq!(bcrypt_cost("{SHA}abc"), None);
-        assert_eq!(bcrypt_cost(&well_formed("$2b$99$")), None);
-        let dummy = dummy_bcrypt_hash(5).unwrap();
-        assert_eq!(bcrypt_cost(&dummy), Some(5));
-        assert!(Arc::ptr_eq(&dummy, &dummy_bcrypt_hash(5).unwrap()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
     }
 }

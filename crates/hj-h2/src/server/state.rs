@@ -45,6 +45,11 @@ pub(super) struct Recv {
     pub(super) seen_settings: bool,
     /// Highest client-initiated (odd) stream id opened so far (§5.1.1 ordering).
     pub(super) last_client_stream: u32,
+    /// Highest client-initiated stream id whose request was dispatched to a handler,
+    /// answered inline from the memo, or answered directly with an HTTP error. Stays
+    /// behind `last_client_stream` while a newer stream only has an unfinished header
+    /// block or is still buffering its body.
+    pub(super) last_dispatched_stream: u32,
     /// Last-stream-id of the first GOAWAY we sent. RFC 9113 §6.8: a later GOAWAY must not
     /// raise it, although refused racing streams still advance `last_client_stream`.
     pub(super) goaway_last: Option<u32>,
@@ -86,7 +91,7 @@ pub(super) struct Recv {
     #[cfg(target_arch = "x86_64")]
     pub(super) stable_request: super::recv::StableRequestHead,
     #[cfg(target_arch = "aarch64")]
-    pub(super) sampled_request: Option<super::recv::SampledRequestHead>,
+    pub(super) sampled_request: super::recv::SampledRequestHead,
     /// (CVE-2023-44487 rapid-reset) Debt of the reset budget: resets of streams whose
     /// handler was still in flight (backend work started, then discarded), whoever sent the
     /// RST_STREAM. The budget refills with time only, so completed requests cannot pay for
@@ -125,11 +130,31 @@ pub(super) struct Recv {
 }
 
 impl Recv {
+    /// Record that `sid` reached a handler or direct HTTP response, so a later
+    /// shutdown GOAWAY cannot claim it was never processed.
+    #[inline]
+    pub(super) fn note_dispatched(&mut self, sid: u32) {
+        self.last_dispatched_stream = self.last_dispatched_stream.max(sid);
+    }
+
     /// The last-stream-id for a GOAWAY being sent now, never above an earlier one.
     pub(super) fn goaway_last_stream_id(&mut self) -> u32 {
         let id = self.goaway_last.map_or(self.last_client_stream, |prev| {
             prev.min(self.last_client_stream)
         });
+        self.goaway_last = Some(id);
+        id
+    }
+
+    /// The last-stream-id for a shutdown GOAWAY ending an unfinished header block
+    /// before its request was ever dispatched: never above an earlier GOAWAY (RFC
+    /// 9113 §6.8), and never claiming a never-dispatched stream was processed.
+    pub(super) fn goaway_last_dispatched_stream_id(&mut self) -> u32 {
+        let id = self
+            .goaway_last
+            .map_or(self.last_dispatched_stream, |prev| {
+                prev.min(self.last_dispatched_stream)
+            });
         self.goaway_last = Some(id);
         id
     }

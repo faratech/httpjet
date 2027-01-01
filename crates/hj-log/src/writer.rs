@@ -26,7 +26,7 @@ const GZIP_READ_BUF_CAPACITY: usize = 128 * 1024;
 const MAX_ARCHIVE_JOBS: usize = 4;
 /// A record waits at most this long for company before its flush. Bridged requests log one record
 /// each, so at tens of requests a second a shorter window never batches and costs a flush per line.
-const ACCESS_COALESCE: Duration = Duration::from_millis(250);
+pub(super) const ACCESS_COALESCE: Duration = Duration::from_millis(250);
 /// A chunk this large comes from a core that is filling them (64 KiB each): the next one is close.
 const BURST_CHUNK_MIN: usize = 32 * 1024;
 const MAX_RETAINED_RECORD_BYTES: usize = 16 * 1024;
@@ -511,11 +511,6 @@ fn nap(rx: &flume::Receiver<Msg>, deadline: Instant) -> Option<Msg> {
     }
 }
 
-/// `HJ_LOG_NAP=0` waits on the channel inside the coalescing window instead.
-fn naps() -> bool {
-    std::env::var_os("HJ_LOG_NAP").is_none_or(|v| v != "0")
-}
-
 /// Drain `rx` until all senders drop or a [`Msg::Shutdown`] arrives.
 ///
 /// If the file cannot be opened initially we still consume the channel (logging
@@ -527,7 +522,7 @@ pub fn run(
     state: crate::LoggerState,
     syslog: Option<crate::SyslogTap>,
 ) {
-    run_with_archiver(cfg, rx, state, syslog, Arc::new(gzip_file), false);
+    run_with_archiver(cfg, rx, state, syslog, Arc::new(gzip_file), None);
 }
 
 pub(super) fn run_access(
@@ -535,9 +530,9 @@ pub(super) fn run_access(
     rx: flume::Receiver<Msg>,
     state: crate::LoggerState,
     syslog: Option<crate::SyslogTap>,
-    coalesce: bool,
+    window: Option<Duration>,
 ) {
-    run_with_archiver(cfg, rx, state, syslog, Arc::new(gzip_file), coalesce);
+    run_with_archiver(cfg, rx, state, syslog, Arc::new(gzip_file), window);
 }
 
 fn run_with_archiver(
@@ -546,7 +541,7 @@ fn run_with_archiver(
     state: crate::LoggerState,
     syslog: Option<crate::SyslogTap>,
     archiver: Archiver,
-    coalesce_access: bool,
+    window: Option<Duration>,
 ) {
     let mut writer = match Writer::open_with_archiver(cfg.clone(), archiver.clone()) {
         Ok(w) => Some(w),
@@ -564,7 +559,7 @@ fn run_with_archiver(
     let mut spent: Vec<Vec<u8>> = Vec::with_capacity(crate::LINE_BUF_BATCH);
     let _ = state.writer.set(std::thread::current());
     // A syslog sink gets each line as it arrives, not a batch at the end of the window.
-    let naps = coalesce_access && syslog.is_none() && naps();
+    let naps = window.is_some() && syslog.is_none();
 
     while let Ok(first) = rx.recv() {
         // Drain queued records as one burst. Access logging can keep a partial
@@ -600,19 +595,19 @@ fn run_with_archiver(
                     let filled = writer
                         .as_ref()
                         .is_some_and(|w| w.file.buffer().len() >= 64 * 1024);
-                    if !coalesce_access || filled || bytes.len() >= BURST_CHUNK_MIN {
+                    if window.is_none() || filled || bytes.len() >= BURST_CHUNK_MIN {
                         saw_chunk = true;
                     } else if coalesce_until.is_none() {
                         // A few lines from an idle core, not a burst: they wait for
                         // company as single records do.
-                        coalesce_until = Some(Instant::now() + ACCESS_COALESCE);
+                        coalesce_until = window.map(|window| Instant::now() + window);
                     }
                     raw_chunk = Some(bytes);
                     None
                 }
                 Some(Msg::Record(record, format, extra)) => {
-                    if coalesce_access && coalesce_until.is_none() {
-                        coalesce_until = Some(Instant::now() + ACCESS_COALESCE);
+                    if coalesce_until.is_none() {
+                        coalesce_until = window.map(|window| Instant::now() + window);
                     }
                     rendered.clear();
                     record.render_into(&mut rendered, format);
@@ -1022,7 +1017,7 @@ mod tests {
         let state_run = state.clone();
         let h = tokio::task::spawn_blocking(move || {
             let _lifetime = lifetime;
-            run_with_archiver(cfg, rx, state_run, None, archiver, false)
+            run_with_archiver(cfg, rx, state_run, None, archiver, None)
         });
 
         let queue = |line: &str| {

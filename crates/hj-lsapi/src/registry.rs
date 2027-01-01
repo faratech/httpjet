@@ -192,9 +192,10 @@ impl AsRef<Lsapi> for RequestHandler<'_> {
 struct PoolEntry {
     handler: Arc<Lsapi>,
     pool: Arc<LsapiPool>,
-    /// Present only for an EXTERNAL pool with a mapped generation file. It
-    /// observes owner promotions even when the web tier is quiet, so old idle
-    /// sockets release their workers during the supervisor's graceful window.
+    /// Present only for an EXTERNAL pool, which has no monitor. It observes owner
+    /// promotions even when the web tier is quiet, so old idle sockets release
+    /// their workers during the supervisor's graceful window, and it closes
+    /// expired ones.
     external_generation_watcher: Option<ExternalGenerationWatcher>,
     /// Present for a pool THIS registry spawns + supervises; `None` for an
     /// EXTERNAL pool — a separate `httpjet lsphp` process owns the lsphp master
@@ -216,7 +217,8 @@ struct Supervised {
 
 /// How often an external pool looks at the shared generation with no traffic to do it for the
 /// acquire path. A stale idle socket is refused at acquire either way, so this only bounds how
-/// long an idle one lingers after a reload; each tick is a timer wake of the web process.
+/// long an idle one lingers after a reload or past its TTL; each tick is a timer wake of the
+/// web process.
 const EXTERNAL_GENERATION_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 const EXTERNAL_GENERATION_WATCH_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -243,7 +245,7 @@ impl ExternalGenerationWatcher {
                         // An epoch advance atomically drains the idle set and
                         // retires each attributed old-family worker. The mmap
                         // read is syscall-free when no promotion occurred.
-                        pool.generation();
+                        pool.prune_idle(pool.idle_ttl_duration());
                     }
                 }
             }
@@ -294,7 +296,7 @@ impl Drop for ExternalGenerationWatcher {
 struct PoolParams {
     /// Idle TTL for pooled keep-alive sockets.
     idle_ttl: Duration,
-    /// Tier-1/Tier-2 processing-time cap.
+    /// Processing-time cap: the handler answers 504 past it.
     max_process_time: Option<Duration>,
     /// Pool init/connect timeout.
     init_timeout: Duration,
@@ -851,27 +853,24 @@ impl LsapiRegistry {
         // client pool that dials the existing socket — no spawn, no supervisor, no
         // monitor. The mapped generation epoch invalidates idle and checked-out
         // connections at the standalone supervisor's promotion boundary. A small
-        // watcher observes promotions even when no request touches the client pool.
+        // watcher observes promotions and closes expired connections even when no
+        // request touches the client pool.
         if self.external {
-            let external_generation = self.external_generation.read().clone();
             let mut pool =
                 LsapiPool::from_uds(socket_path, self.params.max_conns, self.params.init_timeout)
                     .idle_ttl(self.params.idle_ttl)
                     .retry_timeout(self.params.retry_timeout)
                     .with_circuit_breaker();
-            if let Some(source) = external_generation.as_ref() {
-                pool = pool.external_generation(source.clone());
+            if let Some(source) = self.external_generation.read().clone() {
+                pool = pool.external_generation(source);
             }
             let pool = Arc::new(pool);
-            let external_generation_watcher = external_generation
-                .is_some()
-                .then(|| ExternalGenerationWatcher::spawn(pool.clone()));
             let handler = Arc::new(
                 Lsapi::new(pool.clone())
                     .max_body(self.params.max_body)
                     .body_buffer_budget(self.params.body_budget.clone())
                     .base_env(self.params.base_env.clone())
-                    // EXTERNAL mode has no Monitor to source the Tier-1 deadline from
+                    // EXTERNAL mode has no Monitor to source the deadline from
                     // (supervised mode gets it via `.monitor(...)`), so apply the
                     // configured `maxProcessTime` directly — else an external pool
                     // enforces no per-request processing deadline at all.
@@ -884,8 +883,8 @@ impl LsapiRegistry {
             );
             return Ok(PoolEntry {
                 handler,
+                external_generation_watcher: Some(ExternalGenerationWatcher::spawn(pool.clone())),
                 pool,
-                external_generation_watcher,
                 supervised: None,
             });
         }
@@ -894,9 +893,9 @@ impl LsapiRegistry {
         sup_cfg.socket_path = socket_path.to_path_buf();
         sup_cfg.jail = jail.clone();
 
-        // One shutdown token shared by the supervisor's kill-loop wait and the
+        // One shutdown token shared by the supervisor's grace wait and the
         // monitor's ticker (#29): cancelling it (cancel-before-drain, below) cuts a
-        // hung kill_and_restart short instead of pinning the monitor for ~25s.
+        // restart in flight short instead of pinning the monitor for ~25s.
         let cancel = CancellationToken::new();
         let mut supervisor = LsphpSupervisor::new(sup_cfg);
         supervisor.set_cancel(cancel.clone());
@@ -1125,8 +1124,8 @@ impl LsapiRegistry {
         // 1. Cancel the ticker BEFORE draining so the monitor does not
         //    fight the intentional stop with a restart.
         sup.cancel.cancel();
-        // 2. JOIN the ticker (bounded) so an in-flight do_restart/
-        //    kill_and_restart cannot race drain() — which could otherwise
+        // 2. JOIN the ticker (bounded) so an in-flight do_restart
+        //    cannot race drain() — which could otherwise
         //    orphan/double-spawn lsphp or clobber NotStarted. Cancellation
         //    is only observed at the ticker's select! point, so a restart
         //    already in flight runs to completion first. Bounded so a
@@ -1774,6 +1773,41 @@ mod tests {
         let default = entries.get(&PoolKey::default()).expect("default slot");
         assert_eq!(default.socket_path, reg.template.socket_path);
         let _ = std::fs::remove_file(generation_path);
+    }
+
+    /// No monitor runs in external mode, and the on-core lists are used newest first: a socket
+    /// below the top is never looked at again, so the watcher must close it once it expires.
+    #[tokio::test]
+    async fn the_external_watcher_closes_expired_on_core_sockets() {
+        use crate::pool::{MonoioPermit, MonoioRelease, MonoioWorker};
+        let pool = Arc::new(
+            LsapiPool::new("/nonexistent", 2, Duration::from_secs(1))
+                .idle_ttl(Duration::from_millis(20)),
+        );
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            peers.push(tokio::net::UnixStream::from_std(peer).unwrap());
+            let conn = MonoioRelease {
+                stream,
+                worker: MonoioWorker::default(),
+                generation: 0,
+                shard: 5,
+                carried_body: false,
+            };
+            let permit = pool.acquire_monoio_owned_permit().await.unwrap();
+            pool.release_monoio(conn, MonoioPermit::Owned(permit));
+        }
+        let watcher = ExternalGenerationWatcher::spawn(pool);
+        for peer in &mut peers {
+            let closed = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0])).await;
+            assert!(
+                matches!(closed, Ok(Ok(0))),
+                "an expired socket stayed open: {closed:?}"
+            );
+        }
+        watcher.stop().await.unwrap();
     }
 
     #[tokio::test]

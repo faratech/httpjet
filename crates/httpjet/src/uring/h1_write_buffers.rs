@@ -875,9 +875,14 @@ mod tests {
             ] {
                 let mut resp = response(b"", http::StatusCode::OK, name, events.clone());
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
-                tx.try_send(Ok(Bytes::from_static(b"test"))).unwrap();
+                tx.try_send(super::super::bridge::StreamItem::Data("test".into()))
+                    .unwrap();
                 drop(tx);
-                resp.body = super::super::bridge::BridgeBody::Stream { rx, len: None };
+                resp.body = super::super::bridge::BridgeBody::Stream {
+                    rx,
+                    len: None,
+                    trailers: false,
+                };
                 if early {
                     resp.headers.insert(
                         http::header::LINK,

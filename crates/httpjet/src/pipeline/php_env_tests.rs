@@ -19,6 +19,7 @@ const ECHOED: &[&str] = &[
     "HTTP_USER_AGENT",
     "HTTP_X_CUSTOM",
     "HTTP_CONTENT_TYPE",
+    "X",
 ];
 
 fn echo_body(env: &BTreeMap<String, String>) -> String {
@@ -1435,6 +1436,99 @@ async fn prepared_on_core(state: &Arc<ServerState>, peer: &str, req: Request) ->
     resp.is_none() && lsapi_out.is_some()
 }
 
+/// An empty query is dropped before PHP sees the URL, whichever way the request takes: an
+/// application that compares `REQUEST_URI` with its own address would answer with a redirect.
+#[tokio::test]
+async fn php_never_sees_an_empty_query() {
+    let root = temp_root("empty-query");
+    std::fs::write(root.join("tool.php"), b"<?php\n").unwrap();
+    let (state, _peer) = php_state(root.clone());
+    let (status, env) = echoed(run(&state, get(CANON_HOST, "/tool.php?", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(env["REQUEST_URI"], "/tool.php");
+    for (target, on_core) in [
+        ("/tool.php", oncore_lsapi::oncore_lsapi_enabled()),
+        ("/tool.php?q", oncore_lsapi::oncore_lsapi_enabled()),
+        // The serving core sends the target as it came, so this one is for `dispatch`.
+        ("/tool.php?", false),
+    ] {
+        let request = get(CANON_HOST, target, None);
+        assert_eq!(
+            prepared_on_core(&state, "127.0.0.1", request).await,
+            on_core,
+            "{target}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_dynamic_get_keeps_its_query_and_rechecks_the_target_context() {
+    let root = temp_root("rewritten-lsapi");
+    std::fs::write(root.join("run.dyn"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^alias$ /run.dyn [L]\n",
+    )
+    .unwrap();
+    let (base, _peer) = php_state(root.clone());
+    let mut config = (*base.server).clone();
+    let vh = Arc::make_mut(
+        config
+            .vhosts
+            .get_mut(VHOST)
+            .unwrap()
+            .config
+            .as_mut()
+            .unwrap(),
+    );
+    vh.script_handlers.push(ScriptHandler {
+        suffix: "dyn".into(),
+        kind: ContextKind::Lsapi,
+        handler: "php".into(),
+        path_prefix: String::new(),
+    });
+    let mut route = plain_context(ContextKind::Static, "/run.dyn");
+    route.bandwidth_limit = 200;
+    vh.contexts.push(route);
+    let allowed = ServerState::reload(&base, Arc::new(config.clone())).unwrap();
+    for query in ["q=one", "q=two"] {
+        let path = format!("/alias?{query}");
+        let (status, env) = echoed(run(&allowed, get(CANON_HOST, &path, None)).await).await;
+        assert_eq!(status, 200, "{env:?}");
+        assert_eq!(env["SCRIPT_NAME"], "/run.dyn");
+        assert_eq!(env["QUERY_STRING"], query);
+        assert_eq!(env["REQUEST_URI"], path);
+        assert_eq!(
+            prepared_on_core(&allowed, "127.0.0.1", get(CANON_HOST, &path, None)).await,
+            oncore_lsapi::oncore_lsapi_enabled()
+        );
+    }
+    let vh = Arc::make_mut(
+        config
+            .vhosts
+            .get_mut(VHOST)
+            .unwrap()
+            .config
+            .as_mut()
+            .unwrap(),
+    );
+    vh.contexts[0].allow_browse = false;
+    let denied = ServerState::reload(&allowed, Arc::new(config)).unwrap();
+    for path in ["/alias?q=one", "/run.dyn?q=direct"] {
+        assert!(!prepared_on_core(&denied, "127.0.0.1", get(CANON_HOST, path, None)).await);
+        assert_eq!(
+            run(&denied, get(CANON_HOST, path, None)).await.status(),
+            403
+        );
+    }
+    let resp = run(&allowed, get(CANON_HOST, "/run.dyn?q=old", None)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.extensions().get::<PerConnBandwidth>().unwrap().0, 200);
+    assert_eq!(echoed(resp).await.1["QUERY_STRING"], "q=old");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// With a page cache in front, a learned script GET is prepared on the serving core.
 /// When the URL it came in on is a symlink into a directory with an address rule,
 /// the route memo must not carry an allowed client's verdict to a refused one.
@@ -1819,8 +1913,8 @@ async fn rendered_page_resumes_once_with_the_same_headers_and_encoded_bytes() {
         let duplicate = prepared.clone();
         req.extensions_mut().insert(resume.clone());
         let request = || get(CANON_HOST, "/run.php?a=1", None);
-        // A lost handoff must fail before either the H3 fast dispatch or
-        // the ordinary script handler can try another execution.
+        // A lost handoff must fail before the ordinary script handler can try
+        // another execution.
         for other in [proto, Proto::Http1] {
             let missing = crate::pipeline::handle_with_prefix(
                 state.clone(),
@@ -1887,6 +1981,112 @@ async fn rendered_page_resumes_once_with_the_same_headers_and_encoded_bytes() {
         )
         .await;
         assert_eq!(second.status(), http::StatusCode::BAD_GATEWAY);
+    }
+}
+
+/// A script request the QUIC core could not send is answered by the pipeline: PHP runs
+/// once, and the reply is the one a request without an on-core attempt gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsent_http3_script_runs_once_in_the_pipeline() {
+    use crate::pipeline::oncore_lsapi::settle_inline_dispatch;
+    use crate::uring::monoio_lsapi::InlineDispatch;
+    let root = temp_root("h3-unsent");
+    std::fs::write(root.join("run.php"), b"<?php\n").unwrap();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let (state, _peer) = php_state_with_peer(root, move |listener| {
+        tokio::spawn(reply_peer(listener, move |env| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            response(echo_body(env).as_bytes())
+        }))
+    });
+    // The first dispatch creates the registry's on-core target.
+    let (status, _) = echoed(run(&state, get(CANON_HOST, "/run.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let local = SocketAddr::from(([127, 0, 0, 1], 443));
+    for method in ["GET", "HEAD"] {
+        let request = || {
+            let mut req = get(CANON_HOST, "/run.php?a=1", None);
+            *req.method_mut() = method.parse().unwrap();
+            req
+        };
+        let mut replies = Vec::new();
+        for attempted in [true, false] {
+            let req = request();
+            let mut prefix = None;
+            if attempted {
+                let mut prep = None;
+                assert!(
+                    crate::pipeline::fast_serve_inner(
+                        &state,
+                        LISTENER,
+                        peer,
+                        local,
+                        4040,
+                        true,
+                        false,
+                        false,
+                        Proto::Http3,
+                        None,
+                        &req,
+                        false,
+                        false,
+                        Some(&mut prep),
+                        Some(&mut prefix),
+                        crate::pipeline::fast_serve::PageFiles::Forward,
+                    )
+                    .await
+                    .is_none()
+                );
+                let (mut resume, mut checked) = (None, None);
+                assert!(
+                    settle_inline_dispatch(
+                        &state,
+                        prep.expect("script prepared"),
+                        &req,
+                        InlineDispatch::NotSent,
+                        1,
+                        &mut resume,
+                        prefix.take(),
+                        &mut checked,
+                    )
+                    .is_none()
+                );
+                assert!(resume.is_none());
+                prefix = checked;
+            }
+            let before = runs.load(std::sync::atomic::Ordering::SeqCst);
+            let reply = crate::pipeline::handle_with_prefix(
+                state.clone(),
+                LISTENER,
+                peer,
+                local,
+                4040,
+                true,
+                false,
+                false,
+                None,
+                Proto::Http3,
+                None,
+                req,
+                prefix,
+            )
+            .await;
+            let headers = reply.headers().clone();
+            let (status, env) = echoed(reply).await;
+            assert_eq!(status, http::StatusCode::OK);
+            assert_eq!(
+                runs.load(std::sync::atomic::Ordering::SeqCst) - before,
+                1,
+                "{method}"
+            );
+            if method == "GET" {
+                assert_eq!(env["QUERY_STRING"], "a=1");
+            }
+            replies.push((headers, env));
+        }
+        assert_eq!(replies[0], replies[1], "{method}");
     }
 }
 
@@ -2019,4 +2219,586 @@ async fn a_script_route_hit_builds_the_checked_prefix_only_on_fallback() {
         assert!(checked.effective_https);
         assert!(!checked.host_foreign);
     }
+}
+
+/// The LSAPI run `fast_serve` prepares for `req` from loopback, if it does.
+async fn prepared_script(state: &Arc<ServerState>, req: Request) -> Option<PreparedFastLsapi> {
+    let mut lsapi_out = None;
+    let resp = crate::pipeline::fast_serve_inner(
+        state,
+        LISTENER,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "127.0.0.1:80".parse().unwrap(),
+        12345,
+        false,
+        false,
+        false,
+        hj_core::Proto::Http1,
+        None,
+        &req,
+        false,
+        false,
+        Some(&mut lsapi_out),
+        None,
+        crate::pipeline::fast_serve::PageFiles::Forward,
+    )
+    .await;
+    assert!(resp.is_none(), "the serving core answered a script itself");
+    lsapi_out.map(Recycled::into_inner)
+}
+
+/// A rewrite variable that no access rule reads leaves the script-target cache in use, and
+/// still reaches PHP.
+#[tokio::test]
+async fn a_rewrite_variable_keeps_the_script_target_cache() {
+    let root = temp_root("rewrite-env-target-cache");
+    std::fs::write(root.join("tool.php"), b"<?php\n").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule .* - [E=X:1]\n",
+    )
+    .unwrap();
+    let (state, _peer) = php_state(root);
+    let (status, env) = echoed(run(&state, get(CANON_HOST, "/tool.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(env["X"], "1");
+    // Neither request shape reads the route memo, so the target cache has to answer.
+    for (name, values) in [
+        ("cookie", ["a=1", "b=2"].as_slice()),
+        ("if-none-match", ["\"v\""].as_slice()),
+    ] {
+        let mut scripts = Vec::new();
+        for round in 0..2 {
+            let mut req = get(CANON_HOST, "/tool.php", None);
+            for value in values {
+                let value = http::HeaderValue::from_static(value);
+                req.headers_mut().append(name, value);
+            }
+            let prep = prepared_script(&state, req)
+                .await
+                .unwrap_or_else(|| panic!("{name} round {round}: not prepared"));
+            assert_eq!(prep.ctx.get_env("X"), Some("1"), "{name} round {round}");
+            scripts.push(prep.script);
+        }
+        assert!(
+            Arc::ptr_eq(&scripts[0], &scripts[1]),
+            "{name}: resolved twice"
+        );
+    }
+}
+
+/// `Deny from env=` sees the rewrite's variables, also when an allowed request has filled the
+/// script-target cache.
+#[tokio::test]
+async fn a_rewrite_variable_read_by_an_access_rule_is_judged_on_every_request() {
+    let root = temp_root("rewrite-env-deny");
+    std::fs::write(root.join("tool.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join("file.txt"), b"text").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteCond %{QUERY_STRING} deny\n\
+         RewriteRule .* - [E=X:1]\n\
+         Order Allow,Deny\nAllow from all\nDeny from env=X\n",
+    )
+    .unwrap();
+    let (state, _peer) = php_state(root);
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    for round in 0..3 {
+        let denied = || get(CANON_HOST, "/tool.php?deny", None);
+        assert_eq!(run(&state, denied()).await.status(), 403, "round {round}");
+        assert!(
+            prepared_script(&state, denied()).await.is_none(),
+            "round {round}: a denied script was prepared"
+        );
+        let allowed = get(CANON_HOST, "/tool.php", None);
+        assert_eq!(run(&state, allowed).await.status(), 200, "round {round}");
+        assert!(
+            prepared_script(&state, get(CANON_HOST, "/tool.php", None))
+                .await
+                .is_some(),
+            "round {round}"
+        );
+        let file = || get(CANON_HOST, "/file.txt?deny", None);
+        assert_eq!(run(&state, file()).await.status(), 403, "round {round}");
+        assert!(
+            fast_serve_from(&state, loopback, &file()).await.is_none(),
+            "round {round}: a denied file was served on-core"
+        );
+    }
+}
+
+/// A target reached through a symlink has its own rules, and they may read a rewrite variable
+/// that no rule of the request's chain reads.
+#[tokio::test]
+async fn a_rewrite_variable_is_judged_by_the_rules_of_a_symlinked_target() {
+    let root = temp_root("rewrite-env-symlink");
+    std::fs::create_dir(root.join("restricted")).unwrap();
+    std::fs::create_dir(root.join("gate")).unwrap();
+    std::fs::write(root.join("run.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join("restricted/tool.php"), b"<?php\n").unwrap();
+    std::fs::write(root.join("restricted/item"), b"data").unwrap();
+    std::fs::write(
+        root.join("restricted/.htaccess"),
+        "Order Allow,Deny\nAllow from all\nDeny from env=X\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\n\
+         RewriteRule ^gate/item$ /run.php [L,E=X:1]\n\
+         RewriteRule ^gate/open$ /run.php [L]\n\
+         RewriteCond %{QUERY_STRING} deny\n\
+         RewriteRule .* - [E=X:1]\n",
+    )
+    .unwrap();
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(root.join(target), root.join(name)).unwrap();
+    };
+    link("restricted/tool.php", "tool.php");
+    link("restricted", "alias");
+    link("restricted/item", "gate/item");
+    let (state, _peer) = php_state(root.clone());
+    let post = |path: &str| with_headers("POST", path, b"a=b");
+    for round in 0..3 {
+        for path in ["/tool.php", "/alias/tool.php"] {
+            let denied = format!("{path}?deny");
+            assert_eq!(
+                run(&state, get(CANON_HOST, &denied, None)).await.status(),
+                403,
+                "round {round} {path}"
+            );
+            assert!(
+                prepared_script(&state, get(CANON_HOST, &denied, None))
+                    .await
+                    .is_none(),
+                "round {round}: {denied} was prepared"
+            );
+            let allowed = run(&state, get(CANON_HOST, path, None)).await;
+            assert_eq!(allowed.status(), 200, "round {round} {path}");
+            assert!(
+                prepared_script(&state, get(CANON_HOST, path, None))
+                    .await
+                    .is_some(),
+                "round {round}: {path} was not prepared"
+            );
+        }
+        // A rewritten source path with a variable stays with dispatch.
+        assert!(
+            prepared_script(&state, post("/gate/open")).await.is_some(),
+            "round {round}"
+        );
+        assert!(
+            prepared_script(&state, post("/gate/item")).await.is_none(),
+            "round {round}"
+        );
+    }
+}
+
+/// Many connections ask for the same few URLs while the configuration is replaced again and
+/// again. Every answer, given by the serving core or by `dispatch`, is the one of the
+/// configuration its request began with: what one of them remembers (routes, script targets,
+/// files, access answers) never reaches the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_follow_the_configuration_while_it_is_replaced() {
+    const ASKING: usize = 6;
+    const RELOADS: u64 = 40;
+    let roots = ["one", "two"].map(|name| {
+        let root = temp_root(&format!("swap-{name}"));
+        std::fs::write(root.join("page.txt"), format!("page {name}")).unwrap();
+        std::fs::write(root.join(format!("{name}.txt")), format!("moved {name}")).unwrap();
+        for script in ["tool.php".to_string(), format!("{name}.php")] {
+            std::fs::write(root.join(script), b"<?php\n").unwrap();
+        }
+        std::fs::write(
+            root.join(".htaccess"),
+            format!(
+                "RewriteEngine On\nRewriteRule ^moved$ /{name}.txt [L]\n\
+                 RewriteRule ^run$ /{name}.php [L]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("sealed")).unwrap();
+        std::fs::write(root.join("sealed/file.txt"), b"sealed").unwrap();
+        root
+    });
+    std::fs::write(roots[0].join("sealed/.htaccess"), "Require all denied\n").unwrap();
+
+    let (first, _peer) = php_state(roots[0].clone());
+    // A first dispatched PHP request brings up the on-core pool target.
+    let (status, _) = echoed(run(&first, get(CANON_HOST, "/tool.php", None)).await).await;
+    assert_eq!(status, http::StatusCode::OK);
+    let configs = roots.clone().map(|root| {
+        let mut config = (*first.server).clone();
+        let vhost = config.vhosts.get_mut(VHOST).unwrap();
+        Arc::make_mut(vhost.config.as_mut().unwrap()).doc_root = root;
+        Arc::new(config)
+    });
+    let live = Arc::new(arc_swap::ArcSwap::from(first));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asking: Vec<_> = (0..ASKING)
+        .map(|_| {
+            let (live, done, roots) = (live.clone(), done.clone(), roots.clone());
+            let runtime = tokio::runtime::Handle::current();
+            // A thread each, as serving cores have: the memos are kept per thread.
+            std::thread::spawn(move || {
+                runtime.block_on(async {
+                    // Files and scripts of the first configuration, then of the second.
+                    let mut on_core = [0usize; 4];
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        for target in [
+                            "/page.txt",
+                            "/moved",
+                            "/sealed/file.txt",
+                            "/tool.php",
+                            "/run",
+                        ] {
+                            let state = live.load_full();
+                            let vhost = state.server.vhosts[VHOST].config.as_ref().unwrap();
+                            let which = usize::from(vhost.doc_root == roots[1]);
+                            let name = ["one", "two"][which];
+                            let (here, got) = ask(&state, target).await;
+                            let is_script = ["/tool.php", "/run"].contains(&target);
+                            on_core[2 * which + usize::from(is_script)] += usize::from(here);
+                            let script =
+                                |file: String| (200, roots[which].join(file).display().to_string());
+                            let want = match target {
+                                "/page.txt" => (200, format!("page {name}")),
+                                "/moved" => (200, format!("moved {name}")),
+                                "/tool.php" => script("tool.php".into()),
+                                "/run" => script(format!("{name}.php")),
+                                _ if which == 0 => (403, String::new()),
+                                _ => (200, "sealed".into()),
+                            };
+                            assert_eq!(
+                                got, want,
+                                "{target}, configuration {name}, on core: {here}"
+                            );
+                        }
+                    }
+                    on_core
+                })
+            })
+        })
+        .collect();
+    for generation in 1..=RELOADS {
+        let config = configs[usize::from(generation % 2 == 1)].clone();
+        live.store(ServerState::reload(&live.load_full(), config).unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let served = tokio::task::spawn_blocking(move || {
+        let each = asking.into_iter().map(|thread| thread.join().unwrap());
+        each.fold([0; 4], |sum, n| std::array::from_fn(|i| sum[i] + n[i]))
+    })
+    .await
+    .unwrap();
+    assert!(served.iter().all(|n| *n > 0), "served on core: {served:?}");
+    for root in roots {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Ask as a serving core does, which leaves to `dispatch` what it cannot answer. Says
+    /// whether the core answered, and the status with the body or the script that runs.
+    async fn ask(state: &Arc<ServerState>, target: &str) -> (bool, (u16, String)) {
+        let request = get(CANON_HOST, target, None);
+        let mut prepared = None;
+        let answer = crate::pipeline::fast_serve_inner(
+            state,
+            LISTENER,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+            12345,
+            false,
+            false,
+            false,
+            hj_core::Proto::Http1,
+            None,
+            &request,
+            false,
+            false,
+            Some(&mut prepared),
+            None,
+            crate::pipeline::fast_serve::PageFiles::Forward,
+        )
+        .await;
+        if let Some(prepared) = prepared {
+            return (true, (200, prepared.script.script.display().to_string()));
+        }
+        let here = answer.is_some();
+        let response = match answer {
+            Some(response) => response,
+            None => run(state, request).await,
+        };
+        let status = response.status().as_u16();
+        let said = if status != 200 {
+            String::new()
+        } else if target == "/tool.php" || target == "/run" {
+            echoed(response).await.1["SCRIPT_FILENAME"].clone()
+        } else {
+            String::from_utf8(body_bytes(response.into_body()).to_vec()).unwrap()
+        };
+        (here, (status, said))
+    }
+}
+
+/// With `allowSymbolLink` off, `/script.php/info` must not fall through to the static
+/// handler and answer 404 when opening the script for the symlink check fails (Bug 52):
+/// temporary errors (`EMFILE`, `ENFILE`, `ENOMEM`) answer 503, permanent unreadable errors
+/// (`EIO`, `ESTALE`) answer 500, neither is cached, and symlinks / absent scripts keep
+/// their 403 / 404 answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_path_info_with_symlinks_off_is_5xx_not_404_when_open_fails() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static ERRNO: AtomicI32 = AtomicI32::new(0);
+
+    let root = temp_root("nosym-pathinfo-open-error");
+    std::fs::write(root.join("script.php"), b"<?php echo 'ok';\n").unwrap();
+    std::os::unix::fs::symlink(root.join("script.php"), root.join("link.php")).unwrap();
+
+    let dir = temp_root("lsapi-nosym-err");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let _peer = Peer {
+        dir,
+        task: tokio::spawn(echo_peer(listener)),
+    };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+
+    let mut state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: true,
+            lsapi: Some(registry),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            vhost.allow_symbol_link = Some(false);
+            Arc::make_mut(vhost.config.as_mut().unwrap()).allow_symbol_link = false;
+        },
+    );
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^go$ /script.php/info [L]\n",
+    )
+    .unwrap();
+    let mut stats = crate::statcache::StatCache::new(Duration::from_secs(60));
+    stats.no_symlink_check = Some(|_, cand| match ERRNO.load(Ordering::Relaxed) {
+        errno if errno != 0 && cand.ends_with("script.php") => {
+            Some(Err(std::io::Error::from_raw_os_error(errno)))
+        }
+        _ => None,
+    });
+    Arc::get_mut(&mut state).unwrap().stat_cache = Arc::new(stats);
+
+    for path in ["/script.php/info", "/go"] {
+        for (errno, expected) in [
+            (libc::EMFILE, 503),
+            (libc::ENFILE, 503),
+            (libc::ENOMEM, 503),
+            (libc::EIO, 500),
+            (libc::ESTALE, 500),
+        ] {
+            ERRNO.store(errno, Ordering::Relaxed);
+            assert!(
+                fast_serve_get(&state, path).await.is_none(),
+                "{path} errno {errno}: fast_serve must bridge instead of serving 404"
+            );
+            let resp = run(&state, get(CANON_HOST, path, None)).await;
+            assert_eq!(
+                resp.status().as_u16(),
+                expected,
+                "{path} errno {errno}: dispatch must return {expected}, not 404"
+            );
+        }
+    }
+
+    // Recovery: none of the open errors were cached; healthy traffic succeeds, while
+    // genuine symlinks and absent scripts keep their 403 and 404 answers.
+    ERRNO.store(0, Ordering::Relaxed);
+    for path in ["/script.php/info", "/go"] {
+        let ok = run(&state, get(CANON_HOST, path, None)).await;
+        assert_eq!(ok.status(), 200, "{path}");
+        let (_, params) = echoed(ok).await;
+        assert_eq!(params["SCRIPT_NAME"], "/script.php", "{path}");
+        assert_eq!(
+            params["SCRIPT_FILENAME"],
+            root.join("script.php")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy(),
+            "{path}"
+        );
+    }
+
+    let sym = run(&state, get(CANON_HOST, "/link.php/info", None)).await;
+    assert_eq!(sym.status(), 403);
+    let absent = run(&state, get(CANON_HOST, "/missing.php/info", None)).await;
+    assert_eq!(absent.status(), 404);
+
+    // Same contract when script execution is disabled on the vhost (without .htaccess so
+    // `fast_serve_get` also exercises the fast-path `disabled_path_resolves_to_script` arm).
+    let mut disabled = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: false,
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            vhost.enable_script = false;
+            vhost.allow_symbol_link = Some(false);
+            Arc::make_mut(vhost.config.as_mut().unwrap()).allow_symbol_link = false;
+        },
+    );
+    let mut dstats = crate::statcache::StatCache::new(Duration::from_secs(60));
+    dstats.no_symlink_check = Some(|_, cand| match ERRNO.load(Ordering::Relaxed) {
+        errno if errno != 0 && cand.ends_with("script.php") => {
+            Some(Err(std::io::Error::from_raw_os_error(errno)))
+        }
+        _ => None,
+    });
+    Arc::get_mut(&mut disabled).unwrap().stat_cache = Arc::new(dstats);
+    for (errno, expected) in [(libc::EMFILE, 503), (libc::EIO, 500)] {
+        ERRNO.store(errno, Ordering::Relaxed);
+        assert!(
+            fast_serve_get(&disabled, "/script.php/info")
+                .await
+                .is_none(),
+            "disabled vhost errno {errno}: fast_serve must bridge instead of serving 404"
+        );
+        let resp = run(&disabled, get(CANON_HOST, "/script.php/info", None)).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            expected,
+            "disabled vhost errno {errno}"
+        );
+    }
+
+    // Fast-path without .htaccess (both plain and setenv): `fast_serve_get` must return
+    // None (bridge) when `no_symlink_under_root` hits EMFILE/EIO rather than returning 404.
+    let mut fast_plain = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: false,
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            vhost.allow_symbol_link = Some(false);
+            Arc::make_mut(vhost.config.as_mut().unwrap()).allow_symbol_link = false;
+        },
+    );
+    let mut fstats = crate::statcache::StatCache::new(Duration::from_secs(60));
+    fstats.no_symlink_check = Some(|_, cand| match ERRNO.load(Ordering::Relaxed) {
+        errno if errno != 0 && cand.ends_with("script.php") => {
+            Some(Err(std::io::Error::from_raw_os_error(errno)))
+        }
+        _ => None,
+    });
+    Arc::get_mut(&mut fast_plain).unwrap().stat_cache = Arc::new(fstats);
+    for errno in [libc::EMFILE, libc::EIO] {
+        ERRNO.store(errno, Ordering::Relaxed);
+        assert!(
+            fast_serve_get(&fast_plain, "/script.php/info")
+                .await
+                .is_none(),
+            "fast_plain errno {errno}: fast_serve must bridge instead of returning 404"
+        );
+    }
+    ERRNO.store(0, Ordering::Relaxed);
+
+    remove_root(root);
+}
+
+/// Real descriptor exhaustion (`EMFILE`) with `allowSymbolLink` off: `split_script_path`
+/// propagates the temporary open error (mapping to 503), never caches it, and recovers
+/// immediately once descriptors are available again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_path_info_without_free_descriptors_fails_closed() {
+    if crate::uring::tests::ran_in_child(
+        "pipeline::e2e::php_env_tests::script_path_info_without_free_descriptors_fails_closed",
+    ) {
+        return;
+    }
+    let root = temp_root("nosym-pathinfo-no-fds");
+    std::fs::write(root.join("script.php"), b"<?php echo 'ok';\n").unwrap();
+    std::fs::write(root.join("plain.txt"), b"ok").unwrap();
+
+    let dir = temp_root("lsapi-nosym-nofds");
+    let socket = dir.join("php.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let _peer = Peer {
+        dir,
+        task: tokio::spawn(echo_peer(listener)),
+    };
+    let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+        &hj_core::config::PhpConfig::default(),
+        &socket,
+        "",
+        "",
+    );
+    template.children = 2;
+    template.retry_timeout = Duration::from_millis(200);
+    let registry =
+        hj_lsapi::LsapiRegistry::new_external(template, Duration::from_secs(5), None, 1 << 20);
+
+    let state = build_state_opts(
+        root.clone(),
+        TestStateOpts {
+            htaccess: false,
+            lsapi: Some(registry),
+            ..Default::default()
+        },
+        |server| {
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            vhost.allow_symbol_link = Some(false);
+            Arc::make_mut(vhost.config.as_mut().unwrap()).allow_symbol_link = false;
+        },
+    );
+    // Warm the cached docroot fd with an unrelated static file so `open_beneath` on
+    // `script.php` itself hits EMFILE (not just `open_root`).
+    assert_eq!(
+        run(&state, get(CANON_HOST, "/plain.txt", None))
+            .await
+            .status(),
+        200
+    );
+
+    let mut ctx = crate::pipeline::tests::bare_ctx_for_headers();
+    ctx.vhost_name = VHOST.into();
+    ctx.vhost = state.server.vhosts[VHOST].config.as_ref().unwrap().clone();
+
+    let held = crate::uring::tests::leave_descriptors(0);
+    let split_err = crate::pipeline::suffix_routing::split_script_path(
+        &state,
+        &ctx,
+        "/script.php/info",
+        &[],
+        &[],
+    )
+    .expect_err("EMFILE must propagate as Err instead of Ok(None)");
+    assert!(hj_core::is_temporary(&split_err), "{split_err:?}");
+    assert_eq!(
+        hj_core::HandlerError::from_open(split_err).status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let resp = run(&state, get(CANON_HOST, "/script.php/info", None)).await;
+    drop(held);
+    assert_eq!(resp.status(), 503);
+
+    // Next request succeeds once descriptors are free again.
+    let ok = run(&state, get(CANON_HOST, "/script.php/info", None)).await;
+    assert_eq!(ok.status(), 200);
+    remove_root(root);
 }

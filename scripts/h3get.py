@@ -56,8 +56,7 @@ class H3Client(QuicConnectionProtocol):
                     self._finish(stream_id)
             elif isinstance(http_event, DataReceived):
                 self._length[stream_id] += len(http_event.data)
-                if self._buf[stream_id] is not None:
-                    self._buf[stream_id].extend(http_event.data)
+                self._buf[stream_id].extend(http_event.data)
                 if http_event.stream_ended:
                     self._finish(stream_id)
 
@@ -66,17 +65,9 @@ class H3Client(QuicConnectionProtocol):
         if future is not None and not future.done():
             future.set_result(None)
 
-    async def _get(
-        self,
-        authority,
-        path,
-        *,
-        headers=(),
-        capture_body=True,
-        timeout=30.0,
-    ):
+    async def get(self, authority, path):
         stream_id = self._quic.get_next_available_stream_id()
-        self._buf[stream_id] = bytearray() if capture_body else None
+        self._buf[stream_id] = bytearray()
         self._length[stream_id] = 0
         self._done[stream_id] = asyncio.get_running_loop().create_future()
         try:
@@ -85,36 +76,16 @@ class H3Client(QuicConnectionProtocol):
                 (b":scheme", b"https"),
                 (b":authority", authority.encode()),
                 (b":path", path.encode()),
-                *headers,
             ]
             self._h3.send_headers(stream_id, request_headers, end_stream=True)
             self.transmit()
-            await asyncio.wait_for(self._done[stream_id], timeout=timeout)
-            body = self._buf[stream_id]
-            return (
-                self._status.get(stream_id),
-                bytes(body) if body is not None else None,
-                self._length[stream_id],
-            )
+            await asyncio.wait_for(self._done[stream_id], timeout=30.0)
+            return self._status.get(stream_id), bytes(self._buf[stream_id])
         finally:
             self._buf.pop(stream_id, None)
             self._length.pop(stream_id, None)
             self._status.pop(stream_id, None)
             self._done.pop(stream_id, None)
-
-    async def get(self, authority, path):
-        status, body, _ = await self._get(authority, path)
-        return status, body
-
-    async def get_discard(self, authority, path, *, headers=(), timeout=30.0):
-        status, _, length = await self._get(
-            authority,
-            path,
-            headers=headers,
-            capture_body=False,
-            timeout=timeout,
-        )
-        return status, length
 
 
 def format_single_response(status, body):

@@ -10,7 +10,6 @@ pub(crate) mod h3;
 pub(super) mod overlap;
 use hj_core::Proto;
 use std::cell::Cell;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -30,10 +29,6 @@ const HOLD: Duration = Duration::from_millis(20);
 
 const MAX_CORES: usize = 256;
 const VACANT: u32 = u32::MAX;
-
-/// `HJ_KEEP_PAGES=0`: a core keeps a page only while it has no other PHP request.
-static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("HJ_KEEP_PAGES").map_or(true, |v| v != "0"));
 
 #[repr(align(128))]
 struct Slot(AtomicU32);
@@ -197,7 +192,6 @@ pub(super) fn keeps_page(
             return false;
         }
         if consecutive
-            && *ENABLED
             && core.slot.get().is_some_and(|slot| slot < MAX_CORES)
             && core.open.get() <= OPEN_HERE
         {

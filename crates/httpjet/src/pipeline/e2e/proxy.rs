@@ -308,6 +308,69 @@ async fn rewrite_proxy_to_ws_target_relays_the_upgrade() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A handshake that came without a connection to hand over cannot be relayed: it is refused
+/// before the upstream is dialled, not answered with a 101 that leads nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_without_an_upgradable_connection_is_refused_before_dialling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let dialled = Arc::new(AtomicUsize::new(0));
+    let accepted = dialled.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\n\
+                      Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                      Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let root = temp_root("upgrade-without-connection");
+    std::fs::write(
+        root.join(".htaccess"),
+        format!("RewriteEngine On\nRewriteRule ^chat$ ws://{address}/chat [P,L]\n"),
+    )
+    .unwrap();
+    let state = build_state_inner(
+        root.clone(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        None,
+        None,
+        |server| {
+            register_upstream(server, address);
+            let vhost = server.vhosts.get_mut(VHOST).unwrap();
+            Arc::make_mut(vhost.config.as_mut().unwrap())
+                .websockets
+                .push(hj_core::config::WebSocketMap {
+                    uri: "/ws".into(),
+                    address: address.to_string(),
+                    upstream_ca_file: None,
+                });
+        },
+    );
+    for path in ["/ws", "/chat"] {
+        let mut req = websocket_get(path);
+        req.extensions_mut()
+            .remove::<crate::uring::bridge::UringUpgradeRequest>();
+        let resp = run(&state, req).await;
+        assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY, "{path}");
+        assert_eq!(
+            dialled.load(Ordering::SeqCst),
+            0,
+            "{path} reached the upstream"
+        );
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// #870: `[P,E=Proxy-Host:value]` replaces the upstream Host (OLS `setNewHost`);
 /// X-Forwarded-Host keeps the client's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

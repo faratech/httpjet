@@ -33,7 +33,7 @@ Complete technical documentation, architecture diagrams, interactive `.htaccess`
 
 - **[Quickstart](https://httpjet.net/docs/quickstart)** — Build from source, validate a LiteSpeed config tree with `check --strict`, and serve on loopback.
 - **[Architecture](https://httpjet.net/docs/architecture)** — The 20 `hj-*` workspace crates, the frozen `hj-core` contract, the `io_uring` transport bridge, and the request pipeline.
-- **[Protocol stacks](https://httpjet.net/docs/protocols)** — HTTP/1.1, native HTTP/2 (zero-allocation HPACK), HTTP/3 over QUIC, `sendfile(2)`, and `kTLS` on one `io_uring` transport.
+- **[Protocol stacks](https://httpjet.net/docs/protocols)** — HTTP/1.1, native HTTP/2 (zero-allocation HPACK), HTTP/3 over QUIC and `sendfile(2)` on one `io_uring` transport; kTLS is optional and off in release builds.
 - **[LSAPI & PHP](https://httpjet.net/docs/lsapi)** — Native LSAPI wire codec, persistent `lsphp` external pool, generation tracking, and process jail.
 - **[Rewrite & `.htaccess`](https://httpjet.net/docs/rewrite)** — Apache `mod_rewrite` engine, dense-DFA prefilter, `fast_memo` eligibility, and interactive `.htaccess` inspector.
 - **[Origin Page Cache](https://httpjet.net/docs/page-cache)** — LSCache-compatible public/private tiers, W-TinyLFU admission, `jetcache` tmpfs file tier, and per-vhost zstd dictionaries.
@@ -74,32 +74,30 @@ pipeline worker for compression. H2 and H3 keep their existing stream
 and memory limits. A cache fill, purge, cookie change, error or sliced
 encode still uses the full dispatch path when required. The
 `httpjet_resumed_page_total` counter records completed handoffs by
-protocol. Set `HJ_RESUME_RENDERED_PAGE=0` to disable this shortcut.
+protocol.
 
 For HTTP/2, a pipeline worker takes the oldest approved page waiting for
 compression. This protects streams that would otherwise wait for a
-specific worker to be scheduled. `HJ_H2_PAGE_FIFO=0` restores the
-preference for assigning a page directly to a parked worker. HTTP/3
-has its own queue and does not use this switch.
+specific worker to be scheduled. HTTP/3 has its own queue.
 
 The PHP pool is shared. When a serving thread has at least eight
 requests waiting, it can pass a released slot to a worker with no
 PHP slot of its own. The worker still waits in the regular queue until
 it receives a slot. This works across protocols and keeps the same limit
 on PHP concurrency. A busy worker can transfer at most one of every
-eight releases by default. `HJ_LSAPI_TURN_INTERVAL=0` disables this
-transfer. The `httpjet_lsapi_turn_interval` gauge and
-`httpjet_lsapi_slot_transfers_total` counter show the setting and use.
+eight releases. The `httpjet_lsapi_slot_transfers_total` counter shows
+the use.
 
 When PHP responses of 48–256 KiB overlap, a worker can share an in-flight zstd
 frame. Each request still executes PHP and produces its own headers.
 Sharing requires the same site, URI, protocol, compression profile and
 exactly identical HTML. Cookie, authorization, query, cache-control and
 ETag cases are excluded. The original send owns the input bytes.
-HTTP/2 checks only the current worker. After a local miss, HTTP/3 can
-check one other worker's frame without waiting for a lock. Both lookups
-use weak references. Set `HJ_H3_ZSTD_PEERS=0` to keep HTTP/3 lookups
-local or `HJ_PHP_ZSTD_OVERLAP=0` to disable all frame sharing.
+HTTP/2 checks only the current worker unless `HJ_H2_ZSTD_PEERS=1` is
+set. After a local miss, HTTP/3 can check one other worker's frame
+without waiting for a lock. Both lookups use weak references. Set
+`HJ_H3_ZSTD_PEERS=0` to keep HTTP/3 lookups local or
+`HJ_PHP_ZSTD_OVERLAP=0` to disable all frame sharing.
 The `httpjet_php_frame_peers_enabled` gauge shows which protocols can
 look across workers. `httpjet_php_frame_peer_hits_total` counts those
 matches. Watch `httpjet_php_frame_active` and

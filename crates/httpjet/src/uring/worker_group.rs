@@ -75,13 +75,14 @@ pub(crate) struct WorkerGroup {
     listener_owners: Vec<std::sync::Weak<std::net::TcpListener>>,
     topology_frozen: std::sync::atomic::AtomicBool,
     predecessors: std::sync::Arc<std::sync::OnceLock<AcceptHandoff>>,
-    uds_predecessor: std::sync::Arc<std::sync::OnceLock<CancellationToken>>,
+    uds_predecessor: std::sync::Arc<std::sync::OnceLock<UdsAcceptor>>,
     uds_listener: Option<std::sync::Weak<std::os::unix::net::UnixListener>>,
-    uds_stop_ack: Option<CancellationToken>,
+    uds_acceptor: Option<UdsAcceptor>,
     uds_path_owner: Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
     raced: Option<(
         flume::Sender<std::net::TcpStream>,
         flume::Receiver<std::net::TcpStream>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     )>,
     threads: Vec<thread::JoinHandle<()>>,
 }
@@ -93,7 +94,7 @@ pub(crate) struct ActivationGate {
     shutdown: CancellationToken,
     activation: CancellationToken,
     predecessors: std::sync::Arc<std::sync::OnceLock<AcceptHandoff>>,
-    uds_predecessor: std::sync::Arc<std::sync::OnceLock<CancellationToken>>,
+    uds_predecessor: std::sync::Arc<std::sync::OnceLock<UdsAcceptor>>,
 }
 
 /// Opaque predecessor acknowledgments; only TCP worker factories register them.
@@ -102,11 +103,13 @@ pub(crate) struct AcceptHandoff {
     stopped: Vec<CancellationToken>,
     listener_sockets: std::collections::BTreeSet<u64>,
     raced: flume::Receiver<std::net::TcpStream>,
+    successor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) struct AcceptRetirement {
     stopped: CancellationToken,
     raced: flume::Sender<std::net::TcpStream>,
+    successor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     listener: Option<std::sync::Arc<std::net::TcpListener>>,
 }
 
@@ -116,12 +119,22 @@ impl AcceptRetirement {
         self.stopped.cancel();
     }
 
-    pub(crate) fn transfer(&self, stream: std::net::TcpStream) {
-        // One receiver is retained by the old owner solely for future candidate
-        // registration. Ordinary shutdown has no successor and closes the fd.
-        if self.raced.receiver_count() > 1 && self.raced.try_send(stream).is_err() {
-            tracing::warn!("TCP handoff queue full or successor gone; rejecting raced connection");
+    /// Leave a connection to the successor. Without an activated one it comes back.
+    pub(crate) fn transfer(&self, stream: std::net::TcpStream) -> Option<std::net::TcpStream> {
+        // Transfer only once a successor has been committed/activated (never to an
+        // unactivated candidate whose workers will exit without reading `raced`), and
+        // while its receiver is still alive alongside the owner's template receiver.
+        if !self
+            .successor_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.raced.receiver_count() == 1
+        {
+            return Some(stream);
         }
+        self.raced
+            .try_send(stream)
+            .err()
+            .map(flume::TrySendError::into_inner)
     }
 }
 
@@ -146,29 +159,58 @@ pub(crate) struct PreparedTcpHandoff {
     pub(crate) predecessor: AcceptHandoff,
 }
 
+/// What the successor of an AF_UNIX accept loop waits for, and the connections that loop
+/// accepted while it stopped.
+#[derive(Clone)]
+pub(crate) struct UdsAcceptor {
+    stopped: CancellationToken,
+    raced: flume::Receiver<std::os::unix::net::UnixStream>,
+    successor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// A duplicated AF_UNIX listener plus shared pathname ownership. The shared
 /// owner prevents retirement of the predecessor from unlinking the live
 /// successor's pathname.
 pub(crate) struct PreparedUdsHandoff {
     pub(crate) listener: std::os::unix::net::UnixListener,
-    predecessor: CancellationToken,
+    predecessor: UdsAcceptor,
     path_owner: Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
 }
 
 pub(crate) struct UdsHandoffSource {
     identity: std::path::PathBuf,
     listener: std::sync::Arc<std::os::unix::net::UnixListener>,
-    predecessor: CancellationToken,
+    predecessor: UdsAcceptor,
     path_owner: Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
 }
 
 pub(crate) struct UdsAcceptRetirement {
     stopped: CancellationToken,
+    raced: flume::Sender<std::os::unix::net::UnixStream>,
+    successor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path_owner: Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
     listener: Option<std::sync::Arc<std::os::unix::net::UnixListener>>,
 }
 
 impl UdsAcceptRetirement {
+    /// Leave a connection to the successor. Without an activated one it comes back.
+    pub(crate) fn transfer(
+        &self,
+        stream: std::os::unix::net::UnixStream,
+    ) -> Option<std::os::unix::net::UnixStream> {
+        if !self
+            .successor_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.raced.receiver_count() == 1
+        {
+            return Some(stream);
+        }
+        self.raced
+            .try_send(stream)
+            .err()
+            .map(flume::TrySendError::into_inner)
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.listener.take();
         if let Some(owner) = self.path_owner.take() {
@@ -204,7 +246,7 @@ impl PreparedUdsHandoff {
         self,
     ) -> (
         std::os::unix::net::UnixListener,
-        CancellationToken,
+        UdsAcceptor,
         Option<std::sync::Arc<super::unix_path::OwnedUnixPath>>,
     ) {
         (self.listener, self.predecessor, self.path_owner)
@@ -242,67 +284,59 @@ impl TcpHandoffSource {
 
 impl ActivationGate {
     pub(crate) async fn wait(&self) -> bool {
-        let activated = tokio::select! {
+        let opened = async {
+            self.activation.cancelled().await;
+            self.predecessors_stopped().await;
+        };
+        tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => false,
-            _ = self.activation.cancelled() => !self.shutdown.is_cancelled(),
-        };
-        if !activated {
-            return false;
+            _ = opened => !self.shutdown.is_cancelled(),
         }
-        if let Some(predecessors) = self.predecessors.get() {
-            for stopped in &predecessors.stopped {
-                tokio::select! {
-                    biased;
-                    _ = self.shutdown.cancelled() => return false,
-                    _ = stopped.cancelled() => {},
-                }
+    }
+
+    async fn predecessors_stopped(&self) {
+        if let Some(old) = self.predecessors.get() {
+            for stopped in &old.stopped {
+                stopped.cancelled().await;
             }
         }
-        if let Some(stopped) = self.uds_predecessor.get() {
-            tokio::select! {
-                biased;
-                _ = self.shutdown.cancelled() => return false,
-                _ = stopped.cancelled() => {},
-            }
+        if let Some(old) = self.uds_predecessor.get() {
+            old.stopped.cancelled().await;
         }
-        !self.shutdown.is_cancelled()
     }
 
     pub(crate) fn raced_connections(&self) -> Option<flume::Receiver<std::net::TcpStream>> {
         self.predecessors.get().map(|old| old.raced.clone())
     }
 
-    /// Retire a TCP acceptor that never passed its gate. Once activated, this
-    /// generation is the predecessor's successor: connections the predecessor
-    /// races into our queue must reach our own successor, and our stop
-    /// acknowledgment must not precede the predecessor's. `bound` caps the wait
-    /// for a predecessor that never acknowledges.
-    pub(crate) async fn retire_unstarted(
+    /// The connections an AF_UNIX predecessor left to this generation.
+    pub(crate) fn raced_unix_connections(
         &self,
-        mut retirement: AcceptRetirement,
-        bound: impl std::future::Future<Output = ()>,
-    ) {
-        if self.activation.is_cancelled()
-            && let Some(predecessors) = self.predecessors.get()
-        {
-            let stopped = async {
-                for stopped in &predecessors.stopped {
-                    stopped.cancelled().await;
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = stopped => {},
-                _ = bound => {
-                    tracing::warn!("TCP predecessor did not stop accepting; retiring unstarted acceptor");
-                },
-            }
-            for stream in predecessors.raced.try_iter() {
-                retirement.transfer(stream);
-            }
+    ) -> impl Iterator<Item = std::os::unix::net::UnixStream> + '_ {
+        self.uds_predecessor
+            .get()
+            .into_iter()
+            .flat_map(|old| old.raced.try_iter())
+    }
+
+    /// After a failed [`Self::wait`]: whether an acceptor must still run its accept loop,
+    /// which then stops at once. Once activated, this generation is the predecessor's
+    /// successor: what the predecessor races into our queue must reach our own successor or
+    /// be answered here, and our stop acknowledgment must not precede the predecessor's.
+    /// `bound` caps the wait for a predecessor that never acknowledges.
+    pub(crate) async fn must_retire(&self, bound: impl std::future::Future<Output = ()>) -> bool {
+        if !self.activation.is_cancelled() {
+            return false;
         }
-        retirement.cancel();
+        tokio::select! {
+            biased;
+            _ = self.predecessors_stopped() => {},
+            _ = bound => {
+                tracing::warn!("predecessor did not stop accepting; retiring unstarted acceptor");
+            },
+        }
+        true
     }
 }
 
@@ -321,7 +355,7 @@ impl WorkerGroup {
             predecessors: Default::default(),
             uds_predecessor: Default::default(),
             uds_listener: None,
-            uds_stop_ack: None,
+            uds_acceptor: None,
             uds_path_owner: None,
             raced: None,
             threads: Vec::new(),
@@ -366,7 +400,7 @@ impl WorkerGroup {
         let uds_shape = match (
             self.uds_identity.as_ref(),
             self.uds_listener.as_ref(),
-            self.uds_stop_ack.as_ref(),
+            self.uds_acceptor.as_ref(),
         ) {
             (None, None, None) => true,
             (Some(_), Some(listener), Some(_)) => listener.upgrade().is_some(),
@@ -418,13 +452,21 @@ impl WorkerGroup {
         }
         let stopped = CancellationToken::new();
         self.uds_listener = Some(std::sync::Arc::downgrade(&listener));
-        self.uds_stop_ack = Some(stopped.clone());
+        let (sender, raced) = flume::bounded(MAX_RACED_ACCEPTS);
+        let successor_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.uds_acceptor = Some(UdsAcceptor {
+            stopped: stopped.clone(),
+            raced,
+            successor_active: successor_active.clone(),
+        });
         if let Some(owner) = &path_owner {
             owner.acceptor_started();
         }
         self.uds_path_owner = path_owner.clone();
         Ok(UdsAcceptRetirement {
-            stopped: stopped.clone(),
+            stopped,
+            raced: sender,
+            successor_active,
             path_owner,
             listener: Some(listener),
         })
@@ -442,8 +484,10 @@ impl WorkerGroup {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| io::Error::other("not a UDS group"))?;
+        // The worker cancels the token after its accept loop has stopped.
         let predecessor = self
-            .uds_accept_stopped()
+            .uds_acceptor
+            .clone()
             .ok_or_else(|| io::Error::other("UDS acceptor is missing"))?;
         Ok(UdsHandoffSource {
             identity: self
@@ -454,12 +498,6 @@ impl WorkerGroup {
             predecessor,
             path_owner: self.uds_path_owner.clone(),
         })
-    }
-
-    fn uds_accept_stopped(&self) -> Option<CancellationToken> {
-        // The worker-owned retirement handle holds the only other clone and
-        // cancels it after its accept loop has stopped.
-        self.uds_stop_ack.clone()
     }
 
     pub(crate) fn register_acceptor(
@@ -481,12 +519,18 @@ impl WorkerGroup {
             .push(std::sync::Arc::downgrade(&listener));
         let stopped = CancellationToken::new();
         self.accept_stopped.push(stopped.clone());
-        let (sender, _) = self
-            .raced
-            .get_or_insert_with(|| flume::bounded(MAX_RACED_ACCEPTS));
+        let (sender, _, successor_active) = self.raced.get_or_insert_with(|| {
+            let (tx, rx) = flume::bounded(MAX_RACED_ACCEPTS);
+            (
+                tx,
+                rx,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        });
         Ok(AcceptRetirement {
             stopped,
             raced: sender.clone(),
+            successor_active: successor_active.clone(),
             listener: Some(listener),
         })
     }
@@ -519,11 +563,14 @@ impl WorkerGroup {
     pub(crate) fn accept_handoff(&self) -> Option<AcceptHandoff> {
         self.topology_frozen
             .store(true, std::sync::atomic::Ordering::Release);
-        self.raced.as_ref().map(|(_, receiver)| AcceptHandoff {
-            stopped: self.accept_stopped.clone(),
-            listener_sockets: self.listener_sockets.clone(),
-            raced: receiver.clone(),
-        })
+        self.raced
+            .as_ref()
+            .map(|(_, receiver, successor_active)| AcceptHandoff {
+                stopped: self.accept_stopped.clone(),
+                listener_sockets: self.listener_sockets.clone(),
+                raced: receiver.clone(),
+                successor_active: successor_active.clone(),
+            })
     }
 
     /// Bind a prepared TCP successor to the old workers' explicit kernel-accept
@@ -544,11 +591,11 @@ impl WorkerGroup {
     /// Wait for the predecessor's AF_UNIX accept loop to stop before the
     /// duplicated listener begins accepting. The kernel accept queue remains
     /// attached to the shared socket inode throughout the handoff.
-    pub(crate) fn follow_uds_acceptor(&self, predecessor: CancellationToken) -> io::Result<()> {
+    pub(crate) fn follow_uds_acceptor(&self, predecessor: UdsAcceptor) -> io::Result<()> {
         if self.activation.is_cancelled()
             || self.shutdown.is_cancelled()
             || self.uds_listener.is_none()
-            || predecessor.is_cancelled()
+            || predecessor.stopped.is_cancelled()
         {
             return Err(io::Error::other("invalid UDS acceptor handoff"));
         }
@@ -557,9 +604,25 @@ impl WorkerGroup {
             .map_err(|_| io::Error::other("UDS acceptor handoff already assigned"))
     }
 
+    /// Mark every predecessor's handoff queue as claimed by this committed successor.
+    /// Called before publishing the new trust epoch (and again in [`Self::activate`]) so a
+    /// retiring predecessor transfers only to a successor that will actually serve or retire
+    /// its queue, never to an unactivated candidate.
+    pub(crate) fn claim_predecessors(&self) {
+        if let Some(old) = self.predecessors.get() {
+            old.successor_active
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(old) = self.uds_predecessor.get() {
+            old.successor_active
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Release prepared workers. No allocation, bind or worker spawn occurs here.
     /// The caller must establish the publication/close boundary before activating.
     pub(crate) fn activate(&self) {
+        self.claim_predecessors();
         self.activation.cancel();
     }
 
@@ -755,7 +818,8 @@ mod tests {
 
     #[test]
     fn tcp_source_acquisition_preserves_identity_and_releases_rollback_owners() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A test that binds its port again has an address of its own, so no other test takes the port.
+        let listener = std::net::TcpListener::bind("127.0.0.4:0").unwrap();
         let address = listener.local_addr().unwrap();
         let identity = listener_cookie(&listener).unwrap();
         let parent = CancellationToken::new();
@@ -860,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn raced_accept_queue_is_bounded_and_shutdown_without_successor_closes() {
+    fn raced_accept_queue_is_bounded_and_returns_what_it_cannot_take() {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -878,25 +942,37 @@ mod tests {
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
         let capacity = if limit.is_some_and(|n| n < 2 * MAX_RACED_ACCEPTS as u64) {
             let (tx, rx) = flume::bounded(8);
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             retirement.raced = tx.clone();
-            group.raced = Some((tx, rx));
+            retirement.successor_active = active.clone();
+            group.raced = Some((tx, rx, active));
             8
         } else {
             MAX_RACED_ACCEPTS
         };
-        retirement.transfer(stream.try_clone().unwrap());
+        assert!(retirement.transfer(stream.try_clone().unwrap()).is_some());
         assert_eq!(
             group.raced.as_ref().unwrap().1.len(),
             0,
             "no successor means no queueing"
         );
-        let successor = group.accept_handoff().unwrap();
-        for _ in 0..=capacity {
-            retirement.transfer(stream.try_clone().unwrap());
+        let handoff = group.accept_handoff().unwrap();
+        let mut next = WorkerGroup::new(&parent);
+        next.register_acceptor(&listener).unwrap();
+        next.follow_acceptors(handoff).unwrap();
+        // A prepared but unactivated candidate must not claim raced connections.
+        assert!(retirement.transfer(stream.try_clone().unwrap()).is_some());
+        assert_eq!(group.raced.as_ref().unwrap().1.len(), 0);
+        next.activate();
+        let successor = next.activation_gate().raced_connections().unwrap();
+        for queued in 0..=capacity {
+            let returned = retirement.transfer(stream.try_clone().unwrap());
+            assert_eq!(returned.is_some(), queued == capacity);
         }
-        assert_eq!(successor.raced.len(), capacity);
+        assert_eq!(successor.len(), capacity);
         drop(stream);
         drop(successor);
+        drop(next);
         drop(retirement);
         drop(group);
         assert_eq!(
@@ -950,82 +1026,6 @@ mod tests {
         cancelled.activate();
         cancelled.stop();
         assert!(!gate.wait().await);
-        assert!(!parent.is_cancelled());
-    }
-
-    // B is replaced by C before A acknowledges its stop, so B's worker never
-    // passes its gate. C must still start, and a connection A raced to B must
-    // reach C instead of being stranded in B's queue.
-    #[test]
-    fn unstarted_successor_retirement_releases_next_generation_and_forwards_raced() {
-        use std::io::Read;
-        use std::time::Duration;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let parent = CancellationToken::new();
-        let mut a = WorkerGroup::new(&parent);
-        let a_retirement = a.register_acceptor(&listener).unwrap();
-        a.activate();
-        let b_source = a.tcp_handoff_source().unwrap().prepare(address).unwrap();
-        let mut b = WorkerGroup::new(&parent);
-        let b_retirement = b.register_acceptor(&b_source.listeners[0]).unwrap();
-        b.follow_acceptors(b_source.predecessor.clone()).unwrap();
-        let b_gate = b.activation_gate();
-        b.spawn(std::thread::Builder::new(), move |_| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    if !b_gate.wait().await {
-                        b_gate
-                            .retire_unstarted(
-                                b_retirement,
-                                tokio::time::sleep(Duration::from_secs(10)),
-                            )
-                            .await;
-                    }
-                });
-        })
-        .unwrap();
-        a.stop();
-        b.activate();
-        let c_source = b.tcp_handoff_source().unwrap().prepare(address).unwrap();
-        let mut c = WorkerGroup::new(&parent);
-        let _c_retirement = c.register_acceptor(&c_source.listeners[0]).unwrap();
-        c.follow_acceptors(c_source.predecessor.clone()).unwrap();
-        let c_gate = c.activation_gate();
-        b.stop();
-        c.activate();
-
-        let mut client = std::net::TcpStream::connect(address).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let (raced, _) = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        let mut a_retirement = a_retirement;
-        a_retirement.transfer(raced);
-        a_retirement.cancel();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        assert!(
-            rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(3), c_gate.wait()).await
-            })
-            .expect("successor gate must open after the unstarted generation retires"),
-        );
-        let forwarded = c_gate
-            .raced_connections()
-            .unwrap()
-            .try_recv()
-            .expect("A's raced connection must be forwarded to C");
-        drop(forwarded);
-        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
-        drop((a, b, c));
         assert!(!parent.is_cancelled());
     }
 
@@ -1183,7 +1183,8 @@ mod tests {
     #[test]
     fn retirement_wakes_io_uring_accept_and_releases_listener() {
         let parent = CancellationToken::new();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A test that binds its port again has an address of its own, so no other test takes the port.
+        let listener = std::net::TcpListener::bind("127.0.0.5:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut group = WorkerGroup::new(&parent);
@@ -1227,7 +1228,8 @@ mod tests {
         let (socket, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let fd: std::os::fd::OwnedFd = socket.into();
         let socket = std::net::UdpSocket::from(fd);
-        let valid = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A test that binds its port again has an address of its own, so no other test takes the port.
+        let valid = std::net::UdpSocket::bind("127.0.0.6:0").unwrap();
         let address = valid.local_addr().unwrap();
         let parent = CancellationToken::new();
         let result = h3::serve_h3_pipeline(
@@ -1273,7 +1275,8 @@ mod tests {
                 http::Response::new(hj_core::Body::Empty)
             })
         });
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A test that binds its port again has an address of its own, so no other test takes the port.
+        let socket = std::net::UdpSocket::bind("127.0.0.7:0").unwrap();
         let address = socket.local_addr().unwrap();
         let parent = CancellationToken::new();
         let (group, _policy) = h3::serve_h3_pipeline(
@@ -1422,7 +1425,7 @@ mod tests {
         assert!(!shutdown.is_cancelled());
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(server_root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
     }
 
     /// One h2 frame off a blocking client socket: (type, flags, stream id, payload).
@@ -1556,6 +1559,6 @@ mod tests {
         );
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(server_root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
     }
 }

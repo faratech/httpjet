@@ -1,9 +1,8 @@
 //! hj-tls: the unified [`rustls`] server-config builder for httpjet.
 //!
-//! This crate produces a **single** [`rustls::ServerConfig`] that is shared by
-//! both the TCP path (via `monoio-rustls`) and the QUIC/HTTP3 path (via
-//! `quinn-proto`).
-//! Sharing one config guarantees there is exactly one SNI certificate resolver
+//! [`PreparedListenerTls`] reads a listener's certificates once and derives the
+//! [`rustls::ServerConfig`] of the TCP path (via `monoio-rustls`) and of the QUIC/HTTP3
+//! path (via `quinn-proto`) from them. There is exactly one SNI certificate resolver
 //! and exactly one client-certificate verifier across every transport — so an
 //! HTTP/3 request and an HTTP/2 request to the same listener are authenticated
 //! and certified identically.
@@ -27,16 +26,13 @@
 //! * **mTLS / client verification.** Driven by `listener.tls.client_verify`:
 //!   `2` = *require* a client cert — enforced at the APPLICATION layer (the handshake
 //!   completes cert-less and a non-loopback/LAN peer that presented none is refused; see
-//!   [`build_server_config_inner`]), NOT fail-closed at the handshake. `1` = *optional*,
+//!   [`PreparedListenerTls`]), NOT fail-closed at the handshake. `1` = *optional*,
 //!   `0`/other = no client auth. When client auth is enabled, the **only** trust root is
 //!   the listener's `ca_cert_file` — the Cloudflare authenticated-origin-pull
 //!   CA. This is distinct from `VhSsl::ca_cert_file`, which is server chain
 //!   material and must never be used to verify clients.
 //!
-//! * **ALPN.** `h2` then `http/1.1`. (HTTP/3's ALPN token `h3` is negotiated by
-//!   the quinn-proto endpoint from its own config; this config governs the TCP
-//!   path's ALPN and is rebuilt with `h3` for the shared certificate/verifier
-//!   state on the QUIC side.)
+//! * **ALPN.** `h2` then `http/1.1` on TCP, `h3` on QUIC.
 //!
 //! * **0-RTT.** `max_early_data_size` is pinned to `0`.
 //!
@@ -52,11 +48,8 @@
 //! # Public API
 //!
 //! * [`install_crypto_provider`] — install the default crypto provider once.
-//! * [`build_server_config`] — the unified builder for the TCP path (ALPN
-//!   `[h2, http/1.1]`); the main entry point.
-//! * [`build_server_config_alpn`] — the same builder parameterised by ALPN; the
-//!   HTTP/3 path calls it with `[h3]`, reusing the identical SNI resolver and
-//!   client-cert verifier.
+//! * [`PreparedListenerTls::prepare`] — build a listener's TCP and QUIC configs and the
+//!   handle that reloads their certificates; the main entry point.
 //! * [`load_cert_chain`] — load a PEM cert chain (leaf + optional appended chain).
 //! * [`load_private_key`] — load a PEM private key into a [`SigningKey`].
 //! * [`build_certified_key`] — assemble a [`CertifiedKey`] from cert + key files.
@@ -69,6 +62,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
 use arc_swap::ArcSwap;
@@ -608,7 +602,7 @@ impl CertReloadHandle {
 }
 
 /// Assemble the SNI map + listener default certificate for `listener` (reads the
-/// cert/key files). Shared by [`build_server_config_inner`] (boot) and
+/// cert/key files). Shared by [`TlsConfigTemplate::load`] (boot) and
 /// [`CertReloadHandle::reload`] (SIGHUP) so the two can never diverge.
 fn build_sni_with_default(server: &ServerConfig, listener: &Listener) -> Result<SniWithDefault> {
     build_sni_with_default_retaining(server, listener, None)
@@ -1196,11 +1190,16 @@ impl std::fmt::Debug for ChainMemo {
     }
 }
 
-/// Retention bound; verdict reuse also requires an identical verifier time.
+/// How long a verdict is kept, counted from its verification. With a CRL it is only reused
+/// within the same second.
 const CHAIN_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Distinct concurrently-remembered chains (prod sees one, plus a rotation
 /// overlap); oldest entry is dropped beyond this.
 const CHAIN_MEMO_CAP: usize = 8;
+
+/// Presented client-certificate chains answered from the memo, and checked in full.
+pub static CLIENT_CHAIN_MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+pub static CLIENT_CHAIN_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
 
 impl DepthLimitedClientVerifier {
     fn wrap(
@@ -1282,9 +1281,11 @@ impl rustls::server::danger::ClientCertVerifier for DepthLimitedClientVerifier {
                             && (secs as i64) < m.window.1))
                     && m.matches(end_entity, intermediates)
             }) {
+                CLIENT_CHAIN_MEMO_HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(rustls::server::danger::ClientCertVerified::assertion());
             }
         }
+        CLIENT_CHAIN_MEMO_MISSES.fetch_add(1, Ordering::Relaxed);
         let verified = self
             .inner
             .verify_client_cert(end_entity, intermediates, now)?;
@@ -1362,123 +1363,6 @@ fn load_root_store(ca: &Path) -> Result<RootCertStore> {
         );
     }
     Ok(roots)
-}
-
-/// Build the unified [`rustls::ServerConfig`] for `listener`, shared by the TCP
-/// (monoio-rustls) and QUIC (quinn-proto) transports.
-///
-/// Behaviour:
-/// * SNI resolution per [`build_sni_resolver`], with the listener's own
-///   `cert_file`/`key_file` as the default (non-matching-SNI) certificate.
-/// * Client auth per `listener.tls.client_verify` (`2` = require — but enforced at the
-///   application layer, not fail-closed at the handshake; `1` = optional, else none),
-///   rooted solely at the listener's `ca_cert_file`.
-/// * ALPN = `[h2, http/1.1]`; `max_early_data_size = 0`.
-///
-/// Errors if the listener has no TLS block, if a required CA file is missing
-/// for client verification, or if the default certificate/key cannot load.
-///
-/// [`install_crypto_provider`] must have been called first.
-///
-/// This is the TCP-path entry point. The HTTP/3 path calls
-/// [`build_server_config_alpn`] with `[b"h3"]` instead; both share the exact
-/// same SNI resolver, default-cert fallback and client-cert verifier — only the
-/// advertised ALPN differs.
-pub fn build_server_config(
-    cfg: &ServerConfig,
-    listener: &Listener,
-) -> Result<Arc<RustlsServerConfig>> {
-    Ok(build_server_config_reloadable(cfg, listener)?.0)
-}
-
-/// Like [`build_server_config`] but also returns a [`CertReloadHandle`] for
-/// live certificate reload (OPS9). The server uses this variant; tests that only
-/// need the config use [`build_server_config`].
-pub fn build_server_config_reloadable(
-    cfg: &ServerConfig,
-    listener: &Listener,
-) -> Result<(Arc<RustlsServerConfig>, CertReloadHandle)> {
-    build_server_config_inner(
-        cfg,
-        listener,
-        ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect(),
-        false,
-    )
-}
-
-/// Build the unified [`rustls::ServerConfig`] for `listener` advertising the
-/// given `alpn` protocol list. Shared by the TCP and QUIC entry points so an
-/// HTTP/3 request and an HTTP/2 request to the same listener get the same SNI
-/// resolver, default-cert fallback and `max_early_data_size = 0`.
-///
-/// Both TCP and QUIC use the *optional* verifier for `clientVerify=2`: the TLS
-/// handshake completes without a client cert, and the application layer then
-/// refuses any non-loopback peer that presented none. On TCP
-/// this is `server::is_trusted_internal_peer` in the https accept loop; on QUIC
-/// it is the explicit check `h3_client_eligible` in
-/// `crates/httpjet/src/uring/h3.rs` (the `require_client_cert` guard). A *presented* cert is always
-/// validated against the CA by the optional verifier, so external peers still
-/// need a valid Cloudflare authenticated-origin-pull certificate.
-///
-/// [`install_crypto_provider`] must have been called first.
-fn build_server_config_inner(
-    cfg: &ServerConfig,
-    listener: &Listener,
-    alpn: Vec<Vec<u8>>,
-    bootstrap: bool,
-) -> Result<(Arc<RustlsServerConfig>, CertReloadHandle)> {
-    let tls = listener
-        .tls
-        .as_ref()
-        .ok_or_else(|| anyhow!("listener {} has no TLS configuration", listener.name))?;
-
-    let provider = provider()?;
-
-    // 1. Client-cert verifier (see [`build_listener_verifier`] for the clientVerify semantics).
-    let verifier = build_listener_verifier(tls, listener)?;
-
-    // 2. SNI resolver + listener default certificate, held behind an ArcSwap so
-    //    renewed certs can be live-reloaded (OPS9) without rebuilding this config.
-    let cert_swap = Arc::new(ArcSwap::from_pointee(if bootstrap {
-        SniWithDefault {
-            sni: build_sni_resolver(cfg, listener)?,
-            default: None,
-            #[cfg(feature = "ocsp")]
-            stapling: None,
-        }
-    } else {
-        build_sni_with_default(cfg, listener)?
-    }));
-    let managed = Arc::new(ArcSwap::from_pointee(SniCertMap::new()));
-    let resolver = Arc::new(ReloadableResolver(cert_swap.clone(), managed.clone()));
-
-    // 3. Assemble the ServerConfig on the installed provider so the resolver,
-    //    verifier, and key material all share one crypto backend.
-    let mut config = RustlsServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .with_context(|| format!("listener {}: selecting TLS versions", listener.name))?
-        .with_client_cert_verifier(verifier)
-        .with_cert_resolver(resolver);
-
-    config.alpn_protocols = alpn;
-    config.max_early_data_size = 0; // 0-RTT stays off: replay risk for non-idempotent requests.
-
-    // An abbreviated handshake restores an old client identity without running
-    // the verifier at the current time. Client-auth listeners require full
-    // handshakes; public listeners retain stateful resumption and no 0-RTT.
-    let tickets = listener_session_tickets(tls.client_verify);
-    config.session_storage = listener_session_storage(tls.client_verify);
-    config.send_tls13_tickets = tickets;
-
-    Ok((
-        Arc::new(config),
-        CertReloadHandle(
-            cert_swap,
-            managed,
-            #[cfg(feature = "ocsp")]
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-        ),
-    ))
 }
 
 /// Resumable TLS sessions retained per process (stateful tickets / session IDs). 32 Ki
@@ -1635,52 +1519,113 @@ fn build_listener_verifier(
     })
 }
 
-/// Reusable assembly for building **per-connection** [`rustls::ServerConfig`]s that differ
-/// only in their `key_log`. The expensive parts (provider, client-cert verifier, the
-/// reloadable SNI/default-cert resolver, session cache) are built once and shared by Arc; a
-/// per-connection config just re-runs the cheap builder assembly with a fresh `key_log`.
+/// What every TLS configuration of a listener shares: the verifier, the reloadable
+/// SNI/default-certificate resolver and the session store, read and built once.
+/// [`PreparedListenerTls`] derives the TCP and QUIC configurations from it.
 ///
-/// This exists only for the io_uring `--ktls` path: kTLS re-keying on a TLS 1.3 KeyUpdate
-/// needs the raw traffic secrets, which rustls only surfaces through `KeyLog` — and a `KeyLog`
-/// is per-`ServerConfig`, so each connection needs its own config to capture its own secrets
-/// without cross-connection races. ALPN, `max_early_data_size=0`, and the shared session
-/// cache match [`build_server_config_inner`].
-pub struct KtlsConfigTemplate {
+/// The io_uring `--ktls` path keeps the template and builds one configuration **per
+/// connection**: re-keying on a TLS 1.3 KeyUpdate needs the raw traffic secrets, which rustls
+/// only surfaces through `KeyLog`, and a `KeyLog` belongs to a whole `ServerConfig`. The rest of
+/// that build is cheap.
+pub struct TlsConfigTemplate {
     provider: Arc<rustls::crypto::CryptoProvider>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     resolver: Arc<ReloadableResolver>,
-    alpn: Vec<Vec<u8>>,
     session_storage: Arc<dyn rustls::server::StoresServerSessions + Send + Sync>,
     tickets: usize,
     #[cfg(feature = "ocsp")]
     ocsp_no_resumption: bool,
 }
 
-impl KtlsConfigTemplate {
+impl TlsConfigTemplate {
+    /// Read the listener's certificates and client-verification material.
+    ///
+    /// The listener's own `cert_file`/`key_file` answer a name no virtual host has. With
+    /// `bootstrap` (ACME before the first certificate) there is no such default: a handshake
+    /// without a configured certificate fails until one is provisioned, and the client
+    /// verification policy is unchanged.
+    ///
+    /// Errors if the listener has no TLS block, if a required CA file is missing, or if the
+    /// default certificate or key cannot load. [`install_crypto_provider`] must have been
+    /// called first.
+    fn load(
+        cfg: &ServerConfig,
+        listener: &Listener,
+        bootstrap: bool,
+    ) -> Result<(Self, CertReloadHandle)> {
+        let tls = listener
+            .tls
+            .as_ref()
+            .ok_or_else(|| anyhow!("listener {} has no TLS configuration", listener.name))?;
+        let provider = provider()?;
+        let verifier = build_listener_verifier(tls, listener)?;
+        // Behind an ArcSwap, so a renewed certificate reaches every configuration built from
+        // this template (OPS9).
+        let cert_swap = Arc::new(ArcSwap::from_pointee(if bootstrap {
+            SniWithDefault {
+                sni: build_sni_resolver(cfg, listener)?,
+                default: None,
+                #[cfg(feature = "ocsp")]
+                stapling: None,
+            }
+        } else {
+            build_sni_with_default(cfg, listener)?
+        }));
+        let managed = Arc::new(ArcSwap::from_pointee(SniCertMap::new()));
+        let resolver = Arc::new(ReloadableResolver(cert_swap.clone(), managed.clone()));
+        let template = TlsConfigTemplate {
+            provider,
+            verifier,
+            resolver,
+            // An abbreviated handshake restores an old client identity without running the
+            // verifier at the current time. Client-auth listeners require full handshakes;
+            // public listeners retain stateful resumption.
+            session_storage: listener_session_storage(tls.client_verify),
+            tickets: listener_session_tickets(tls.client_verify),
+            #[cfg(feature = "ocsp")]
+            ocsp_no_resumption: false,
+        };
+        Ok((
+            template,
+            CertReloadHandle(
+                cert_swap,
+                managed,
+                #[cfg(feature = "ocsp")]
+                Arc::new(arc_swap::ArcSwapOption::empty()),
+            ),
+        ))
+    }
+
     #[cfg(feature = "ocsp")]
     pub fn disable_ocsp_resumption(&mut self) {
         self.ocsp_no_resumption = true;
     }
-    /// Assemble a fresh `ServerConfig` (cheap: shares the Arc'd verifier/resolver/cache)
-    /// installing `key_log` as this connection's secret sink.
-    pub fn server_config_with_key_log(
-        &self,
-        key_log: Arc<dyn rustls::KeyLog>,
-    ) -> Result<Arc<RustlsServerConfig>> {
+
+    /// The configuration for TCP. The resolver, verifier and key material share one provider.
+    fn server_config(&self) -> Result<RustlsServerConfig> {
         let mut config = RustlsServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
-            .context("ktls: selecting TLS versions")?
+            .context("selecting TLS versions")?
             .with_client_cert_verifier(self.verifier.clone())
             .with_cert_resolver(self.resolver.clone());
-        config.alpn_protocols = self.alpn.clone();
-        config.max_early_data_size = 0;
+        config.alpn_protocols = ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect();
+        config.max_early_data_size = 0; // 0-RTT stays off: replay risk for non-idempotent requests.
         config.session_storage = self.session_storage.clone();
         config.send_tls13_tickets = self.tickets;
-        config.key_log = key_log;
         #[cfg(feature = "ocsp")]
         if self.ocsp_no_resumption {
             ocsp::disable_resumption(&mut config);
         }
+        Ok(config)
+    }
+
+    /// A configuration for one kTLS connection, with `key_log` as its secret sink.
+    pub fn server_config_with_key_log(
+        &self,
+        key_log: Arc<dyn rustls::KeyLog>,
+    ) -> Result<Arc<RustlsServerConfig>> {
+        let mut config = self.server_config()?;
+        config.key_log = key_log;
         // kTLS programs the kernel TLS keys at the connection's CURRENT record sequence, which
         // we read from `dangerous_extract_secrets` after the handshake — so NewSessionTickets
         // (emitted under the server app key during the final flush, advancing the TX sequence)
@@ -1691,99 +1636,21 @@ impl KtlsConfigTemplate {
     }
 }
 
-/// Explicit certificate-free bootstrap; verifier policy remains unchanged.
-pub fn build_ktls_template_with_bootstrap(
-    cfg: &ServerConfig,
-    listener: &Listener,
-    bootstrap: bool,
-) -> Result<(KtlsConfigTemplate, CertReloadHandle)> {
-    let tls = listener
-        .tls
-        .as_ref()
-        .ok_or_else(|| anyhow!("listener {} has no TLS configuration", listener.name))?;
-    let provider = provider()?;
-    let verifier = build_listener_verifier(tls, listener)?;
-    let cert_swap = Arc::new(ArcSwap::from_pointee(if bootstrap {
-        SniWithDefault {
-            sni: build_sni_resolver(cfg, listener)?,
-            default: None,
-            #[cfg(feature = "ocsp")]
-            stapling: None,
-        }
-    } else {
-        build_sni_with_default(cfg, listener)?
-    }));
-    let managed = Arc::new(ArcSwap::from_pointee(SniCertMap::new()));
-    let resolver = Arc::new(ReloadableResolver(cert_swap.clone(), managed.clone()));
-    let session_storage = listener_session_storage(tls.client_verify);
-    let template = KtlsConfigTemplate {
-        provider,
-        verifier,
-        resolver,
-        alpn: ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect(),
-        session_storage,
-        tickets: listener_session_tickets(tls.client_verify),
-        #[cfg(feature = "ocsp")]
-        ocsp_no_resumption: false,
-    };
-    Ok((
-        template,
-        CertReloadHandle(
-            cert_swap,
-            managed,
-            #[cfg(feature = "ocsp")]
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-        ),
-    ))
-}
-
-/// QUIC/HTTP3 entry point. Like [`build_server_config`] (the TCP entry), uses
-/// the *optional* verifier for `clientVerify=2`: the handshake completes without
-/// a client cert, and the QUIC accept path enforces "a valid cert is required
-/// UNLESS the peer is loopback" at the application layer
-/// (see [`hj_core::is_trusted_internal_peer`] and `h3_client_eligible` in `httpjet`'s `uring/h3.rs`).
-/// A *presented* cert is still validated against the CF origin-pull CA, so external
-/// peers still need a valid one. See [`build_server_config_inner`] for the assembly.
-pub fn build_server_config_alpn(
-    cfg: &ServerConfig,
-    listener: &Listener,
-    alpn: Vec<Vec<u8>>,
-) -> Result<Arc<RustlsServerConfig>> {
-    Ok(build_server_config_alpn_reloadable(cfg, listener, alpn)?.0)
-}
-
-/// Like [`build_server_config_alpn`] but also returns a [`CertReloadHandle`].
-pub fn build_server_config_alpn_reloadable(
-    cfg: &ServerConfig,
-    listener: &Listener,
-    alpn: Vec<Vec<u8>>,
-) -> Result<(Arc<RustlsServerConfig>, CertReloadHandle)> {
-    build_server_config_inner(cfg, listener, alpn, false)
-}
-
-/// Opt-in ACME bootstrap with no default certificate. Unmanaged/no-SNI
-/// handshakes without a configured vhost certificate FAIL until provisioned;
-/// no self-signed identity or no-auth verifier is substituted. HTTP-01 can run
-/// independently while TCP/QUIC client-auth requirements stay unchanged.
-pub fn build_server_config_alpn_with_bootstrap(
-    cfg: &ServerConfig,
-    listener: &Listener,
-    alpn: Vec<Vec<u8>>,
-    bootstrap: bool,
-) -> Result<(Arc<RustlsServerConfig>, CertReloadHandle)> {
-    build_server_config_inner(cfg, listener, alpn, bootstrap)
-}
-
 /// A listener's transport configurations prepared from one certificate/verifier
 /// load. New resource generations receive fresh session stores; TCP and kTLS
 /// share their store, while QUIC has a separate resumption namespace.
 ///
 /// Preparation does not publish or attach background certificate managers. One
 /// certificate handle updates the shared resolver for every included transport.
+///
+/// For `clientVerify=2` the TCP and QUIC handshakes both complete without a client certificate.
+/// The application then refuses a peer that presented none unless it is internal
+/// ([`hj_core::is_trusted_internal_peer`] on TCP, `h3_client_eligible` in httpjet's
+/// `uring/h3` on QUIC). A presented certificate is always validated against the CA.
 pub struct PreparedListenerTls {
     pub tcp: Arc<RustlsServerConfig>,
     pub quic: Option<Arc<RustlsServerConfig>>,
-    pub ktls: Option<KtlsConfigTemplate>,
+    pub ktls: Option<TlsConfigTemplate>,
     pub certificates: CertReloadHandle,
 }
 
@@ -1795,12 +1662,10 @@ impl PreparedListenerTls {
         quic: bool,
         ktls: bool,
     ) -> Result<Self> {
-        // This builder owns the sole file/verifier read. Deriving the other
+        // This is the sole file/verifier read. Deriving the other
         // transports must not reread paths that may change during acquisition.
-        let (template, certificates) =
-            build_ktls_template_with_bootstrap(cfg, listener, bootstrap)?;
-        let mut tcp = (*template.server_config_with_key_log(Arc::new(rustls::NoKeyLog))?).clone();
-        tcp.enable_secret_extraction = false;
+        let (template, certificates) = TlsConfigTemplate::load(cfg, listener, bootstrap)?;
+        let tcp = template.server_config()?;
         let quic = quic.then(|| {
             let mut config = tcp.clone();
             config.alpn_protocols = vec![b"h3".to_vec()];
@@ -1837,21 +1702,15 @@ pub fn tls_params_from_conn(conn: &rustls::ServerConnection) -> Option<TlsParams
         other => other.as_str().unwrap_or("TLS"),
     };
 
-    let cipher_static = conn
-        .negotiated_cipher_suite()
-        .and_then(|cs| cs.suite().as_str());
+    let suite = conn.negotiated_cipher_suite().map(|cs| cs.suite());
     let leaf = conn.peer_certificates().and_then(|certs| certs.first());
-
-    if let Some(cipher) = cipher_static {
-        return Some(tls_params_from_static_parts(protocol, cipher, leaf));
-    }
-
-    let cipher = conn
-        .negotiated_cipher_suite()
-        .map(|cs| format!("{:?}", cs.suite()))
-        .unwrap_or_default();
-
-    Some(tls_params_from_parts(protocol, cipher, leaf))
+    Some(match suite.and_then(|suite| suite.as_str()) {
+        Some(cipher) => tls_params_from_parts(protocol, cipher, leaf),
+        None => {
+            let cipher = suite.map(|suite| format!("{suite:?}")).unwrap_or_default();
+            tls_params_from_parts(protocol, &cipher, leaf)
+        }
+    })
 }
 
 #[inline]
@@ -1866,12 +1725,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 const LOCAL_TLS_MEMO_CAP: usize = 4;
 
-struct LocalPlainMemo {
-    protocol: &'static str,
-    cipher: &'static str,
-    params: TlsParams,
-}
-
 struct LocalCertMemo {
     protocol: &'static str,
     cipher: String,
@@ -1881,17 +1734,24 @@ struct LocalCertMemo {
 }
 
 thread_local! {
-    static LOCAL_PLAIN_MEMO: std::cell::RefCell<Vec<LocalPlainMemo>> =
+    static LOCAL_PLAIN_MEMO: std::cell::RefCell<Vec<TlsParams>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static LOCAL_CERT_MEMO: std::cell::RefCell<Vec<LocalCertMemo>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Lock-free, zero-allocation fast path for [`tls_params_from_parts`] when the
-/// cipher suite name is a `&'static str` (every standard rustls suite and QUIC).
-pub fn tls_params_from_static_parts(
+/// Assemble [`TlsParams`] from already-extracted parts: the negotiated protocol
+/// string, the cipher name (may be empty), and the optional verified client leaf
+/// certificate (DER). Shared by the TCP path ([`tls_params_from_conn`], which
+/// reads them from a [`rustls::ServerConnection`]) and the QUIC/HTTP3 path, which
+/// extracts them from the quinn-proto connection's handshake data + peer identity
+/// — the sans-IO endpoint does not expose the inner `ServerConnection`, so the
+/// QUIC side supplies the parts directly. A `leaf`, when present, has already been validated
+/// against the configured CA by the active client-cert verifier. Parts seen recently on this
+/// thread take no lock and no allocation.
+pub fn tls_params_from_parts(
     protocol: &'static str,
-    cipher: &'static str,
+    cipher: &str,
     leaf: Option<&CertificateDer<'_>>,
 ) -> TlsParams {
     let Some(leaf) = leaf else {
@@ -1901,17 +1761,13 @@ pub fn tls_params_from_static_parts(
                 .iter()
                 .find(|m| m.protocol == protocol && m.cipher == cipher)
             {
-                return m.params.clone();
+                return m.clone();
             }
             let params = TlsParams::new(protocol, cipher.to_owned(), None);
             if memo.len() >= LOCAL_TLS_MEMO_CAP {
                 memo.remove(0);
             }
-            memo.push(LocalPlainMemo {
-                protocol,
-                cipher,
-                params: params.clone(),
-            });
+            memo.push(params.clone());
             params
         });
     };
@@ -1947,54 +1803,6 @@ pub fn tls_params_from_static_parts(
     params
 }
 
-/// Assemble [`TlsParams`] from already-extracted parts: the negotiated protocol
-/// string, the cipher name (may be empty), and the optional verified client leaf
-/// certificate (DER). Shared by the TCP path ([`tls_params_from_conn`], which
-/// reads them from a [`rustls::ServerConnection`]) and the QUIC/HTTP3 path, which
-/// extracts them from the quinn-proto connection's handshake data + peer identity
-/// — the sans-IO endpoint does not expose the inner `ServerConnection`, so the
-/// QUIC side supplies the parts directly. A `leaf`, when present, has already been validated against
-/// the configured CA by the active client-cert verifier.
-pub fn tls_params_from_parts(
-    protocol: &'static str,
-    cipher: String,
-    leaf: Option<&CertificateDer<'_>>,
-) -> TlsParams {
-    let Some(leaf) = leaf else {
-        return TlsParams::new(protocol, cipher, None);
-    };
-    let leaf_bytes = leaf.as_ref();
-    let leaf_hash = fnv1a_64(leaf_bytes);
-    if let Some(hit) = LOCAL_CERT_MEMO.with(|cell| {
-        let memo = cell.borrow();
-        memo.iter()
-            .find(|m| {
-                m.leaf_hash == leaf_hash
-                    && m.protocol == protocol
-                    && m.cipher == cipher
-                    && m.leaf.as_ref() == leaf_bytes
-            })
-            .map(|m| m.params.clone())
-    }) {
-        return hit;
-    }
-    let params = tls_params_from_parts_shared(protocol, &cipher, leaf);
-    LOCAL_CERT_MEMO.with(|cell| {
-        let mut memo = cell.borrow_mut();
-        if memo.len() >= LOCAL_TLS_MEMO_CAP {
-            memo.remove(0);
-        }
-        memo.push(LocalCertMemo {
-            protocol,
-            cipher,
-            leaf_hash,
-            leaf: leaf_bytes.into(),
-            params: params.clone(),
-        });
-    });
-    params
-}
-
 fn tls_params_from_parts_shared(
     protocol: &'static str,
     cipher: &str,
@@ -2008,6 +1816,7 @@ fn tls_params_from_parts_shared(
             return m.params.clone();
         }
     }
+    TLS_PARAMS_MEMO_MISSES.fetch_add(1, Ordering::Relaxed);
     let params = TlsParams::new(protocol, cipher.to_owned(), parse_client_cert(leaf));
     let mut memo = TLS_PARAMS_MEMO.lock();
     if memo.len() >= TLS_PARAMS_MEMO_CAP {
@@ -2022,14 +1831,15 @@ fn tls_params_from_parts_shared(
     params
 }
 
-/// Per-connection TLS parameters for recently seen client certificates. Every Cloudflare
-/// origin-pull connection presents the same leaf, and parsing it (x509 decode, two DN
-/// renders, two timestamps) ran once per handshake. Keyed by the exact leaf DER bytes plus
-/// protocol and cipher, so a hit is the value a fresh parse would build. Only certificates
-/// the verifier accepted get here.
+/// Per-connection TLS parameters for recently seen client certificates, so that a repeated
+/// leaf is not parsed again (x509 decode, two DN renders, two timestamps). Keyed by the exact
+/// leaf DER bytes plus protocol and cipher, so a hit is the value a fresh parse would build.
+/// Only certificates the verifier accepted get here.
 static TLS_PARAMS_MEMO: parking_lot::Mutex<Vec<TlsParamsMemo>> =
     parking_lot::Mutex::new(Vec::new());
 const TLS_PARAMS_MEMO_CAP: usize = 8;
+/// Client certificates parsed because [`TLS_PARAMS_MEMO`] did not have them.
+pub static TLS_PARAMS_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
 
 struct TlsParamsMemo {
     protocol: &'static str,
@@ -2183,6 +1993,14 @@ mod tests {
             enable_script: false,
             config: Some(Arc::new(vhconf)),
         }
+    }
+
+    /// The configurations the server runs for `listener`.
+    pub(crate) fn prepare(
+        server: &ServerConfig,
+        listener: &Listener,
+    ) -> Result<PreparedListenerTls> {
+        PreparedListenerTls::prepare(server, listener, false, true, false)
     }
 
     pub(crate) fn base_server() -> ServerConfig {
@@ -2556,7 +2374,7 @@ mod tests {
         );
     }
 
-    /// End-to-end through `build_server_config`: the wrapped resolver presents
+    /// End-to-end through [`PreparedListenerTls::prepare`]: the wrapped resolver presents
     /// the name-uncovered vhost cert for its mapped SNI, and the listener
     /// default cert for any unmapped/missing SNI.
     fn reload_fixture(dir: &Path, tag: &str) -> (ServerConfig, Listener, PathBuf) {
@@ -2615,9 +2433,9 @@ mod tests {
         let tls = listener.tls.as_ref().unwrap();
         std::fs::remove_file(&tls.cert_file).unwrap();
         std::fs::remove_file(&tls.key_file).unwrap();
-        let (_config, handle) =
-            build_server_config_alpn_with_bootstrap(&server, &listener, vec![b"h2".to_vec()], true)
-                .expect("bootstrap builds without a default cert");
+        let handle = PreparedListenerTls::prepare(&server, &listener, true, false, false)
+            .expect("bootstrap builds without a default cert")
+            .certificates;
         let leaf = |handle: &CertReloadHandle| {
             handle
                 .0
@@ -2658,7 +2476,7 @@ mod tests {
         ensure_provider();
         let dir = tmpdir();
         let (server, listener, vh_key) = reload_fixture(&dir, "reload-retain");
-        let (_config, handle) = build_server_config_reloadable(&server, &listener).unwrap();
+        let handle = prepare(&server, &listener).unwrap().certificates;
         let resolve = |name: &str| {
             handle
                 .0
@@ -2768,7 +2586,7 @@ mod tests {
                 crl_file: None,
             }),
         };
-        let (_config, handle) = build_server_config_reloadable(&server, &listener).unwrap();
+        let handle = prepare(&server, &listener).unwrap().certificates;
         let pick = |name: Option<&str>| {
             let generation = handle.0.load();
             generation
@@ -2968,7 +2786,7 @@ mod tests {
             }),
         };
 
-        // Reconstruct the inner resolver the way build_server_config does, then
+        // Reconstruct the inner resolver the way TlsConfigTemplate::load does, then
         // exercise the SniWithDefault wrapper directly (rustls ClientHello is
         // not publicly constructible, so we test resolve_name + default).
         let sni = build_sni_resolver(&server, &listener).expect("resolver");
@@ -3006,7 +2824,7 @@ mod tests {
         );
         assert!(wrapper.sni.resolve_name(None, P256_SCHEMES).is_none());
         // And the full config still builds.
-        let cfg = build_server_config(&server, &listener).expect("server config");
+        let cfg = prepare(&server, &listener).expect("server config").tcp;
         assert_eq!(cfg.max_early_data_size, 0);
     }
 
@@ -3046,15 +2864,15 @@ mod tests {
         };
         let server = base_server();
         assert!(
-            build_server_config(&server, &mk(3, Some(ca_file.clone()))).is_ok(),
+            prepare(&server, &mk(3, Some(ca_file.clone()))).is_ok(),
             "mode 3 + CA builds"
         );
         assert!(
-            build_server_config(&server, &mk(3, None)).is_err(),
+            prepare(&server, &mk(3, None)).is_err(),
             "mode 3 without a CA must error (optional path), not silently fall through to no_client_auth"
         );
         assert!(
-            build_server_config(&server, &mk(0, None)).is_ok(),
+            prepare(&server, &mk(0, None)).is_ok(),
             "mode 0 still builds with no CA"
         );
     }
@@ -3241,8 +3059,9 @@ mod tests {
             }),
         };
 
-        let (_cfg, handle) =
-            build_server_config_reloadable(&server, &listener).expect("build reloadable config");
+        let handle = prepare(&server, &listener)
+            .expect("build reloadable config")
+            .certificates;
 
         let leaf_now = || {
             handle.0.load().default.as_ref().unwrap().cert[0]
@@ -3313,28 +3132,21 @@ mod tests {
             expect_a
         );
         let bootstrap =
-            build_server_config_alpn_with_bootstrap(&server, &listener, vec![b"h2".to_vec()], true)
-                .unwrap();
+            PreparedListenerTls::prepare(&server, &listener, true, false, false).unwrap();
         assert!(
-            bootstrap.1.0.load().default.is_none(),
+            bootstrap.certificates.0.load().default.is_none(),
             "bootstrap never substitutes an untrusted default identity"
         );
         let mut missing_ca = listener.clone();
         missing_ca.tls.as_mut().unwrap().client_verify = 1;
         assert!(
-            build_server_config_alpn_with_bootstrap(
-                &server,
-                &missing_ca,
-                vec![b"h2".to_vec()],
-                true
-            )
-            .is_err(),
+            PreparedListenerTls::prepare(&server, &missing_ca, true, false, false).is_err(),
             "bootstrap cannot bypass client CA validation"
         );
     }
 
     #[test]
-    fn build_server_config_no_client_auth() {
+    fn prepared_tcp_config_without_client_auth() {
         ensure_provider();
         let dir = tmpdir();
         let c = gen_cert(&["default.example.com"]);
@@ -3362,7 +3174,7 @@ mod tests {
             }),
         };
 
-        let cfg = build_server_config(&server, &listener).expect("server config");
+        let cfg = prepare(&server, &listener).expect("server config").tcp;
         assert_eq!(
             cfg.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -3373,7 +3185,7 @@ mod tests {
     /// The HTTP/3 variant advertises only `h3` while sharing the TCP path's
     /// resolver/verifier wiring. This is the config quinn wraps for QUIC.
     #[test]
-    fn build_server_config_alpn_h3_advertises_h3() {
+    fn prepared_quic_config_advertises_h3() {
         ensure_provider();
         let dir = tmpdir();
         let c = gen_cert(&["default.example.com"]);
@@ -3401,14 +3213,16 @@ mod tests {
             }),
         };
 
-        let cfg = build_server_config_alpn(&server, &listener, vec![b"h3".to_vec()])
-            .expect("h3 server config");
+        let cfg = prepare(&server, &listener)
+            .expect("h3 server config")
+            .quic
+            .unwrap();
         assert_eq!(cfg.alpn_protocols, vec![b"h3".to_vec()]);
         assert_eq!(cfg.max_early_data_size, 0);
     }
 
     #[test]
-    fn build_server_config_requires_ca_when_verify_required() {
+    fn preparing_requires_a_ca_when_verify_is_required() {
         ensure_provider();
         let dir = tmpdir();
         let c = gen_cert(&["default.example.com"]);
@@ -3436,7 +3250,7 @@ mod tests {
             }),
         };
 
-        let err = build_server_config(&server, &listener).unwrap_err();
+        let err = prepare(&server, &listener).err().unwrap();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("CACertFile"),
@@ -3550,10 +3364,10 @@ mod tests {
 
     #[test]
     fn tcp_clientverify2_completes_handshake_without_client_cert() {
-        // The TCP entry point relaxes clientVerify=2 to the optional verifier so a
+        // The TCP config relaxes clientVerify=2 to the optional verifier so a
         // loopback / internal caller with no Cloudflare cert can still reach the
         // origin (enforcement happens at the app layer afterwards).
-        handshake_without_client_cert(build_server_config)
+        handshake_without_client_cert(|cfg, l| Ok(prepare(cfg, l)?.tcp))
             .expect("relaxed TCP config must complete a no-client-cert handshake");
     }
 
@@ -3563,17 +3377,13 @@ mod tests {
         // a client cert, and the app layer (`h3_client_eligible`) refuses any
         // non-loopback peer that presented none. This test pins
         // that invariant — the handshake MUST succeed here; enforcement is post-handshake.
-        handshake_without_client_cert(|cfg, l| {
-            build_server_config_alpn(cfg, l, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-        })
-        .expect("QUIC config with optional verifier must complete a no-client-cert handshake");
+        handshake_without_client_cert(|cfg, l| Ok(prepare(cfg, l)?.quic.unwrap()))
+            .expect("QUIC config with optional verifier must complete a no-client-cert handshake");
     }
 
     /// Both TCP and QUIC build the same optional verifier for `clientVerify=2`:
-    /// neither path uses [`build_client_verifier`] (fail-closed at handshake).
-    /// Pinning this prevents a future `relax_mtls=false` reintroduction from
-    /// silently re-enabling handshake-layer rejection and breaking the loopback
-    /// exemption without a test failure.
+    /// neither path fails closed at the handshake, which would break the loopback
+    /// exemption. Nor does either resume a session, which would skip the verifier.
     #[test]
     fn clientverify2_uses_optional_verifier_not_mandatory() {
         ensure_provider();
@@ -3605,12 +3415,10 @@ mod tests {
             }),
         };
 
-        // Both entry points must produce an optional verifier: the verifier does
+        // Both configs must have an optional verifier: the verifier does
         // NOT make client auth mandatory — missing cert is allowed at the handshake.
-        let tcp_cfg =
-            build_server_config(&server, &listener).expect("TCP clientVerify=2 must build");
-        let quic_cfg = build_server_config_alpn(&server, &listener, vec![b"h3".to_vec()])
-            .expect("QUIC clientVerify=2 must build");
+        let bundle = prepare(&server, &listener).expect("clientVerify=2 must build");
+        let (tcp_cfg, quic_cfg) = (bundle.tcp, bundle.quic.unwrap());
 
         // A rustls ServerConfig does not directly expose the verifier's mandatory
         // flag, but the handshake behaviour is already pinned by
@@ -3626,6 +3434,11 @@ mod tests {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
         assert_eq!(quic_cfg.alpn_protocols, vec![b"h3".to_vec()]);
+        for cfg in [&tcp_cfg, &quic_cfg] {
+            assert!(!cfg.session_storage.can_cache());
+            assert_eq!(cfg.send_tls13_tickets, 0);
+            assert!(!cfg.enable_secret_extraction);
+        }
     }
 
     #[test]
@@ -3681,7 +3494,7 @@ mod tests {
             }),
         };
 
-        let cfg = build_server_config(&server, &listener).expect("full config");
+        let cfg = prepare(&server, &listener).expect("full config").tcp;
         assert_eq!(cfg.max_early_data_size, 0);
         assert!(!cfg.alpn_protocols.is_empty());
         // It is shareable across transports.
@@ -3725,7 +3538,9 @@ mod tests {
                 }
             }
         }
-        let built = build_server_config(&cfg, tls_listener).expect("build live TLS config");
+        let built = prepare(&cfg, tls_listener)
+            .expect("build live TLS config")
+            .tcp;
         assert_eq!(built.max_early_data_size, 0);
         assert_eq!(
             built.alpn_protocols,
@@ -3889,7 +3704,7 @@ mod tests {
 #[cfg(test)]
 mod resumption_tests {
     use super::*;
-    use crate::tests::{base_server, ensure_provider, gen_cert, tmpdir, write_tmp};
+    use crate::tests::{base_server, ensure_provider, gen_cert, prepare, tmpdir, write_tmp};
 
     /// A repeat client certificate reuses the TlsParams built for it; a different leaf or
     /// cipher gets its own, and every value equals a fresh parse.
@@ -3903,9 +3718,10 @@ mod resumption_tests {
                 .clone()
         };
         let (a, b) = (der("memo-a.example"), der("memo-b.example"));
-        let cipher = "TEST_MEMO_CIPHER".to_string();
-        let first = tls_params_from_parts("TLSv1.3", cipher.clone(), Some(&a));
-        let again = tls_params_from_parts("TLSv1.3", cipher.clone(), Some(&a));
+        let cipher = "TEST_MEMO_CIPHER";
+        let parsed = TLS_PARAMS_MEMO_MISSES.load(Ordering::Relaxed);
+        let first = tls_params_from_parts("TLSv1.3", cipher, Some(&a));
+        let again = tls_params_from_parts("TLSv1.3", cipher, Some(&a));
         assert!(
             std::ptr::eq(&*first, &*again),
             "repeat leaf reuses the memo"
@@ -3916,13 +3732,13 @@ mod resumption_tests {
         assert_eq!(got.serial_hex, fresh.serial_hex);
         assert_eq!(got.not_after, fresh.not_after);
 
-        let other = tls_params_from_parts("TLSv1.3", cipher.clone(), Some(&b));
+        let other = tls_params_from_parts("TLSv1.3", cipher, Some(&b));
         assert!(!std::ptr::eq(&*first, &*other));
         assert_ne!(
             other.client_cert.as_ref().unwrap().serial_hex,
             got.serial_hex
         );
-        let other_cipher = tls_params_from_parts("TLSv1.3", "TEST_MEMO_OTHER".into(), Some(&a));
+        let other_cipher = tls_params_from_parts("TLSv1.3", "TEST_MEMO_OTHER", Some(&a));
         assert!(!std::ptr::eq(&*first, &*other_cipher));
         assert_eq!(other_cipher.cipher, "TEST_MEMO_OTHER");
         assert!(
@@ -3930,16 +3746,20 @@ mod resumption_tests {
                 .client_cert
                 .is_none()
         );
-        let static_plain1 =
-            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", None);
-        let static_plain2 =
-            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", None);
-        assert!(std::ptr::eq(&*static_plain1, &*static_plain2));
-        let static_cert1 =
-            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", Some(&a));
-        let static_cert2 =
-            tls_params_from_static_parts("TLSv1.3", "TLS13_AES_128_GCM_SHA256", Some(&a));
-        assert!(std::ptr::eq(&*static_cert1, &*static_cert2));
+        let plain = tls_params_from_parts("TLSv1.3", cipher, None);
+        assert!(std::ptr::eq(
+            &*plain,
+            &*tls_params_from_parts("TLSv1.3", cipher, None)
+        ));
+        // Other threads share the parsed leaf.
+        let elsewhere = std::thread::scope(|s| {
+            s.spawn(|| tls_params_from_parts("TLSv1.3", cipher, Some(&a)))
+                .join()
+        })
+        .unwrap();
+        assert!(std::ptr::eq(&*first, &*elsewhere));
+        // Three distinct keys. Tests that run at the same time can only add to it.
+        assert!(TLS_PARAMS_MEMO_MISSES.load(Ordering::Relaxed) >= parsed + 3);
     }
 
     #[test]
@@ -4047,6 +3867,10 @@ mod resumption_tests {
         });
         let verifier = DepthLimitedClientVerifier::wrap(counting.clone(), 3, Vec::new(), false);
 
+        let (hits, misses) = (
+            CLIENT_CHAIN_MEMO_HITS.load(Ordering::Relaxed),
+            CLIENT_CHAIN_MEMO_MISSES.load(Ordering::Relaxed),
+        );
         let now = rustls::pki_types::UnixTime::now();
         let leaf = client_cert.der().clone();
         assert!(verifier.verify_client_cert(&leaf, &[], now).is_ok());
@@ -4096,6 +3920,12 @@ mod resumption_tests {
             counting.calls.load(Ordering::Relaxed) - before,
             2,
             "a rejected chain is re-verified every time (negatives never memoized)"
+        );
+        // Two answers from the memo. Tests that run at the same time can only add to these.
+        assert!(CLIENT_CHAIN_MEMO_HITS.load(Ordering::Relaxed) >= hits + 2);
+        assert!(
+            CLIENT_CHAIN_MEMO_MISSES.load(Ordering::Relaxed)
+                >= misses + counting.calls.load(Ordering::Relaxed) as u64
         );
     }
 
@@ -4156,7 +3986,7 @@ mod resumption_tests {
                 crl_file: None,
             }),
         };
-        let server_cfg = build_server_config(&server, &listener).expect("server config");
+        let server_cfg = prepare(&server, &listener).expect("server config").tcp;
 
         // The client trusts the server's self-signed leaf and — when the fixture is
         // built with a cert — presents the CA-signed client chain.

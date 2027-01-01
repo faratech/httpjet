@@ -1,31 +1,23 @@
 //! HTTP/2 server connection driver.
 //!
-//! [`serve`] runs a full connection: the SETTINGS handshake, then a dispatch loop that
-//! assembles request HEADERS (+CONTINUATION) and DATA into an [`hj_core::Request`] via
-//! the HPACK decoder, invokes the service, and writes the response back as a HEADERS
-//! frame (HPACK-encoded) plus DATA frames, alongside control-frame handling (SETTINGS,
-//! PING, WINDOW_UPDATE, GOAWAY, RST_STREAM).
+//! [`serve_local`] and its variants run a full connection on a monoio (io_uring) thread: the
+//! SETTINGS handshake, then a loop that assembles request HEADERS (+CONTINUATION) and DATA
+//! into an [`hj_core::Request`] via the HPACK decoder, invokes the service, and writes the
+//! response back as a HEADERS frame (HPACK-encoded) plus DATA frames, alongside control-frame
+//! handling (SETTINGS, PING, WINDOW_UPDATE, GOAWAY, RST_STREAM).
 //!
-//! All of a connection's streams are multiplexed **concurrently on this one task**: handler
-//! futures run in a `FuturesUnordered`, response bodies are written incrementally under HTTP/2
-//! send flow control, and streaming bodies (LSAPI / proxy / SSE) are pulled chunk-by-chunk via a
-//! second `FuturesUnordered`. Responses are batched into one vectored write per wake. Request
-//! bodies are buffered before dispatch (request-side flow control is permissive); send-side flow
-//! control is enforced.
+//! All of a connection's streams are multiplexed **concurrently on this one task**, without a
+//! spawn per stream: handler futures run in a `FuturesUnordered`, response bodies are written
+//! incrementally under HTTP/2 send flow control, and streaming bodies (LSAPI / proxy / SSE) are
+//! pulled chunk-by-chunk via a second `FuturesUnordered`. Responses are batched into one
+//! vectored write per wake. Request bodies are buffered before dispatch (request-side flow
+//! control is permissive); send-side flow control is enforced.
 //!
-//! Handlers normally run **inline** on this task (no per-stream spawn — the cheap common case).
-//! The exception is when there are fewer live h2 connections than worker threads ([`spare_cores`]):
-//! then a connection's handlers are `tokio::spawn`ed so they work-steal across the otherwise-idle
-//! cores, because one connection multiplexing many streams would otherwise be pinned to a single
-//! core. See the dispatch site in [`recv`] for the full rationale.
-//!
-//! The connection loop and shared output machinery (`OutQueue`/`flush`) live here; the
-//! inbound frame processing is in [`recv`], the response writing in [`send`], and the
+//! The connection loop and shared output machinery ([`OutQueue`], `monoio_flush`) live here;
+//! the inbound frame processing is in [`recv`], the response writing in [`send`], and the
 //! per-connection/per-stream state structs in [`state`].
 
-#[cfg(feature = "monoio")]
 mod flush_progress;
-#[cfg(feature = "monoio")]
 pub use flush_progress::{WireProgress, bytes_acked};
 mod recv;
 mod send;
@@ -46,7 +38,6 @@ use bytes::Bytes;
 use futures_util::future::{AbortHandle, Abortable};
 use hj_core::body_deadline::BodyProgress;
 use hj_core::{Request, Response};
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::frame::{self, FrameHeader, error_code, flags, kind, settings};
 use recv::{FrameOutcome, process_frame_with_ready};
@@ -56,11 +47,7 @@ use send::{
 };
 use state::{OutStream, PeerSettings, Recv, StreamState};
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Number of HTTP/2 connections currently being served in this process (one h2 server per
-/// process). Maintained by [`ConnGuard`] around each [`serve`] call; read by [`spare_cores`].
-static ACTIVE_H2_CONNS: AtomicUsize = AtomicUsize::new(0);
+use std::sync::atomic::Ordering;
 
 /// Connections this server closed on its idle timer vs. ones the peer closed first. Behind a
 /// pooling proxy the split shows who is the closer: if the idle timer dominates, the proxy
@@ -72,7 +59,7 @@ static PEER_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub(super) static SEND_STALL_RESETS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Responses reset by the send-stall deadline (both serve loops).
+/// Responses reset by the send-stall deadline.
 pub fn send_stall_resets() -> u64 {
     SEND_STALL_RESETS.load(Ordering::Relaxed)
 }
@@ -81,7 +68,7 @@ pub fn send_stall_resets() -> u64 {
 pub(super) static RAPID_RESET_GOAWAYS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Connections closed for exhausting the rapid-reset budget (both serve loops).
+/// Connections closed for exhausting the rapid-reset budget.
 pub fn rapid_reset_goaways() -> u64 {
     RAPID_RESET_GOAWAYS.load(Ordering::Relaxed)
 }
@@ -383,16 +370,13 @@ const H2_INBUF_SHRINK_TRIGGER: usize = 64 * 1024;
 /// and the next request takes one, so the memory follows active connections instead of
 /// open ones. A pool rather than free/alloc: with eager purging a freed 8 KiB block is
 /// returned to the OS and faulted back in on the next request.
-#[cfg(feature = "monoio")]
 const INBUF_POOL_CAP: usize = 64;
 
-#[cfg(feature = "monoio")]
 thread_local! {
     static INBUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(feature = "monoio")]
 fn inbuf_pool_put(mut buf: Vec<u8>) {
     if buf.capacity() < H2_READ_CHUNK || buf.capacity() > H2_INBUF_SHRINK_TRIGGER {
         return;
@@ -406,48 +390,10 @@ fn inbuf_pool_put(mut buf: Vec<u8>) {
     });
 }
 
-#[cfg(feature = "monoio")]
 fn inbuf_pool_take() -> Vec<u8> {
     INBUF_POOL
         .with(|pool| pool.borrow_mut().pop())
         .unwrap_or_else(|| Vec::with_capacity(H2_READ_CHUNK))
-}
-
-/// The tokio runtime's worker-thread count, cached on first use (it never changes at runtime).
-fn worker_count() -> usize {
-    use std::sync::OnceLock;
-    static W: OnceLock<usize> = OnceLock::new();
-    *W.get_or_init(|| {
-        tokio::runtime::Handle::try_current()
-            .map(|h| h.metrics().num_workers())
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(1)
-    })
-}
-
-/// True when there are fewer live h2 connections than worker threads — i.e. connection-level
-/// parallelism alone cannot keep every core busy. In that regime the dispatch site spawns a
-/// connection's handlers so a single heavily-multiplexed connection fans out across the idle
-/// cores instead of being pinned to one. At/above the worker count, inline is optimal and
-/// spawning only adds a cross-thread hop, so this returns false (the common many-connection case).
-pub(super) fn spare_cores() -> bool {
-    ACTIVE_H2_CONNS.load(Ordering::Relaxed) < worker_count()
-}
-
-/// RAII counter for [`ACTIVE_H2_CONNS`]: increments on construction, decrements on drop, so the
-/// count stays correct across every `serve` exit path (preface timeout, I/O error, clean close).
-struct ConnGuard;
-impl ConnGuard {
-    fn new() -> Self {
-        ACTIVE_H2_CONNS.fetch_add(1, Ordering::Relaxed);
-        ConnGuard
-    }
-}
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        ACTIVE_H2_CONNS.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 /// The head of a request whose body is still to come, as offered to
@@ -620,15 +566,13 @@ pub struct Config {
     pub send_stall_timeout: Option<std::time::Duration>,
     /// A TLS transport can report partial socket writes before an entire
     /// record batch has flushed. Install a fresh counter per connection.
-    #[cfg(feature = "monoio")]
     pub wire_progress: Option<WireProgress>,
     /// The TCP socket under the stream, open for as long as the connection is served.
     /// With it a reader that keeps acknowledging data is not taken for a stalled one
     /// while a large send buffer drains.
-    #[cfg(feature = "monoio")]
     pub tcp_fd: Option<std::os::fd::RawFd>,
-    /// Hard bound on a graceful drain after a peer GOAWAY (and, on the tokio `serve`
-    /// path, after our own shutdown GOAWAY; the monoio accept loop bounds that one).
+    /// Hard bound on a graceful drain after a peer GOAWAY (the accept loop bounds the drain
+    /// after our own shutdown GOAWAY).
     /// Reads continue while streams are pending so window-blocked bodies still get
     /// credit; each piece of work is bounded by its own handler / send-stall deadline.
     /// If this elapses first, every pending stream is RST_STREAM(CANCEL)ed and a
@@ -671,9 +615,7 @@ impl Default for Config {
             bandwidth_limit: 0,
             reserve_tls_framing: false,
             send_stall_timeout: Some(std::time::Duration::from_secs(60)),
-            #[cfg(feature = "monoio")]
             wire_progress: None,
-            #[cfg(feature = "monoio")]
             tcp_fd: None,
             goaway_drain_timeout: GOAWAY_DRAIN_TIMEOUT,
             shutdown_idle_stream_timeout: Some(SHUTDOWN_IDLE_STREAM_TIMEOUT),
@@ -784,77 +726,19 @@ fn abandon_drain(
     out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
 }
 
-/// Boxed request-handler future tagged with its stream id and whether the request was a
-/// HEAD (so the response is sent headers-only, never DATA), multiplexed in one task.
-/// A request-handler future tagged with its stream id and HEAD flag, kept as ONE concrete
-/// type so it goes into [`Inflight`] WITHOUT a per-request `Box::pin`. `FuturesUnordered`
-/// pins its members internally; the box only ever existed to type-erase the two spawn/inline
-/// arms into a homogeneous trait object — a single concrete future removes that heap alloc
-/// from the connection task's per-request hot path.
+/// A request-handler future tagged with its stream id and whether the request was a HEAD (so
+/// the response is sent headers-only, never DATA), polled on the connection task. It is one
+/// concrete type, so it goes into [`Inflight`] without a `Box::pin` per request. The handler
+/// future is several KiB; its recycled slot keeps the per-stream `FuturesUnordered` node small
+/// and its memory resident across streams.
 pub(super) struct Tagged<F> {
     sid: u32,
     is_head: bool,
-    inner: Abortable<TaggedInner<F>>,
-}
-
-pub(super) enum TaggedInner<F> {
-    /// Polled inline on the connection task (the at/above-worker-count case: spawning would
-    /// only add a cross-thread hop). The handler future is several KiB; a recycled slot keeps
-    /// the per-stream `FuturesUnordered` node small and its memory resident across streams.
-    Inline(hj_core::Recycled<F>),
-    /// Work-stolen onto an idle worker (`spare_cores()`), so one heavily-multiplexed
-    /// connection fans across cores instead of pinning ~1. Wrapped in [`AbortOnDrop`] so
-    /// cancelling this stream also aborts the spawned task rather than detaching backend work.
-    Spawned(AbortOnDrop<Response>),
-}
-
-/// A `JoinHandle` that aborts its task when dropped (instead of tokio's default detach). Wraps
-/// only the (`Unpin`) handle, so [`Tagged`] itself needs no `Drop` impl and its structural pin
-/// projection of the `Inline` future stays sound.
-pub(super) struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Future for AbortOnDrop<T> {
-    type Output = Result<T, tokio::task::JoinError>;
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.0).poll(cx)
-    }
-}
-
-impl<F: Future<Output = Response>> Future for TaggedInner<F> {
-    type Output = Response;
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match self.get_mut() {
-            TaggedInner::Inline(f) => std::pin::Pin::new(f).poll(cx),
-            TaggedInner::Spawned(h) => std::pin::Pin::new(h).poll(cx).map(|r| {
-                // A panic in ONE spawned handler must not tear down the whole connection (every
-                // other multiplexed stream): on a JoinError, isolate it to this stream with a 500.
-                // (tokio's default panic hook already logs the panic itself.)
-                let resp = r.unwrap_or_else(|_e| {
-                    hj_core::text_response(
-                        http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal server error",
-                    )
-                });
-                resp
-            }),
-        }
-    }
+    inner: Abortable<hj_core::Recycled<F>>,
 }
 
 impl<F: Future<Output = Response>> Tagged<F> {
-    fn cancellable(sid: u32, is_head: bool, inner: TaggedInner<F>) -> (Self, AbortHandle) {
+    fn cancellable(sid: u32, is_head: bool, inner: hj_core::Recycled<F>) -> (Self, AbortHandle) {
         let (abort, registration) = AbortHandle::new_pair();
         (
             Self {
@@ -874,753 +758,16 @@ impl<F: Future<Output = Response>> Future for Tagged<F> {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        // SAFETY: `Tagged` has no Drop impl and `inner` is structurally pinned in place.
-        let this = unsafe { self.get_unchecked_mut() };
+        // `Recycled` is Unpin whatever it holds, so this projection needs no unsafe.
+        let this = self.get_mut();
         let (sid, is_head) = (this.sid, this.is_head);
-        // SAFETY: `inner` is never moved after `Tagged` is pinned.
-        unsafe { std::pin::Pin::new_unchecked(&mut this.inner) }
+        std::pin::Pin::new(&mut this.inner)
             .poll(cx)
             .map(|result| (sid, is_head, result.ok()))
     }
 }
 
 type Inflight<F> = futures_util::stream::FuturesUnordered<Tagged<F>>;
-
-/// Drive an HTTP/2 server connection to completion, multiplexing all of its streams
-/// concurrently **on this single task** (no per-stream spawn): inbound frames are
-/// parsed from a persistent buffer, each completed request's `service(req)` future is
-/// pushed into a connection-local [`Inflight`], and responses are encoded as those
-/// futures resolve. The read side uses a cancel-safe `read_buf`, so the multiplexing
-/// `select!` never corrupts a partially-read frame.
-pub async fn serve<I, S, F>(
-    io: I,
-    service: S,
-    config: Config,
-    shutdown: Option<tokio_util::sync::CancellationToken>,
-) -> std::io::Result<()>
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send,
-    S: Fn(Request) -> F,
-    F: Future<Output = Response> + Send + 'static,
-{
-    use futures_util::stream::StreamExt;
-
-    // Count this connection for the duration of serve() so spare_cores() (the spawn-vs-inline
-    // dispatch decision) sees the live connection count. Dropped on every exit path.
-    let _conn_guard = ConnGuard::new();
-
-    let (mut reader, mut writer) = tokio::io::split(io);
-    // Bound the preface read by its own (short) deadline: a peer that completes the
-    // transport (TCP accept / h2c sniff / TLS handshake) then stalls before/inside the
-    // 24-byte preface previously pinned this task with no deadline (the per-frame idle
-    // timer below only starts once the preface is read). `None` leaves it unbounded.
-    // (#1034) No stream exists yet, so the shutdown signal closes at once.
-    let preface = async {
-        match config.preface_timeout.or(config.conn_idle_timeout) {
-            Some(d) => match tokio::time::timeout(d, read_preface(&mut reader)).await {
-                Ok(r) => r,
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "HTTP/2 connection preface not received before idle timeout",
-                )),
-            },
-            None => read_preface(&mut reader).await,
-        }
-    };
-    tokio::select! {
-        result = preface => result?,
-        _ = shutdown_signal(shutdown.as_ref()) => return Ok(()),
-    }
-
-    let mut out = OutQueue::default();
-    // Per-connection scratch for the HPACK response header block, reused across every
-    // response on this connection (capacity stays warm) — see begin_response.
-    let mut block_scratch: Vec<u8> = Vec::new();
-    out.frames(|b| {
-        write_server_settings(b, &config);
-        // Grow the CONNECTION-level receive window to match the per-stream window.
-        // SETTINGS_INITIAL_WINDOW_SIZE governs only STREAM windows (§6.9.2); the connection
-        // window stays at the §6.9.1 default of 65535 until an explicit stream-0
-        // WINDOW_UPDATE. Without this, concurrent CF→origin request-body uploads (XenForo
-        // attachments/avatars/imports multiplexed on one h2 conn) share a single 64 KiB
-        // connection budget and stall ~1 RTT per 64 KiB even though each stream is allowed
-        // `initial_window_size`. The reactive per-DATA top-up below then maintains this level.
-        if let Some(delta) = config
-            .initial_window_size
-            .checked_sub(65535)
-            .filter(|&d| d > 0)
-        {
-            frame::write_window_update(b, 0, delta);
-        }
-    });
-    flush(&mut writer, &mut out).await?;
-
-    let mut dec = Decoder::new(
-        config.header_table_size as usize,
-        config.header_list_size as usize,
-    );
-    let mut enc = PooledEncoder::take();
-    let mut peer = PeerSettings::default();
-    let mut recv = Recv {
-        streaming: None,
-        websocket_connect: config.websocket_connect,
-        rpc_streaming: config.rpc_streaming,
-        seen_settings: false,
-        last_client_stream: 0,
-        goaway_last: None,
-        open_header_block: None,
-        discarding_header_block: false,
-        discard_header_block: Vec::new(),
-        discard_rst_code: error_code::STREAM_CLOSED,
-        reset_ids: Default::default(),
-        sent_reset_ids: Default::default(),
-        max_concurrent: config.max_concurrent_streams as usize,
-        // The connection receive window we advertise = the level grown to above (the §6.9.2
-        // default 65535, raised to initial_window_size via the stream-0 WINDOW_UPDATE sent above).
-        conn_recv_window: (config.initial_window_size.max(65535)) as i64,
-        our_initial_window: config.initial_window_size as i64,
-        header_count_hint: 0,
-        #[cfg(target_arch = "x86_64")]
-        stable_request: Default::default(),
-        #[cfg(target_arch = "aarch64")]
-        sampled_request: recv::SampledRequestHead::configured(),
-        reset_debt_until: None,
-        total_buffered: 0,
-        max_request_body: config.max_request_body,
-        per_conn_request_body: config.max_request_body.saturating_mul(4),
-        pending_header_bytes: 0,
-        pending_header_mem: config.pending_header_mem,
-        body_budget: config.body_budget.clone(),
-        no_progress_frames: 0,
-        early_reject: config.early_reject.clone(),
-    };
-    // The per-stream maps start EMPTY and grow with the first streams. Pre-sizing them to 32
-    // streams saved a few early reallocations on busy connections but made every connection
-    // hold 64-bucket tables of `StreamState`/`OutStream` — and most Cloudflare connections
-    // carry a couple of requests (29% none) while sitting idle for the keep-alive window.
-    let mut streams: FxHashMap<u32, StreamState> = FxHashMap::default();
-    let mut inflight: Inflight<F> = Inflight::new();
-    // Outgoing response bodies still being written, plus their async chunk pulls and the
-    // connection-level send window (RFC 7540 §6.9, default 65535 until the peer grows it).
-    let mut outstreams: FxHashMap<u32, OutStream> = FxHashMap::default();
-    let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
-    let mut send_schedule = SendSchedule::default();
-    let mut pulls = new_pulls();
-    let mut send_conn: i64 = 65535;
-    // Per-stream send-window credit that arrived (WINDOW_UPDATE) before the response was
-    // generated — clients optimistically grant window right after HEADERS, well before a
-    // slow handler (LSAPI render) produces the body. Held here and folded into the stream's
-    // window when `begin_response` creates it; without this a streamed body stalls at the
-    // 65535 initial window. Consumed/cleared in `begin_response` and on RST.
-    let mut pending_window: FxHashMap<u32, i64> = FxHashMap::default();
-    // Streams the peer reset (RST_STREAM) whose cancelled handler still has an aborted
-    // completion queued in `inflight`. The marker is consumed with that completion and is a
-    // second guard against ever sending a response on the closed stream.
-    let mut cancelled: FxHashSet<u32> = FxHashSet::default();
-    // Per-stream cancellation handles for handler futures in `inflight`. A reset removes and
-    // fires the handle immediately; the two drain sites remove it on normal completion.
-    let mut inflight_sids: FxHashMap<u32, AbortHandle> = FxHashMap::default();
-    let mut ready_responses: Vec<(u32, bool, ReadyResponse)> = Vec::new();
-
-    let mut inbuf: Vec<u8> = Vec::with_capacity(H2_INBUF_IDLE);
-    let mut cursor = 0usize;
-    let mut reading = true;
-    let mut accepting = true;
-    let mut draining = false;
-    let mut shutdown_drain = false;
-    let mut shutdown_fut = std::pin::pin!(shutdown_signal(shutdown.as_ref()));
-    let cap = config.max_frame_size.min(1 << 24);
-    let frame_read_timeout = config.frame_read_timeout;
-    let request_body_timeout = config.request_body_timeout;
-    let request_body_ceiling = config.request_body_ceiling;
-    let mut body_progress: FxHashMap<u32, BodyProgress<tokio::time::Instant>> =
-        FxHashMap::default();
-    let send_stall_timeout = config.send_stall_timeout;
-    let mut partial_frame_deadline: Option<tokio::time::Instant> = None;
-    let mut header_block_deadline: Option<tokio::time::Instant> = None;
-
-    // (HTTP/2-Bomb hardening) Connection-idle deadline, reset after the flush of every iteration
-    // so it measures time spent blocked in `select` with nothing happening. If it elapses, GOAWAY
-    // gracefully and drain — releasing what a silent peer pins, notably a HEADERS block opened
-    // without END_STREAM whose decoded map would otherwise sit in `streams` forever (there was
-    // previously no per-connection h2 read timeout: `Config::default()` discarded it). `None`
-    // parks the timer far out and the select arm is gated off, so the timeout is fully opt-in.
-    let idle_timeout = config.conn_idle_timeout;
-    let idle = tokio::time::sleep(idle_timeout.unwrap_or(std::time::Duration::from_secs(86_400)));
-    tokio::pin!(idle);
-    let drain = tokio::time::sleep(std::time::Duration::from_secs(86_400));
-    tokio::pin!(drain);
-
-    loop {
-        // Drain every complete frame already buffered (synchronous — no await, so
-        // cancellation can never split a frame). Each completed request is pushed into
-        // `inflight`; control responses are queued into `wbuf`.
-        let mut completed_frame = false;
-        while reading && inbuf.len() - cursor >= FrameHeader::LEN {
-            // The loop guard guarantees 9 bytes, so parse always succeeds; fail closed with
-            // a GOAWAY rather than panicking the connection task if that ever breaks.
-            let Some(hdr) = FrameHeader::parse(&inbuf[cursor..]) else {
-                {
-                    // Report the streams already processed (RFC 9113 §6.8, #876).
-                    let last = recv.goaway_last_stream_id();
-                    out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
-                }
-                reading = false;
-                accepting = false;
-                draining = false;
-                break;
-            };
-            if hdr.length > cap {
-                {
-                    // Report the streams already processed (RFC 9113 §6.8, #876).
-                    let last = recv.goaway_last_stream_id();
-                    out.frames(|b| frame::write_goaway(b, last, error_code::FRAME_SIZE_ERROR));
-                }
-                reading = false;
-                accepting = false;
-                draining = false;
-                break;
-            }
-            let total = FrameHeader::LEN + hdr.length as usize;
-            if inbuf.len() - cursor < total {
-                break; // wait for the rest of this frame
-            }
-            let payload = cursor + FrameHeader::LEN..cursor + total;
-            cursor += total;
-            completed_frame = true;
-            let block_was_open = recv.open_header_block.is_some();
-            let outcome = process_frame_with_ready(
-                hdr,
-                &inbuf[payload],
-                &mut streams,
-                &mut dec,
-                &mut enc,
-                &mut out,
-                &mut peer,
-                &mut recv,
-                outstreams.len(),
-                accepting,
-                &service,
-                &mut inflight,
-                &mut cancelled,
-                &mut inflight_sids,
-                Some(&mut ready_responses),
-                None,
-                None,
-                |fut| {
-                    if spare_cores() {
-                        TaggedInner::Spawned(AbortOnDrop(tokio::spawn(fut)))
-                    } else {
-                        TaggedInner::Inline(fut)
-                    }
-                },
-                Some(&outstreams),
-            );
-            if !ready_responses.is_empty() {
-                for (sid, is_head, resp) in ready_responses.drain(..) {
-                    begin_ready_response(
-                        sid,
-                        is_head,
-                        resp,
-                        &mut enc,
-                        &mut out,
-                        &mut outstreams,
-                        &mut send_schedule,
-                        &mut pending_window,
-                        &mut send_conn,
-                        &peer,
-                        &mut block_scratch,
-                    );
-                }
-            }
-            header_block_deadline = next_header_block_deadline(
-                block_was_open,
-                recv.open_header_block.is_some(),
-                header_block_deadline,
-                || frame_read_timeout.map(|d| tokio::time::Instant::now() + d),
-            );
-            match outcome {
-                FrameOutcome::Continue => {}
-                FrameOutcome::StopReading => {
-                    reading = false;
-                    accepting = false;
-                    draining = false;
-                    break;
-                }
-                FrameOutcome::PeerGoaway => {
-                    if !draining {
-                        draining = true;
-                        drain
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + config.goaway_drain_timeout);
-                    }
-                    accepting = false;
-                }
-                FrameOutcome::ResetStream(sid) => {
-                    cancel_outstream(&mut outstreams, sid);
-                    pending_window.remove(&sid);
-                }
-                FrameOutcome::WindowUpdate {
-                    stream_id: 0,
-                    increment,
-                } => {
-                    // (#241) Only a grant that unblocks genuinely-blocked credit is
-                    // forward progress; an unblocked conn window absorbing +1s is not.
-                    let was_blocked = send_conn <= 0;
-                    send_conn += increment as i64;
-                    if send_conn > i32::MAX as i64 {
-                        {
-                            // Report the streams already processed (RFC 9113 §6.8, #876).
-                            let last = recv.goaway_last_stream_id();
-                            out.frames(|b| {
-                                frame::write_goaway(b, last, error_code::FLOW_CONTROL_ERROR)
-                            });
-                        }
-                        reading = false;
-                        accepting = false;
-                        draining = false;
-                        break;
-                    }
-                    if was_blocked && send_conn > 0 {
-                        recv.no_progress_frames = 0;
-                    }
-                }
-                FrameOutcome::WindowUpdate {
-                    stream_id,
-                    increment,
-                } => {
-                    if let Some(st) = outstreams.get_mut(&stream_id) {
-                        let was_blocked = st.window <= 0;
-                        st.window += increment as i64;
-                        if st.window > i32::MAX as i64 {
-                            out.frames(|b| {
-                                frame::write_rst_stream(
-                                    b,
-                                    stream_id,
-                                    error_code::FLOW_CONTROL_ERROR,
-                                )
-                            });
-                            cancel_outstream(&mut outstreams, stream_id);
-                        } else if was_blocked && st.window > 0 {
-                            if !st.pending_is_empty() {
-                                send_schedule.wake(stream_id, st);
-                            }
-                            // (#241) Real forward progress: a blocked response body can
-                            // now write again. Grants on idle/closed/never-blocked
-                            // streams do NOT clear the flood counter.
-                            recv.no_progress_frames = 0;
-                        }
-                    } else {
-                        // Credit granted before the response exists — remember it for when
-                        // `begin_response` creates the stream (effective window = initial +
-                        // credit). §6.9.1: that must not exceed 2^31-1. Bound the map too.
-                        // Bound the map against a peer flooding WINDOW_UPDATE for
-                        // never-opened stream IDs. Track this grant only when there's room
-                        // OR we already track the stream; a brand-new stream past the cap
-                        // is dropped (it just uses the initial window when its response
-                        // begins, and the peer can re-grant). Streams already tracked keep
-                        // accruing credit. (Don't insert-then-remove the same entry.)
-                        //
-                        // Only a stream still receiving its request or awaiting its handler
-                        // can take pre-response credit: a WINDOW_UPDATE racing the END_STREAM
-                        // of a finished response (§6.9 allows ignoring it) would otherwise be
-                        // parked forever and fill the map on a long-lived connection.
-                        let awaiting_response = streams.contains_key(&stream_id)
-                            || inflight_sids.contains_key(&stream_id);
-                        if awaiting_response
-                            && (pending_window.len() < 4096
-                                || pending_window.contains_key(&stream_id))
-                        {
-                            let c = pending_window.entry(stream_id).or_insert(0);
-                            *c += increment as i64;
-                            if peer.initial_window + *c > i32::MAX as i64 {
-                                out.frames(|b| {
-                                    frame::write_rst_stream(
-                                        b,
-                                        stream_id,
-                                        error_code::FLOW_CONTROL_ERROR,
-                                    )
-                                });
-                                pending_window.remove(&stream_id);
-                                // The server just reset this stream: tear down the receiving
-                                // side so later DATA cannot dispatch it (#598), and stop any
-                                // backend work. `Abortable` yields no response when it drains.
-                                recv.teardown_receiving(&mut streams, stream_id);
-                                if let Some(abort) = inflight_sids.remove(&stream_id) {
-                                    abort.abort();
-                                    if cancelled.len() < recv.max_concurrent.saturating_mul(2) {
-                                        cancelled.insert(stream_id);
-                                    }
-                                    // (#905) A provoked reset of live work draws on the
-                                    // rapid-reset budget like a peer RST_STREAM.
-                                    if recv.charge_inflight_reset() {
-                                        let last = recv.goaway_last_stream_id();
-                                        out.frames(|b| {
-                                            frame::write_goaway(
-                                                b,
-                                                last,
-                                                error_code::ENHANCE_YOUR_CALM,
-                                            )
-                                        });
-                                        reading = false;
-                                        accepting = false;
-                                        draining = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                FrameOutcome::InitialWindowDelta(delta, max_delta) => {
-                    // §6.9.2: shift every in-flight stream's send window by the change,
-                    // checking the high-water mark for intermediate overflow (#1317).
-                    let mut overflow = false;
-                    let max_initial = peer.initial_window - delta + max_delta;
-                    for (&sid, st) in &mut outstreams {
-                        let was_blocked = st.window <= 0;
-                        overflow |= st.window + max_delta > i32::MAX as i64;
-                        st.window += delta;
-                        overflow |= st.window > i32::MAX as i64;
-                        if was_blocked && st.window > 0 && !st.pending_is_empty() {
-                            send_schedule.wake(sid, st);
-                        }
-                    }
-                    for &credit in pending_window.values() {
-                        overflow |= max_initial + credit > i32::MAX as i64
-                            || peer.initial_window + credit > i32::MAX as i64;
-                    }
-                    if overflow {
-                        {
-                            // Report the streams already processed (RFC 9113 §6.8, #876).
-                            let last = recv.goaway_last_stream_id();
-                            out.frames(|b| {
-                                frame::write_goaway(b, last, error_code::FLOW_CONTROL_ERROR)
-                            });
-                        }
-                        reading = false;
-                        accepting = false;
-                        draining = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if cursor == inbuf.len() {
-            inbuf.clear();
-            cursor = 0;
-        } else if cursor > 0 {
-            inbuf.drain(..cursor);
-            cursor = 0;
-        }
-        // A deadline begins with the first bytes of an incomplete frame and is
-        // retained across partial reads. Completing a frame permits a fresh
-        // deadline only for a distinct trailing frame already in the buffer.
-        if inbuf.is_empty() {
-            partial_frame_deadline = None;
-        } else if completed_frame || partial_frame_deadline.is_none() {
-            partial_frame_deadline = frame_read_timeout.map(|d| tokio::time::Instant::now() + d);
-        }
-        // Checked on every pass, not only by the timer arm, so a peer keeping the
-        // biased read arm ready cannot starve it.
-        if reading && header_block_deadline.is_some_and(|d| d <= tokio::time::Instant::now()) {
-            let last = recv.goaway_last_stream_id();
-            out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
-            reading = false;
-            accepting = false;
-            draining = false;
-        }
-
-        let rpc_deadline = if recv.streaming.is_some() {
-            maintain_rpc(
-                &mut recv,
-                &mut streams,
-                &mut outstreams,
-                &mut inflight_sids,
-                &mut cancelled,
-                &mut pending_window,
-                &mut out,
-            )
-        } else {
-            None
-        };
-
-        // Start body deadlines only after the initial header block is fully
-        // decoded. END_STREAM requests are dispatched synchronously above.
-        if let Some(d) = request_body_timeout {
-            advance_body_deadlines(
-                &mut streams,
-                &outstreams,
-                &mut body_progress,
-                d,
-                request_body_ceiling,
-            );
-        }
-        let now = tokio::time::Instant::now();
-        let expired: Vec<u32> = streams
-            .iter()
-            .filter_map(|(&sid, st)| {
-                st.body_deadline
-                    .filter(|&deadline| deadline <= now)
-                    .map(|_| sid)
-            })
-            .collect();
-        for sid in expired {
-            pending_window.remove(&sid);
-            reset_request(
-                sid,
-                error_code::CANCEL,
-                &mut recv,
-                &mut streams,
-                &mut outstreams,
-                &mut inflight_sids,
-                &mut cancelled,
-                &mut pending_window,
-                &mut out,
-            );
-        }
-        // Release a read buffer that a large body / frame burst grew, once it has fully
-        // drained between frames; idle CF keep-alives should not pin their peak capacity.
-        // The floor handles normal request HEADERS in one read and grows on demand for
-        // larger frames/uploads.
-        if inbuf.is_empty() && inbuf.capacity() > H2_INBUF_SHRINK_TRIGGER {
-            inbuf.shrink_to(H2_INBUF_IDLE);
-        }
-
-        // Drain every handler ready right now (non-blocking): encode each response head
-        // and register its body, so a connection multiplexing many streams flushes them
-        // together rather than one syscall per response.
-        if !inflight.is_empty() {
-            while let Some((sid, is_head, resp)) =
-                futures_util::FutureExt::now_or_never(inflight.next()).flatten()
-            {
-                // This future has left `inflight`; drop its id so a later RST can't record a stale
-                // `cancelled` entry for an already-finished stream.
-                inflight_sids.remove(&sid);
-                let Some(resp) = resp else {
-                    cancelled.remove(&sid);
-                    continue;
-                };
-                // Drop the response for a stream the peer reset while its handler was running.
-                if cancelled.remove(&sid) {
-                    continue;
-                }
-                begin_response(
-                    sid,
-                    is_head,
-                    resp,
-                    &mut enc,
-                    &mut out,
-                    &mut outstreams,
-                    &mut send_schedule,
-                    &mut pending_window,
-                    &mut send_conn,
-                    &peer,
-                    &mut block_scratch,
-                );
-            }
-        }
-        // Drain every body chunk ready right now into its stream's send buffer.
-        if !pulls.is_empty() {
-            while let Some((sid, body, res)) =
-                futures_util::FutureExt::now_or_never(pulls.next()).flatten()
-            {
-                if !drain_idle.is_empty() {
-                    drain_idle.remove(&sid);
-                }
-                apply_pull(
-                    sid,
-                    body,
-                    res,
-                    &mut outstreams,
-                    &mut out,
-                    &mut send_schedule,
-                    &mut enc,
-                    &peer,
-                );
-            }
-        }
-        // Write as much body as the send windows allow (and queue further chunk pulls).
-        let send_again = pump_streams_merged(
-            &mut outstreams,
-            &mut send_schedule,
-            &mut out,
-            &mut send_conn,
-            &mut pulls,
-            &mut drain_idle,
-            &peer,
-            &mut enc,
-        );
-        // Checked on every pass (not only by the timer arm below) so a peer that keeps
-        // the biased, first-polled read arm ready cannot starve the deadline.
-        let stall_deadline = reset_stalled_streams(&mut outstreams, &mut out, send_stall_timeout);
-        let drain_idle_deadline = match config.shutdown_idle_stream_timeout {
-            Some(grace) if shutdown_drain => {
-                reset_drain_idle_streams(&mut outstreams, &mut drain_idle, &mut out, grace)
-            }
-            _ => None,
-        };
-
-        // Flush queued output (ACKs, WINDOW_UPDATEs, and the batch of DATA) BEFORE the
-        // select blocks on a read — otherwise the peer waits for bytes still queued and
-        // the connection deadlocks.
-        flush(&mut writer, &mut out).await?;
-        if let Some(d) = idle_timeout {
-            idle.as_mut().reset(tokio::time::Instant::now() + d);
-        }
-
-        if should_close(
-            reading,
-            draining,
-            send_again,
-            inflight.is_empty(),
-            pulls.is_empty(),
-            outstreams.is_empty(),
-            streams.is_empty(),
-        ) {
-            break;
-        }
-
-        let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(86_400);
-        let read_deadline = earliest(partial_frame_deadline, header_block_deadline);
-        let frame_deadline = read_deadline.unwrap_or(far_future);
-        let body_deadline = earliest(
-            streams
-                .values()
-                .filter_map(|state| state.body_deadline)
-                .min(),
-            rpc_deadline.map(tokio::time::Instant::from_std),
-        )
-        .unwrap_or(far_future);
-        let frame_timer = tokio::time::sleep_until(frame_deadline);
-        let body_timer = tokio::time::sleep_until(body_deadline);
-        let stall_timer = tokio::time::sleep_until(
-            stall_deadline.map_or(far_future, tokio::time::Instant::from_std),
-        );
-        let drain_idle_timer = tokio::time::sleep_until(
-            drain_idle_deadline.map_or(far_future, tokio::time::Instant::from_std),
-        );
-        tokio::pin!(frame_timer);
-        tokio::pin!(body_timer);
-        tokio::pin!(stall_timer);
-        tokio::pin!(drain_idle_timer);
-
-        let stream_notify = recv
-            .streaming
-            .as_ref()
-            .map(|connection| connection.shared.clone());
-        tokio::select! {
-            biased;
-            // A handler completed: begin its response (the rest batch at the next loop top),
-            // unless the peer reset the stream while the handler was still running.
-            Some((sid, is_head, resp)) = inflight.next(), if !inflight.is_empty() => {
-                inflight_sids.remove(&sid);
-                if let Some(resp) = resp && !cancelled.remove(&sid) {
-                    begin_response(sid, is_head, resp, &mut enc, &mut out, &mut outstreams, &mut send_schedule, &mut pending_window, &mut send_conn, &peer, &mut block_scratch);
-                } else {
-                    cancelled.remove(&sid);
-                }
-            }
-            // A streaming body produced a chunk (or ended): buffer it for the next pump.
-            Some((sid, body, res)) = pulls.next(), if !pulls.is_empty() => {
-                if !drain_idle.is_empty() {
-                drain_idle.remove(&sid);
-            }
-            apply_pull(sid, body, res, &mut outstreams, &mut out, &mut send_schedule, &mut enc, &peer);
-            }
-            // (OPS2) Graceful drain: on the shutdown signal, send GOAWAY and stop accepting
-            // new streams. Keep reading frames so existing response bodies can receive flow
-            // control credit and finish instead of being truncated at the initial window.
-            _ = shutdown_fut.as_mut(), if !shutdown_drain => {
-                shutdown_drain = true;
-                if reading && accepting {
-                    let last = recv.goaway_last_stream_id();
-                    out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
-                    accepting = false;
-                    draining = true;
-                    drain.as_mut().reset(tokio::time::Instant::now() + config.goaway_drain_timeout);
-                }
-            }
-            // More inbound bytes (read_buf is cancel-safe; a cancelled read loses nothing).
-            r = read_more(&mut reader, &mut inbuf), if reading => {
-                match r {
-                    Ok(0) => {
-                        reading = false;
-                        accepting = false;
-                        draining = false;
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        reading = false;
-                        accepting = false;
-                        draining = false;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            _ = &mut frame_timer, if reading && read_deadline.is_some() => {
-                let last = recv.goaway_last_stream_id();
-                out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
-                reading = false;
-                accepting = false;
-                draining = false;
-            }
-            // Wake the loop so its centralized expiry pass releases body
-            // accounting and resets every stream whose deadline has elapsed.
-            _ = &mut body_timer, if rpc_deadline.is_some() || reading && streams.values().any(|st| st.body_deadline.is_some()) => {}
-            _ = async { if let Some(shared) = &stream_notify { shared.changed.notified().await; } }, if stream_notify.is_some() => {}
-            // (HTTP/2-Bomb hardening) The connection went idle — no frame for `conn_idle_timeout`.
-            // GOAWAY gracefully and stop reading; the loop then drains any in-flight work and
-            // closes, freeing streams a silent peer held open. Lowest-priority (biased) so real
-            // work always preempts it; gated on a configured timeout and `if reading` so it fires
-            // at most once.
-            _ = &mut idle, if reading && idle_timeout.is_some() => {
-                // A request the server is still answering is not an idle connection: the
-                // peer has nothing to send while it waits. The next pass re-arms the timer.
-                if !inflight.is_empty() || !pulls.is_empty() {
-                    continue;
-                }
-                let last = recv.goaway_last_stream_id();
-                out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
-                reading = false;
-                accepting = false;
-                draining = false;
-            }
-            _ = &mut drain, if reading && draining => {
-                abandon_drain(&mut recv, &mut streams, &mut outstreams, &mut inflight_sids, &mut cancelled, &mut pending_window, &mut out);
-                reading = false;
-                accepting = false;
-                draining = false;
-            }
-            // Wake the loop at the earliest send-stall deadline; the pass at the loop
-            // top resets the expired responses.
-            _ = &mut stall_timer, if stall_deadline.is_some() => {}
-            _ = &mut drain_idle_timer, if drain_idle_deadline.is_some() => {}
-        }
-    }
-
-    match tokio::time::timeout(FINAL_FLUSH_TIMEOUT, flush(&mut writer, &mut out)).await {
-        Ok(result) => result?,
-        Err(_) => return Ok(()),
-    }
-    // Graceful TCP close. Half-close the write side so the peer sees a clean FIN, then
-    // drain whatever inbound remains before the socket drops. Closing a socket that still
-    // has unread bytes in the kernel receive buffer makes the OS emit a RST instead of a
-    // FIN — and a peer can legitimately have bytes in flight at close: a PING right after
-    // its own GOAWAY (h2spec §6.8), or frames that raced a fast response. Peers read that
-    // RST as an abrupt reset (the CF "reused-socket reset" class), not an orderly close.
-    // Bounded so a peer that holds its write side open cannot pin the task.
-    {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _ = writer.shutdown().await;
-        let mut sink = [0u8; 2048];
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            while reader.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
-        })
-        .await;
-    }
-    Ok(())
-}
 
 /// (#1012) An open header block gets `frame_read_timeout` from the frame that opened it to
 /// reach END_HEADERS. Unlike the partial-frame deadline, completed CONTINUATION frames do not
@@ -1638,6 +785,10 @@ fn next_header_block_deadline<T>(
         (true, true) => current,
     }
 }
+
+/// What is left of an open header block's `frame_read_timeout` once shutdown begins. Its
+/// request has not been dispatched, so it must not hold the stop for the whole timeout.
+const SHUTDOWN_HEADER_BLOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Resolves once `shutdown` is cancelled; never without a token.
 async fn shutdown_signal(shutdown: Option<&tokio_util::sync::CancellationToken>) {
@@ -1688,16 +839,19 @@ fn maintain_rpc(
     pending_window: &mut FxHashMap<u32, i64>,
     out: &mut OutQueue,
 ) -> Option<std::time::Instant> {
-    let connection = recv.streaming.as_ref()?;
+    let connection = recv.streaming.as_mut()?;
     if connection.active.is_empty() {
         return None;
     }
-    let now = std::time::Instant::now();
+    // An answer may have waited for the connection, and the rest of this pass sends it. So
+    // only the next pass resets a call whose time is up.
+    let checked = std::mem::replace(&mut connection.checked, std::time::Instant::now());
     let finished: Vec<_> = connection
         .active
         .iter()
-        .filter_map(|(&sid, deadline)| {
-            let answering = handlers.contains_key(&sid) || outgoing.contains_key(&sid);
+        .filter_map(|(&sid, reset)| {
+            let answering =
+                handlers.contains_key(&sid) || outgoing.get(&sid).is_some_and(|st| !st.done);
             if !answering {
                 if streams.get(&sid).is_some_and(|state| {
                     state.websocket()
@@ -1711,7 +865,7 @@ fn maintain_rpc(
                     return None;
                 }
                 Some((sid, error_code::NO_ERROR))
-            } else if deadline.is_some_and(|deadline| deadline <= now) {
+            } else if reset.is_some_and(|reset| reset <= checked) {
                 Some((sid, error_code::CANCEL))
             } else {
                 None
@@ -1768,9 +922,7 @@ fn earliest<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
 }
 
 /// Should the connection loop close *now*, after pumping output but before it blocks
-/// on the next read? Shared by the tokio `serve` and monoio `serve_local_with_prefix`
-/// loops so the two cannot drift apart (a past drift abandoned in-flight responses on
-/// the monoio path when a client half-closed mid-request).
+/// on the next read?
 ///
 /// Two close cases: (1) reads have stopped and there is nothing left to *produce* or to
 /// send — `inflight` (running handlers) and `pulls` (streaming bodies) are drained, and
@@ -1800,28 +952,6 @@ fn should_close(
     false
 }
 
-async fn read_preface<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = [0u8; 24];
-    r.read_exact(&mut buf).await?;
-    if &buf != crate::conn::PREFACE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid HTTP/2 connection preface",
-        ));
-    }
-    Ok(())
-}
-
-/// Read more bytes into `inbuf` (cancel-safe). `Ok(0)` is EOF.
-async fn read_more<R: AsyncRead + Unpin>(r: &mut R, inbuf: &mut Vec<u8>) -> std::io::Result<usize> {
-    use tokio::io::AsyncReadExt;
-    if inbuf.capacity() - inbuf.len() < 4096 {
-        inbuf.reserve(H2_READ_CHUNK);
-    }
-    r.read_buf(inbuf).await
-}
-
 /// One ordered output segment: either a run of small frame bytes copied into the inline
 /// buffer (control frames, HEADERS blocks, DATA frame *headers*), or a large DATA body
 /// referenced by `Bytes` and never copied — it is gathered straight into the socket
@@ -1845,7 +975,6 @@ enum Seg {
 /// batch. This keeps the multiplexing win (one flush for many streams) while removing the
 /// body→buffer copy that dominated large-response CPU — the bytes go page-cache `Bytes` →
 /// TLS record directly.
-#[derive(Default)]
 pub(super) struct OutQueue {
     inline: PooledInlineBuf,
     segs: Vec<Seg>,
@@ -1858,16 +987,12 @@ pub(super) struct OutQueue {
     first_writes: Vec<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
     // Trailer metadata stays budgeted until its encoded field section is flushed.
     trailer_bodies: Vec<hj_core::StreamBody>,
-    data_remaining: Option<usize>,
+    /// DATA bytes the current batch may still take.
+    data_remaining: usize,
     #[cfg(any(target_arch = "aarch64", test))]
     reserve_headroom_on_bulk: bool,
-    #[cfg(feature = "monoio")]
-    timing: Option<Box<send_timing::SendTiming>>,
-    #[cfg(feature = "monoio")]
     write_backings: Vec<Bytes>,
-    #[cfg(feature = "monoio")]
     write_spans: Vec<crate::owned_iovec::IoVecSpan>,
-    #[cfg(feature = "monoio")]
     write_storage: crate::owned_iovec::IoVecStorage,
 }
 
@@ -1903,7 +1028,6 @@ impl PooledInlineBuf {
     /// until this one actually needs to encode output.
     #[inline]
     fn for_append(&mut self) -> &mut Vec<u8> {
-        #[cfg(feature = "monoio")]
         if self.0.capacity() == 0 {
             *self = Self::take_pooled();
         }
@@ -1945,20 +1069,47 @@ const TLS_FRAMING_HEADROOM: usize = 1024;
 
 // Flush metadata kept between writes. One large response must not grow the scratch
 // of every idle connection for its lifetime.
-#[cfg(feature = "monoio")]
 const RETAINED_FLUSH_METADATA: usize = 256;
 #[cfg(test)]
 mod completion_tests;
-#[cfg(feature = "monoio")]
 mod fairness;
-#[cfg(feature = "monoio")]
-mod send_timing;
+#[cfg(test)]
+#[path = "../../tests/common/transport.rs"]
+mod transport;
+
+/// Without a batch limit.
+#[cfg(test)]
+impl Default for OutQueue {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
+}
 
 impl OutQueue {
+    fn new(data_limit: usize) -> Self {
+        Self {
+            inline: PooledInlineBuf::default(),
+            segs: Vec::new(),
+            queued_bytes: 0,
+            body_backings: Vec::new(),
+            flush_gen: 0,
+            completions: Vec::new(),
+            replay_observer: None,
+            sampled_writes: Vec::new(),
+            first_writes: Vec::new(),
+            trailer_bodies: Vec::new(),
+            data_remaining: data_limit,
+            #[cfg(any(target_arch = "aarch64", test))]
+            reserve_headroom_on_bulk: false,
+            write_backings: Vec::new(),
+            write_spans: Vec::new(),
+            write_storage: Default::default(),
+        }
+    }
+
     /// Only called after a completed flush with no streams or handlers left.
     /// Park the empty assembly storage on the worker. The HPACK state, posted
     /// read and all transport-owned writes keep their original owners.
-    #[cfg(feature = "monoio")]
     fn park_idle_output(&mut self) {
         if self.inline.capacity() >= OUT_INLINE_INIT_CAP
             && self.inline.is_empty()
@@ -2080,7 +1231,7 @@ impl OutQueue {
         }
     }
     fn remaining_data(&self) -> usize {
-        self.data_remaining.unwrap_or(usize::MAX)
+        self.data_remaining
     }
 
     #[inline]
@@ -2093,23 +1244,6 @@ impl OutQueue {
         self.remaining_data()
     }
 
-    /// Apply a turn limit to DATA space after accounting for TLS framing.
-    /// Charging framing after a 128 KiB limit leaves only 127 KiB of DATA,
-    /// forcing a fifth send for a 512 KiB body even with ample peer credit.
-    #[cfg(feature = "monoio")]
-    #[inline]
-    fn limit_mixed_data(&mut self, policy: &fairness::Policy, pending: usize) -> bool {
-        let mut available = self
-            .data_remaining
-            .map(|_| self.remaining_data_for(pending));
-        if !policy.constrain(&mut available, pending) {
-            return false;
-        }
-        self.reserve_bulk_headroom(pending);
-        self.data_remaining = available;
-        true
-    }
-
     /// ARM userspace TLS preserves the full budget for batches of short
     /// responses. Reserve framing space once, when bulk DATA joins a batch.
     #[inline]
@@ -2117,18 +1251,14 @@ impl OutQueue {
         #[cfg(any(target_arch = "aarch64", test))]
         if self.reserve_headroom_on_bulk && bytes > SMALL_BODY_INLINE_MAX {
             self.reserve_headroom_on_bulk = false;
-            if let Some(remaining) = self.data_remaining.as_mut() {
-                *remaining = remaining.saturating_sub(TLS_FRAMING_HEADROOM);
-            }
+            self.data_remaining = self.data_remaining.saturating_sub(TLS_FRAMING_HEADROOM);
         }
         let _ = bytes;
     }
 
     #[inline]
     pub(super) fn consume_data(&mut self, bytes: usize) {
-        if let Some(remaining) = self.data_remaining.as_mut() {
-            *remaining = remaining.saturating_sub(bytes);
-        }
+        self.data_remaining = self.data_remaining.saturating_sub(bytes);
     }
 
     #[inline]
@@ -2262,92 +1392,7 @@ impl OutQueue {
     }
 }
 
-/// Flush the queue in a single vectored write (`writev`): the TLS/socket layer gathers the
-/// inline runs and referenced bodies into records without us concatenating them first, so
-/// large bodies skip the body→buffer copy. Handles short writes by advancing the slices.
-async fn flush<W: AsyncWrite + Unpin>(w: &mut W, q: &mut OutQueue) -> std::io::Result<()> {
-    let result = flush_inner(w, q).await;
-    q.finish_responses(result.is_ok());
-    result
-}
-
-async fn flush_inner<W: AsyncWrite + Unpin>(w: &mut W, q: &mut OutQueue) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    if q.is_empty() {
-        return Ok(());
-    }
-    // Build the vectored-write slice list. The common batch (a HEADERS block + a body, plus
-    // maybe a 103 block, ×N multiplexed streams) fits a stack array — avoiding a per-flush heap
-    // Vec; only an unusually large batch (> STACK_SLICES segs) falls back to a heap Vec. `heap`
-    // stays unallocated (Vec::new) in the stack case.
-    const STACK_SLICES: usize = 64;
-    let n_segs = q.segs.len();
-    let mut stack: [std::io::IoSlice<'_>; STACK_SLICES] =
-        std::array::from_fn(|_| std::io::IoSlice::new(&[]));
-    let mut heap: Vec<std::io::IoSlice<'_>> = Vec::new();
-    let slices: &mut [std::io::IoSlice<'_>] = if n_segs <= STACK_SLICES {
-        for (i, seg) in q.segs.iter().enumerate() {
-            stack[i] = match seg {
-                Seg::Inline(off, len) => std::io::IoSlice::new(&q.inline[*off..*off + *len]),
-                Seg::Body(b) => std::io::IoSlice::new(&b[..]),
-                Seg::BodySlice {
-                    backing,
-                    offset,
-                    len,
-                } => std::io::IoSlice::new(
-                    q.body_backings
-                        .get(*backing)
-                        .and_then(|b| b.get(*offset..*offset + *len))
-                        .unwrap_or(&[]),
-                ),
-            };
-        }
-        &mut stack[..n_segs]
-    } else {
-        heap.reserve(n_segs);
-        for seg in &q.segs {
-            heap.push(match seg {
-                Seg::Inline(off, len) => std::io::IoSlice::new(&q.inline[*off..*off + *len]),
-                Seg::Body(b) => std::io::IoSlice::new(&b[..]),
-                Seg::BodySlice {
-                    backing,
-                    offset,
-                    len,
-                } => std::io::IoSlice::new(
-                    q.body_backings
-                        .get(*backing)
-                        .and_then(|b| b.get(*offset..*offset + *len))
-                        .unwrap_or(&[]),
-                ),
-            });
-        }
-        &mut heap[..]
-    };
-    let mut bufs: &mut [std::io::IoSlice<'_>] = slices;
-    while !bufs.is_empty() {
-        let n = w.write_vectored(bufs).await?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        std::io::IoSlice::advance_slices(&mut bufs, n);
-    }
-    w.flush().await?;
-    q.clear();
-    Ok(())
-}
-
-/// Kill switch for folding the initial SETTINGS into the first flush: env `HJ_H2_SETTINGS_FOLD=0`
-/// (read once).
-#[cfg(feature = "monoio")]
-fn settings_fold_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("HJ_H2_SETTINGS_FOLD").as_deref() != Some(std::ffi::OsStr::new("0"))
-    })
-}
-
 /// True when `inbuf` already holds at least one whole frame past the preface.
-#[cfg(feature = "monoio")]
 fn first_frame_buffered(inbuf: &[u8]) -> bool {
     FrameHeader::parse(inbuf).is_some_and(|h| FrameHeader::LEN + h.length as usize <= inbuf.len())
 }
@@ -2357,11 +1402,9 @@ fn first_frame_buffered(inbuf: &[u8]) -> bool {
 /// completion, so cancellation cannot leave kernel-visible pointers dangling.
 /// (Tier 2) Paced wrapper around [`monoio_flush`]: one token bucket per
 /// connection, acquiring for the queued byte count before the write goes out.
-#[cfg(feature = "monoio")]
 async fn paced_flush<IO: monoio::io::AsyncWriteRent>(
     wh: &mut IO,
     q: &mut OutQueue,
-    ktls_fd: Option<i32>,
     pacer: &mut Option<hj_core::budget::BandwidthThrottle>,
 ) -> std::io::Result<()> {
     if let Some(p) = pacer.as_mut()
@@ -2372,20 +1415,18 @@ async fn paced_flush<IO: monoio::io::AsyncWriteRent>(
             monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
         }
     }
-    monoio_flush(wh, q, ktls_fd).await
+    monoio_flush(wh, q).await
 }
 
 /// The send-progress timer of [`bounded_paced_flush`], owned by the connection and
 /// re-armed lazily: an armed deadline that is still ahead and no later than the one
 /// a flush needs is reused, so steady traffic touches the timer wheel about once
 /// per window instead of once per flush.
-#[cfg(feature = "monoio")]
 #[derive(Default)]
 struct FlushTimer {
     armed: Option<(std::time::Instant, std::pin::Pin<Box<monoio::time::Sleep>>)>,
 }
 
-#[cfg(feature = "monoio")]
 impl FlushTimer {
     fn arm_by(&mut self, deadline: std::time::Instant, now: std::time::Instant) {
         if let Some((armed, _)) = &self.armed
@@ -2408,11 +1449,9 @@ impl FlushTimer {
 /// Only traffic that advances the blocked write can renew the deadline.
 /// A flush that completes on its first poll never touches the timer. A configured
 /// bandwidth pace is waited out before the clock starts.
-#[cfg(feature = "monoio")]
 async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     wh: &mut IO,
     q: &mut OutQueue,
-    ktls_fd: Option<i32>,
     pacer: &mut Option<hj_core::budget::BandwidthThrottle>,
     window: Option<std::time::Duration>,
     timer: &mut FlushTimer,
@@ -2420,7 +1459,7 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     tcp_fd: Option<std::os::fd::RawFd>,
 ) -> std::io::Result<()> {
     let Some(window) = window.filter(|_| !q.is_empty()) else {
-        return paced_flush(wh, q, ktls_fd, pacer).await;
+        return paced_flush(wh, q, pacer).await;
     };
     if let Some(p) = pacer.as_mut() {
         let wait = p.acquire(q.total_bytes() as u64);
@@ -2430,7 +1469,7 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
     }
     let acked = || tcp_fd.and_then(bytes_acked);
     if let Some(wire) = wire {
-        let flush = std::pin::pin!(monoio_flush(wh, q, ktls_fd));
+        let flush = std::pin::pin!(monoio_flush(wh, q));
         return watch_flush(flush, window, timer, || wire.read(), acked).await;
     }
     let written = std::cell::Cell::new(0);
@@ -2439,7 +1478,7 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
         count: &written,
         staged: 0,
     };
-    let flush = std::pin::pin!(monoio_flush(&mut counted, q, ktls_fd));
+    let flush = std::pin::pin!(monoio_flush(&mut counted, q));
     watch_flush(flush, window, timer, || written.get(), acked).await
 }
 
@@ -2449,7 +1488,6 @@ async fn bounded_paced_flush<IO: monoio::io::AsyncWriteRent>(
 //
 // Borrow the pinned write. Passing it by value and pinning it here
 // reserves two flush futures in each connection's suspended state.
-#[cfg(feature = "monoio")]
 async fn watch_flush(
     mut flush: std::pin::Pin<&mut impl Future<Output = std::io::Result<()>>>,
     window: std::time::Duration,
@@ -2509,157 +1547,35 @@ async fn watch_flush(
     }
 }
 
-#[cfg(feature = "monoio")]
 async fn monoio_flush<IO: monoio::io::AsyncWriteRent>(
     stream: &mut IO,
     q: &mut OutQueue,
-    ktls_fd: Option<i32>,
 ) -> std::io::Result<()> {
-    let measurement = q.timing.as_ref().filter(|_| !q.is_empty()).map(|_| {
-        (
-            q.total_bytes(),
-            q.segs
-                .iter()
-                .any(|segment| matches!(segment, Seg::Body(_) | Seg::BodySlice { .. })),
-        )
-    });
     let result = if q.sampled_writes.is_empty() {
-        monoio_flush_inner(stream, q, ktls_fd).await
+        monoio_flush_inner(stream, q).await
     } else {
         let mut traces = std::mem::take(&mut q.sampled_writes);
-        let ret =
-            hj_core::timing::pending_writes(&traces, monoio_flush_inner(stream, q, ktls_fd)).await;
+        let ret = hj_core::timing::pending_writes(&traces, monoio_flush_inner(stream, q)).await;
         traces.clear();
         q.sampled_writes = traces;
         ret
     };
-    if let Some((bytes, bulk)) = measurement
-        && let Some(timing) = q.timing.as_mut()
-        && result.is_ok()
-    {
-        timing.flushed(bytes, bulk);
-    }
     q.finish_responses(result.is_ok());
     result
 }
 
-#[cfg(feature = "monoio")]
 async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
     stream: &mut IO,
     q: &mut OutQueue,
-    ktls_fd: Option<i32>,
 ) -> std::io::Result<()> {
+    use crate::owned_iovec::{IoVecSpan, OwnedIoVec, write_all_owned};
     use monoio::io::AsyncWriteRentExt;
     if q.is_empty() {
         return Ok(());
     }
-    // kTLS zero-copy fast path: on a kTLS socket the app writes PLAINTEXT (kernel encrypts),
-    // so we can `writev(2)` DIRECTLY from the OutQueue segments — no coalesce copy (the ~1 MiB
-    // memcpy that hurt large-body throughput) and one syscall. This is the win monoio-rustls's
-    // writev-stub blocked on the userspace TLS path, but a kTLS fd takes raw iovecs. Falls back
-    // to the coalesce path for huge bodies (>IOV_MAX segments) and, on a short write/EAGAIN, for
-    // just the unwritten remainder (the O_NONBLOCK fd's io_uring write waits via the ring).
-    #[cfg(feature = "monoio")]
-    if let Some(fd) = ktls_fd {
-        if q.segs.len() <= 1024 {
-            const STACK_IOV: usize = 64;
-            let mut stack_iov = [libc::iovec {
-                iov_base: std::ptr::null_mut(),
-                iov_len: 0,
-            }; STACK_IOV];
-            let mut heap_iov: Vec<libc::iovec> = if q.segs.len() > STACK_IOV {
-                Vec::with_capacity(q.segs.len())
-            } else {
-                Vec::new()
-            };
-            let use_stack = q.segs.len() <= STACK_IOV;
-            let mut stack_len = 0usize;
-            let mut total = 0usize;
-            for seg in &q.segs {
-                let (ptr, len) = match seg {
-                    Seg::Inline(off, l) => (
-                        // SAFETY: an inline segment is an `(offset, len)` range the queue
-                        // recorded when it appended those bytes to `q.inline`, which only
-                        // grows until the queue is cleared, so `off` is inside the Vec.
-                        unsafe { q.inline.as_ptr().add(*off) } as *mut libc::c_void,
-                        *l,
-                    ),
-                    Seg::Body(b) => (b.as_ptr() as *mut libc::c_void, b.len()),
-                    Seg::BodySlice {
-                        backing,
-                        offset,
-                        len,
-                    } => {
-                        let s = q
-                            .body_backings
-                            .get(*backing)
-                            .and_then(|b| b.get(*offset..*offset + *len))
-                            .unwrap_or(&[]);
-                        (s.as_ptr() as *mut libc::c_void, s.len())
-                    }
-                };
-                if len > 0 {
-                    let entry = libc::iovec {
-                        iov_base: ptr,
-                        iov_len: len,
-                    };
-                    if use_stack {
-                        if let Some(slot) = stack_iov.get_mut(stack_len) {
-                            *slot = entry;
-                            stack_len += 1;
-                        }
-                    } else {
-                        heap_iov.push(entry);
-                    }
-                    total += len;
-                }
-            }
-            let (iov_ptr, iov_cnt) = if use_stack {
-                (stack_iov.as_ptr(), stack_len as libc::c_int)
-            } else {
-                (heap_iov.as_ptr(), heap_iov.len() as libc::c_int)
-            };
-            // SAFETY: every iovec points into a segment of `q` (inline Vec or a refcounted
-            // `Bytes`) that outlives this synchronous syscall; `iov_cnt <= 1024`.
-            let n = unsafe { libc::writev(fd, iov_ptr, iov_cnt) };
-            let written = if n >= 0 { n as usize } else { 0 };
-            if written < total {
-                let mut rest = Vec::with_capacity(total - written);
-                let mut skip = written;
-                for seg in &q.segs {
-                    let bytes: &[u8] = match seg {
-                        Seg::Inline(o, l) => &q.inline[*o..*o + *l],
-                        Seg::Body(b) => &b[..],
-                        Seg::BodySlice {
-                            backing,
-                            offset,
-                            len,
-                        } => q
-                            .body_backings
-                            .get(*backing)
-                            .and_then(|b| b.get(*offset..*offset + *len))
-                            .unwrap_or(&[]),
-                    };
-                    if skip >= bytes.len() {
-                        skip -= bytes.len();
-                        continue;
-                    }
-                    rest.extend_from_slice(&bytes[skip..]);
-                    skip = 0;
-                }
-                if !rest.is_empty() {
-                    let (res, _) = stream.write_all(rest).await;
-                    res?;
-                }
-            }
-            q.clear();
-            return Ok(());
-        }
-    }
-    // Fast path for non-kTLS single-inline batches (100% of Empty, Static, and
+    // Fast path for single-inline batches (100% of Empty, Static, and
     // Rewrite-heavy H2 flushes): write `q.inline` directly via `write_all` and
     // reclaim the `Vec<u8>` without converting `Vec -> Bytes -> OwnedIoVec -> Vec`.
-    #[cfg(feature = "monoio")]
     if q.segs.len() == 1
         && matches!(q.segs.first(), Some(Seg::Inline(0, len)) if *len == q.inline.len())
     {
@@ -2685,8 +1601,7 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
     // before any `.await`, so no borrowed pointer ever enters `io_uring`.
     // Only `(seg_idx, seg_off)` (16 B) lives across `.await`, keeping `[IoSlice]`
     // off the H2 connection task's async state machine.
-    #[cfg(feature = "monoio")]
-    if stream.stages_borrowed_slices() && q.segs.len() <= 1024 {
+    if stream.stages_borrowed_slices() {
         fn stage_from_outqueue<S: monoio::io::AsyncWriteRent>(
             stream: &mut S,
             q: &OutQueue,
@@ -2806,130 +1721,65 @@ async fn monoio_flush_inner<IO: monoio::io::AsyncWriteRent>(
         }
         return Ok(());
     }
-    // Non-kTLS writev: move the queue's allocations into the submitted IoVecBuf. Monoio
+    // Vectored write: move the queue's allocations into the submitted IoVecBuf. Monoio
     // retains that value after future cancellation until the kernel completion is reaped;
     // retaining only raw iovecs that borrowed `q` would leave dangling pointers when the
     // connection task is dropped. The inline allocation is recovered after a complete write.
-    #[cfg(feature = "monoio")]
-    if q.segs.len() <= 1024 {
-        use crate::owned_iovec::{IoVecSpan, OwnedIoVec, write_all_owned};
-
-        let inline = Bytes::from(std::mem::take(&mut q.inline.0));
-        let mut backings = std::mem::take(&mut q.write_backings);
-        let mut spans = std::mem::take(&mut q.write_spans);
-        backings.reserve(q.body_backings.len() + q.segs.len() + 1);
-        spans.reserve(q.segs.len());
-        backings.push(inline);
-        let body_base = backings.len();
-        backings.extend(q.body_backings.drain(..));
-        q.flush_gen = q.flush_gen.wrapping_add(1);
-        q.queued_bytes = 0;
-        for segment in q.segs.drain(..) {
-            match segment {
-                Seg::Inline(offset, len) => spans.push(IoVecSpan::new(0, offset, len)),
-                Seg::Body(body) => {
-                    let backing = backings.len();
-                    let len = body.len();
-                    backings.push(body);
-                    spans.push(IoVecSpan::new(backing, 0, len));
-                }
-                Seg::BodySlice {
-                    backing,
-                    offset,
-                    len,
-                } => spans.push(IoVecSpan::new(body_base + backing, offset, len)),
+    let inline = Bytes::from(std::mem::take(&mut q.inline.0));
+    let mut backings = std::mem::take(&mut q.write_backings);
+    let mut spans = std::mem::take(&mut q.write_spans);
+    backings.reserve(q.body_backings.len() + q.segs.len() + 1);
+    spans.reserve(q.segs.len());
+    backings.push(inline);
+    let body_base = backings.len();
+    backings.extend(q.body_backings.drain(..));
+    q.flush_gen = q.flush_gen.wrapping_add(1);
+    q.queued_bytes = 0;
+    for segment in q.segs.drain(..) {
+        match segment {
+            Seg::Inline(offset, len) => spans.push(IoVecSpan::new(0, offset, len)),
+            Seg::Body(body) => {
+                let backing = backings.len();
+                let len = body.len();
+                backings.push(body);
+                spans.push(IoVecSpan::new(backing, 0, len));
             }
-        }
-        let buffer =
-            OwnedIoVec::with_storage(backings, &spans, std::mem::take(&mut q.write_storage))?;
-        let buffer = write_all_owned(stream, buffer).await?;
-        let (mut backings, mut storage) = buffer.into_reusable_parts();
-        q.inline.0 = backings
-            .first_mut()
-            .map(std::mem::take)
-            .map(Vec::from)
-            .unwrap_or_default();
-        q.inline.clear();
-        // Only metadata capacity survives a completed write: clearing releases every body.
-        backings.clear();
-        spans.clear();
-        if backings.capacity() <= RETAINED_FLUSH_METADATA {
-            q.write_backings = backings;
-        }
-        if spans.capacity() <= RETAINED_FLUSH_METADATA {
-            q.write_spans = spans;
-        }
-        storage.trim(RETAINED_FLUSH_METADATA);
-        q.write_storage = storage;
-        if q.segs.capacity() > RETAINED_FLUSH_METADATA {
-            q.segs = Vec::new();
-        }
-        return Ok(());
-    }
-    // COALESCE fallback: reached on the non-monoio (tokio) build, or when there are >IOV_MAX
-    // (1024) segments so the vectored path above does not apply. Gather all segments (inline
-    // frame headers + body chunks) into one buffer and write it in FLUSH_CAP-sized batches to
-    // bound memory + pipeline writes for huge bodies. The per-chunk memcpy is cheap (never the
-    // bottleneck — see the B3 finding); ~one socket buffer's worth keeps the kernel pipe full
-    // without unbounded buffering. (On the io_uring build the vectored `writev` path above —
-    // backed by the vendored monoio-rustls fork's real `writev` — is primary; this is the fallback.)
-    const FLUSH_CAP: usize = 256 * 1024;
-    let cap = q
-        .segs
-        .iter()
-        .map(|s| match s {
-            Seg::Inline(_, l) => *l,
-            Seg::Body(b) => b.len(),
-            Seg::BodySlice { len, .. } => *len,
-        })
-        .sum::<usize>()
-        .min(FLUSH_CAP + 16 * 1024);
-    let mut pending: Vec<u8> = Vec::with_capacity(cap.max(q.inline.len() + 64));
-    for seg in &q.segs {
-        match seg {
-            Seg::Inline(off, len) => pending.extend_from_slice(&q.inline[*off..*off + *len]),
-            Seg::Body(b) => pending.extend_from_slice(&b[..]),
             Seg::BodySlice {
                 backing,
                 offset,
                 len,
-            } => {
-                if let Some(s) = q
-                    .body_backings
-                    .get(*backing)
-                    .and_then(|b| b.get(*offset..*offset + *len))
-                {
-                    pending.extend_from_slice(s);
-                }
-            }
-        }
-        if pending.len() >= FLUSH_CAP {
-            let (res, _) = stream.write_all(std::mem::take(&mut pending)).await;
-            res?;
+            } => spans.push(IoVecSpan::new(body_base + backing, offset, len)),
         }
     }
-    if !pending.is_empty() {
-        let (res, _) = stream.write_all(pending).await;
-        res?;
+    let buffer = OwnedIoVec::with_storage(backings, &spans, std::mem::take(&mut q.write_storage))?;
+    let buffer = write_all_owned(stream, buffer).await?;
+    let (mut backings, mut storage) = buffer.into_reusable_parts();
+    q.inline.0 = backings
+        .first_mut()
+        .map(std::mem::take)
+        .map(Vec::from)
+        .unwrap_or_default();
+    q.inline.clear();
+    // Only metadata capacity survives a completed write: clearing releases every body.
+    backings.clear();
+    spans.clear();
+    if backings.capacity() <= RETAINED_FLUSH_METADATA {
+        q.write_backings = backings;
     }
-    q.clear();
+    if spans.capacity() <= RETAINED_FLUSH_METADATA {
+        q.write_spans = spans;
+    }
+    storage.trim(RETAINED_FLUSH_METADATA);
+    q.write_storage = storage;
     if q.segs.capacity() > RETAINED_FLUSH_METADATA {
         q.segs = Vec::new();
     }
     Ok(())
 }
 
-/// Pure-io_uring HTTP/2 over a monoio `TcpStream`, used by httpjet's production
-/// transport. The `monoio` feature remains optional only at the `hj-h2` library boundary.
-/// Reuses all the runtime-agnostic
-/// machinery ([`process_frame`], the HPACK codec, [`begin_response`]/[`pump_streams`],
-/// [`OutQueue`]) with a SEQUENTIAL monoio loop: process buffered frames → drain
-/// ready handlers (`now_or_never`) → flush → blocking io_uring read.
-///
-/// A [`ConnGuard`] keeps [`spare_cores`] false
-/// so `process_frame` never takes the `tokio::spawn` arm on this (tokio-less)
-/// monoio thread; the surrounding loop drives handler concurrency and streaming.
-#[cfg(feature = "monoio")]
+/// Serves one HTTP/2 connection on a monoio (io_uring) thread: process buffered frames →
+/// drain ready handlers (`now_or_never`) → flush → wait for the next read, handler or body
+/// chunk.
 pub async fn serve_local<IO, S, F>(stream: IO, service: S, config: Config) -> std::io::Result<()>
 where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
@@ -2938,10 +1788,9 @@ where
     S: Fn(Request) -> F,
     F: Future<Output = Response> + 'static,
 {
-    serve_local_with_prefix(stream, Vec::new(), service, config, None, None).await
+    serve_local_with_prefix(stream, Vec::new(), service, config, None).await
 }
 
-#[cfg(feature = "monoio")]
 fn monoio_read_once<R>(
     mut reader: R,
     buffer: Vec<u8>,
@@ -2959,14 +1808,12 @@ where
 /// read from the socket — used by the uring plaintext listener, which must peek
 /// the first bytes to distinguish H1 from the h2c prior-knowledge preface and so
 /// consumes them before deciding to route here (monoio streams aren't peekable).
-#[cfg(feature = "monoio")]
 pub async fn serve_local_with_prefix<IO, S, F>(
     stream: IO,
     prefix: Vec<u8>,
     service: S,
     config: Config,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    ktls_fd: Option<i32>,
 ) -> std::io::Result<()>
 where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
@@ -2981,7 +1828,6 @@ where
         |request, _| service(request),
         config,
         shutdown,
-        ktls_fd,
     )
     .await
 }
@@ -3018,14 +1864,12 @@ impl From<usize> for StreamLoad {
 }
 
 /// Like [`serve_local_with_prefix`], and tells the service how busy the connection is.
-#[cfg(feature = "monoio")]
 pub async fn serve_local_with_stream_load<IO, S, F>(
     stream: IO,
     prefix: Vec<u8>,
     service: S,
     config: Config,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    ktls_fd: Option<i32>,
 ) -> std::io::Result<()>
 where
     IO: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
@@ -3035,21 +1879,19 @@ where
     F: Future<Output = Response> + 'static,
 {
     let end = ConnEndGuard::new();
-    let result = serve_local_conn(stream, prefix, service, config, shutdown, ktls_fd, &end).await;
+    let result = serve_local_conn(stream, prefix, service, config, shutdown, &end).await;
     if result.is_err() {
         end.note(ConnEnd::IoError);
     }
     result
 }
 
-#[cfg(feature = "monoio")]
 async fn serve_local_conn<IO, S, F>(
     stream: IO,
     prefix: Vec<u8>,
     service: S,
     config: Config,
     shutdown: Option<tokio_util::sync::CancellationToken>,
-    ktls_fd: Option<i32>,
     end: &ConnEndGuard,
 ) -> std::io::Result<()>
 where
@@ -3062,7 +1904,6 @@ where
     use futures_util::stream::StreamExt;
     use monoio::io::{AsyncReadRent, AsyncWriteRent};
 
-    let _conn_guard = ConnGuard::new();
     // (Tier 2) One bucket per h2 CONNECTION: every flush is paced when a rate is
     // configured. Connection-level semantics — multiplexed streams share the pipe.
     let mut pacer = hj_core::budget::BandwidthThrottle::new(config.bandwidth_limit);
@@ -3080,9 +1921,8 @@ where
     let mut inbuf = prefix;
     inbuf.reserve(H2_INBUF_IDLE.saturating_sub(inbuf.len()));
     // Bound the preface read so a peer that completes the TCP/TLS handshake then stalls
-    // cannot pin this connection task forever (the monoio path otherwise had no deadline,
-    // unlike the tokio `serve`). On timeout we close, so cancelling the in-flight read is
-    // harmless (the stream is never reused).
+    // cannot pin this connection task forever. On timeout we close, so cancelling the
+    // in-flight read is harmless (the stream is never reused).
     let preface_deadline = config
         .preface_timeout
         .or(config.conn_idle_timeout)
@@ -3139,32 +1979,28 @@ where
     const TLS_RECORD: usize = 16 * 1024;
     const TLS_BATCH: usize = 15 * TLS_RECORD;
     const BUSY_TLS_BATCH: usize = 12 * TLS_RECORD;
-    static LIMIT_DATA_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static MEASURE_SEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let bulk_headroom = cfg!(target_arch = "aarch64") && config.reserve_tls_framing;
-    let batch = if config.reserve_tls_framing && !bulk_headroom {
+    let data_limit = if config.reserve_tls_framing && !bulk_headroom {
         // 15 x 16 KiB = 240 KiB: exact 16 KiB frame alignment (no 12K+4K tail
         // split) while leaving full framing headroom inside a 16-record TLS write.
         TLS_BATCH
     } else {
         DATA_BATCH_LIMIT
     };
-    let data_limit = (*LIMIT_DATA_BATCH
-        .get_or_init(|| !std::env::var_os("HJ_H2_DATA_BATCH_64K").is_some_and(|v| v == "0")))
-    .then_some(batch);
     let mut out = OutQueue {
         replay_observer: config.replay_observer.clone(),
-        data_remaining: data_limit,
         #[cfg(any(target_arch = "aarch64", test))]
-        reserve_headroom_on_bulk: bulk_headroom && data_limit.is_some(),
-        timing: (*MEASURE_SEND
-            .get_or_init(|| std::env::var_os("HJ_H2_SEND_TIMING").is_some_and(|v| v == "1")))
-        .then(Box::default),
-        ..OutQueue::default()
+        reserve_headroom_on_bulk: bulk_headroom,
+        ..OutQueue::new(data_limit)
     };
+    // Per-connection scratch for the HPACK response header block, reused across responses.
     let mut block_scratch: Vec<u8> = Vec::new();
     out.frames(|b| {
         write_server_settings(b, &config);
+        // SETTINGS_INITIAL_WINDOW_SIZE governs only stream windows (§6.9.2); the connection
+        // window stays at 65535 until an explicit stream-0 WINDOW_UPDATE (§6.9.1). Without
+        // this, concurrent uploads on one connection share a 64 KiB budget and stall about
+        // one round trip per 64 KiB, whatever each stream is allowed.
         if let Some(delta) = config
             .initial_window_size
             .checked_sub(65535)
@@ -3176,8 +2012,8 @@ where
     // The client's first frames usually arrive with its preface. The loop below parses what is
     // buffered before it flushes, so our SETTINGS then leave in the same write as the ACK of
     // theirs (and any response ready by then) instead of in a write of their own.
-    if !settings_fold_enabled() || !first_frame_buffered(&inbuf) {
-        paced_flush(&mut wh, &mut out, ktls_fd, &mut pacer).await?;
+    if !first_frame_buffered(&inbuf) {
+        paced_flush(&mut wh, &mut out, &mut pacer).await?;
     }
 
     let mut dec = Decoder::new(
@@ -3192,6 +2028,7 @@ where
         rpc_streaming: config.rpc_streaming,
         seen_settings: false,
         last_client_stream: 0,
+        last_dispatched_stream: 0,
         goaway_last: None,
         open_header_block: None,
         discarding_header_block: false,
@@ -3206,7 +2043,7 @@ where
         #[cfg(target_arch = "x86_64")]
         stable_request: Default::default(),
         #[cfg(target_arch = "aarch64")]
-        sampled_request: recv::SampledRequestHead::configured(),
+        sampled_request: Default::default(),
         reset_debt_until: None,
         total_buffered: 0,
         max_request_body: config.max_request_body,
@@ -3217,7 +2054,9 @@ where
         no_progress_frames: 0,
         early_reject: config.early_reject.clone(),
     };
-    // Empty until the first streams arrive (see the tokio loop above).
+    // The per-stream maps start empty and grow with the first streams: pre-sizing them made
+    // every connection hold 64-bucket tables, and most Cloudflare connections carry a couple
+    // of requests (29% none) while sitting idle for the keep-alive window.
     let mut streams: FxHashMap<u32, StreamState> = FxHashMap::default();
     let mut stream_peak = 0;
     let live_streams = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -3226,21 +2065,29 @@ where
     let mut drain_idle: FxHashMap<u32, std::time::Instant> = FxHashMap::default();
     let mut send_schedule = SendSchedule::default();
     let mut pulls = new_pulls();
+    // The connection-level send window (§6.9), default 65535 until the peer grows it.
     let mut send_conn: i64 = 65535;
+    // Per-stream send-window credit that arrived (WINDOW_UPDATE) before the response was
+    // generated: clients grant window right after HEADERS, well before a slow handler (LSAPI
+    // render) produces the body. Folded into the stream's window when `begin_response` creates
+    // it; without this a streamed body stalls at the 65535 initial window.
     let mut pending_window: FxHashMap<u32, i64> = FxHashMap::default();
+    // Streams the peer reset whose cancelled handler still has an aborted completion queued in
+    // `inflight`. The marker is consumed with that completion and is a second guard against
+    // ever sending a response on the closed stream.
     let mut cancelled: FxHashSet<u32> = FxHashSet::default();
+    // Cancellation handles of the handlers in `inflight`. A reset removes and fires the handle
+    // at once; the two drain sites remove it on normal completion.
     let mut inflight_sids: FxHashMap<u32, AbortHandle> = FxHashMap::default();
     let mut ready_responses: Vec<(u32, bool, ReadyResponse)> = Vec::new();
     let mut cursor = 0usize;
     let mut reading = true;
     let mut accepting = true;
     let mut sync_turns: u8 = 0;
-    let fairness = fairness::Policy::configured(
-        config.reserve_tls_framing && monoio::io::AsyncWriteRent::stages_borrowed_slices(&wh),
-    );
-    #[cfg(feature = "experimental-h2-scheduling")]
-    let mut slice_started = None;
-    // Graceful-drain state (mirrors the tokio `serve` path): on the shutdown signal we
+    let short_turns = fairness::AVAILABLE
+        && config.reserve_tls_framing
+        && monoio::io::AsyncWriteRent::stages_borrowed_slices(&wh);
+    // Graceful-drain state: on the shutdown signal we
     // GOAWAY, stop accepting new streams (`accepting=false`), keep reading so in-flight
     // bodies still get flow-control credit, and `draining=true` so the loop exits once
     // in-flight work clears. The overall drain is bounded by the per-core accept loop,
@@ -3252,12 +2099,10 @@ where
     let mut shutdown_fut = std::pin::pin!(shutdown_signal(shutdown.as_ref()));
     let mut peer_goaway_deadline: Option<std::time::Instant> = None;
     let cap = config.max_frame_size.min(1 << 24);
-    // Deadline state mirroring the tokio `serve` loop: a partially-received frame
-    // gets `frame_read_timeout` to complete, and a request whose headers arrived
-    // but whose END_STREAM body never does gets `request_body_timeout`. Without
-    // these the production (monoio) loop only enforced the preface + idle bounds,
-    // so a peer trickling one byte per idle window could pin the connection and
-    // its buffers indefinitely.
+    // A partially-received frame gets `frame_read_timeout` to complete, and a request
+    // whose headers arrived but whose END_STREAM body never does gets
+    // `request_body_timeout`: with only the preface and idle bounds, a peer trickling one
+    // byte per idle window could pin the connection and its buffers indefinitely.
     let frame_read_timeout = config.frame_read_timeout;
     let request_body_timeout = config.request_body_timeout;
     let request_body_ceiling = config.request_body_ceiling;
@@ -3301,7 +2146,8 @@ where
     let mut flush_timer = FlushTimer::default();
 
     loop {
-        // 1) Process every complete buffered frame (mirrors serve()).
+        // 1) Process every complete buffered frame (synchronous, so cancellation can never
+        // split a frame).
         let mut completed_frame = false;
         let mut batch_now: Option<std::time::Instant> = Some(last_activity);
         struct ActiveMemoBatch {
@@ -3415,6 +2261,7 @@ where
                     {
                         let body_len = batch.body_len;
                         recv.last_client_stream = hdr.stream_id;
+                        recv.note_dispatched(hdr.stream_id);
                         recv.no_progress_frames = 0;
                         let second_hdr_rel = if batch.second_hdr_off > 0 {
                             batch.second_hdr_off.saturating_sub(batch.resp_start)
@@ -3452,6 +2299,7 @@ where
                     } else if let Some(shared_body) = batch.shared_body.as_ref() {
                         if outstreams.len() < recv.max_concurrent {
                             recv.last_client_stream = hdr.stream_id;
+                            recv.note_dispatched(hdr.stream_id);
                             recv.no_progress_frames = 0;
                             let backing = *batch
                                 .shared_backing
@@ -3510,10 +2358,8 @@ where
                                 && (body_len as i64) <= send_conn.min(peer.initial_window));
                         if can_emit {
                             recv.last_client_stream = hdr.stream_id;
+                            recv.note_dispatched(hdr.stream_id);
                             recv.no_progress_frames = 0;
-                            if let Some(timing) = out.timing.as_mut() {
-                                timing.short_ready();
-                            }
                             let second_hdr_rel = if batch.second_hdr_off > 0 {
                                 batch.second_hdr_off.saturating_sub(batch.resp_start)
                             } else {
@@ -3594,8 +2440,6 @@ where
                     batch_now: &mut batch_now,
                     batch_seed: seed_opt,
                 }),
-                TaggedInner::Inline,
-                None,
             );
             if let Some(seed) = batch_seed.take() {
                 active_batch = Some(ActiveMemoBatch {
@@ -3635,7 +2479,14 @@ where
                 block_was_open,
                 recv.open_header_block.is_some(),
                 header_block_deadline,
-                || frame_read_timeout.map(|d| std::time::Instant::now() + d),
+                || {
+                    let limit = if shutdown_drain {
+                        frame_read_timeout.map(|d| d.min(SHUTDOWN_HEADER_BLOCK_GRACE))
+                    } else {
+                        frame_read_timeout
+                    };
+                    limit.map(|d| std::time::Instant::now() + d)
+                },
             );
             match outcome {
                 FrameOutcome::Continue => {}
@@ -3663,7 +2514,7 @@ where
                     increment,
                 } => {
                     // (#241) Only a grant that unblocks genuinely-blocked credit is
-                    // forward progress; see the matching arm in the main loop.
+                    // forward progress; an unblocked conn window absorbing +1s is not.
                     let was_blocked = send_conn <= 0;
                     send_conn += increment as i64;
                     if send_conn > i32::MAX as i64 {
@@ -3711,8 +2562,14 @@ where
                         || inflight_sids.contains_key(&stream_id))
                         && (pending_window.len() < 4096 || pending_window.contains_key(&stream_id))
                     {
-                        // Pre-response credit only (see the tokio loop): a grant racing a
-                        // finished response's END_STREAM is ignored rather than leaked.
+                        // Credit granted before the response exists: kept for when
+                        // `begin_response` creates the stream. Only a stream still receiving
+                        // its request or awaiting its handler can take it: a grant racing the
+                        // END_STREAM of a finished response (§6.9 allows ignoring it) would
+                        // otherwise be parked forever and fill the map on a long-lived
+                        // connection. The cap bounds a flood for never-answered streams; one
+                        // past it just uses the initial window. The sum must not exceed
+                        // 2^31-1 (§6.9.1).
                         let c = pending_window.entry(stream_id).or_insert(0);
                         *c += increment as i64;
                         if peer.initial_window + *c > i32::MAX as i64 {
@@ -3724,13 +2581,16 @@ where
                                 )
                             });
                             pending_window.remove(&stream_id);
+                            // Tear down the receiving side too, so later DATA cannot
+                            // dispatch the stream (#598).
                             recv.teardown_receiving(&mut streams, stream_id);
                             if let Some(abort) = inflight_sids.remove(&stream_id) {
                                 abort.abort();
                                 if cancelled.len() < recv.max_concurrent.saturating_mul(2) {
                                     cancelled.insert(stream_id);
                                 }
-                                // (#905) Same rapid-reset charge as the tokio loop.
+                                // (#905) A provoked reset of live work draws on the
+                                // rapid-reset budget like a peer RST_STREAM.
                                 if recv.charge_inflight_reset() {
                                     let last = recv.goaway_last_stream_id();
                                     end.note(ConnEnd::ProtocolError);
@@ -3746,6 +2606,8 @@ where
                     }
                 }
                 FrameOutcome::InitialWindowDelta(delta, max_delta) => {
+                    // §6.9.2: shift every in-flight stream's send window by the change,
+                    // checking the high-water mark for intermediate overflow (#1317).
                     let mut overflow = false;
                     let max_initial = peer.initial_window - delta + max_delta;
                     for (&sid, st) in &mut outstreams {
@@ -3816,10 +2678,9 @@ where
             inbuf_pool_put(std::mem::take(&mut inbuf));
         }
 
-        // Deadline bookkeeping mirroring the tokio `serve` loop. A deadline begins
-        // with the first bytes of an incomplete frame and is retained across partial
-        // reads; completing a frame permits a fresh deadline only for a distinct
-        // trailing frame already in the buffer.
+        // A deadline begins with the first bytes of an incomplete frame and is retained
+        // across partial reads; completing a frame permits a fresh deadline only for a
+        // distinct trailing frame already in the buffer.
         if inbuf.is_empty() {
             partial_frame_deadline = None;
         } else if completed_frame || partial_frame_deadline.is_none() {
@@ -3828,9 +2689,15 @@ where
         // Checked on every pass, not only by the timer arm, so a peer keeping the
         // biased read arm ready cannot starve it.
         if reading && header_block_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
-            let last = recv.goaway_last_stream_id();
-            end.note(ConnEnd::ProtocolError);
-            out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
+            if shutdown_drain {
+                let last = recv.goaway_last_dispatched_stream_id();
+                out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
+            } else {
+                let last = recv.goaway_last_stream_id();
+                end.note(ConnEnd::ProtocolError);
+                out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
+            }
+            header_block_deadline = None;
             reading = false;
             accepting = false;
         }
@@ -3936,11 +2803,11 @@ where
             }
         }
         let mut mixed = false;
-        if fairness.enabled() {
+        if short_turns {
             if outstreams.is_empty() {
-                fairness.observe_short(last_activity, heads_this_turn, out.total_bytes());
+                fairness::observe_short(last_activity, heads_this_turn, out.total_bytes());
             } else {
-                fairness.observe_busy(heads_this_turn);
+                fairness::observe_busy(heads_this_turn);
             }
         }
         let (send_again, stall_deadline) = if outstreams.is_empty() {
@@ -3953,17 +2820,18 @@ where
             if cfg!(target_arch = "x86_64")
                 && config.reserve_tls_framing
                 && send_schedule.ready.len() > TLS_BATCH / TLS_RECORD
-                && let Some(remaining) = out.data_remaining.as_mut()
             {
-                *remaining = remaining.saturating_sub(TLS_BATCH - BUSY_TLS_BATCH);
+                out.data_remaining = out
+                    .data_remaining
+                    .saturating_sub(TLS_BATCH - BUSY_TLS_BATCH);
             }
-            if fairness.enabled()
+            if short_turns
                 && let Some(large) = send_schedule
                     .ready
                     .front()
                     .and_then(|id| outstreams.get(id))
             {
-                mixed = out.limit_mixed_data(&fairness, large.pending_len());
+                mixed = fairness::constrain(&mut out.data_remaining, large.pending_len());
             }
             let send_again = pump_streams_merged(
                 &mut outstreams,
@@ -4000,7 +2868,6 @@ where
         bounded_paced_flush(
             &mut wh,
             &mut out,
-            ktls_fd,
             &mut pacer,
             config.send_stall_timeout,
             &mut flush_timer,
@@ -4013,38 +2880,22 @@ where
         // check, zero syscalls when empty) on `send_again` so a bulk H2 stream
         // yields at 240 KiB instead of holding the core for 2.16 MiB while
         // sibling connections arrive.
-        #[cfg(feature = "experimental-h2-scheduling")]
-        let check_io = fairness.yield_due(&mut slice_started, mixed, send_again);
-        #[cfg(not(feature = "experimental-h2-scheduling"))]
-        let check_io = send_again;
-        let mixed_yield = if check_io {
-            #[cfg(target_os = "linux")]
-            let reaped = {
-                if mixed {
-                    monoio::buf_ring::submit_if_pending();
-                }
-                monoio::buf_ring::reap_completions()
-            };
-            #[cfg(not(target_os = "linux"))]
-            let reaped = false;
-            if reaped {
-                mixed = true;
+        #[cfg(target_os = "linux")]
+        let mixed_yield = send_again && {
+            if mixed {
+                monoio::buf_ring::submit_if_pending();
             }
-            if mixed && let Some(t) = out.timing.as_mut() {
-                t.mixed_yield(reaped);
-            }
-            reaped
-        } else {
-            false
+            monoio::buf_ring::reap_completions()
         };
+        #[cfg(not(target_os = "linux"))]
+        let mixed_yield = false;
         out.data_remaining = data_limit;
         #[cfg(any(target_arch = "aarch64", test))]
         {
-            out.reserve_headroom_on_bulk = bulk_headroom && data_limit.is_some();
+            out.reserve_headroom_on_bulk = bulk_headroom;
         }
 
-        // 4) Termination — shared `should_close` with the tokio `serve` loop. Once
-        // `reading` stops we must still drain `inflight` (running handlers) and `pulls`
+        // 4) Termination. Once `reading` stops we must still drain `inflight` (running handlers) and `pulls`
         // (streaming bodies) so a client that half-closes / GOAWAYs while a slow response
         // is in flight still gets its response. The read select arm below is gated
         // `if reading`, so a completed-but-not-recreated `read_fut` is never re-polled
@@ -4067,7 +2918,7 @@ where
         // losing branch leaves the in-flight read intact (recreated only after it
         // resolves) — this is what makes the non-cancel-safe monoio-rustls read safe.
         // On shutdown: GOAWAY + stop accepting new streams, but keep reading so in-flight
-        // response bodies still receive flow-control credit and finish (matches `serve`).
+        // response bodies still receive flow-control credit and finish.
         let mut read_done: Option<(std::io::Result<usize>, Vec<u8>, IO::OwnedRead)> = None;
         let mut nearest_deadline: Option<(std::time::Instant, ActiveDeadlineKind)> = None;
         if !send_again && !more_input {
@@ -4169,9 +3020,20 @@ where
                         deadline_sleep = None;
                         match kind {
                             ActiveDeadlineKind::Frame => {
-                                let last = recv.goaway_last_stream_id();
-                                end.note(ConnEnd::ProtocolError);
-                                out.frames(|b| frame::write_goaway(b, last, error_code::PROTOCOL_ERROR));
+                                if shutdown_drain && header_block_deadline.is_some_and(|d| d <= now)
+                                {
+                                    let last = recv.goaway_last_dispatched_stream_id();
+                                    out.frames(|b| {
+                                        frame::write_goaway(b, last, error_code::NO_ERROR)
+                                    });
+                                    header_block_deadline = None;
+                                } else {
+                                    let last = recv.goaway_last_stream_id();
+                                    end.note(ConnEnd::ProtocolError);
+                                    out.frames(|b| {
+                                        frame::write_goaway(b, last, error_code::PROTOCOL_ERROR)
+                                    });
+                                }
                                 reading = false;
                                 accepting = false;
                             }
@@ -4205,6 +3067,8 @@ where
             _ = shutdown_fut.as_mut(), if !shutdown_drain => {
                 end.note(ConnEnd::Shutdown);
                 shutdown_drain = true;
+                header_block_deadline = header_block_deadline
+                    .map(|at| at.min(std::time::Instant::now() + SHUTDOWN_HEADER_BLOCK_GRACE));
                 if reading && accepting {
                     let last = recv.goaway_last_stream_id();
                     out.frames(|b| frame::write_goaway(b, last, error_code::NO_ERROR));
@@ -4332,7 +3196,7 @@ where
     // on its full send buffer after the send-stall deadline already gave up on it.
     match monoio::time::timeout(
         FINAL_FLUSH_TIMEOUT,
-        paced_flush(&mut wh, &mut out, ktls_fd, &mut pacer),
+        paced_flush(&mut wh, &mut out, &mut pacer),
     )
     .await
     {
@@ -4340,7 +3204,7 @@ where
         Err(_) => return Ok(()),
     }
     let _ = AsyncWriteRent::shutdown(&mut wh).await;
-    // Mirrors the tokio `serve` close: unread inbound bytes (WINDOW_UPDATEs for
+    // Unread inbound bytes (WINDOW_UPDATEs for
     // the last response, a PING after the peer's GOAWAY) make the kernel answer
     // the close with a RST that discards our unsent tail. Bounded so a peer
     // holding its write side open cannot pin the task.
@@ -4367,8 +3231,32 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncWrite};
 
-    #[cfg(feature = "monoio")]
+    /// Serves one in-memory connection with the production loop.
+    async fn serve<I, S, F>(
+        io: I,
+        service: S,
+        config: Config,
+        shutdown: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::io::Result<()>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        S: Fn(Request) -> F + Send + 'static,
+        F: Future<Output = Response> + 'static,
+    {
+        transport::on_monoio(move || {
+            serve_local_with_prefix(
+                transport::Transport(io),
+                Vec::new(),
+                service,
+                config,
+                shutdown,
+            )
+        })
+        .await
+    }
+
     #[test]
     fn monoio_preface_timeout_is_absolute_across_partial_reads() {
         use std::io::Write;
@@ -4409,7 +3297,6 @@ mod tests {
                 },
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -4417,12 +3304,11 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// Regression (c03e287 parity): the production monoio loop must enforce
+    /// Regression (c03e287 parity): the connection loop must enforce
     /// `frame_read_timeout` on a partially-received frame. The old loop only had
     /// the preface + idle bounds, so a peer trickling one byte at a time kept the
     /// connection (and its buffers) pinned forever. The idle timeout is DISABLED
     /// here so only the frame deadline can close the connection.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_partial_frame_deadline_closes_slow_trickle() {
         use std::io::{Read, Write};
@@ -4512,7 +3398,6 @@ mod tests {
                 },
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -4532,7 +3417,6 @@ mod tests {
     /// Client half of the header-block deadline tests: HEADERS without END_HEADERS, then
     /// `continuation_gap`-spaced empty CONTINUATIONs; `None` instead sends the closing
     /// CONTINUATION in the same write. Returns (time of EOF, GOAWAY code, response seen).
-    #[cfg(feature = "monoio")]
     fn header_block_client(
         address: std::net::SocketAddr,
         continuation_gap: Option<Duration>,
@@ -4624,7 +3508,6 @@ mod tests {
         (eof_at, goaway, responded)
     }
 
-    #[cfg(feature = "monoio")]
     fn header_block_server(std_listener: std::net::TcpListener) -> std::io::Result<()> {
         let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
             .enable_timer()
@@ -4644,7 +3527,6 @@ mod tests {
                 |_| std::future::ready(hj_core::text_response(http::StatusCode::OK, "ok")),
                 config,
                 None,
-                None,
             )
             .await
         })
@@ -4654,7 +3536,6 @@ mod tests {
     /// gets one absolute `frame_read_timeout` deadline. Every frame is complete (so the
     /// partial-frame deadline never runs) and the idle timeout is disabled, so only the
     /// header-block deadline can close the connection.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_unfinished_header_block_deadline_closes_continuation_trickle() {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4674,7 +3555,6 @@ mod tests {
     }
 
     /// Control for #1012: HEADERS + CONTINUATION arriving in one burst is served.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_header_block_completed_in_one_burst_is_served() {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4687,11 +3567,415 @@ mod tests {
         assert!(server.join().unwrap().is_ok());
     }
 
-    /// Regression (c03e287 parity): the production monoio loop must enforce
+    /// A client that leaves a header block open must not hold a restart for the whole
+    /// `frame_read_timeout`, and must not cost another request its answer.
+    #[test]
+    fn shutdown_does_not_wait_for_an_unfinished_header_block() {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        for other_request in [false, true] {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = std_listener.local_addr().unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let stop = shutdown.clone();
+            let server = std::thread::spawn(move || {
+                let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                    .enable_timer()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let config = Config {
+                        conn_idle_timeout: None,
+                        frame_read_timeout: Some(Duration::from_secs(15)),
+                        ..Config::default()
+                    };
+                    let handler = |_| async {
+                        monoio::time::sleep(SHUTDOWN_HEADER_BLOCK_GRACE * 3).await;
+                        hj_core::text_response(http::StatusCode::OK, "slow-done")
+                    };
+                    serve_local_with_prefix(stream, Vec::new(), handler, config, Some(shutdown))
+                        .await
+                })
+            });
+
+            let mut block = Vec::new();
+            let mut encoder = Encoder::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":path", "/"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+            ] {
+                encoder.encode_header(&mut block, name, value);
+            }
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            let mut get = |sid, flags| {
+                frame::write_frame(&mut wire, frame::kind::HEADERS, flags, sid, &block);
+            };
+            if other_request {
+                get(1, frame::flags::END_STREAM | frame::flags::END_HEADERS);
+            }
+            get(3, frame::flags::END_STREAM);
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.write_all(&wire).unwrap();
+            // The server has read everything once it has acknowledged the SETTINGS.
+            let ack = [
+                0,
+                0,
+                0,
+                frame::kind::SETTINGS,
+                frame::flags::ACK,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let mut seen = Vec::new();
+            while !seen.ends_with(&ack) {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                seen.push(byte[0]);
+            }
+            let stopped = Instant::now();
+            stop.cancel();
+            stream.read_to_end(&mut seen).unwrap();
+            let took = stopped.elapsed();
+            assert!(server.join().unwrap().is_ok());
+            assert!(took < Duration::from_secs(8), "closed after {took:?}");
+            let answered = seen.windows(9).any(|bytes| bytes == b"slow-done");
+            assert_eq!(answered, other_request);
+        }
+    }
+
+    /// A header block opened *after* the stop signal — either on a refused new stream or as
+    /// trailers on an already-open upload — must also get only `SHUTDOWN_HEADER_BLOCK_GRACE`,
+    /// not the full `frame_read_timeout`, while a running request still finishes.
+    #[test]
+    fn shutdown_does_not_wait_for_a_header_block_opened_after_stop() {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        for trailers in [false, true] {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = std_listener.local_addr().unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let stop = shutdown.clone();
+            let server = std::thread::spawn(move || {
+                let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                    .enable_timer()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let config = Config {
+                        conn_idle_timeout: None,
+                        frame_read_timeout: Some(Duration::from_secs(5)),
+                        ..Config::default()
+                    };
+                    let handler = |_| async {
+                        monoio::time::sleep(SHUTDOWN_HEADER_BLOCK_GRACE * 3).await;
+                        hj_core::text_response(http::StatusCode::OK, "slow-done")
+                    };
+                    serve_local_with_prefix(stream, Vec::new(), handler, config, Some(shutdown))
+                        .await
+                })
+            });
+
+            let encode = |fields: &[(&str, &str)]| {
+                let mut block = Vec::new();
+                let mut encoder = Encoder::new();
+                for (name, value) in fields {
+                    encoder.encode_header(&mut block, name, value);
+                }
+                block
+            };
+            let get_block = encode(&[
+                (":method", "GET"),
+                (":path", "/"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+            ]);
+            let post_block = encode(&[
+                (":method", "POST"),
+                (":path", "/"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+            ]);
+            let trailer_block = encode(&[("x-trailer", "1")]);
+
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            frame::write_frame(
+                &mut wire,
+                frame::kind::HEADERS,
+                frame::flags::END_STREAM | frame::flags::END_HEADERS,
+                1,
+                &get_block,
+            );
+            if trailers {
+                frame::write_frame(
+                    &mut wire,
+                    frame::kind::HEADERS,
+                    frame::flags::END_HEADERS,
+                    3,
+                    &post_block,
+                );
+                frame::write_frame(&mut wire, frame::kind::DATA, 0, 3, b"a");
+            }
+
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.write_all(&wire).unwrap();
+
+            // Wait for SETTINGS ACK, then cancel shutdown and wait for the shutdown GOAWAY
+            // so `shutdown_drain` is definitely active before the second header block opens.
+            let mut seen = Vec::new();
+            let mut read_until = |pred: &dyn Fn(&[u8]) -> bool| {
+                while !pred(&seen) {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    seen.push(byte[0]);
+                }
+            };
+            let ack = [
+                0,
+                0,
+                0,
+                frame::kind::SETTINGS,
+                frame::flags::ACK,
+                0,
+                0,
+                0,
+                0,
+            ];
+            read_until(&|buf| buf.ends_with(&ack));
+            let stopped = Instant::now();
+            stop.cancel();
+            let has_goaway = |buf: &[u8]| {
+                let mut pos = 0;
+                while let Some(hdr) = FrameHeader::parse(&buf[pos..]) {
+                    let total = FrameHeader::LEN + hdr.length as usize;
+                    if buf.len() - pos < total {
+                        break;
+                    }
+                    if hdr.kind == frame::kind::GOAWAY {
+                        return true;
+                    }
+                    pos += total;
+                }
+                false
+            };
+            read_until(&has_goaway);
+
+            // Open an unfinished header block after shutdown has begun.
+            let mut late = Vec::new();
+            if trailers {
+                frame::write_frame(
+                    &mut late,
+                    frame::kind::HEADERS,
+                    frame::flags::END_STREAM,
+                    3,
+                    &trailer_block,
+                );
+            } else {
+                frame::write_frame(
+                    &mut late,
+                    frame::kind::HEADERS,
+                    frame::flags::END_STREAM,
+                    3,
+                    &get_block,
+                );
+            }
+            stream.write_all(&late).unwrap();
+            stream.read_to_end(&mut seen).unwrap();
+            let took = stopped.elapsed();
+            assert!(server.join().unwrap().is_ok());
+            assert!(
+                took < Duration::from_secs(2),
+                "trailers={trailers}: closed after {took:?}"
+            );
+            assert!(
+                seen.windows(9).any(|bytes| bytes == b"slow-done"),
+                "trailers={trailers}: running stream 1 must still be answered"
+            );
+        }
+    }
+
+    /// When shutdown cuts short an unfinished header block, the final GOAWAY must use
+    /// `NO_ERROR` (not `PROTOCOL_ERROR`) and report a `last_stream_id` that excludes the
+    /// never-dispatched stream while preserving streams that were already dispatched.
+    #[test]
+    fn shutdown_ending_an_unfinished_header_block_sends_no_error_below_the_unfinished_stream() {
+        use std::io::{Read, Write};
+
+        // (dispatched_sids, open_sid, trickle_continuations, expected_final_last_sid)
+        let cases: &[(&[u32], u32, bool, u32)] = &[
+            (&[], 1, false, 0),
+            (&[1], 3, false, 1),
+            (&[1, 3], 5, false, 3),
+            (&[1], 3, true, 1),
+        ];
+
+        for &(dispatched, open_sid, trickle, expected_last) in cases {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = std_listener.local_addr().unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let stop = shutdown.clone();
+            let server = std::thread::spawn(move || {
+                let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+                    .enable_timer()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let listener = monoio::net::TcpListener::from_std(std_listener).unwrap();
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let config = Config {
+                        conn_idle_timeout: None,
+                        frame_read_timeout: Some(Duration::from_secs(15)),
+                        ..Config::default()
+                    };
+                    let handler = |req: Request| async move {
+                        if req.uri().path() == "/slow" {
+                            monoio::time::sleep(SHUTDOWN_HEADER_BLOCK_GRACE * 3).await;
+                        }
+                        hj_core::text_response(http::StatusCode::OK, "ok")
+                    };
+                    serve_local_with_prefix(stream, Vec::new(), handler, config, Some(shutdown))
+                        .await
+                })
+            });
+
+            let encode = |path: &str| {
+                let mut block = Vec::new();
+                let mut encoder = Encoder::new();
+                for (name, value) in [
+                    (":method", "GET"),
+                    (":path", path),
+                    (":scheme", "https"),
+                    (":authority", "example.com"),
+                ] {
+                    encoder.encode_header(&mut block, name, value);
+                }
+                block
+            };
+            let slow_block = encode("/slow");
+            let fast_block = encode("/fast");
+
+            let mut wire = crate::conn::PREFACE.to_vec();
+            frame::write_settings(&mut wire, &[]);
+            for &sid in dispatched {
+                let block = if sid == 1 { &slow_block } else { &fast_block };
+                frame::write_frame(
+                    &mut wire,
+                    frame::kind::HEADERS,
+                    frame::flags::END_STREAM | frame::flags::END_HEADERS,
+                    sid,
+                    block,
+                );
+            }
+            // Open an unfinished header block (missing END_HEADERS) on `open_sid`.
+            frame::write_frame(
+                &mut wire,
+                frame::kind::HEADERS,
+                frame::flags::END_STREAM,
+                open_sid,
+                &fast_block,
+            );
+
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.write_all(&wire).unwrap();
+
+            let ack = [
+                0,
+                0,
+                0,
+                frame::kind::SETTINGS,
+                frame::flags::ACK,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let mut seen = Vec::new();
+            while !seen.ends_with(&ack) {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                seen.push(byte[0]);
+            }
+            stop.cancel();
+            if trickle {
+                // Keep sending empty CONTINUATION frames to exercise the inline check path.
+                let mut writer = stream.try_clone().unwrap();
+                let _ = std::thread::spawn(move || {
+                    let mut cont = Vec::new();
+                    frame::write_frame(&mut cont, frame::kind::CONTINUATION, 0, open_sid, &[]);
+                    for _ in 0..40 {
+                        if writer.write_all(&cont).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+            }
+            stream.read_to_end(&mut seen).unwrap();
+            assert!(server.join().unwrap().is_ok());
+
+            let mut goaways = Vec::new();
+            let mut pos = 0;
+            while let Some(hdr) = FrameHeader::parse(&seen[pos..]) {
+                let total = FrameHeader::LEN + hdr.length as usize;
+                assert!(seen.len() - pos >= total);
+                if hdr.kind == frame::kind::GOAWAY {
+                    let body = &seen[pos + FrameHeader::LEN..pos + total];
+                    let last_sid =
+                        u32::from_be_bytes([body[0], body[1], body[2], body[3]]) & 0x7fff_ffff;
+                    let code = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                    goaways.push((last_sid, code));
+                }
+                pos += total;
+            }
+            assert!(
+                !goaways.is_empty(),
+                "case {dispatched:?}/{open_sid}: expected at least one GOAWAY"
+            );
+            for &(last_sid, code) in &goaways {
+                assert_eq!(
+                    code,
+                    error_code::NO_ERROR,
+                    "case {dispatched:?}/{open_sid}/trickle={trickle}: unexpected error code in {goaways:?}"
+                );
+                assert!(
+                    last_sid <= open_sid,
+                    "case {dispatched:?}/{open_sid}: last_sid {last_sid} exceeded {open_sid}"
+                );
+            }
+            // Monotonically non-increasing last_stream_id (RFC 9113 §6.8).
+            for pair in goaways.windows(2) {
+                assert!(
+                    pair[1].0 <= pair[0].0,
+                    "GOAWAY last_stream_id increased: {goaways:?}"
+                );
+            }
+            let &(final_last, final_code) = goaways.last().unwrap();
+            assert_eq!(
+                (final_last, final_code),
+                (expected_last, error_code::NO_ERROR),
+                "case {dispatched:?}/{open_sid}/trickle={trickle}: goaways={goaways:?}"
+            );
+        }
+    }
+
+    /// Regression (c03e287 parity): the connection loop must enforce
     /// `request_body_timeout` — headers complete but the promised request body
     /// never arrives → RST_STREAM(CANCEL) on that stream. The idle timeout is
     /// DISABLED here so only the body deadline can act.
-    #[cfg(feature = "monoio")]
     #[derive(Clone, Copy, PartialEq)]
     enum Credit {
         /// Never grant stream credit.
@@ -4705,7 +3989,6 @@ mod tests {
         ProgressElsewhere,
     }
 
-    #[cfg(feature = "monoio")]
     #[derive(Default)]
     struct StallReport {
         resets: std::collections::HashMap<u32, u32>,
@@ -4716,7 +3999,6 @@ mod tests {
 
     /// Client side of the send-stall tests: open with INITIAL_WINDOW_SIZE=0, issue GETs on
     /// streams 1-7, PING every 50 ms (so the idle timer never fires) and apply `credit`.
-    #[cfg(feature = "monoio")]
     fn send_stall_client(address: std::net::SocketAddr, credit: Credit) -> StallReport {
         use std::io::{Read, Write};
         use std::time::Instant;
@@ -4827,7 +4109,6 @@ mod tests {
         report
     }
 
-    #[cfg(feature = "monoio")]
     fn send_stall_server(std_listener: std::net::TcpListener) {
         let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
             .enable_timer()
@@ -4852,13 +4133,11 @@ mod tests {
                 },
                 config,
                 None,
-                None,
             )
             .await;
         });
     }
 
-    #[cfg(feature = "monoio")]
     fn run_send_stall(credit: Credit) -> StallReport {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = std_listener.local_addr().unwrap();
@@ -4867,7 +4146,6 @@ mod tests {
         send_stall_client(address, credit)
     }
 
-    #[cfg(feature = "monoio")]
     fn assert_starved_streams_reset(report: &StallReport, mode: &str) {
         for sid in [1u32, 3, 5, 7] {
             assert_eq!(
@@ -4889,7 +4167,6 @@ mod tests {
 
     /// More request heads than one turn processes, all in one write: the turn
     /// flushes and resumes on the buffered rest without waiting for new input.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_heads_past_the_turn_limit_are_all_answered() {
         use std::io::{Read, Write};
@@ -4917,7 +4194,6 @@ mod tests {
                         ))))
                     },
                     config,
-                    None,
                     None,
                 )
                 .await;
@@ -4974,7 +4250,6 @@ mod tests {
     /// A reader that grants wide windows but drains nothing (PINGs keep the idle
     /// timer away) blocks the steady-state flush on the socket: the flush's own
     /// send-progress deadline must end the connection.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_blocked_flush_with_wide_windows_closes_the_connection() {
         use std::io::Write;
@@ -5004,7 +4279,6 @@ mod tests {
                         ))))
                     },
                     config,
-                    None,
                     None,
                 )
                 .await;
@@ -5050,7 +4324,6 @@ mod tests {
 
     /// Regression (#599): a reader that withholds flow-control credit (while keeping the
     /// connection alive with PINGs) can no longer pin finished responses indefinitely.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_send_stall_resets_responses_of_a_credit_withholding_reader() {
         let before = send_stall_resets();
@@ -5062,7 +4335,6 @@ mod tests {
 
     /// A reader granting a byte at a time does not restart a response's clock: it only
     /// restarts after `SEND_STALL_MIN_PROGRESS` bytes of that response's own progress.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_send_stall_resets_a_trickled_response() {
         let report = run_send_stall(Credit::Trickle);
@@ -5074,7 +4346,6 @@ mod tests {
 
     /// Progress on OTHER streams cannot keep a starved response alive: each response is
     /// judged on its own delivery.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_send_stall_judges_each_response_on_its_own_progress() {
         let report = run_send_stall(Credit::ProgressElsewhere);
@@ -5097,7 +4368,6 @@ mod tests {
     }
 
     /// Control: a reader that grants credit receives every body and nothing is reset.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_send_stall_spares_a_reader_that_grants_credit() {
         let report = run_send_stall(Credit::Grant);
@@ -5107,7 +4377,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_body_deadline_resets_withheld_request_body() {
         use std::io::{Read, Write};
@@ -5178,7 +4447,6 @@ mod tests {
                 },
                 config,
                 None,
-                None,
             )
             .await
         });
@@ -5193,7 +4461,6 @@ mod tests {
     }
 
     /// (#1035) How stream 1 of a paced upload ended, and when (from its HEADERS).
-    #[cfg(feature = "monoio")]
     #[derive(Debug)]
     enum PacedEnd {
         /// The response completed with this body.
@@ -5207,7 +4474,6 @@ mod tests {
     /// (#1035) POSTs `chunks` DATA frames of `chunk` bytes on stream 1, one every `gap`,
     /// to a monoio connection whose request-body timeout is 1 s and ceiling `ceiling`.
     /// The handler answers with the body length it received.
-    #[cfg(feature = "monoio")]
     fn paced_h2_upload(ceiling: Duration, chunk: usize, chunks: usize, gap: Duration) -> PacedEnd {
         use std::io::{Read, Write};
         use std::time::Instant;
@@ -5240,7 +4506,6 @@ mod tests {
                         hj_core::text_response(http::StatusCode::OK, body.len().to_string())
                     },
                     config,
-                    None,
                     None,
                 )
                 .await;
@@ -5332,7 +4597,6 @@ mod tests {
         end
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_steady_upload_outlasting_the_body_timeout_is_answered() {
         // 16 KiB every 400 ms for 2.4 s: past twice the 1 s body timeout.
@@ -5350,7 +4614,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_trickled_upload_is_reset_at_the_body_timeout() {
         match paced_h2_upload(
@@ -5370,7 +4633,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_steady_upload_is_reset_at_the_body_ceiling() {
         let ceiling = Duration::from_millis(1500);
@@ -5421,27 +4683,6 @@ mod tests {
         assert!(should_close(true, true, false, true, true, true, true));
         // #695: a graceful drain waits for a request still uploading its body.
         assert!(!should_close(true, true, false, true, true, true, false));
-    }
-
-    /// `AbortOnDrop` must CANCEL its in-flight task on drop (not tokio's default detach), so a
-    /// connection that exits early on an I/O error doesn't leave spawned handlers burning CPU /
-    /// holding backend sockets. Starts the task, drops the guard mid-flight, and confirms the
-    /// task's completion side effect never happens.
-    #[tokio::test]
-    async fn abort_on_drop_cancels_in_flight_task() {
-        let done = Arc::new(AtomicBool::new(false));
-        let d2 = done.clone();
-        let guard = AbortOnDrop(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            d2.store(true, Ordering::SeqCst);
-        }));
-        tokio::time::sleep(Duration::from_millis(20)).await; // let the task reach its await point
-        drop(guard); // abort it mid-flight
-        tokio::time::sleep(Duration::from_millis(300)).await; // well past when it would have completed
-        assert!(
-            !done.load(Ordering::SeqCst),
-            "AbortOnDrop must abort the in-flight task, not detach it (a detached task would set the flag)"
-        );
     }
 
     struct DropPending {
@@ -5675,30 +4916,6 @@ mod tests {
         .expect("RST_STREAM must drop the handler instead of leaving backend work running");
     }
 
-    /// A panic in ONE spawned handler must be isolated to its stream: `Tagged` turns the
-    /// `JoinError` into a 500 rather than propagating the panic into the connection task
-    /// (which would tear down every multiplexed stream). Regime-independent — exercises the
-    /// `Spawned` arm directly rather than relying on `spare_cores()`.
-    #[tokio::test]
-    async fn spawned_handler_panic_becomes_500_not_a_connection_panic() {
-        let h: tokio::task::JoinHandle<Response> =
-            tokio::spawn(async move { panic!("handler boom") });
-        let (tagged, _abort) = Tagged::<std::future::Ready<Response>>::cancellable(
-            7,
-            false,
-            TaggedInner::Spawned(AbortOnDrop(h)),
-        );
-        let (sid, is_head, resp) = std::pin::pin!(tagged).await;
-        assert_eq!(sid, 7);
-        assert!(!is_head);
-        let resp = resp.expect("the handler was not cancelled");
-        assert_eq!(
-            resp.status(),
-            http::StatusCode::INTERNAL_SERVER_ERROR,
-            "a panicking spawned handler must yield a 500 for its stream, not crash the connection"
-        );
-    }
-
     fn recv_for_header_test(last_client_stream: u32) -> Recv {
         Recv {
             streaming: None,
@@ -5706,6 +4923,7 @@ mod tests {
             rpc_streaming: false,
             seen_settings: true,
             last_client_stream,
+            last_dispatched_stream: last_client_stream,
             goaway_last: None,
             open_header_block: None,
             discarding_header_block: false,
@@ -5720,7 +4938,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             stable_request: Default::default(),
             #[cfg(target_arch = "aarch64")]
-            sampled_request: recv::SampledRequestHead::configured(),
+            sampled_request: Default::default(),
             reset_debt_until: None,
             total_buffered: 0,
             max_request_body: 1 << 20,
@@ -5741,7 +4959,6 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let _connections: Vec<_> = (0..worker_count()).map(|_| ConnGuard::new()).collect();
         let calls = std::cell::Cell::new(0usize);
         let service = |_request: Request| {
             calls.set(calls.get() + 1);
@@ -5801,8 +5018,6 @@ mod tests {
                 Some(&mut ready),
                 Some(&probe),
                 None,
-                TaggedInner::Inline,
-                None,
             );
             assert!(matches!(result, FrameOutcome::Continue));
             assert_eq!(ready.len(), 1);
@@ -5859,8 +5074,6 @@ mod tests {
                 Some(&mut ready),
                 Some(&probe),
                 None,
-                TaggedInner::Inline,
-                None,
             );
             if sid == 9 {
                 assert!(matches!(ready[0].2, ReadyResponse::Ordinary(_)));
@@ -5900,8 +5113,6 @@ mod tests {
             &mut inflight_sids,
             Some(&mut ready),
             Some(&probe),
-            None,
-            TaggedInner::Inline,
             None,
         );
         assert!(matches!(result, FrameOutcome::StopReading));
@@ -6431,6 +5642,7 @@ mod tests {
             rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
+            last_dispatched_stream: 1,
             goaway_last: None,
             open_header_block: None,
             discarding_header_block: false,
@@ -6445,7 +5657,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             stable_request: Default::default(),
             #[cfg(target_arch = "aarch64")]
-            sampled_request: recv::SampledRequestHead::configured(),
+            sampled_request: Default::default(),
             reset_debt_until: None,
             total_buffered: body_len,
             max_request_body: 1 << 20,
@@ -6528,6 +5740,7 @@ mod tests {
             rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
+            last_dispatched_stream: 1,
             goaway_last: None,
             open_header_block: None,
             discarding_header_block: false,
@@ -6542,7 +5755,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             stable_request: Default::default(),
             #[cfg(target_arch = "aarch64")]
-            sampled_request: recv::SampledRequestHead::configured(),
+            sampled_request: Default::default(),
             reset_debt_until: None,
             total_buffered: 10,
             max_request_body: 1 << 20,
@@ -6647,6 +5860,7 @@ mod tests {
             rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 2 * RESETS - 1,
+            last_dispatched_stream: 2 * RESETS - 1,
             goaway_last: None,
             open_header_block: None,
             discarding_header_block: false,
@@ -6661,7 +5875,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             stable_request: Default::default(),
             #[cfg(target_arch = "aarch64")]
-            sampled_request: recv::SampledRequestHead::configured(),
+            sampled_request: Default::default(),
             reset_debt_until: None,
             total_buffered: 0,
             max_request_body: 1 << 20,
@@ -6773,6 +5987,7 @@ mod tests {
             rpc_streaming: false,
             seen_settings: true,
             last_client_stream: 1,
+            last_dispatched_stream: 1,
             goaway_last: None,
             open_header_block: None,
             discarding_header_block: false,
@@ -6787,7 +6002,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             stable_request: Default::default(),
             #[cfg(target_arch = "aarch64")]
-            sampled_request: recv::SampledRequestHead::configured(),
+            sampled_request: Default::default(),
             reset_debt_until: None,
             total_buffered: 8,
             max_request_body: 1 << 20,
@@ -6904,9 +6119,8 @@ mod tests {
     async fn incomplete_request_budget_is_released_on_connection_teardown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Both transport drivers use the same receive state/leases. Exercise actual
-        // connection exits through the in-memory tokio conformance driver, without
-        // binding sockets or sending malformed requests to a running server.
+        // Exercise actual connection exits in memory, without binding sockets or sending
+        // malformed requests to a running server.
         for exit in [
             "eof",
             "cancel",
@@ -6937,6 +6151,15 @@ mod tests {
                 .await
                 .unwrap();
             wait_for_body_budget(&budget, headers + 8).await;
+            // Once the server's SETTINGS ACK has arrived it has nothing left to write, so a
+            // client that goes away is not also a failed write.
+            let mut seen = Vec::new();
+            while !parse_frames(&seen)
+                .iter()
+                .any(|f| (f.0, f.1) == (frame::kind::SETTINGS, frame::flags::ACK))
+            {
+                assert!(client.read_buf(&mut seen).await.unwrap() > 0, "{exit}");
+            }
 
             match exit {
                 "eof" => drop(client),
@@ -6979,8 +6202,11 @@ mod tests {
             let result = tokio::time::timeout(Duration::from_secs(2), task)
                 .await
                 .expect("connection task must terminate");
-            if exit != "cancel" {
-                result.unwrap().unwrap();
+            if exit == "cancel" {
+                // The connection is dropped on its own thread, after the abort returns.
+                wait_for_body_budget(&budget, 0).await;
+            } else {
+                result.unwrap().unwrap_or_else(|e| panic!("{exit}: {e}"));
             }
             assert_eq!(budget.in_flight(), 0, "{exit} leaked a reservation");
             assert!(
@@ -7034,13 +6260,12 @@ mod tests {
             !budget.try_acquire(budget.capacity() - 7),
             "retained handler bodies count against admission"
         );
-        task.abort();
-        let _ = task.await;
         drop(client);
+        let _ = task.await.expect("the connection ends with its client");
         assert_eq!(
             budget.in_flight(),
             8,
-            "connection drop cannot release a transferred body"
+            "the connection's end cannot release a transferred body"
         );
 
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
@@ -7059,7 +6284,6 @@ mod tests {
     /// Bytes the transport consumed before routing here become the inbound buffer: a
     /// partial preface is completed from the socket, and bytes past the preface are
     /// framed exactly as if they had arrived on the connection.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_prefix_seeds_the_preface_whole_or_split() {
         use std::io::Write;
@@ -7107,7 +6331,6 @@ mod tests {
                         ..Config::default()
                     },
                     None,
-                    None,
                 )
                 .await
             });
@@ -7122,7 +6345,6 @@ mod tests {
     }
 
     /// Raw frames the server wrote, as `(kind, flags, stream_id, payload)`.
-    #[cfg(feature = "monoio")]
     fn read_frames_until(
         stream: &mut std::net::TcpStream,
         seen: &mut Vec<u8>,
@@ -7182,7 +6404,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "monoio")]
     fn serve_one_monoio_connection(std_listener: std::net::TcpListener, config: Config) {
         let mut runtime = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
             .enable_timer()
@@ -7208,13 +6429,11 @@ mod tests {
                 },
                 config,
                 None,
-                None,
             )
             .await
         });
     }
 
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_idle_resume_preserves_hpack_and_control_frames() {
         use std::io::Write;
@@ -7321,79 +6540,6 @@ mod tests {
 
     /// Regression: the body deadline expiring while a trailer block is open left
     /// the block open on a removed stream, so its CONTINUATION was a connection error.
-    #[tokio::test]
-    async fn trailer_continuation_after_body_deadline_keeps_the_connection() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let config = Config {
-            request_body_timeout: Some(Duration::from_millis(300)),
-            ..Config::default()
-        };
-        let task = tokio::spawn(async move {
-            serve(
-                server,
-                |_req| async { hj_core::text_response(http::StatusCode::OK, "") },
-                config,
-                None,
-            )
-            .await
-        });
-        let (trailer_headers, continuation) = trailer_block_split_wire();
-        client
-            .write_all(&body_budget_request_wire(false))
-            .await
-            .unwrap();
-        // The deadline arms once the headers are processed, before the trailers.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        client.write_all(&trailer_headers).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        let mut wire = continuation;
-        let mut block = Vec::new();
-        let mut encoder = Encoder::new();
-        for (name, value) in [
-            (":method", "GET"),
-            (":path", "/"),
-            (":scheme", "https"),
-            (":authority", "example.com"),
-        ] {
-            encoder.encode_header(&mut block, name, value);
-        }
-        frame::write_frame(
-            &mut wire,
-            frame::kind::HEADERS,
-            frame::flags::END_HEADERS | frame::flags::END_STREAM,
-            3,
-            &block,
-        );
-        client.write_all(&wire).await.unwrap();
-
-        let mut seen = Vec::new();
-        let mut buf = [0u8; 16384];
-        let frames = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let frames = parse_frames(&seen);
-                if frames.iter().any(|&(kind, _, sid, _)| {
-                    kind == frame::kind::GOAWAY || (kind == frame::kind::HEADERS && sid == 3)
-                }) {
-                    return frames;
-                }
-                let n = client.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    return frames;
-                }
-                seen.extend_from_slice(&buf[..n]);
-            }
-        })
-        .await
-        .expect("server must answer stream 3 or close");
-        assert_trailer_continuation_survived(&frames);
-        drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-    }
-
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_trailer_continuation_after_body_deadline_keeps_the_connection() {
         use std::io::Write;
@@ -7431,67 +6577,13 @@ mod tests {
         assert_trailer_continuation_survived(&client.join().unwrap());
     }
 
-    /// A request that outlasts the idle window is not an idle connection: no GOAWAY
-    /// may precede its response.
-    #[tokio::test]
-    async fn idle_timer_waits_for_a_slow_handler() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(async move {
-            serve(
-                server,
-                |_req| async {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    Response::new(hj_core::Body::Full(Bytes::from_static(b"late")))
-                },
-                Config {
-                    conn_idle_timeout: Some(Duration::from_millis(100)),
-                    ..Config::default()
-                },
-                None,
-            )
-            .await
-        });
-        let mut wire = crate::conn::PREFACE.to_vec();
-        frame::write_settings(&mut wire, &[]);
-        get_headers(&mut Encoder::new(), 1, "/slow", &mut wire);
-        client.write_all(&wire).await.unwrap();
-        let mut seen = Vec::new();
-        let mut buf = [0u8; 4096];
-        let kinds = loop {
-            let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
-                .await
-                .expect("a response within the deadline")
-                .unwrap();
-            assert!(n > 0, "connection closed before the response");
-            seen.extend_from_slice(&buf[..n]);
-            let kinds: Vec<u8> = parse_frames(&seen).iter().map(|f| f.0).collect();
-            if kinds.contains(&frame::kind::DATA) {
-                break kinds;
-            }
-        };
-        let goaway = kinds.iter().position(|&k| k == frame::kind::GOAWAY);
-        let data = kinds.iter().position(|&k| k == frame::kind::DATA).unwrap();
-        assert!(
-            goaway.is_none_or(|g| g > data),
-            "GOAWAY preceded the response of a request in flight: {kinds:?}"
-        );
-        drop(client);
-        let _ = task.await;
-    }
-
-    #[cfg(feature = "monoio")]
     use std::pin::Pin;
-    #[cfg(feature = "monoio")]
     use std::task::{Context, Poll};
 
-    #[cfg(feature = "monoio")]
     struct Recording {
         inner: tokio::io::DuplexStream,
         writes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     }
-    #[cfg(feature = "monoio")]
     impl AsyncRead for Recording {
         fn poll_read(
             mut self: Pin<&mut Self>,
@@ -7501,7 +6593,6 @@ mod tests {
             Pin::new(&mut self.inner).poll_read(cx, buf)
         }
     }
-    #[cfg(feature = "monoio")]
     impl AsyncWrite for Recording {
         fn poll_write(
             mut self: Pin<&mut Self>,
@@ -7543,7 +6634,6 @@ mod tests {
 
     /// Serve one GET whose response body is `chunks` (all ready at once) and return the body the
     /// client read and every write the server made, in order.
-    #[cfg(feature = "monoio")]
     async fn streamed_response_writes(chunks: Vec<&'static [u8]>) -> (Vec<u8>, Vec<Vec<u8>>) {
         use http_body_util::BodyExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7605,7 +6695,6 @@ mod tests {
 
     /// Number of non-empty DATA frames for stream 1 in `write` when it also carries the HEADERS of
     /// stream 1, else 0.
-    #[cfg(feature = "monoio")]
     fn data_frames_with_headers(write: &[u8]) -> usize {
         let frames = parse_frames(write);
         if !frames
@@ -7622,7 +6711,6 @@ mod tests {
 
     /// A streamed response whose first chunk is already queued leaves in the same write as its
     /// HEADERS (one TLS record and one segment on the wire), not in a write of its own.
-    #[cfg(feature = "monoio")]
     #[tokio::test]
     async fn streamed_headers_share_a_write_with_a_ready_first_chunk() {
         let (body, writes) = streamed_response_writes(vec![b"first chunk ", b"second chunk"]).await;
@@ -7641,7 +6729,6 @@ mod tests {
     }
 
     /// Chunks that are all ready leave together with the HEADERS, not one flush cycle each.
-    #[cfg(feature = "monoio")]
     #[tokio::test]
     async fn streamed_ready_chunks_leave_in_one_write() {
         let (body, writes) =
@@ -7656,7 +6743,6 @@ mod tests {
 
     /// The initial SETTINGS wait for the first loop flush only when a whole client frame is
     /// already buffered; anything less (empty, partial header, partial payload) is flushed at once.
-    #[cfg(feature = "monoio")]
     #[test]
     fn first_frame_buffered_needs_a_whole_frame() {
         let mut settings = Vec::new();
@@ -7673,7 +6759,8 @@ mod tests {
         assert!(first_frame_buffered(&empty_settings));
     }
 
-    #[cfg(feature = "monoio")]
+    /// A request that outlasts the idle window is not an idle connection: no GOAWAY
+    /// may precede its response.
     #[test]
     fn monoio_idle_timer_waits_for_a_slow_handler() {
         use std::io::Write;
@@ -7734,7 +6821,6 @@ mod tests {
     /// A response leaves in batches, and between two of them the connection waits for
     /// nothing. Neither a client that has stopped sending (#1503) nor the idle timer (#1504)
     /// may end it there.
-    #[cfg(feature = "monoio")]
     #[test]
     fn a_response_between_two_batches_is_finished() {
         use std::io::Write;
@@ -7795,7 +6881,6 @@ mod tests {
 
     /// The loop polls a new handler once with a waker that does nothing, so a timer started
     /// in that poll has to take the waker of the next one.
-    #[cfg(feature = "monoio")]
     #[test]
     fn a_timer_wakes_the_task_that_polled_it_last() {
         use std::task::{Context, Waker};
@@ -7819,7 +6904,6 @@ mod tests {
     }
 
     /// A burst raises the peak for good, but the number of streams in progress drops back.
-    #[cfg(feature = "monoio")]
     #[test]
     fn stream_load_follows_the_connection() {
         use std::io::Write;
@@ -7864,7 +6948,6 @@ mod tests {
                 },
                 Config::default(),
                 None,
-                None,
             )
             .await
         });
@@ -7874,10 +6957,9 @@ mod tests {
         assert_eq!(loads[2], (2, 1), "the last one is alone");
     }
 
-    /// Regression: the monoio loop closed with the peer's in-flight WINDOW_UPDATEs
+    /// Regression: the loop closed with the peer's in-flight WINDOW_UPDATEs
     /// unread, so the kernel answered the close with a RST that discarded the
     /// unsent tail of the final response.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_close_drains_unread_input_before_dropping_socket() {
         use std::io::{Read, Write};
@@ -7966,7 +7048,6 @@ mod tests {
     /// Regression: a stream the body deadline reset must be recorded like every other
     /// server RST. Otherwise the client's trailers racing our RST_STREAM look like
     /// §5.1.1 stream-id reuse and GOAWAY every stream on the connection.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_trailers_after_body_deadline_reset_keep_the_connection() {
         use std::io::Write;
@@ -8037,7 +7118,6 @@ mod tests {
 
     /// The production loop: one cheap completed request per cancelled dispatched one must
     /// not keep paying the rapid-reset budget back.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_cheap_completions_do_not_refund_the_rapid_reset_budget() {
         use std::io::Write;
@@ -8104,7 +7184,6 @@ mod tests {
     /// connection, real pre-response credit was dropped and a response that needed it
     /// stalled. The peer here advertises a zero initial window, so the final response body
     /// can only flow on the credit granted before the response begins.
-    #[cfg(feature = "monoio")]
     #[test]
     fn monoio_finished_stream_credit_does_not_starve_new_streams() {
         use std::io::Write;
@@ -8214,7 +7293,7 @@ mod pacer_tests {
     }
 }
 
-#[cfg(all(test, feature = "monoio"))]
+#[cfg(test)]
 mod peer_goaway_monoio_tests {
     use super::*;
     use std::io::{Read, Write};
@@ -8259,7 +7338,6 @@ mod peer_goaway_monoio_tests {
                         ))))
                     },
                     Config::default(),
-                    None,
                     None,
                 )
                 .await

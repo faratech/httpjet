@@ -18,9 +18,7 @@
 //!   - [`Proxy::proxy_websocket`] performs the upstream WebSocket bring-up:
 //!     it opens a TCP connection to the upstream, replays the (header-rewritten)
 //!     upgrade request, and on a `101` hands back the response plus the upstream
-//!     [`tokio::net::TcpStream`] for the orchestrator to splice.
-//!   - [`Proxy::relay`] copies bytes bidirectionally between the upgraded client
-//!     IO and the upstream socket until either side closes.
+//!     connection for the orchestrator to relay.
 //!
 //! # Header semantics (see [`headers`])
 //! The original `Host` is preserved; `X-Forwarded-For` is *appended to*;
@@ -32,9 +30,8 @@
 //! retain the [`Upstream`] Arcs for unchanged named definitions while obsolete
 //! definitions drain with the old generation. For a matched proxy context / `[P]`
 //! rule it calls [`Proxy::forward`]. For a WebSocket upgrade it calls
-//! [`Proxy::proxy_websocket`], returns the `101` to the client, then — once
-//! hyper yields the upgraded client IO — calls [`Proxy::relay`] with that IO and
-//! the returned upstream socket.
+//! [`Proxy::proxy_websocket`], returns the `101` to the client, and relays between
+//! the client connection and the returned upstream connection.
 
 mod error;
 mod grpc;
@@ -53,7 +50,6 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 pub use headers::is_websocket_upgrade;
@@ -214,7 +210,7 @@ impl Proxy {
     ///   one head deadline (`response_timeout`), so a retry neither shrinks nor doubles the
     ///   budget an un-retried request would have had.
     ///
-    /// The upstream's `retry_timeout` is deliberately NOT consulted here. In LiteSpeed it is a
+    /// An extProcessor's `retryTimeout` is deliberately NOT consulted here. In LiteSpeed it is a
     /// worker bad-mark *cooldown* (0 means "never mark the worker bad", and the per-request
     /// retry is bounded by an attempt count instead) — the analogue of this pool's breaker
     /// half-open delay, not a per-request deadline. Reading it as one made every prod
@@ -444,13 +440,10 @@ impl Proxy {
     /// upstream, replay the (rewritten) upgrade request, and read the upstream's
     /// HTTP response.
     ///
-    /// On a `101 Switching Protocols` this returns the upstream [`TcpStream`]
+    /// On a `101 Switching Protocols` this returns the upstream connection
     /// (positioned just past the response headers) together with the response
-    /// head to relay to the client. The orchestrator should:
-    /// 1. send the returned [`Response`] (status `101`, upstream's
-    ///    `Sec-WebSocket-Accept`, etc.) to the client,
-    /// 2. obtain the upgraded client IO (via `hyper::upgrade::on`), and
-    /// 3. call [`Proxy::relay`] with that IO and the returned [`TcpStream`].
+    /// head (status `101`, upstream's `Sec-WebSocket-Accept`, etc.). The
+    /// orchestrator sends that head to the client and relays between the two.
     ///
     /// If the upstream answers with a non-`101` status, that response is
     /// returned as a normal (buffered) response so the client sees the failure.
@@ -495,11 +488,10 @@ impl Proxy {
                 "WebSocket upstreams require an HTTP/1.1 upgrade transport".into(),
             ));
         }
-        if selected.breaker_open() {
-            return Err(HandlerError::ServiceUnavailable);
-        }
-        let dial_admission = pool::dial_permit().map_err(|_| HandlerError::ServiceUnavailable)?;
-        let mut sender = selected.dial_admitted(dial_admission).await?;
+        let mut sender = selected.dial_fresh().await.map_err(|error| match error {
+            ProxyError::CircuitOpen | ProxyError::DialBudget => HandlerError::ServiceUnavailable,
+            error => error.into(),
+        })?;
 
         // The WebSocket handshake leg must carry NO request body (RFC 6455) — use the
         // upgrade-request builder (forces an Empty body + strips Content-Length/Transfer-Encoding),
@@ -674,36 +666,6 @@ impl Proxy {
         parts.headers.remove(http::header::TRANSFER_ENCODING);
         Ok(HttpRequest::from_parts(parts, empty_stream_body()))
     }
-
-    /// Bidirectionally copy bytes between the upgraded client IO and the
-    /// upstream socket until either side closes. Returns the (client→upstream,
-    /// upstream→client) byte counts.
-    ///
-    /// This is generic over the IO types so it works with a hyper
-    /// `Upgraded`/`TokioIo<Upgraded>`, a raw [`TcpStream`], or an in-memory
-    /// duplex (used in tests).
-    pub async fn relay<C, U>(mut client: C, mut upstream: U) -> std::io::Result<(u64, u64)>
-    where
-        C: AsyncRead + AsyncWrite + Unpin,
-        U: AsyncRead + AsyncWrite + Unpin,
-    {
-        tokio::io::copy_bidirectional(&mut client, &mut upstream).await
-    }
-
-    /// Convenience for the common case: relay between the upgraded client IO and
-    /// a hyper-upgraded upstream (e.g. from [`UpstreamUpgraded::into_io`]). The
-    /// upstream `Upgraded` is wrapped in [`hyper_util::rt::TokioIo`] so it
-    /// satisfies the tokio IO traits.
-    pub async fn relay_upgraded<C>(
-        client: C,
-        upstream: hyper::upgrade::Upgraded,
-    ) -> std::io::Result<(u64, u64)>
-    where
-        C: AsyncRead + AsyncWrite + Unpin,
-    {
-        let upstream = hyper_util::rt::TokioIo::new(upstream);
-        Proxy::relay(client, upstream).await
-    }
 }
 
 /// Result of [`Proxy::proxy_websocket`].
@@ -731,8 +693,8 @@ impl WebSocketUpgrade {
 
 /// The upstream end of a WebSocket after the bring-up attempt.
 pub enum UpstreamUpgraded {
-    /// Upgraded IO reclaimed from hyper; relay it with [`Proxy::relay_upgraded`]
-    /// or wrap in [`hyper_util::rt::TokioIo`] for [`Proxy::relay`].
+    /// Upgraded IO reclaimed from hyper; [`hyper_util::rt::TokioIo`] gives it the tokio IO
+    /// traits.
     Hyper(hyper::upgrade::Upgraded),
     /// Upstream rejected the upgrade with this status; nothing to relay.
     Rejected(http::StatusCode),
@@ -2236,62 +2198,6 @@ mod tests {
             "100",
             "CL-only: correct Content-Length kept"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn relay_echoes_bytes_over_duplex() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // Topology: client_end <-> proxy_a  |  proxy_b <-> upstream_end.
-        // The proxy relays bytes between proxy_a and proxy_b.
-        let (client_end, proxy_a) = tokio::io::duplex(1024);
-        let (proxy_b, upstream_end) = tokio::io::duplex(1024);
-
-        let relay = tokio::spawn(async move { Proxy::relay(proxy_a, proxy_b).await });
-
-        // Echo upstream: read until EOF, echoing everything back, then close.
-        // `copy_bidirectional` only returns once *both* directions hit EOF, so
-        // the client below must shut down its write half after sending.
-        let upstream = tokio::spawn(async move {
-            let mut up = upstream_end;
-            let mut buf = [0u8; 64];
-            loop {
-                match up.read(&mut buf).await.unwrap() {
-                    0 => break,
-                    n => {
-                        up.write_all(&buf[..n]).await.unwrap();
-                        up.flush().await.unwrap();
-                    }
-                }
-            }
-            up.shutdown().await.unwrap(); // closes upstream->client direction
-        });
-
-        let mut client = client_end;
-        client.write_all(b"ping-123").await.unwrap();
-        client.flush().await.unwrap();
-        client.shutdown().await.unwrap(); // EOF on client->upstream direction
-
-        // Read the echoed bytes back from the relay until it closes.
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 64];
-        loop {
-            match client.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&tmp[..n]),
-                Err(_) => break,
-            }
-        }
-        assert_eq!(&out, b"ping-123");
-
-        upstream.await.unwrap();
-        let (c2u, u2c) = tokio::time::timeout(std::time::Duration::from_secs(5), relay)
-            .await
-            .expect("relay must terminate once both halves EOF")
-            .unwrap()
-            .unwrap();
-        assert_eq!(c2u, 8, "client->upstream byte count");
-        assert_eq!(u2c, 8, "upstream->client byte count");
     }
 
     #[test]

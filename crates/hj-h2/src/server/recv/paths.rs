@@ -63,7 +63,7 @@ impl Group {
 
     /// Only the small negotiation fields on the existing allowlist can
     /// differ. Do not mix authorities, user agents or header names.
-    fn select(&mut self, st: &StreamState, allow_second: bool) -> Option<u8> {
+    fn select(&mut self, st: &StreamState) -> Option<u8> {
         if self.head.authority != st.authority {
             return None;
         }
@@ -71,8 +71,7 @@ impl Group {
         if first.iter().eq(st.headers.iter()) {
             return Some(0);
         }
-        if !allow_second
-            || first.get(http::header::USER_AGENT) != st.headers.get(http::header::USER_AGENT)
+        if first.get(http::header::USER_AGENT) != st.headers.get(http::header::USER_AGENT)
             || !first.keys().eq(st.headers.keys())
         {
             return None;
@@ -90,39 +89,27 @@ impl Group {
         Some(SECOND)
     }
 
-    fn add(
-        &mut self,
-        st: &StreamState,
-        wire: &[u8],
-        sid: u32,
-        hold: bool,
-        adapt: Option<u64>,
-        allow_second: bool,
-    ) -> bool {
+    fn add(&mut self, st: &StreamState, wire: &[u8], hash: u64, sid: u32) -> bool {
         let Some(path) = st.path.as_ref() else {
             return false;
         };
-        let Some(which) = self.select(st, allow_second) else {
+        let Some(which) = self.select(st) else {
             return false;
         };
         // In addition to the bounded index and entry arrays, count
         // the key, URI text and slack for two allocation headers.
         let cost = wire.len() + path.path().len() + 8 * std::mem::size_of::<usize>();
         if self.entries.len() >= PATHS || cost > self.available {
-            if !hold {
-                return false;
-            }
             // A longer rotation can still reuse the existing bounded set.
             // Missing keys always use the ordinary validated request. Give
             // the short templates another chance after a scan. The stream
             // sequence only decides retirement, never lookup eligibility.
             if self.last_miss.checked_add(2) != Some(sid) {
                 self.consecutive = 0;
-                self.first_missing = adapt.unwrap_or(0);
+                self.first_missing = hash;
             }
             self.last_miss = sid;
-            if self.consecutive < (2 * super::STABLE_HEAD_SLOTS) as u8
-                || adapt != Some(self.first_missing)
+            if self.consecutive < (2 * super::STABLE_HEAD_SLOTS) as u8 || hash != self.first_missing
             {
                 self.consecutive = self.consecutive.saturating_add(1);
                 return self.consecutive != u8::MAX;
@@ -168,47 +155,16 @@ impl Group {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Paths {
-    window: u8,
-    adaptive: bool,
-    negotiated: bool,
+    /// This connection's requests do not fit a group; it never builds another.
+    retired: bool,
     watch: u64,
     misses: u8,
     group: Option<Box<Group>>,
 }
 
-impl Default for Paths {
-    fn default() -> Self {
-        static WINDOW: std::sync::OnceLock<(u8, bool)> = std::sync::OnceLock::new();
-        let (window, adaptive) =
-            *WINDOW.get_or_init(|| match std::env::var("HJ_H2_SHARED_GETS").as_deref() {
-                Ok("1") => (PATHS as u8, false),
-                Ok("wide") => (u8::MAX, false),
-                Ok("0") => (0, false),
-                _ => (u8::MAX, true),
-            });
-        static NEGOTIATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self {
-            adaptive,
-            negotiated: *NEGOTIATE
-                .get_or_init(|| std::env::var_os("HJ_H2_NEGOTIATED").is_none_or(|v| v != "0")),
-            ..Self::new(window)
-        }
-    }
-}
-
 impl Paths {
-    fn new(window: u8) -> Self {
-        Self {
-            window,
-            adaptive: false,
-            negotiated: false,
-            watch: 0,
-            misses: 0,
-            group: None,
-        }
-    }
-
     pub(super) fn reset(&mut self) {
         self.group = None;
         self.watch = 0;
@@ -254,7 +210,7 @@ impl Paths {
         recent: bool,
         sid: u32,
     ) -> bool {
-        if self.window == 0 {
+        if self.retired {
             return false;
         }
         if self.group.is_none() {
@@ -262,7 +218,7 @@ impl Paths {
                 return false;
             }
             if self.watch != hash || self.misses < super::STABLE_HEAD_SLOTS as u8 {
-                if self.watch == 0 || self.misses >= self.window {
+                if self.watch == 0 || self.misses == u8::MAX {
                     self.watch = hash;
                     self.misses = 0;
                 }
@@ -274,22 +230,20 @@ impl Paths {
             if self.group.is_none() {
                 self.group = Group::new(st).map(Box::new);
             }
-            if self.group.as_mut().is_some_and(|g| {
-                g.add(
-                    st,
-                    wire,
-                    sid,
-                    self.window > PATHS as u8,
-                    self.adaptive.then_some(hash),
-                    self.negotiated,
-                )
-            }) {
+            if self
+                .group
+                .as_mut()
+                .is_some_and(|g| g.add(st, wire, hash, sid))
+            {
                 return true;
             }
         }
         // A changing or over-budget family goes back to the normal path.
         // Never rebuild a group repeatedly on a scan.
-        *self = Self::new(0);
+        *self = Self {
+            retired: true,
+            ..Self::default()
+        };
         false
     }
 
@@ -354,10 +308,7 @@ mod tests {
     }
 
     fn warm(n: usize) -> (StableRequestHead, Decoder, Vec<Vec<u8>>) {
-        let mut cache = StableRequestHead {
-            paths: Paths::new(PATHS as u8),
-            ..StableRequestHead::default()
-        };
+        let mut cache = StableRequestHead::default();
         let mut dec = Decoder::new(4096, 64 * 1024);
         let blocks: Vec<_> = (0..n).map(|i| wire(&format!("/i{i}.css"))).collect();
         for b in &blocks {
@@ -377,8 +328,6 @@ mod tests {
         for block in &blocks {
             assert!(seen.insert(cache.borrowed(&decoder, block).unwrap().0.template_id));
         }
-        cache.paths.window = u8::MAX;
-        cache.paths.adaptive = true;
         let mut sid = 555;
         for phase in 0..6 {
             for i in 0..(PATHS * 2) {
@@ -407,10 +356,7 @@ mod tests {
 
     #[test]
     fn a_long_rotation_reuses_a_bounded_subset_and_a_scan_releases_it() {
-        let mut cache = StableRequestHead {
-            paths: Paths::new(u8::MAX),
-            ..StableRequestHead::default()
-        };
+        let mut cache = StableRequestHead::default();
         let mut dec = Decoder::new(4096, 65536);
         let mut sid = 5;
         let mut request = |cache: &mut StableRequestHead, dec: &mut Decoder, path: &str| {
@@ -451,7 +397,6 @@ mod tests {
     #[test]
     fn changing_headers_cannot_replay_a_full_group() {
         let (mut cache, mut dec, blocks) = warm(PATHS);
-        cache.paths.window = u8::MAX;
         let mut w = wire("/overflow.css");
         literal(&mut w, b"cookie", b"fixture=value");
         let st = decode(&mut cache, &mut dec, &w);
@@ -462,9 +407,10 @@ mod tests {
 
     #[test]
     fn only_repeated_paths_beyond_the_short_window_allocate_a_group() {
-        for n in [1, 2, 3, 4, 65, 128] {
+        for (n, shared) in [(1, 0), (4, 0), (5, 5), (65, PATHS), (255, PATHS), (256, 0)] {
             let (cache, _, _) = warm(n);
-            assert!(!cache.paths.active());
+            let entries = cache.paths.group.as_ref().map_or(0, |g| g.entries.len());
+            assert_eq!(entries, shared, "{n} paths");
         }
     }
 
@@ -500,7 +446,8 @@ mod tests {
         let unknown = wire("/unseen.js");
         assert!(cache.borrowed(&decoder, &unknown).is_none());
         decode(&mut cache, &mut decoder, &unknown);
-        assert!(!cache.paths.active());
+        assert!(cache.borrowed(&decoder, &unknown).is_none());
+        assert!(cache.borrowed(&decoder, &blocks[0]).is_some());
     }
 
     #[test]
@@ -541,11 +488,7 @@ mod tests {
 
     #[test]
     fn negotiated_lists_keep_both_uri_and_fields_on_exact_match() {
-        let mut cache = StableRequestHead {
-            paths: Paths::new(u8::MAX),
-            ..Default::default()
-        };
-        cache.paths.negotiated = true;
+        let mut cache = StableRequestHead::default();
         let mut decoder = Decoder::new(4096, 65536);
         let mut cases = Vec::new();
         for i in 0..16 {
@@ -592,16 +535,17 @@ mod tests {
     fn long_paths_exhaust_the_text_budget_before_the_entry_limit() {
         let (mut cache, mut dec, _) = warm(8);
         assert!(cache.paths.active());
-        let mut stopped = None;
+        let mut shared = 0;
         for i in 0..56 {
             let path = wire(&format!("/{i}-{}.svg", "z".repeat(49)));
             assert!(path.len() <= 96);
             decode(&mut cache, &mut dec, &path);
-            if !cache.paths.active() {
-                stopped = Some(i);
-                break;
-            }
+            shared += usize::from(cache.borrowed(&dec, &path).is_some());
         }
-        assert!(stopped.is_some_and(|n| n > 0 && n < 55));
+        assert!(shared > 0 && shared < 55);
+        assert_eq!(
+            cache.paths.group.as_ref().unwrap().entries.len(),
+            8 + shared
+        );
     }
 }

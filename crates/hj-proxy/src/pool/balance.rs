@@ -9,19 +9,14 @@ pub(super) struct GroupKey {
 }
 impl GroupKey {
     pub(super) fn new(t: &ProxyTarget, max: u32, keep: Duration, connect: Duration) -> Self {
+        let target = GroupKeyRef {
+            target: t,
+            max,
+            keep,
+            connect,
+        };
         Self {
-            peers: t
-                .peers()
-                .iter()
-                .map(|p| {
-                    PoolKey::new(
-                        p,
-                        t.max_conns.unwrap_or(max),
-                        t.keep_alive.unwrap_or(keep),
-                        t.connect_timeout.unwrap_or(connect),
-                    )
-                })
-                .collect(),
+            peers: target.peers().map(PoolKeyRef::to_key).collect(),
             config: t.load_balance.clone(),
         }
     }
@@ -37,29 +32,23 @@ struct GroupKeyRef<'a> {
     keep: Duration,
     connect: Duration,
 }
-impl GroupKeyRef<'_> {
-    fn for_each_peer(&self, mut f: impl FnMut(PoolKeyRef<'_>)) {
+impl<'a> GroupKeyRef<'a> {
+    fn peers(&self) -> impl Iterator<Item = PoolKeyRef<'a>> {
         let t = self.target;
-        let max = t.max_conns.unwrap_or(self.max);
-        let keep = t.keep_alive.unwrap_or(self.keep);
-        let connect = t.connect_timeout.unwrap_or(self.connect);
-        f(PoolKeyRef::from_target(t, max, keep, connect));
-        for transport in &t.failover {
-            let mut peer = PoolKeyRef::from_target(t, max, keep, connect);
-            peer.transport = transport;
-            peer.authority = match transport {
-                TargetTransport::Tcp(addr) => addr,
-                TargetTransport::Uds(_) => "localhost",
-            };
-            f(peer);
-        }
+        PoolKeyRef::peers(
+            t,
+            0,
+            t.max_conns.unwrap_or(self.max),
+            t.keep_alive.unwrap_or(self.keep),
+            t.connect_timeout.unwrap_or(self.connect),
+        )
     }
 }
 impl std::hash::Hash for GroupKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.peers.len().hash(state);
         for peer in &self.peers {
-            peer.hash64().hash(state);
+            peer.hash(state);
         }
         self.config.hash(state);
     }
@@ -67,24 +56,20 @@ impl std::hash::Hash for GroupKey {
 impl std::hash::Hash for GroupKeyRef<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (1 + self.target.failover.len()).hash(state);
-        self.for_each_peer(|peer| peer.hash64().hash(state));
+        for peer in self.peers() {
+            peer.hash(state);
+        }
         self.target.load_balance.hash(state);
     }
 }
 impl hashbrown::Equivalent<GroupKey> for GroupKeyRef<'_> {
     fn equivalent(&self, key: &GroupKey) -> bool {
-        if key.config != self.target.load_balance
-            || key.peers.len() != 1 + self.target.failover.len()
-        {
-            return false;
-        }
-        let mut i = 0;
-        let mut matches = true;
-        self.for_each_peer(|peer| {
-            matches &= key.peers[i].eq_ref(&peer);
-            i += 1;
-        });
-        matches
+        key.config == self.target.load_balance
+            && key.peers.len() == 1 + self.target.failover.len()
+            && self
+                .peers()
+                .zip(&key.peers)
+                .all(|(peer, key)| peer.equivalent(key))
     }
 }
 pub(super) struct Peer {
@@ -99,7 +84,17 @@ pub(super) struct Peer {
 pub(super) struct Group {
     pub(super) peers: Vec<Arc<Peer>>,
     pub(super) config: LoadBalanceConfig,
-    currents: Mutex<Vec<i64>>,
+    turns: Mutex<Vec<Turn>>,
+}
+/// The scheduler's record of one peer.
+#[derive(Clone, Default)]
+struct Turn {
+    /// Smooth weighted round robin: grows by the peer's weight each time it is a candidate,
+    /// and falls by the sum of those weights when it is chosen.
+    current: i64,
+    /// Scratch of one selection: the peer's requests in flight (0 if the policy does not
+    /// count them), or `None` if it cannot take this request.
+    active: Option<u64>,
 }
 /// A request, not a reusable connection. Move into the response or relay owner.
 pub struct RequestReservation {
@@ -143,130 +138,51 @@ impl Group {
         {
             return self.select_affinity(&key);
         }
-        let mut current = self.currents.lock();
-        let least_active = self.config.policy == LoadBalancePolicy::WeightedLeastActive;
-        let peer_count = self.peers.len();
         let now = now_epoch_ms();
-        // Stack fast path for <= 16 peers (covers all typical backend groups with zero heap allocs).
-        if peer_count <= 16 {
-            let mut active_arr = [0u64; 16];
-            let mut cand_arr = [0usize; 16];
-            let mut cand_len = 0usize;
-            for (i, p) in self.peers.iter().enumerate() {
-                if least_active && let Some(slot) = active_arr.get_mut(i) {
-                    *slot = p.active.load(Ordering::Relaxed);
-                }
-                if p.available(now)
-                    && let Some(slot) = cand_arr.get_mut(cand_len)
-                {
-                    *slot = i;
-                    cand_len += 1;
-                }
-            }
-            if cand_len == 0 {
-                return None;
-            }
-            if least_active {
-                let mut best = *cand_arr.first()?;
-                for &idx in cand_arr.get(1..cand_len).unwrap_or_default() {
-                    let lhs = u128::from(active_arr.get(idx).copied().unwrap_or(0))
-                        * u128::from(self.peers.get(best).map_or(1, |p| p.weight));
-                    let rhs = u128::from(active_arr.get(best).copied().unwrap_or(0))
-                        * u128::from(self.peers.get(idx).map_or(1, |p| p.weight));
-                    if lhs < rhs {
-                        best = idx;
-                    }
-                }
-                let min = active_arr.get(best).copied().unwrap_or(0);
-                let weight = self.peers.get(best).map_or(1, |p| p.weight);
-                let mut write = 0usize;
-                for read in 0..cand_len {
-                    let i = cand_arr.get(read).copied().unwrap_or(0);
-                    let lhs =
-                        u128::from(active_arr.get(i).copied().unwrap_or(0)) * u128::from(weight);
-                    let rhs =
-                        u128::from(min) * u128::from(self.peers.get(i).map_or(1, |p| p.weight));
-                    if lhs == rhs {
-                        if let Some(dst) = cand_arr.get_mut(write) {
-                            *dst = i;
-                        }
-                        write += 1;
-                    }
-                }
-                cand_len = write;
-            }
-            let selected = if self.config.policy == LoadBalancePolicy::PrimaryFirst {
-                *cand_arr.first()?
+        if self.config.policy == LoadBalancePolicy::PrimaryFirst {
+            let first = self.peers.iter().find(|peer| peer.available(now))?;
+            return Some(Self::reserve(first.clone()));
+        }
+        let least_active = self.config.policy == LoadBalancePolicy::WeightedLeastActive;
+        // `active / weight` of two peers is compared crosswise, without dividing.
+        let scaled = |active: u64, weight: u16| u128::from(active) * u128::from(weight);
+        let mut turns = self.turns.lock();
+        // The smallest load, as the requests in flight and the weight of a peer that has it.
+        let mut least: Option<(u64, u16)> = None;
+        for (turn, peer) in turns.iter_mut().zip(&self.peers) {
+            let active = if least_active {
+                peer.active.load(Ordering::Relaxed)
             } else {
-                let mut total = 0i64;
-                for &i in cand_arr.get(..cand_len).unwrap_or_default() {
-                    let w = i64::from(self.peers.get(i).map_or(1, |p| p.weight));
-                    if let Some(c) = current.get_mut(i) {
-                        *c += w;
-                    }
-                    total += w;
-                }
-                let best = cand_arr
-                    .get(..cand_len)
-                    .unwrap_or_default()
-                    .iter()
-                    .copied()
-                    .max_by_key(|&i| {
-                        (
-                            current.get(i).copied().unwrap_or(i64::MIN),
-                            std::cmp::Reverse(i),
-                        )
-                    })?;
-                if let Some(c) = current.get_mut(best) {
-                    *c -= total;
-                }
-                best
+                0
             };
-            return self.peers.get(selected).cloned().map(Self::reserve);
-        }
-        let active: Vec<_> = if least_active {
-            self.peers
-                .iter()
-                .map(|p| p.active.load(Ordering::Relaxed))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut candidates: Vec<usize> = self
-            .peers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.available(now).then_some(i))
-            .collect();
-        if least_active {
-            if let Some(best) = candidates.iter().copied().min_by(|&a, &b| {
-                (u128::from(active[a]) * u128::from(self.peers[b].weight))
-                    .cmp(&(u128::from(active[b]) * u128::from(self.peers[a].weight)))
-            }) {
-                let min = active[best];
-                let weight = self.peers[best].weight;
-                candidates.retain(|&i| {
-                    u128::from(active[i]) * u128::from(weight)
-                        == u128::from(min) * u128::from(self.peers[i].weight)
-                });
+            turn.active = peer.available(now).then_some(active);
+            if turn.active.is_some()
+                && least.is_none_or(|(a, w)| scaled(active, w) < scaled(a, peer.weight))
+            {
+                least = Some((active, peer.weight));
             }
         }
-        let selected = if self.config.policy == LoadBalancePolicy::PrimaryFirst {
-            *candidates.first()?
-        } else {
-            let mut total = 0i64;
-            for &i in &candidates {
-                let w = i64::from(self.peers[i].weight);
-                current[i] += w;
-                total += w;
+        let (least, weight) = least?;
+        // Smooth weighted round robin among the peers with that load: the first of those that
+        // waited longest.
+        let mut total = 0;
+        let mut best: Option<(&mut Turn, &Arc<Peer>)> = None;
+        for (turn, peer) in turns.iter_mut().zip(&self.peers) {
+            let Some(active) = turn.active else {
+                continue;
+            };
+            if scaled(active, weight) != scaled(least, peer.weight) {
+                continue;
             }
-            let best = candidates
-                .into_iter()
-                .max_by_key(|&i| (current[i], std::cmp::Reverse(i)))?;
-            current[best] -= total;
-            best
-        };
-        Some(Self::reserve(self.peers[selected].clone()))
+            turn.current += i64::from(peer.weight);
+            total += i64::from(peer.weight);
+            if best.as_ref().is_none_or(|(b, _)| turn.current > b.current) {
+                best = Some((turn, peer));
+            }
+        }
+        let (turn, peer) = best?;
+        turn.current -= total;
+        Some(Self::reserve(peer.clone()))
     }
 
     #[cold]
@@ -297,8 +213,7 @@ impl Group {
 
 impl Peer {
     fn available(&self, now: u64) -> bool {
-        let bad = self.upstream.bad_until.load().load(Ordering::Relaxed);
-        bad <= now && self.health.lock().healthy
+        self.upstream.selectable(now) && self.health.lock().healthy
     }
 }
 
@@ -412,7 +327,7 @@ impl UpstreamPool {
             }));
         }
         let group = Arc::new(Group {
-            currents: Mutex::new(vec![0; peers.len()]),
+            turns: Mutex::new(vec![Turn::default(); peers.len()]),
             peers,
             config: target.load_balance.clone(),
         });
@@ -532,6 +447,88 @@ mod tests {
                 .all(|s| s.active == 0 && s.failures == 0)
         );
     }
+    /// A group of `weights.len()` peers, and the order in which `n` requests that end at once
+    /// reach them.
+    fn group_and_order(
+        policy: LoadBalancePolicy,
+        weights: &[u16],
+        n: usize,
+    ) -> (Arc<Group>, Vec<usize>) {
+        let mut t = target(policy);
+        t.failover = (1..weights.len())
+            .map(|i| TargetTransport::Tcp(format!("127.0.0.1:{}", i + 1)))
+            .collect();
+        t.load_balance.weights = weights.to_vec();
+        let group = UpstreamPool::new()
+            .group(&t, 10, Duration::from_secs(5), Duration::from_secs(1))
+            .unwrap();
+        let order = (0..n).map(|_| chosen(&group).0).collect();
+        (group, order)
+    }
+    fn chosen(group: &Group) -> (usize, RequestReservation) {
+        let (upstream, reservation) = group.select(None).unwrap();
+        let same = |peer: &Arc<Peer>| Arc::ptr_eq(&peer.upstream, &upstream);
+        (group.peers.iter().position(same).unwrap(), reservation)
+    }
+
+    #[test]
+    fn groups_of_any_size_follow_their_weights() {
+        use LoadBalancePolicy::*;
+        // The textbook order of smooth weighted round robin for 5:1:1.
+        let (_, order) = group_and_order(WeightedRoundRobin, &[5, 1, 1], 14);
+        assert_eq!(order, [0, 0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 2, 0, 0]);
+        for peers in [1, 2, 16, 17, 40] {
+            let weights: Vec<u16> = (0..peers).map(|i| 1 + i % 5).collect();
+            let total: usize = weights.iter().map(|w| usize::from(*w)).sum();
+            let (group, order) = group_and_order(WeightedRoundRobin, &weights, 3 * total);
+            for (peer, weight) in weights.iter().enumerate() {
+                let share = order.iter().filter(|chosen| **chosen == peer).count();
+                assert_eq!(share, 3 * usize::from(*weight), "peer {peer} of {peers}");
+            }
+            // A peer that is down gets nothing, and the last one up gets everything.
+            for peer in group.peers.iter().skip(1) {
+                peer.health.lock().healthy = false;
+            }
+            assert!((0..10).all(|_| chosen(&group).0 == 0));
+            group.peers[0].health.lock().healthy = false;
+            assert!(group.select(None).is_none());
+
+            let (group, _) = group_and_order(WeightedLeastActive, &weights, 0);
+            let _held: Vec<_> = (0..2 * total).map(|_| chosen(&group)).collect();
+            for (peer, weight) in group.peers.iter().zip(&weights) {
+                let active = peer.active.load(Ordering::Relaxed);
+                assert_eq!(active, 2 * u64::from(*weight), "{peers} peers");
+            }
+
+            let (group, order) = group_and_order(PrimaryFirst, &weights, 3);
+            assert_eq!(order, [0, 0, 0]);
+            group.peers[0].health.lock().healthy = false;
+            assert_eq!(group.select(None).is_some(), peers > 1);
+        }
+    }
+
+    /// While every request is held, least active and round robin choose alike. They differ once
+    /// some end before others.
+    #[test]
+    fn least_active_sends_a_request_where_the_fewest_run() {
+        let (group, _) = group_and_order(LoadBalancePolicy::WeightedLeastActive, &[2, 1, 1], 0);
+        let mut held: Vec<_> = (0..8).map(|_| chosen(&group)).collect();
+        // 4:2:2 in flight. Peer 2 finishes both of its requests, peer 0 one.
+        held.retain(|(peer, _)| *peer != 2);
+        let first = held.iter().position(|(peer, _)| *peer == 0).unwrap();
+        held.remove(first);
+        for expected in [2, 2, 0] {
+            let (peer, reservation) = chosen(&group);
+            assert_eq!(peer, expected);
+            held.push((peer, reservation));
+        }
+        // 4:2:2 again. A peer that keeps its requests gets none of the next ones.
+        for _ in 0..6 {
+            held.retain(|(peer, _)| *peer != 1);
+            assert_eq!(chosen(&group).0, 1);
+        }
+    }
+
     #[test]
     #[ignore = "release-only isolated selector comparison"]
     fn release_default_selection_comparison() {

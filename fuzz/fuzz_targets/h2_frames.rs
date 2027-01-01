@@ -1,37 +1,43 @@
 //! Fuzz the HTTP/2 server's frame handling end to end: arbitrary bytes after the
-//! client preface go through `hj_h2::server::serve` over an in-memory pipe. Besides
-//! "no panic, no hang", what the server writes back must be whole frames, on client
-//! streams only, with nothing sent on a stream the server already ended.
+//! client preface go through `hj_h2::server::serve_local`, the loop the server runs in
+//! production, over an in-memory pipe. Besides "no panic, no hang", what the server writes
+//! back must be whole frames, on client streams only, with nothing sent on a stream the
+//! server already ended.
 #![no_main]
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::Duration;
 
 use hj_h2::frame::{FrameHeader, flags, kind};
 use libfuzzer_sys::fuzz_target;
+use monoio::time::TimeDriver;
+use monoio::{IoUringDriver, Runtime, RuntimeBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[allow(dead_code)]
+#[path = "../../crates/hj-h2/tests/common/transport.rs"]
+mod transport;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 thread_local! {
-    // Paused clock: the server's timers fire as soon as nothing else can run, so a
-    // connection that only waits never costs wall time.
-    static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .expect("runtime");
+    static RUNTIME: RefCell<Runtime<TimeDriver<IoUringDriver>>> = RefCell::new(
+        RuntimeBuilder::<IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("runtime"),
+    );
 }
 
 async fn exchange(wire: &[u8]) -> Vec<u8> {
     let (mut client, server) = tokio::io::duplex(1 << 16);
-    let serve = hj_h2::server::serve(
-        server,
+    let serve = hj_h2::server::serve_local(
+        transport::Transport(server),
         |_request| async {
             hj_core::Response::new(hj_core::Body::Full(bytes::Bytes::from_static(b"ok")))
         },
         hj_h2::server::Config::default(),
-        None,
     );
     let drive = async {
         let (mut read, mut write) = tokio::io::split(&mut client);
@@ -54,7 +60,8 @@ async fn exchange(wire: &[u8]) -> Vec<u8> {
         };
         tokio::join!(send, receive).1
     };
-    let (_, out) = tokio::time::timeout(Duration::from_secs(3600), async {
+    // The client half-closes after its input, so no timer has to run out.
+    let (_, out) = monoio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(serve, drive)
     })
     .await
@@ -108,6 +115,6 @@ fn check_output(mut rest: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let out = RUNTIME.with(|runtime| runtime.block_on(exchange(data)));
+    let out = RUNTIME.with(|runtime| runtime.borrow_mut().block_on(exchange(data)));
     check_output(&out);
 });

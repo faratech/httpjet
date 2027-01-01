@@ -1121,11 +1121,9 @@ async fn header_cache_hit_is_byte_identical() {
 }
 
 #[tokio::test]
-async fn resolve_cache_keeps_distinct_files() {
-    // The TTL resolution cache must key per (root, rel, ...): two distinct files
-    // served through ONE shared handler, then re-served (cache-hit path), must
-    // each keep their own resolved path + Content-Length — a key collision would
-    // serve the wrong file. Also covers the directory→index resolution memo.
+async fn repeated_requests_keep_distinct_files_apart() {
+    // Two distinct files and a directory index, served twice through one shared handler,
+    // must each keep their own resolved path and Content-Length.
     let root = temp_root("resolvecache");
     fs::write(root.join("a.txt"), b"aaaa").unwrap(); // len 4
     fs::write(root.join("b.txt"), b"bbbbbbb").unwrap(); // len 7
@@ -1174,7 +1172,7 @@ async fn resolve_cache_keeps_distinct_files() {
 }
 
 #[tokio::test]
-async fn resolve_cache_revalidates_atomic_file_replacement() {
+async fn an_atomically_replaced_file_is_served_at_once() {
     let root = temp_root("resolve-replace");
     let path = root.join("a.txt");
     fs::write(&path, b"old").unwrap();
@@ -1232,12 +1230,12 @@ async fn resolve_cache_revalidates_atomic_file_replacement() {
 }
 
 #[test]
-fn resolve_memo_compares_the_descriptor_change_stamp() {
+fn a_resolved_file_carries_the_identity_of_its_descriptor() {
     let root = temp_root("resolve-change");
     let path = root.join("a.txt");
     fs::write(&path, b"example").unwrap();
     let dir = StaticFiles::new().open_root(&root).unwrap();
-    let Resolved::File(mut file) = resolve_file(
+    let Resolved::File(file) = resolve_file(
         &dir,
         &root,
         Path::new("a.txt"),
@@ -1255,14 +1253,11 @@ fn resolve_memo_compares_the_descriptor_change_stamp() {
     assert_eq!(verified.device, md.dev());
     assert_eq!(verified.ctime_secs, md.ctime());
     assert_eq!(verified.ctime_nanos, md.ctime_nsec() as u32);
-    assert!(file.reopen_matching(&dir, &root, false).is_some());
-    file.ctime.0 -= 1;
-    assert!(file.reopen_matching(&dir, &root, false).is_none());
     fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]
-async fn resolve_cache_hit_retains_a_descriptor_for_the_memoized_inode() {
+async fn a_repeated_file_response_carries_its_descriptor() {
     use std::io::Read as _;
 
     let root = temp_root("resolve-cache-fd");
@@ -1288,12 +1283,12 @@ async fn resolve_cache_hit_retains_a_descriptor_for_the_memoized_inode() {
         .await
         .unwrap();
     let Body::File(mut body) = second.into_body() else {
-        panic!("memo hit must remain a file body");
+        panic!("the second response must be a file body");
     };
     let mut pinned = body
         .file
         .take()
-        .expect("memo hit must pin its selected inode");
+        .expect("the second response must carry its descriptor");
     let mut bytes = Vec::new();
     pinned.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"selected bytes");
@@ -2817,9 +2812,8 @@ async fn symlink_free_targets_match_the_descriptor_path() {
                 ..Default::default()
             });
             let handler = StaticFiles::new();
-            // Twice: the second request of each file is a resolve-memo hit, which
-            // reports the memo's lexical spelling of an unchanged target.
-            for pass in 0..2 {
+            // Twice: the second pass reuses the open docroot and the sibling probes.
+            for _ in 0..2 {
                 for (uri, ae, rel, status) in cases {
                     let mut request = req(Method::GET, uri);
                     if let Some(ae) = ae {
@@ -2837,21 +2831,15 @@ async fn symlink_free_targets_match_the_descriptor_path() {
                     };
                     let (resolved, lexical) = target_paths(&resp);
                     assert_eq!(lexical, None, "{uri}");
-                    if pass == 0 {
-                        if want_resolved {
-                            let opened = fs::File::open(real.join(rel)).unwrap();
-                            let fd_path =
-                                fs::read_link(format!("/proc/self/fd/{}", opened.as_raw_fd()))
-                                    .unwrap();
-                            assert_eq!(resolved, fd_path.into_os_string(), "{uri}");
-                        }
-                        assert_eq!(resolved, expected.into_os_string(), "{uri}");
-                    } else {
-                        assert_eq!(Path::new(&resolved), expected, "{uri}");
+                    if want_resolved {
+                        let opened = fs::File::open(real.join(rel)).unwrap();
+                        let fd_path =
+                            fs::read_link(format!("/proc/self/fd/{}", opened.as_raw_fd())).unwrap();
+                        assert_eq!(resolved, fd_path.into_os_string(), "{uri}");
                     }
+                    assert_eq!(resolved, expected.into_os_string(), "{uri}");
                 }
             }
-            assert!(handler.hdr.symlinked_roots.is_empty());
         }
     }
     fs::remove_dir_all(&real).ok();
@@ -2859,7 +2847,7 @@ async fn symlink_free_targets_match_the_descriptor_path() {
 
 /// (#988) A docroot reached through a symlink, and a symlink inside the tree,
 /// still report the descriptor's canonical target plus the lexical name; the
-/// docroot verdict is remembered and reused without changing either.
+/// second pass reuses the open docroot without changing either.
 #[tokio::test]
 async fn symlinked_docroot_and_tree_symlinks_report_canonical_targets() {
     let real = temp_root("symlinked-root");
@@ -2950,8 +2938,6 @@ async fn symlinked_docroot_and_tree_symlinks_report_canonical_targets() {
                 );
             }
         }
-        assert!(handler.hdr.symlinked_roots.contains_key(link.as_path()));
-        assert!(!handler.hdr.symlinked_roots.contains_key(real.as_path()));
     }
     fs::remove_file(&link).ok();
     fs::remove_dir_all(&real).ok();
@@ -3038,83 +3024,6 @@ fn compiled_mime_headers_follow_their_generation() {
         assert_eq!(h.content_type_for(&old, "css", None), "text/css");
         assert_eq!(h.content_type_for(&next, "css", None), "text/new");
     }
-}
-
-/// (#991) A full resolve memo drops its expired entries (or everything, when
-/// live ones still fill half of it) to admit a new resolution.
-#[tokio::test]
-async fn full_resolve_memo_makes_room_for_new_paths() {
-    let root = temp_root("resolve-full");
-    fs::write(root.join("new.txt"), b"new").unwrap();
-    let vhost = Arc::new(VHostConfig {
-        doc_root: root.clone(),
-        allow_symbol_link: true,
-        ..Default::default()
-    });
-    let server = Arc::new(make_server());
-    let filler = |expires_ns: u64| {
-        Arc::new(ResolveEntry {
-            root: root.clone(),
-            rel: PathBuf::from("old"),
-            wants_dir: false,
-            allow_symlink: true,
-            file: ResolvedFile {
-                path: root.join("old").into(),
-                len: 0,
-                mtime: UNIX_EPOCH,
-                inode: 0,
-                dev: 0,
-                ctime: (0, 0),
-                resolved_path: root.join("old").into(),
-                file: None,
-            },
-            expires_ns: AtomicU64::new(expires_ns),
-        })
-    };
-    // (expired filler, live filler) -> entries expected to survive after bounded 25% pruning.
-    for (expired, live, survivors) in [
-        (RESOLVE_CACHE_CAP - 10, 10, 10),
-        (
-            0,
-            RESOLVE_CACHE_CAP,
-            RESOLVE_CACHE_CAP - (RESOLVE_CACHE_CAP / 4),
-        ),
-    ] {
-        let handler = StaticFiles::new();
-        let past_ns = 0u64;
-        let future_ns = handler
-            .hdr
-            .deadline_ns(Instant::now(), Duration::from_secs(60));
-        for n in 0..expired {
-            handler.hdr.resolve.insert(n as u64, filler(past_ns));
-        }
-        for n in expired..expired + live {
-            handler.hdr.resolve.insert(n as u64, filler(future_ns));
-        }
-        handler
-            .hdr
-            .resolve_count
-            .store(RESOLVE_CACHE_CAP, Ordering::Relaxed);
-        let mut ctx = make_ctx(server.clone(), vhost.clone());
-        let resp = handler
-            .handle(&mut ctx, req(Method::GET, "/new.txt"))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(
-            handler
-                .hdr
-                .resolve
-                .iter()
-                .any(|e| e.rel == Path::new("new.txt"))
-        );
-        assert_eq!(handler.hdr.resolve.len(), survivors + 1);
-        assert_eq!(
-            handler.hdr.resolve_count.load(Ordering::Relaxed),
-            survivors + 1
-        );
-    }
-    fs::remove_dir_all(&root).ok();
 }
 
 /// Regression (#931): a type that already names a charset gets no second one.
@@ -3280,6 +3189,164 @@ async fn precompressed_sibling_is_marked() {
     fs::remove_dir_all(&root).ok();
 }
 
+fn openat2_beneath(root_fd: &OwnedFd, rel: &str) -> rustix::io::Result<()> {
+    rustix::fs::openat2(
+        root_fd,
+        rel,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map(|_| ())
+}
+
+/// The kernel gives up on a `..` (EAGAIN) while anything on the machine is renamed.
+#[test]
+fn a_rename_elsewhere_does_not_fail_an_open_beneath_the_root() {
+    let root = temp_root("eagain");
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("top.txt"), b"top").unwrap();
+    let root_fd = open_dir(&root).unwrap();
+    let rel = "a/../".repeat(100) + "top.txt";
+    let (stop, mut disturbed) = (std::sync::atomic::AtomicBool::new(false), 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let names = [root.join("x"), root.join("y")];
+            fs::write(&names[0], b"").unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                fs::rename(&names[0], &names[1]).unwrap();
+                fs::rename(&names[1], &names[0]).unwrap();
+            }
+        });
+        let started = Instant::now();
+        let mut failed = None;
+        while disturbed < 20 && failed.is_none() && started.elapsed() < Duration::from_secs(5) {
+            disturbed +=
+                u32::from(openat2_beneath(&root_fd, &rel) == Err(rustix::io::Errno::AGAIN));
+            for allow_symlink in [false, true] {
+                let opened = open_beneath(&root_fd, &rel, allow_symlink);
+                failed = failed.or(opened.err());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            failed.is_none(),
+            "{failed:?} after {disturbed} disturbed opens"
+        );
+    });
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Run the named test alone in a child process, where it may take every descriptor.
+/// `true` in the parent, once the child passed.
+fn ran_in_child(name: &str) -> bool {
+    const CHILD: &str = "HJ_STATIC_ISOLATED_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} exited with {}\n{stdout}\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stderr)
+    );
+    true
+}
+
+/// Hold every descriptor the process may still open, except `free`.
+fn leave_descriptors(free: usize) -> Vec<File> {
+    let mut held: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+    held.truncate(held.len() - free);
+    held
+}
+
+/// Without a free descriptor nothing is known about a file: not a 404 or 403, which a
+/// CDN may keep, and nothing for the memos of missing siblings.
+#[tokio::test]
+async fn a_file_that_cannot_be_opened_for_lack_of_descriptors_is_not_missing() {
+    if ran_in_child("tests::a_file_that_cannot_be_opened_for_lack_of_descriptors_is_not_missing") {
+        return;
+    }
+    let root = temp_root("no-descriptors");
+    fs::create_dir(root.join("dir")).unwrap();
+    for file in [
+        "warm.txt",
+        "page.txt",
+        "style.css",
+        "style.css.gz",
+        "dir/index.html",
+    ] {
+        fs::write(root.join(file), file).unwrap();
+    }
+    let limit = rustix::process::Rlimit {
+        current: Some(64),
+        maximum: rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum,
+    };
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, limit).unwrap();
+    let vhost = VHostConfig {
+        doc_root: root.clone(),
+        index_files: vec!["index.html".into()],
+        ..Default::default()
+    };
+    let mut ctx = make_ctx(Arc::new(make_server()), Arc::new(vhost));
+    let status = |result: Result<Response<Body>, HandlerError>| match result {
+        Ok(resp) => resp.status().as_u16(),
+        Err(error) => error.status().as_u16(),
+    };
+
+    let held = leave_descriptors(0);
+    let cold = StaticFiles::new()
+        .handle(&mut ctx, req(Method::GET, "/page.txt"))
+        .await;
+    drop(held);
+    assert_eq!(status(cold), 503, "document root");
+
+    let handler = StaticFiles::new();
+    let warm = handler
+        .handle(&mut ctx, req(Method::GET, "/warm.txt"))
+        .await;
+    assert_eq!(status(warm), 200);
+    let held = leave_descriptors(0);
+    let file = handler
+        .handle(&mut ctx, req(Method::GET, "/page.txt"))
+        .await;
+    let verdict = handler.verify_regular_file_no_symlinks(&root, &root.join("page.txt"));
+    drop(held);
+    assert_eq!(status(file), 503, "file");
+    assert!(verdict.is_err(), "no verdict on a script");
+    assert!(
+        handler
+            .verify_regular_file_no_symlinks(&root, &root.join("page.txt"))
+            .unwrap()
+    );
+
+    // One descriptor opens the directory; none is left for its index.
+    let held = leave_descriptors(1);
+    let index = handler.handle(&mut ctx, req(Method::GET, "/dir/")).await;
+    drop(held);
+    assert_eq!(status(index), 503, "directory index");
+
+    // One opens the file; its sibling must not count as missing once there are more.
+    let gzip = || get_with_header("/style.css", ACCEPT_ENCODING, "gzip");
+    let held = leave_descriptors(1);
+    let identity = handler.handle(&mut ctx, gzip()).await.unwrap();
+    drop(held);
+    assert!(!identity.headers().contains_key(CONTENT_ENCODING));
+    let sibling = handler.handle(&mut ctx, gzip()).await.unwrap();
+    assert_eq!(sibling.headers()[CONTENT_ENCODING], "gzip");
+    for path in ["/page.txt", "/dir/"] {
+        let resp = handler.handle(&mut ctx, req(Method::GET, path)).await;
+        assert_eq!(status(resp), 200, "{path}");
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// Where `openat2` is unavailable (seccomp sandboxes return ENOSYS), a vhost that
 /// does not follow symlinks still serves its files: the component-by-component walk
 /// refuses a symlink anywhere (ELOOP, mapped to 403) and `..` (EXDEV), like
@@ -3334,14 +3401,13 @@ fn no_follow_walk_matches_resolve_beneath_without_openat2() {
         "a/missing.txt",
         "top.txt/x",
     ] {
-        let kernel = rustix::fs::openat2(
-            &root_fd,
-            rel,
-            flags,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        )
-        .map(|_| ());
+        let kernel = loop {
+            let kernel = openat2_beneath(&root_fd, rel);
+            // A rename or mount anywhere ran at the same time.
+            if kernel != Err(rustix::io::Errno::AGAIN) {
+                break kernel;
+            }
+        };
         if kernel != Err(rustix::io::Errno::NOSYS) {
             assert_eq!(walk(rel), kernel, "{rel}");
         }
@@ -3358,11 +3424,31 @@ fn verify_regular_file_no_symlinks_rejects_symlinks_and_dirs() {
     std::os::unix::fs::symlink(root.join("sub"), root.join("link_dir")).unwrap();
 
     let handler = StaticFiles::new();
-    assert!(handler.verify_regular_file_no_symlinks(&root, &root.join("sub/index.php")));
-    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("sub/link.php")));
-    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("link_dir/index.php")));
-    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("sub")));
-    assert!(!handler.verify_regular_file_no_symlinks(&root, &root.join("missing.php")));
+    assert!(
+        handler
+            .verify_regular_file_no_symlinks(&root, &root.join("sub/index.php"))
+            .unwrap()
+    );
+    assert!(
+        !handler
+            .verify_regular_file_no_symlinks(&root, &root.join("sub/link.php"))
+            .unwrap()
+    );
+    assert!(
+        !handler
+            .verify_regular_file_no_symlinks(&root, &root.join("link_dir/index.php"))
+            .unwrap()
+    );
+    assert!(
+        !handler
+            .verify_regular_file_no_symlinks(&root, &root.join("sub"))
+            .unwrap()
+    );
+    assert!(
+        !handler
+            .verify_regular_file_no_symlinks(&root, &root.join("missing.php"))
+            .unwrap()
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -3424,7 +3510,7 @@ async fn zst_precompressed_sibling_honors_accept_encoding_and_cf_send_zstd() {
 }
 
 #[tokio::test]
-async fn expired_directory_resolution_reconsiders_earlier_indexes() {
+async fn a_new_earlier_index_wins_at_once() {
     let root = temp_root("directory-preference");
     fs::create_dir(root.join("dir")).unwrap();
     fs::write(root.join("dir/fallback.txt"), b"old").unwrap();
@@ -3441,9 +3527,6 @@ async fn expired_directory_resolution_reconsiders_earlier_indexes() {
         .unwrap();
     assert_eq!(read_file_body(first.body()), b"old");
     fs::write(root.join("dir/preferred.txt"), b"preferred").unwrap();
-    for entry in handler.hdr.resolve.iter() {
-        entry.expires_ns.store(0, Ordering::Release);
-    }
     let head = handler
         .handle(&mut ctx, req(Method::HEAD, "/dir/"))
         .await

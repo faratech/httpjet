@@ -8,11 +8,11 @@ use bytes::Bytes;
 use hj_core::{Body, Request, Response};
 use hj_h2::frame::{self, FrameHeader};
 use hj_h2::hpack::Encoder;
-use hj_h2::server::{Config, serve};
+use hj_h2::server::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod common;
-use common::{get, read_frame};
+use common::{get, read_frame, serve};
 
 const BODY_LEN: usize = 100_000;
 
@@ -236,86 +236,14 @@ fn credit() -> Vec<u8> {
     w
 }
 
-/// #906: GET with a 16 KiB stream window + GOAWAY(NO_ERROR), handler `delay`, 100 KB
-/// body; credit is granted once the window is exhausted when `grant`. Runs on paused
-/// time, so multi-second delays cost nothing.
-async fn drain_case(delay: Duration, grant: bool, config: Config) -> Seen {
-    let (mut client, server) = tokio::io::duplex(1 << 20);
-    let svc = move |_req: Request| async move {
-        tokio::time::sleep(delay).await;
-        http::Response::new(Body::Full(Bytes::from(vec![b'x'; BODY_LEN])))
-    };
-    let srv = tokio::spawn(async move { serve(server, svc, config, None).await });
-    client.write_all(&drain_request()).await.unwrap();
-
-    let mut seen = Seen::default();
-    let mut granted = false;
-    let read_all = async {
-        while let Some((hdr, p)) = read_frame(&mut client).await {
-            seen.note(&hdr, &p);
-            if grant && !granted && seen.body >= 16384 {
-                granted = true;
-                client.write_all(&credit()).await.unwrap();
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(600), read_all)
-        .await
-        .expect("server never closed the drained connection");
-    tokio::time::timeout(Duration::from_secs(10), srv)
-        .await
-        .expect("serve() must return after the drain")
-        .unwrap()
-        .unwrap();
-    seen
-}
-
-#[tokio::test(start_paused = true)]
-async fn peer_goaway_handler_past_twelve_seconds_is_fully_delivered() {
-    let seen = drain_case(Duration::from_secs(13), true, Config::default()).await;
-    assert!(
-        seen.ended && seen.body == BODY_LEN && !seen.cancelled,
-        "slow post-GOAWAY response truncated: {seen:?}"
-    );
-    assert_eq!(
-        seen.goaway, None,
-        "a completed drain needs no server GOAWAY"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn drain_bound_resets_a_window_blocked_response_explicitly() {
-    let config = Config {
-        goaway_drain_timeout: Duration::from_secs(2),
-        send_stall_timeout: None,
-        ..Config::default()
-    };
-    let seen = drain_case(Duration::ZERO, false, config).await;
-    assert_eq!(seen.body, 16384, "{seen:?}");
-    assert!(!seen.ended && seen.cancelled, "silent truncation: {seen:?}");
-    assert_eq!(seen.goaway, Some(frame::error_code::NO_ERROR), "{seen:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn drain_bound_resets_an_inflight_handler_explicitly() {
-    let config = Config {
-        goaway_drain_timeout: Duration::from_secs(2),
-        ..Config::default()
-    };
-    let seen = drain_case(Duration::from_secs(30), true, config).await;
-    assert_eq!(seen.body, 0, "{seen:?}");
-    assert!(seen.cancelled, "silent truncation: {seen:?}");
-    assert_eq!(seen.goaway, Some(frame::error_code::NO_ERROR), "{seen:?}");
-}
-
-#[cfg(feature = "monoio")]
 mod monoio_path {
     use super::*;
     use std::io::{Read, Write};
     use std::time::Instant;
 
-    /// The monoio twin of `drain_case`, on real time. The handler waits on a std
-    /// thread (monoio shares no timer with tokio) and resumes over a
+    /// #906: GET with a 16 KiB stream window + GOAWAY(NO_ERROR), handler `delay`, 100 KB
+    /// body; credit is granted once the window is exhausted when `grant`. The handler waits
+    /// on a std thread (monoio shares no timer with tokio) and resumes over a
     /// runtime-agnostic oneshot.
     fn monoio_drain_case(delay: Duration, grant: bool, config: Config) -> Seen {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -344,7 +272,6 @@ mod monoio_path {
                         }
                     },
                     config,
-                    None,
                     None,
                 )
                 .await

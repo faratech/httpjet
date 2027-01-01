@@ -31,16 +31,7 @@ fn bounded_span(index: u8, active: usize) -> u8 {
 }
 
 fn batch_limit(proto: Proto, logging: bool) -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     if !logging || !matches!(proto, Proto::Http1) {
-        return BATCH;
-    }
-    let mode = *MODE.get_or_init(|| match std::env::var("HJ_H1_LOG_SPREAD").as_deref() {
-        Ok("0") => 0,
-        Ok("1") => 1,
-        _ => 2,
-    });
-    if mode == 0 {
         return BATCH;
     }
     thread_local! {
@@ -49,11 +40,7 @@ fn batch_limit(proto: Proto, logging: bool) -> u8 {
     TURN.with(|next| {
         let i = next.get();
         next.set(i.wrapping_add(1));
-        if mode == 1 {
-            span(i)
-        } else {
-            DIRTY.with(|q| bounded_span(i, q.borrow().len()))
-        }
+        DIRTY.with(|q| bounded_span(i, q.borrow().len()))
     })
 }
 

@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
@@ -15,6 +15,10 @@ use tokio::sync::{Notify, mpsc};
 use hj_core::budget::{BodyBufferBudget, BodyBufferLease};
 
 const FRAME_OVERHEAD: usize = 128;
+
+/// How long after its deadline a call is reset. A handler that keeps the deadline itself
+/// answers at that time. The reset is for a client that takes no data.
+const DEADLINE_GRACE: Duration = Duration::from_millis(100);
 
 pub(super) struct Shared {
     queued: AtomicUsize,
@@ -190,7 +194,10 @@ impl Input {
 
 pub(super) struct Connection {
     pub(super) shared: Arc<Shared>,
+    /// The calls, and when to reset them.
     pub(super) active: FxHashMap<u32, Option<Instant>>,
+    /// When the connection last looked for calls to reset.
+    pub(super) checked: Instant,
 }
 
 impl Default for Connection {
@@ -201,11 +208,17 @@ impl Default for Connection {
                 changed: Notify::new(),
             }),
             active: FxHashMap::default(),
+            checked: Instant::now(),
         }
     }
 }
 
 impl Connection {
+    pub(super) fn track(&mut self, id: u32, deadline: Option<Instant>) {
+        let reset = deadline.and_then(|deadline| deadline.checked_add(DEADLINE_GRACE));
+        self.active.insert(id, reset);
+    }
+
     pub(super) fn queued_bytes(&self) -> usize {
         self.shared.queued.load(Ordering::Acquire)
     }
@@ -218,7 +231,7 @@ impl Connection {
         budget: Option<Arc<BodyBufferBudget>>,
         header_lease: Option<BodyBufferLease>,
     ) -> (Box<Input>, hj_core::IncomingBody) {
-        self.active.insert(id, deadline);
+        self.track(id, deadline);
         let credits = Arc::new(Credits {
             released: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
@@ -348,5 +361,79 @@ mod tests {
         let (input, mut body) = connection.start(1, None, None, None, None);
         drop(input);
         assert!(body.frame().await.unwrap().is_err());
+    }
+
+    async fn next_data(body: &mut hj_core::IncomingBody) -> Bytes {
+        body.frame().await.unwrap().unwrap().into_data().unwrap()
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_keeps_its_charge_while_a_sibling_gets_credit_back() {
+        let mut connection = Connection::default();
+        let (mut stalled, mut stalled_body) = connection.start(1, None, None, None, None);
+        let (mut live, mut live_body) = connection.start(3, None, None, None, None);
+        stalled.push(&[1; 16384], 16384, 1 << 20).unwrap();
+        for byte in 2..8 {
+            live.push(&[byte; 16384], 16384, 1 << 20).unwrap();
+            let data = next_data(&mut live_body).await;
+            assert!(data.iter().all(|got| *got == byte));
+            drop(data);
+            assert_eq!(live.credits.take(), 16384);
+        }
+        assert_eq!(stalled.credits.take(), 0);
+        assert_eq!(connection.queued_bytes(), 16384 + FRAME_OVERHEAD);
+        let held = next_data(&mut stalled_body).await;
+        assert!(held.iter().all(|got| *got == 1));
+        drop(held);
+        assert_eq!(stalled.credits.take(), 16384);
+    }
+
+    #[tokio::test]
+    async fn cancelled_body_returns_queued_credit_and_budget() {
+        let budget = Arc::new(BodyBufferBudget::new(1 << 20));
+        let mut connection = Connection::default();
+        let (mut cancelled, body) = connection.start(3, None, None, Some(budget.clone()), None);
+        cancelled.push(&[2; 16384], 16400, 1 << 20).unwrap();
+        drop(body);
+        assert!(cancelled.stopped());
+        assert_eq!(cancelled.credits.take(), 16400);
+        assert_eq!(connection.queued_bytes(), 0);
+        assert_eq!(budget.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn small_frames_are_charged_their_own_size_and_a_full_queue_is_refused() {
+        let mut connection = Connection::default();
+        let (mut input, _body) = connection.start(1, None, None, None, None);
+        input.push(&[0; 2048], 2048, 1 << 20).unwrap();
+        assert_eq!(connection.queued_bytes(), 2048 + FRAME_OVERHEAD);
+        let full = connection.queued_bytes() + 2049 + FRAME_OVERHEAD;
+        input.push(&[0; 2049], 2049, full).unwrap();
+        assert_eq!(connection.queued_bytes(), full);
+        assert!(matches!(
+            input.push(&[0; 2049], 2049, full),
+            Err(InputError::Resource)
+        ));
+        assert_eq!(connection.queued_bytes(), full);
+    }
+
+    #[tokio::test]
+    async fn off_thread_release_returns_the_original_lease_and_credit() {
+        for len in [2049, 4096, 8192, 16383, 16384] {
+            let limit = len + FRAME_OVERHEAD;
+            let budget = Arc::new(BodyBufferBudget::new(limit as u64));
+            let mut connection = Connection::default();
+            let (mut input, mut body) = connection.start(1, None, None, Some(budget.clone()), None);
+            input.push(&vec![7; len], len as u32, limit).unwrap();
+            let data = next_data(&mut body).await;
+            let last = data.slice(1..);
+            drop(data);
+            assert_eq!(budget.in_flight(), limit as u64);
+            assert_eq!(input.credits.take(), 0);
+            std::thread::spawn(move || drop(last)).join().unwrap();
+            assert_eq!(input.credits.take(), len as u64);
+            assert_eq!(budget.in_flight(), 0);
+            assert_eq!(connection.queued_bytes(), 0);
+        }
     }
 }

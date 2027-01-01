@@ -55,7 +55,9 @@ async fn inherited_fd_socket_survives_restart_and_is_never_unlinked() {
     let fd: OwnedFd = listener.into();
     let inode0 = std::fs::metadata(&sock).unwrap().ino();
 
-    let cfg = SupervisorConfig::from_php_config(&common::php_config(worker.clone()), &sock, "", "");
+    let mut cfg =
+        SupervisorConfig::from_php_config(&common::php_config(worker.clone()), &sock, "", "");
+    cfg.min_restart_interval = std::time::Duration::ZERO;
     let sup = Arc::new(LsphpSupervisor::new(cfg).with_listen_fd(fd));
     assert_eq!(sup.config().socket_source, SocketSource::Inherited);
 
@@ -74,9 +76,9 @@ async fn inherited_fd_socket_survives_restart_and_is_never_unlinked() {
         "start() must not rebind the inherited socket (inode changed)"
     );
 
-    // A restart (drain + start) must keep the SAME socket — the held fd is re-dup'd, never
+    // A restart must keep the SAME socket — the held fd is re-dup'd, never
     // unlinked/rebound. This is the property that eliminates the ECONNREFUSED window.
-    sup.kill_and_restart()
+    sup.restart_debounced()
         .await
         .expect("restart should reuse the held fd");
     let inode2 = std::fs::metadata(&sock).unwrap().ino();

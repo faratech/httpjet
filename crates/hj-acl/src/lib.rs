@@ -39,6 +39,7 @@ pub mod throttle;
 pub use throttle::ClientThrottle;
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -584,20 +585,61 @@ impl AccessControl {
         leftmost
     }
 
-    /// `true` if `resolved_path` matches any `accessDenyDir` glob and must not
-    /// be served. The caller is expected to pass an already-resolved
-    /// (canonicalized / variable-substituted) absolute path.
+    /// `true` if `resolved_path` is denied by a built-in rule ([`builtin_denied`])
+    /// or matches any `accessDenyDir` glob, and must not be served. The caller is
+    /// expected to pass an already-resolved (canonicalized / variable-substituted)
+    /// absolute path.
     ///
     /// Note the patterns are directory prefixes in LiteSpeed (`/etc/*`); a bare
     /// `*` segment does **not** cross `/` boundaries in globset by default, so
     /// for prefix semantics we also match the parent directory itself and any
     /// descendant. See [`build_deny_globs`].
     pub fn deny_dir_match(&self, resolved_path: &Path) -> bool {
-        self.deny_globs.is_match(resolved_path)
+        builtin_denied(resolved_path.as_os_str().as_bytes())
+            || self.deny_globs.is_match(resolved_path)
     }
 }
 
-/// Build the compiled deny-dir [`GlobSet`].
+/// The paths that are never served, whatever `<accessDenyDir>` says. Names are
+/// compared without ASCII case and at any depth:
+///
+/// * the `.ht*` access-file family (`.htaccess`, `.htpasswd`, `.htgroups`, ...),
+///   which LiteSpeed/Apache never serve;
+/// * (security #262) credential and config files an app may drop into a docroot:
+///   `.env`, `*.pem`, `*.key`, `token*.json`, `client_secret*.json`;
+/// * everything below a `.oci` or `.git` directory.
+///
+/// A file rule looks only at the last component, so the contents of a `.htfoo/`
+/// directory are not denied; a directory rule needs the `/` that follows it.
+fn builtin_denied(path: &[u8]) -> bool {
+    let (dirs, base) = match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => (
+            path.get(..slash).unwrap_or_default(),
+            path.get(slash + 1..).unwrap_or_default(),
+        ),
+        None => (&[][..], path),
+    };
+    let starts = |stem: &[u8]| {
+        base.get(..stem.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(stem))
+    };
+    let ends = |tail: &[u8]| {
+        base.len()
+            .checked_sub(tail.len())
+            .and_then(|at| base.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(tail))
+    };
+    starts(b".ht")
+        || base.eq_ignore_ascii_case(b".env")
+        || ends(b".pem")
+        || ends(b".key")
+        || (ends(b".json") && (starts(b"token") || starts(b"client_secret")))
+        || dirs
+            .split(|&b| b == b'/')
+            .any(|dir| dir.eq_ignore_ascii_case(b".oci") || dir.eq_ignore_ascii_case(b".git"))
+}
+
+/// Build the compiled [`GlobSet`] of the configured deny dirs.
 ///
 /// LiteSpeed `accessDenyDir` entries are directory specs. A trailing `/*` (or
 /// `/**`) means "this directory AND everything under it" (recursive); a BARE
@@ -611,47 +653,8 @@ impl AccessControl {
 ///
 /// globset's `literal_separator(true)` is enabled so a single `*` cannot leak
 /// across `/`; recursion is expressed explicitly with `**`.
-///
-/// In addition to the configured dirs, a built-in **default** denies the
-/// `.ht*` access-file family (`.htaccess`, `.htpasswd`, `.htgroups`, ...) at
-/// any depth — LiteSpeed/Apache never serve these, so httpjet matches that even
-/// when `<accessDenyDir>` is empty (the live config). The default only matches a
-/// basename beginning with `.ht`, so ordinary files are never denied by it.
 fn build_deny_globs(dirs: &[String]) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
-
-    // Built-in default: the `.ht*` family, anywhere in the tree. `**/.ht*`
-    // matches `.ht*` at any nesting depth (the `**/` prefix matches zero or
-    // more leading components, so a top-level `/web/.htaccess` matches too);
-    // `.ht*` covers the bare-root `/.htaccess` form. `literal_separator(true)`
-    // (see `add_glob`) keeps the trailing `*` from crossing a `/`, so only the
-    // *basename* is matched — `.htfoo/bar.txt` is NOT denied, only the `.ht*`
-    // file itself.
-    // Case-INSENSITIVE: deny `.HTACCESS`/`.HtPasswd` too (defense-in-depth beyond
-    // Apache's case-sensitive `^\.ht`; harmless on the case-sensitive FS here).
-    add_glob_ci(&mut builder, "**/.ht*");
-    add_glob_ci(&mut builder, ".ht*");
-
-    // (security #262) Credential/config file classes that must never be served even
-    // when an app drops them inside a docroot without its own protection. Same
-    // basename-matched, any-depth, case-insensitive treatment as the `.ht*` family.
-    add_glob_ci(&mut builder, "**/.env");
-    add_glob_ci(&mut builder, ".env");
-    add_glob_ci(&mut builder, "**/*.pem");
-    add_glob_ci(&mut builder, "*.pem");
-    add_glob_ci(&mut builder, "**/*.key");
-    add_glob_ci(&mut builder, "*.key");
-    add_glob_ci(&mut builder, "**/token*.json");
-    add_glob_ci(&mut builder, "token*.json");
-    add_glob_ci(&mut builder, "**/client_secret*.json");
-    add_glob_ci(&mut builder, "client_secret*.json");
-    // Whole-directory classes (basename match on the directory component): the OCI
-    // CLI layout and VCS metadata. `**/.oci/**` covers every path under it at any
-    // depth; `**/.git` alone would miss files INSIDE, hence the recursive form.
-    add_glob_ci(&mut builder, "**/.oci/**");
-    add_glob_ci(&mut builder, ".oci/**");
-    add_glob_ci(&mut builder, "**/.git/**");
-    add_glob_ci(&mut builder, ".git/**");
 
     for raw in dirs {
         let spec = raw.trim();
@@ -698,8 +701,7 @@ fn add_glob(builder: &mut GlobSetBuilder, pat: &str) -> Result<(), String> {
     // `literal_separator(true)`: a single `*` does NOT cross `/`, so it matches
     // within one path component only; recursion must be expressed explicitly
     // with `**`. This is what the deny-glob expansion above documents and relies
-    // on — `stem/*` is one level, `stem/**` is recursive, and the built-in
-    // `.ht*` default matches only a `.ht*` *basename* (never a `.htfoo/` subtree).
+    // on — `stem/*` is one level, `stem/**` is recursive.
     match GlobBuilder::new(pat).literal_separator(true).build() {
         Ok(g) => {
             builder.add(g);
@@ -709,19 +711,6 @@ fn add_glob(builder: &mut GlobSetBuilder, pat: &str) -> Result<(), String> {
             "hj-acl: bad accessDenyDir pattern {pat:?}: {e} — fix or remove it; a skipped deny silently exposes the tree"
         )),
     }
-}
-
-/// Like [`add_glob`] but case-insensitive — used for the built-in `.ht*` default
-/// so an uppercase/mixed-case access-file name (`.HTACCESS`) is also denied.
-/// The patterns are compile-time constants known to compile; a failure is an
-/// internal invariant break, not a config condition.
-fn add_glob_ci(builder: &mut GlobSetBuilder, pat: &str) {
-    let g = GlobBuilder::new(pat)
-        .literal_separator(true)
-        .case_insensitive(true)
-        .build()
-        .expect("built-in deny-dir glob must compile");
-    builder.add(g);
 }
 
 /// Parse a CIDR or bare IP into an [`IpNet`]. A bare address becomes a host
@@ -1403,6 +1392,110 @@ mod tests {
         ] {
             assert!(!acl.deny_dir_match(Path::new(p)), "{p} must NOT be denied");
         }
+    }
+
+    /// The glob set [`builtin_denied`] replaced, kept as its definition.
+    fn builtin_deny_globs() -> GlobSet {
+        let mut builder = GlobSetBuilder::new();
+        for name in [
+            ".ht*",
+            ".env",
+            "*.pem",
+            "*.key",
+            "token*.json",
+            "client_secret*.json",
+            ".oci/**",
+            ".git/**",
+        ] {
+            for pattern in [format!("**/{name}"), name.to_owned()] {
+                builder.add(
+                    GlobBuilder::new(&pattern)
+                        .literal_separator(true)
+                        .case_insensitive(true)
+                        .build()
+                        .unwrap(),
+                );
+            }
+        }
+        builder.build().unwrap()
+    }
+
+    /// Every path of up to four components from names that match a rule, nearly match
+    /// one or are malformed gets the verdict the globs gave it, with and without a
+    /// leading and a trailing `/`. More spellings are checked up to two components.
+    #[test]
+    fn builtin_deny_scan_agrees_with_the_globs_on_every_short_path() {
+        const CORE: [&[u8]; 17] = [
+            b"",
+            b".",
+            b"..",
+            b"index.php",
+            b".HtPasswd",
+            b".ENV",
+            b"host.pem",
+            b"host.kEy",
+            b"Token2.JSON",
+            b"client_secret_app.json",
+            b".oci",
+            b".git",
+            b".GIT",
+            b".gitignore",
+            b"to\nken.json",
+            b".ht\n",
+            b"\xff.pem",
+        ];
+        const MORE: [&[u8]; 29] = [
+            b".ht",
+            b".h",
+            b".htaccess",
+            b"x.htaccess",
+            b".ht\xff",
+            b".env",
+            b".env.local",
+            b"x.env",
+            b".env\n",
+            b".pem",
+            b"pem",
+            b"HOST.PeM",
+            b"host.pem.txt",
+            b"host.pem\n",
+            b".key",
+            b"host.keys",
+            b"token.json",
+            b"token.json5",
+            b"tokenjson",
+            b"atoken.json",
+            b"token\n.json",
+            b"client_secret.json",
+            b"client_secre.json",
+            b".json",
+            b".Oci",
+            b".oci2",
+            b"x.oci",
+            b"git",
+            b".\xffgit",
+        ];
+        let all: Vec<&[u8]> = CORE.iter().chain(&MORE).copied().collect();
+        let globs = builtin_deny_globs();
+        let mut verdicts = [0usize; 2];
+        for (names, max_depth) in [(&CORE[..], 4), (&all[..], 2)] {
+            for depth in 1..=max_depth {
+                for code in 0..names.len().pow(depth) {
+                    let picked: Vec<&[u8]> = (0..depth)
+                        .map(|at| names[code / names.len().pow(at) % names.len()])
+                        .collect();
+                    let plain = picked.join(&b'/');
+                    for (lead, trail) in [("", ""), ("/", ""), ("", "/"), ("/", "/")] {
+                        let path = [lead.as_bytes(), &plain, trail.as_bytes()].concat();
+                        let expected =
+                            globs.is_match_candidate(&globset::Candidate::from_bytes(&path));
+                        assert_eq!(builtin_denied(&path), expected, "{}", path.escape_ascii());
+                        verdicts[usize::from(expected)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(verdicts.iter().all(|&n| n > 10_000), "{verdicts:?}");
     }
 
     #[test]

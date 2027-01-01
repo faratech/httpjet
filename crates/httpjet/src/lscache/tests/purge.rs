@@ -680,7 +680,18 @@ async fn member_post_store_purges_without_a_private_route() {
 /// flight stays closed to followers, and a purge or a logout still wins over it.
 #[tokio::test]
 async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_meanwhile() {
-    for meanwhile in ["nothing", "tag purge", "purge all", "logout", "cancel"] {
+    // The size of the file tier never decides when a page is stored.
+    let sized = [8 << 20, 1 << 30].into_iter().flat_map(|disk| {
+        ["nothing", "tag purge", "purge all", "logout", "cancel"]
+            .map(|event| (disk, 200, "<p>page</p>", event))
+    });
+    let other = [(301, ""), (404, "<p>gone</p>")]
+        .into_iter()
+        .flat_map(|(status, body)| {
+            ["nothing", "tag purge", "purge all", "cancel"]
+                .map(|event| (8 << 20, status, body, event))
+        });
+    for (disk_bytes, status, body, meanwhile) in sized.chain(other) {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -691,8 +702,9 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
             cache_test_ctx_with(crate::state::XfCapsuleConfig::disabled(), |cfg| {
                 cfg.store_path = Some(root.clone());
                 cfg.max_mem_bytes = 8 << 20;
-                cfg.max_disk_bytes = 8 << 20;
+                cfg.max_disk_bytes = disk_bytes;
                 cfg.private_enabled = true;
+                cfg.opt_in_status = vec![404];
             });
         store.load_from_disk(|_| {});
         ctx.vhost = Arc::new(hj_core::config::VHostConfig {
@@ -704,9 +716,11 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
             ..Default::default()
         });
         let private = meanwhile == "logout";
+        // An ended session stays ended for the whole process.
+        let session = format!("xf_user=1; xf_session=after-reply-{disk_bytes}");
         let get = Method::GET;
         let cc = CacheCtx {
-            cookie: private.then_some("xf_user=1; xf_session=after-reply"),
+            cookie: private.then_some(session.as_str()),
             ..page_cc(
                 &get,
                 "/later",
@@ -724,8 +738,8 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
             panic!("expected follower");
         };
         let mut leader = Some(guard);
-        let page = http::Response::builder()
-            .status(200)
+        let mut page = http::Response::builder()
+            .status(status)
             .header(CONTENT_TYPE, "text/html")
             .header(
                 HDR_CACHE_CONTROL,
@@ -736,8 +750,18 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
                 },
             )
             .header(HDR_TAG, "later")
-            .body(Body::Full(Bytes::from_static(b"<p>page</p>")))
+            .body(if body.is_empty() {
+                Body::Empty
+            } else {
+                Body::Full(Bytes::from_static(body.as_bytes()))
+            })
             .unwrap();
+        if status == 301 {
+            page.headers_mut().insert(
+                http::header::LOCATION,
+                HeaderValue::from_static("/now-here"),
+            );
+        }
         let (reply, mut after) = {
             let mut request = std::pin::pin!(after_reply::scope(cache_store_leading(
                 &state,
@@ -749,9 +773,12 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
             let reply = request.as_mut().await;
             (reply, after_reply::take(request))
         };
-        assert!(reply.headers().contains_key(ETAG));
+        assert_eq!(reply.headers().contains_key(ETAG), status == 200);
         assert!(!reply.headers().contains_key(HDR_TAG));
-        assert!(leader.is_none(), "the flight moves to the commit");
+        assert!(
+            leader.is_none(),
+            "the flight moves to the commit ({status}, {disk_bytes})"
+        );
         assert!(!waiter.is_completed());
         assert_eq!(store.entry_count(), 0);
         match meanwhile {
@@ -778,20 +805,23 @@ async fn a_page_is_stored_after_its_reply_unless_it_was_purged_or_logged_out_mea
             _ => {}
         }
         after.run();
-        assert!(waiter.is_completed(), "{meanwhile}");
+        assert!(waiter.is_completed(), "{status} {meanwhile}");
         assert_eq!(
             store.entry_count(),
             u64::from(meanwhile == "nothing"),
-            "{meanwhile}"
+            "{status} {meanwhile}"
         );
-        assert_eq!(
-            matches!(
-                cache_lookup(&state, &ctx, &cc, None, false, None),
-                CacheOutcome::Hit(_)
-            ),
-            meanwhile == "nothing",
-            "{meanwhile}"
-        );
+        match cache_lookup(&state, &ctx, &cc, None, false, None) {
+            CacheOutcome::Hit(hit) if meanwhile == "nothing" => {
+                assert_eq!(hit.status(), status);
+                assert_eq!(
+                    hit.headers().contains_key(http::header::LOCATION),
+                    status == 301
+                );
+            }
+            CacheOutcome::Miss(_) if meanwhile != "nothing" => {}
+            _ => panic!("{status} {meanwhile}"),
+        }
         let idle = Duration::from_secs(1);
         assert!(state.publications.close_and_drain(idle).await);
         std::fs::remove_dir_all(root).unwrap();

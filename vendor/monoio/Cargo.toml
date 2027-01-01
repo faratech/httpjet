@@ -203,7 +203,6 @@ default = [
     "async-cancel",
     "bytes",
     "iouring",
-    "legacy",
     "macros",
     "utils",
 ]

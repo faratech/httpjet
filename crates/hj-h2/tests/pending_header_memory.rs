@@ -8,8 +8,11 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use hj_core::{Request, Response};
 use hj_h2::frame::{self, FrameHeader};
-use hj_h2::server::{Config, serve};
+use hj_h2::server::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod common;
+use common::serve;
 
 struct Counting;
 

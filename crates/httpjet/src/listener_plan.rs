@@ -445,7 +445,7 @@ mod tests {
 /// Certificate material prepared before worker ownership and acceptance begin.
 pub(crate) struct ListenerTlsConfig {
     pub(crate) tcp: Option<Arc<rustls::ServerConfig>>,
-    pub(crate) ktls: Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    pub(crate) ktls: Option<Arc<hj_tls::TlsConfigTemplate>>,
     pub(crate) quic: Option<Arc<rustls::ServerConfig>>,
     pub(crate) certificates: hj_tls::CertReloadHandle,
 }

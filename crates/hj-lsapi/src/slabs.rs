@@ -6,31 +6,16 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const MAX_READS: usize = 16;
-#[derive(Clone, Copy)]
-enum Capture {
-    Off,
-    First,
-    Predict,
-}
-
-fn capture() -> Capture {
-    static MODE: OnceLock<Capture> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("HJ_FILL_CHUNKS").as_deref() {
-        Ok("predict") => Capture::Predict,
-        Ok("1") => Capture::First,
-        Err(_) if cfg!(target_arch = "aarch64") => Capture::Predict,
-        _ => Capture::Off,
-    })
-}
-
+/// Whether a fill may keep slices of the read buffers instead of copying each frame:
+/// `HJ_FILL_CHUNKS=predict`, the default on AArch64, or `0`, the default elsewhere.
+/// `HJ_PUBLISH_SEGMENTS` needs it.
 #[inline]
 pub fn enabled() -> bool {
-    !matches!(capture(), Capture::Off)
-}
-
-/// Let the caller choose deferred copies for recurring oversize streams.
-pub fn predictive() -> bool {
-    matches!(capture(), Capture::Predict)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("HJ_FILL_CHUNKS") {
+        Ok(mode) => mode == "predict",
+        Err(_) => cfg!(target_arch = "aarch64"),
+    })
 }
 
 tokio::task_local! {

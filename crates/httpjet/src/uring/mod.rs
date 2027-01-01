@@ -209,23 +209,23 @@ impl CoreHandler {
         self.bridge.dispatch(req, ctx).await
     }
 
-    #[cfg(feature = "otel")]
-    async fn dispatch_h2(
-        &self,
-        ctx: &BridgeCtx,
+    /// A plain `fn`, so that the returned future holds the request only once.
+    fn dispatch_h2(
+        dispatch: Arc<(Self, BridgeCtx)>,
+        state: Arc<ServerState>,
         mut req: hj_core::Request,
         skip_memo_probe: bool,
         load: hj_h2::server::StreamLoad,
-    ) -> hj_core::Response {
-        let state = self.holder.load_full();
+    ) -> impl Future<Output = hj_core::Response> {
         #[cfg(feature = "otel")]
-        let trace = self.trace_request(&state, ctx, &mut req);
-        let future = async {
+        let trace = dispatch.0.trace_request(&state, &dispatch.1, &mut req);
+        let future = async move {
+            let (core, ctx) = dispatch.as_ref();
             let mut prepared_prefix = None;
             let mut fast_trace = None;
             let mut lsapi_resume = None;
             let mut _open = None;
-            match self
+            match core
                 .fast_local(
                     &state,
                     ctx,
@@ -251,16 +251,19 @@ impl CoreHandler {
             ctx.lsapi_resume = lsapi_resume;
             #[cfg(feature = "otel")]
             crate::otel::execution_path(false);
-            self.bridge.dispatch_response(req, ctx).await
+            core.bridge.dispatch_response(req, ctx).await
         };
         #[cfg(feature = "otel")]
-        if let Some(trace) = trace {
+        let future = async move {
+            let Some(trace) = trace else {
+                return future.await;
+            };
             let mut response = crate::otel::in_context(trace.context(), future).await;
             trace.response_head(response.status());
             trace.completion().attach(response.extensions_mut());
-            return response;
-        }
-        future.await
+            response
+        };
+        future
     }
 
     /// Thread-local (`!Send`) on-core fast path for H1/H2: includes direct
@@ -330,26 +333,6 @@ impl CoreHandler {
         }
         // A script request the on-core path already sent: the bridged dispatch finishes it.
         resume.map(|resume| FastLocal::Executed(resume, crate::pipeline::OpenPhp::enter()))
-    }
-
-    /// Synchronous (zero-LSAPI-I/O) on-core fast path for HTTP/3 and other
-    /// protocol engines that already hold a pinned `ServerState` generation
-    /// snapshot: serves static/cache/memo hits inline while offloading LSAPI
-    /// scripts to the bridged Tokio pool so QUIC cores stay uncontended.
-    pub(super) async fn fast_for_listener(
-        listener_name: &str,
-        st: &Arc<ServerState>,
-        ctx: &BridgeCtx,
-        req: &hj_core::Request,
-        skip_memo_probe: bool,
-    ) -> Option<hj_core::Response> {
-        crate::pipeline::fast_serve_uring(st, listener_name, ctx, req, skip_memo_probe)
-            .await
-            .map(|response| {
-                #[cfg(feature = "otel")]
-                crate::otel::execution_path(true);
-                hj_core::stamp_date(response)
-            })
     }
 }
 
@@ -430,6 +413,13 @@ pub(super) fn wait_for_worker_readiness(
 /// response that keeps producing keeps the full grace. Also bounds a lingering close
 /// still running when the signal arrives (#1036).
 const SHUTDOWN_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Once the shutdown signal arrives, how long a connection that has not sent a request yet
+/// may take for it. Its client cannot know that the listener is retiring, and the request is
+/// often in the socket already. Every step before the request (PROXY header, TLS handshake,
+/// first bytes) may take this long, so a silent peer holds the drain once. A connection that
+/// has been answered closes at the signal (#1034): its client must expect that.
+const FIRST_REQUEST_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Resolves [`SHUTDOWN_IDLE_GRACE`] after the shutdown signal.
 async fn shutdown_grace_elapsed(shutdown: &CancellationToken) {
@@ -543,9 +533,10 @@ async fn lingering_close<S>(
         }
         let deadline = std::time::Instant::now() + LINGER_TIME;
         let mut scratch = PooledReadScratch::take(8192);
+        let mut slot = write_watch::Slot::default();
         let mut discarded = 0usize;
         while discarded < LINGER_MAX_BYTES {
-            match read_before_deadline(stream, Some(deadline), &mut scratch).await {
+            match read_before_deadline(stream, Some(deadline), &mut scratch, &mut slot).await {
                 Ok(n) if n > 0 => discarded += n,
                 _ => break,
             }
@@ -554,6 +545,48 @@ async fn lingering_close<S>(
     monoio::select! {
         _ = discard => {}
         _ = shutdown_grace_elapsed(shutdown) => {}
+    }
+}
+
+/// Resolves once the peer has acknowledged everything written to this socket,
+/// or `TIOCOUTQ` stops reporting queued bytes.
+async fn send_queue_empty(fd: std::os::fd::RawFd) {
+    let mut wait = std::time::Duration::from_millis(1);
+    loop {
+        let mut queued: libc::c_int = 0;
+        // SAFETY: the caller's connection owns `fd`; TIOCOUTQ writes one `c_int`.
+        if unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut queued) } != 0 || queued <= 0 {
+            return;
+        }
+        monoio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Sets `SO_LINGER 0` on `fd` if dropped while armed, so abandoning a close-delimited
+/// HTTP/1.0 response mid-stream (at the drain limit in `connection_task::abandon_tasks`)
+/// resets the TCP socket instead of letting an orderly FIN pass a truncated reply off as
+/// whole.
+struct ResetOnDrop(Option<std::os::fd::RawFd>);
+
+impl ResetOnDrop {
+    fn new(fd: Option<std::os::fd::RawFd>) -> Self {
+        Self(fd)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        if let Some(fd) = self.0.take() {
+            // SAFETY: the connection task owns `stream` across this guard's lifetime, so
+            // Rust's drop order guarantees `fd` remains open until after this guard drops.
+            let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let _ = socket2::SockRef::from(&socket).set_linger(Some(std::time::Duration::ZERO));
+        }
     }
 }
 
@@ -567,6 +600,27 @@ async fn close_after_response<S>(
 ) where
     S: AsyncReadRent + AsyncWriteRent,
 {
+    if outcome.unmarked
+        && let Some(fd) = progress.slot.tcp_fd
+    {
+        // Whether the send queue drains or this task is abandoned at the drain limit,
+        // an orderly close would pass the part that was sent off as the whole response.
+        let _reset = ResetOnDrop::new(Some(fd));
+        // Flush any userspace TLS records into the kernel (without sending close_notify),
+        // then wait for the kernel send queue to drain before resetting. Setting SO_LINGER 0
+        // immediately would discard bytes already written: this response so far, and a whole
+        // earlier one that a pipelining client has not read yet.
+        let drain = async {
+            if stream.flush().await.is_ok() {
+                send_queue_empty(fd).await;
+            }
+        };
+        monoio::select! {
+            _ = monoio::time::timeout(LINGER_TIME, drain) => {}
+            _ = shutdown_grace_elapsed(shutdown) => {}
+        }
+        return;
+    }
     // Bytes already pipelined behind this request say more are in flight (#1036).
     if !outcome.failed && !input_drained {
         lingering_close(stream, shutdown, progress).await;
@@ -577,19 +631,31 @@ async fn close_after_response<S>(
     }
 }
 
+/// How long a worker thread with no access chunk may sleep. Two jobs have no wake of their
+/// own: a request to trim memory, which has no deadline, and a TLS worker that was let off
+/// its CPU, which goes home soon after its load ends. Nearby memo expiries are coalesced.
+fn housekeeping_wait(
+    next_expiry: Option<std::time::Instant>,
+    relaxed: bool,
+) -> std::time::Duration {
+    let most = std::time::Duration::from_secs(if relaxed { 2 } else { 30 });
+    next_expiry.map_or(most, |at| {
+        at.saturating_duration_since(std::time::Instant::now())
+            .clamp(std::time::Duration::from_millis(50), most)
+    })
+}
+
 /// Ship this worker thread's partial access chunks after traffic stops. The
 /// transport-specific thread-local guards keep one ticker per worker.
-/// Coalesce nearby retirements, keeping the existing trim check as a ceiling.
 async fn access_chunk_flush_ticker(
     shutdown: CancellationToken,
     mut placement: Option<tls_placement::Placement>,
 ) {
     loop {
-        let trim_tick = std::time::Duration::from_secs(2);
-        let wait = crate::pipeline::fast_memo::next_expiry().map_or(trim_tick, |at| {
-            at.saturating_duration_since(std::time::Instant::now())
-                .clamp(std::time::Duration::from_millis(50), trim_tick)
-        });
+        let wait = housekeeping_wait(
+            crate::pipeline::fast_memo::next_expiry(),
+            placement.as_ref().is_some_and(|p| p.relaxed()),
+        );
         monoio::select! {
             _ = shutdown.cancelled() => break,
             dirty = crate::pipeline::access_chunk_pending() => {
@@ -645,8 +711,8 @@ async fn accept_drain_loop<F, Fut>(
     let inflight = std::rc::Rc::new(std::cell::Cell::new(0usize));
     // (#349) One access-chunk flush ticker per WORKER THREAD (several accept
     // loops share a thread): ships this thread's partially-filled access-log
-    // chunks at latency bound even when traffic stops mid-chunk. It sleeps only
-    // while a chunk is pending — an idle core is never woken by it.
+    // chunks at latency bound even when traffic stops mid-chunk. An idle core is
+    // woken by it every 30 s (see `housekeeping_wait`).
     thread_local! {
         static CHUNK_TICKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -683,7 +749,14 @@ async fn accept_drain_loop<F, Fut>(
         // win that race even with a biased select. Transfer it before
         // taking a permit, starting TLS or polling any request bytes.
         let Some(state) = core.holder.load_for_accept() else {
-            transfer_accepted(&accept_stopped, stream);
+            // Without one it is closed: this generation's policy is no longer in force.
+            if accept_stopped.transfer(detach_accepted(stream)).is_some() {
+                tracing::warn!(
+                    core = core_idx,
+                    secure,
+                    "listener replaced and no successor takes its last connection; closing it"
+                );
+            }
             return ControlFlow::Break(());
         };
         let cap = state.server.tuning.max_connections;
@@ -729,6 +802,8 @@ async fn accept_drain_loop<F, Fut>(
     {
         place.open();
     }
+    // Accepted while the loop stops.
+    let mut late = Vec::new();
     let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     'accepting: loop {
         crate::memtrim::collect_if_requested_on_thread();
@@ -797,7 +872,7 @@ async fn accept_drain_loop<F, Fut>(
                     // while the successor starts consuming this accept queue.
                     canceller.cancel();
                     if let Ok((stream, _)) = next.await {
-                        transfer_accepted(&accept_stopped, stream);
+                        late.push(detach_accepted(stream));
                     }
                 }
                 break;
@@ -850,20 +925,25 @@ async fn accept_drain_loop<F, Fut>(
         accepts.cancel();
         while let Some(completion) = accepts.next().await {
             if let Ok(stream) = completion {
-                transfer_accepted(&accept_stopped, stream);
+                late.push(detach_accepted(stream));
             }
         }
     }
     drop(multi);
     drop(listener);
     if let Some(place) = &spread {
-        for moved in place.close() {
-            accept_stopped.transfer(moved.stream);
-        }
+        late.extend(place.close().map(|moved| moved.stream));
     }
     if let Some(queued) = raced {
-        for stream in queued.try_iter() {
-            accept_stopped.transfer(stream);
+        late.extend(queued.try_iter());
+    }
+    // These belong to the successor. Without one this generation still answers them.
+    for stream in late {
+        if let Some(stream) = accept_stopped.transfer(stream)
+            && let Ok(peer) = stream.peer_addr()
+            && let Ok(stream) = TcpStream::from_std(stream)
+        {
+            let _ = admit(stream, peer, None);
         }
     }
     accept_stopped.cancel();
@@ -915,12 +995,11 @@ fn accept_error_is_transient(e: &io::Error) -> bool {
     )
 }
 
-fn transfer_accepted(retirement: &worker_group::AcceptRetirement, stream: TcpStream) {
+fn detach_accepted(stream: TcpStream) -> std::net::TcpStream {
     use std::os::fd::{FromRawFd, IntoRawFd};
     // No read/write operation has been issued on a just-accepted stream. Taking
     // its sole fd owner detaches it from this monoio runtime before thread transfer.
-    let stream = unsafe { std::net::TcpStream::from_raw_fd(stream.into_raw_fd()) };
-    retirement.transfer(stream);
+    unsafe { std::net::TcpStream::from_raw_fd(stream.into_raw_fd()) }
 }
 
 /// Spawn the io_uring plaintext-HTTP transport: a cross-runtime bridge on the
@@ -1016,25 +1095,22 @@ pub(crate) static CPU_STEERING: std::sync::atomic::AtomicBool =
 pub(crate) static MULTISHOT_ACCEPT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// (#330) Ring-setup mode for every monoio runtime this transport builds
-/// (`--uring-ring legacy|coop|defer`).
-pub(crate) const RING_LEGACY: u8 = 0;
-pub(crate) const RING_COOP: u8 = 1;
-pub(crate) const RING_DEFER: u8 = 2;
-pub(crate) static RING_MODE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(RING_COOP);
+/// The setup of a serving ring. Without TASKRUN_FLAG the kernel does not say that completions wait
+/// for the next `io_uring_enter`, and `monoio::buf_ring::reap_completions` never fetches them.
+fn flagged_ring() -> io_uring::Builder {
+    let mut urb = io_uring::IoUring::builder();
+    urb.setup_single_issuer()
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .setup_submit_all();
+    urb
+}
 
-/// (#330) Build a per-core monoio io_uring runtime with the configured ring
-/// setup. `coop` (default) = COOP_TASKRUN (completion task work runs on the
-/// thread's own kernel transitions instead of via IPI — monoio re-enters the
-/// kernel every park, so the work is never starved) + SUBMIT_ALL (an early
-/// failed SQE no longer stops the batch), at monoio's default ring size.
-/// `defer` additionally sets SINGLE_ISSUER + DEFER_TASKRUN (experiment-only:
-/// completions then run ONLY inside this thread's enter; monoio's cross-thread
-/// waker is eventfd-based so no foreign thread touches the ring, but this
-/// stays opt-in until soaked). A kernel or rlimit that rejects the flagged
-/// build falls back to a plain default ring (warned once) so ring tuning can
-/// never cost availability.
+/// (#330) Build a per-core monoio io_uring runtime: COOP_TASKRUN (completion task work runs on
+/// the thread's own kernel transitions instead of via IPI — monoio re-enters the kernel every
+/// park, so the work is never starved) + SUBMIT_ALL (an early failed SQE no longer stops the
+/// batch), at monoio's default ring size. A kernel or rlimit that rejects the flagged build
+/// falls back to a plain default ring (warned once) so ring tuning can never cost availability.
 ///
 /// RING SIZE NEVER MOVES (#345): ring memory is charged against
 /// RLIMIT_MEMLOCK for an unprivileged user — prod runs as nobody under the
@@ -1044,62 +1120,19 @@ pub(crate) static RING_MODE: std::sync::atomic::AtomicU8 =
 /// hits kept serving (on-core fast path) while every bridged request 502'd,
 /// and readiness then took the process down. The build below therefore always
 /// uses monoio's default 1024 entries.
-/// H3-specific core runtime builder: honors `HJ_H3_RING=defer` to test
-/// `IORING_SETUP_DEFER_TASKRUN` independently of TCP rings (coupled with
-/// `IORING_SQ_TASKRUN` handling in `monoio::buf_ring::reap_completions`).
-pub(crate) fn build_h3_core_runtime()
--> std::io::Result<monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>> {
-    if std::env::var("HJ_H3_RING").is_ok_and(|v| v.eq_ignore_ascii_case("defer")) {
-        if let Ok(rt) = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(flagged_ring(true))
-            .enable_timer()
-            .build()
-        {
-            return Ok(rt);
-        }
-    }
-    build_core_runtime()
-}
-
-/// The setup of a serving ring. Without TASKRUN_FLAG the kernel does not say that completions wait
-/// for the next `io_uring_enter`, and `monoio::buf_ring::reap_completions` never fetches them.
-fn flagged_ring(defer: bool) -> io_uring::Builder {
-    let mut urb = io_uring::IoUring::builder();
-    urb.setup_single_issuer()
-        .setup_coop_taskrun()
-        .setup_taskrun_flag()
-        .setup_submit_all();
-    if defer {
-        urb.setup_defer_taskrun();
-    }
-    urb
-}
-
 pub(crate) fn build_core_runtime()
 -> std::io::Result<monoio::Runtime<monoio::time::TimeDriver<monoio::IoUringDriver>>> {
-    let mode = RING_MODE.load(std::sync::atomic::Ordering::Relaxed);
-    if mode == RING_DEFER {
-        if let Ok(rt) = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(flagged_ring(true))
-            .enable_timer()
-            .build()
-        {
-            return Ok(rt);
-        }
-    }
-    if mode != RING_LEGACY {
-        match monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-            .uring_builder(flagged_ring(false))
-            .enable_timer()
-            .build()
-        {
-            Ok(rt) => return Ok(rt),
-            Err(error) => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
-                    tracing::warn!(%error, mode, "uring: flagged ring build rejected; using plain default rings");
-                });
-            }
+    match monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .uring_builder(flagged_ring())
+        .enable_timer()
+        .build()
+    {
+        Ok(rt) => return Ok(rt),
+        Err(error) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(%error, "uring: flagged ring build rejected; using plain default rings");
+            });
         }
     }
     monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
@@ -1196,20 +1229,10 @@ fn set_thread_slice(slice: ServingSlice) -> std::io::Result<Option<std::time::Du
     Ok(Some(std::time::Duration::from_nanos(nanos)))
 }
 
-/// `HJ_PIPELINE_SLICE_US`: the slice of the pipeline runtime's workers in microseconds, 0 for the
-/// kernel's own. Unset, 15/16 of the kernel's: short enough to preempt a PHP worker, long enough
-/// for a serving thread (7/8) to preempt them.
-fn pipeline_slice(value: Option<&str>, kernel: u64) -> u64 {
-    let value = value.unwrap_or_default().trim();
-    match value.parse::<u32>() {
-        Ok(us) => u64::from(us) * 1000,
-        Err(_) => {
-            if !value.is_empty() {
-                tracing::warn!(value, "HJ_PIPELINE_SLICE_US is not a number; ignored");
-            }
-            kernel / 16 * 15
-        }
-    }
+/// The slice of the pipeline runtime's workers: 15/16 of the kernel's, short enough to preempt a
+/// PHP worker, long enough for a serving thread (7/8) to preempt them.
+fn pipeline_slice(kernel: u64) -> u64 {
+    kernel / 16 * 15
 }
 
 /// Give a worker of the pipeline runtime its slice, once per thread. For the runtime's park hook:
@@ -1219,14 +1242,12 @@ pub(crate) fn place_pipeline_worker() {
     thread_local! {
         static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if PLACED.replace(true) {
         return;
     }
-    let value = VALUE.get_or_init(|| std::env::var("HJ_PIPELINE_SLICE_US").ok());
     let placed = thread_slice_attr().and_then(|attr| {
         let Some(attr) = attr else { return Ok(()) };
-        match pipeline_slice(value.as_deref(), attr.sched_runtime) {
+        match pipeline_slice(attr.sched_runtime) {
             0 => Ok(()),
             nanos => write_thread_slice(attr, nanos),
         }
@@ -1580,10 +1601,6 @@ fn build_pipeline_bridge(
                 .unwrap_or_else(|| view.load_full());
             let lname = lname.clone();
             async move {
-                state.telemetry.dequeued_at(ctx.queued_at.take(), ctx.proto);
-                if !req.extensions().is_empty() {
-                    state.telemetry.dequeued(&mut req, ctx.proto);
-                }
                 if ctx.proto == Proto::Http3 {
                     crate::pipeline::h3_pages::dequeue(&mut req);
                 }
@@ -1598,10 +1615,7 @@ fn build_pipeline_bridge(
                     t.dequeued();
                 }
                 let mut response = hj_core::timing::Trace::scope(sample.clone(), async move {
-                    // H1 already calls the same helper before bridging so it can retain
-                    // its historical refusal/connection semantics. H2/H3 arrive here
-                    // as one lease-backed full body; a second H1 pass is a no-op after
-                    // successful decoding removed Content-Encoding. Keep the decoder
+                    // Every protocol hands over one lease-backed full body. Keep the decoder
                     // future out of the common bridge task entirely: its codec state is
                     // large, while an allocation on the explicitly encoded path is both
                     // bounded and negligible beside decompression.
@@ -1790,7 +1804,7 @@ pub(crate) fn spawn_uring_https(
     workers: usize,
     tls_config: Arc<rustls::ServerConfig>,
     client_auth: ClientAuth,
-    ktls_template: Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    ktls_template: Option<Arc<hj_tls::TlsConfigTemplate>>,
     inherited: Option<Vec<std::net::TcpListener>>,
     admission: bridge::BridgeAdmission,
     binding: ListenerBinding,
@@ -1819,8 +1833,7 @@ pub(crate) fn spawn_uring_https(
     for (core_i, (std_listener, spread)) in listeners.into_iter().zip(places).enumerate() {
         let core = core.clone();
         let active_conns = active_conns.clone();
-        let acceptor =
-            monoio_rustls::TlsAcceptor::from(tls_config.clone()).with_owned_ciphertext_writes(true);
+        let acceptor = monoio_rustls::TlsAcceptor::from(tls_config.clone());
         let ktls_template = ktls_template.clone();
         let ready = ready_tx.clone();
         let activation = group.activation_gate();
@@ -1933,6 +1946,21 @@ impl CoreShutdown {
         }
     }
 
+    /// When a connection stops waiting for a request: at the shutdown signal, or up to
+    /// [`FIRST_REQUEST_GRACE`] later while `requested` says it has not sent one yet. Poll it
+    /// after the read, so that a request already in the socket wins.
+    async fn request_wait_over(&self, requested: impl Fn() -> bool) {
+        self.cancelled().await;
+        let mut grace = std::pin::pin!(monoio::time::sleep(FIRST_REQUEST_GRACE));
+        std::future::poll_fn(|cx| {
+            if requested() {
+                return std::task::Poll::Ready(());
+            }
+            grace.as_mut().poll(cx)
+        })
+        .await
+    }
+
     #[inline]
     pub(crate) fn token(&self) -> CancellationToken {
         self.0.token.clone()
@@ -2032,7 +2060,7 @@ fn per_core_https(
     core: CoreHandler,
     acceptor: monoio_rustls::TlsAcceptor,
     client_auth: ClientAuth,
-    ktls_template: Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    ktls_template: Option<Arc<hj_tls::TlsConfigTemplate>>,
     shutdown: CancellationToken,
     _active_conns: Arc<std::sync::atomic::AtomicU64>,
     ready: WorkerReadyTx,
@@ -2063,8 +2091,8 @@ fn per_core_https(
                 return;
             }
         };
-        if ready.send(Ok(())).is_err() || !activation.wait().await {
-            activation.retire_unstarted(accept_stopped, monoio::time::sleep(URING_DRAIN_GRACE)).await;
+        let started = ready.send(Ok(())).is_ok() && activation.wait().await;
+        if !started && !activation.must_retire(monoio::time::sleep(URING_DRAIN_GRACE)).await {
             directio::clear_tcp_buf_ring();
             return;
         }
@@ -2092,7 +2120,7 @@ async fn handle_tls_bridged(
     core: CoreHandler,
     acceptor: monoio_rustls::TlsAcceptor,
     client_auth: ClientAuth,
-    ktls_template: Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    ktls_template: Option<Arc<hj_tls::TlsConfigTemplate>>,
     shutdown: impl Into<CoreShutdown>,
     binding: ListenerBinding,
 ) {
@@ -2106,10 +2134,7 @@ async fn handle_tls_bridged(
         Some(t) => {
             let kl = Arc::new(ktls::ConnKeyLog::default());
             match t.server_config_with_key_log(kl.clone()) {
-                Ok(cfg) => (
-                    monoio_rustls::TlsAcceptor::from(cfg).with_owned_ciphertext_writes(true),
-                    Some(kl),
-                ),
+                Ok(cfg) => (monoio_rustls::TlsAcceptor::from(cfg), Some(kl)),
                 Err(e) => {
                     tracing::warn!(error = %e, %peer, "uring ktls: per-connection config build failed; closing");
                     return;
@@ -2125,34 +2150,10 @@ async fn handle_tls_bridged(
     // (Tier 2) PROXY protocol: read the header from the raw stream and override the
     // peer address before the TLS handshake. Fail-closed: no header = close.
     if binding.proxy_protocol {
-        if !state
-            .router
-            .proxy_sender_allowed(&core.listener_name, peer.ip())
-        {
-            tracing::debug!(%peer, "proxy_protocol: unauthorized transport peer; closing");
+        let Some(client) = proxied_peer(&mut stream, &core, &state, peer, &shutdown).await else {
             return;
-        }
-        let header = monoio::select! {
-            header = proxy_protocol::reader::read_and_strip(
-                &mut stream,
-                state.serve_config.header_read_timeout,
-            ) => header,
-            _ = shutdown.cancelled() => return,
         };
-        match header {
-            Ok(Some(h)) => {
-                if let Some(src) = h.src {
-                    tracing::debug!(real_peer = %src, "proxy_protocol: peer overridden");
-                    peer = src;
-                } else {
-                    tracing::debug!(%peer, "proxy_protocol: peer preserved by LOCAL/UNKNOWN");
-                }
-            }
-            _ => {
-                tracing::debug!(%peer, "proxy_protocol: missing/malformed header; closing");
-                return;
-            }
-        }
+        peer = client;
     }
     let handshake_timeout = state.serve_config.header_read_timeout;
     let handshake = async {
@@ -2177,14 +2178,13 @@ async fn handle_tls_bridged(
             },
         }
     };
-    // (#1034) No request exists before the handshake completes: the shutdown signal
-    // closes the connection instead of letting a silent peer hold the drain.
     let mut tls = monoio::select! {
+        biased;
         tls = handshake => match tls {
             Some(tls) => tls,
             None => return,
         },
-        _ = shutdown.cancelled() => {
+        _ = shutdown.request_wait_over(|| false) => {
             tracing::debug!(%peer, "uring tls: shutdown before the handshake completed; closing");
             return;
         }
@@ -2260,7 +2260,6 @@ async fn handle_tls_bridged(
         tls: tls_params,
         request_generation: None,
         prepared_prefix: None,
-        queued_at: None,
         trace: None,
         lsapi_resume: None,
         response_budget: bridge::connection_response_budget(),
@@ -2286,84 +2285,158 @@ async fn handle_tls_bridged(
                     return;
                 }
             };
+            let peer_closed = match tls.session_mut().process_new_packets() {
+                Ok(state) => state.peer_has_closed(),
+                Err(e) => {
+                    tracing::debug!(error = %e, %peer, "uring ktls: post-handshake state failed");
+                    return;
+                }
+            };
             match (drained, kl.secrets(), suite) {
                 (false, _, _) => {
                     tracing::debug!(%peer, "uring ktls: partial record buffered; serving via userspace TLS")
                 }
                 (true, Some((rx, tx)), Some(suite)) => {
-                    // kTLS needs ownership of the raw socket and rustls connection to
-                    // extract traffic secrets. Keep this destructive split confined to
-                    // the committed kernel-TLS path; every userspace fallback retains
-                    // the adapter's raw-ciphertext read-ahead via `map_io` below.
-                    let (io, session) = tls.into_parts();
-                    use std::os::fd::AsRawFd;
-                    let fd = io.as_raw_fd();
-                    // Read the true post-handshake record sequence for each direction (tickets
-                    // already emitted advance TX; drained pipelined app-data advances RX) so the
-                    // kernel keys are programmed at the right sequence. Consumes `session` —
-                    // only on the committed kTLS path (the userspace fallback never extracts).
-                    let (rx_seq, tx_seq) = match session.dangerous_extract_secrets() {
-                        // A KeyUpdate processed during the handshake leaves rustls on keys
-                        // the key log never recorded; the split already consumed the
-                        // session, so close rather than program the kernel wrongly (#717).
-                        Ok(s)
-                            if ![(&s.rx.1, &rx), (&s.tx.1, &tx)]
-                                .iter()
-                                .all(|(cur, logged)| {
-                                    ktls::traffic_key_iv(cur).is_some_and(|(k, iv)| {
-                                        ktls::secret_derives(suite, logged, k, iv)
-                                    })
-                                }) =>
-                        {
-                            tracing::debug!(%peer, "uring ktls: traffic keys rotated during handshake; closing");
-                            return;
-                        }
-                        Ok(s) => (s.rx.0, s.tx.0),
-                        Err(e) => {
-                            tracing::warn!(error = %e, %peer, "uring ktls: secret extraction failed; closing");
-                            return;
-                        }
-                    };
-                    match ktls::into_ktls_stream(io, suite, rx, rx_seq, tx, tx_seq) {
-                        Ok(ks) => {
-                            match proto {
-                                Proto::Http2 => {
-                                    // Route every H2 write through KtlsWriteHalf so its
-                                    // rekey gate serializes TX submission with a peer
-                                    // KeyUpdate. The direct-fd writev shortcut bypasses
-                                    // that gate and must not be used on kTLS streams.
-                                    serve_h2_bridged(
-                                        ks,
-                                        prefix,
-                                        ctx,
-                                        core,
-                                        shutdown.token(),
-                                        None,
-                                        None,
-                                    )
-                                    .await
-                                }
-                                _ => {
-                                    let mut ktls_ctx = ctx;
-                                    ktls_ctx.direct_file_egress = true;
-                                    handle_h1_bridged(
-                                        ks,
-                                        prefix,
-                                        ktls_ctx,
-                                        core,
-                                        shutdown,
-                                        Some(fd),
-                                    )
-                                    .await
-                                }
+                    // `TlsAcceptor::accept` defers TLS 1.3 `NewSessionTicket` flushes so
+                    // userspace TLS can coalesce them with the first response. Kernel TLS
+                    // cannot extract secrets while `sendable_tls` is non-empty, so flush
+                    // all pending TLS records now under the handshake timeout and shutdown
+                    // bounds before splitting the stream.
+                    if tls.session().wants_write() {
+                        let flush = async {
+                            match handshake_timeout {
+                                Some(d) => match monoio::time::timeout(d, tls.flush_staged()).await
+                                {
+                                    Ok(Ok(())) => true,
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(
+                                            error = %e,
+                                            %peer,
+                                            "uring ktls: flushing post-handshake records failed; closing"
+                                        );
+                                        false
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(
+                                            %peer,
+                                            "uring ktls: flushing post-handshake records timed out; closing"
+                                        );
+                                        false
+                                    }
+                                },
+                                None => match tls.flush_staged().await {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            error = %e,
+                                            %peer,
+                                            "uring ktls: flushing post-handshake records failed; closing"
+                                        );
+                                        false
+                                    }
+                                },
                             }
+                        };
+                        let flushed = monoio::select! {
+                            biased;
+                            ok = flush => ok,
+                            _ = shutdown.request_wait_over(|| false) => {
+                                tracing::debug!(
+                                    %peer,
+                                    "uring ktls: shutdown while flushing post-handshake records; closing"
+                                );
+                                false
+                            }
+                        };
+                        if !flushed {
                             return;
                         }
-                        // `io` was consumed by the upgrade attempt — cannot fall back to
-                        // userspace, so close (a TLS client must never get plaintext).
-                        Err(e) => {
-                            tracing::warn!(error = %e, %peer, fd, "uring ktls: fd upgrade failed; closing connection");
-                            return;
+                    }
+                    // Verify cipher suite support and attach `TCP_ULP = "tls"` before the
+                    // destructive `into_parts()` split. Linux rejects `TCP_ULP` with `ENOTCONN`
+                    // when the peer already half-closed (`TCP_CLOSE_WAIT`), so checking here
+                    // preserves `tls` for a lossless userspace TLS fallback instead of dropping
+                    // a pipelined request.
+                    if !ktls::supports_suite(suite) {
+                        tracing::debug!(
+                            %peer,
+                            suite = ?suite.suite(),
+                            "uring ktls: unsupported TLS 1.3 suite; serving via userspace TLS"
+                        );
+                    } else if let Err(e) = ktls::enable_tcp_ulp(tcp_fd) {
+                        tracing::debug!(
+                            error = %e,
+                            %peer,
+                            fd = tcp_fd,
+                            "uring ktls: TCP_ULP unavailable; serving via userspace TLS"
+                        );
+                    } else {
+                        // kTLS needs ownership of the raw socket and rustls connection to
+                        // extract traffic secrets. Keep this destructive split confined to
+                        // the committed kernel-TLS path; every userspace fallback retains
+                        // the adapter's raw-ciphertext read-ahead via `map_io` below.
+                        let (io, session) = tls.into_parts();
+                        use std::os::fd::AsRawFd;
+                        let fd = io.as_raw_fd();
+                        // Read the true post-handshake record sequence for each direction (tickets
+                        // already emitted advance TX; drained pipelined app-data advances RX) so the
+                        // kernel keys are programmed at the right sequence. Consumes `session` —
+                        // only on the committed kTLS path (the userspace fallback never extracts).
+                        let (rx_seq, tx_seq) = match session.dangerous_extract_secrets() {
+                            // A KeyUpdate processed during the handshake leaves rustls on keys
+                            // the key log never recorded; the split already consumed the
+                            // session, so close rather than program the kernel wrongly (#717).
+                            Ok(s)
+                                if ![(&s.rx.1, &rx), (&s.tx.1, &tx)].iter().all(
+                                    |(cur, logged)| {
+                                        ktls::traffic_key_iv(cur).is_some_and(|(k, iv)| {
+                                            ktls::secret_derives(suite, logged, k, iv)
+                                        })
+                                    },
+                                ) =>
+                            {
+                                tracing::debug!(%peer, "uring ktls: traffic keys rotated during handshake; closing");
+                                return;
+                            }
+                            Ok(s) => (s.rx.0, s.tx.0),
+                            Err(e) => {
+                                tracing::warn!(error = %e, %peer, "uring ktls: secret extraction failed; closing");
+                                return;
+                            }
+                        };
+                        match ktls::into_ktls_stream(io, suite, rx, rx_seq, tx, tx_seq, peer_closed)
+                        {
+                            Ok(ks) => {
+                                observe_ktls_upgrade();
+                                match proto {
+                                    Proto::Http2 => {
+                                        // KtlsWriteHalf's rekey gate serializes TX
+                                        // submission with a peer KeyUpdate.
+                                        serve_h2_bridged(ks, prefix, ctx, core, shutdown, None)
+                                            .await
+                                    }
+                                    _ => {
+                                        let mut ktls_ctx = ctx;
+                                        ktls_ctx.direct_file_egress = true;
+                                        handle_h1_bridged(
+                                            ks,
+                                            prefix,
+                                            ktls_ctx,
+                                            core,
+                                            shutdown,
+                                            Some(fd),
+                                        )
+                                        .await
+                                    }
+                                }
+                                return;
+                            }
+                            // `io` was consumed by the upgrade attempt — cannot fall back to
+                            // userspace, so close (a TLS client must never get plaintext).
+                            Err(e) => {
+                                tracing::warn!(error = %e, %peer, fd, "uring ktls: fd upgrade failed; closing connection");
+                                return;
+                            }
                         }
                     }
                 }
@@ -2388,22 +2461,11 @@ async fn handle_tls_bridged(
             let progress = hj_h2::server::WireProgress::default();
             let mut stream =
                 tls.map_io(|io| directio::DirectWriteSocket::new(io, progress.clone()));
-            stream.enable_owned_ciphertext_writes();
             stream.session_mut().set_buffer_limit(Some(256 * 1024));
-            serve_h2_bridged(
-                stream,
-                prefix,
-                ctx,
-                core,
-                shutdown.token(),
-                None,
-                Some(progress),
-            )
-            .await
+            serve_h2_bridged(stream, prefix, ctx, core, shutdown, Some(progress)).await
         }
         _ => {
             let mut stream = tls.map_io(directio::H1DirectWriteSocket::new);
-            stream.enable_owned_ciphertext_writes();
             stream.session_mut().set_buffer_limit(Some(68 * 1024));
             handle_h1_bridged(stream, prefix, ctx, core, shutdown, None).await
         }
@@ -2443,8 +2505,8 @@ fn per_core_bridged(
                 return;
             }
         };
-        if ready.send(Ok(())).is_err() || !activation.wait().await {
-            activation.retire_unstarted(accept_stopped, monoio::time::sleep(URING_DRAIN_GRACE)).await;
+        let started = ready.send(Ok(())).is_ok() && activation.wait().await;
+        if !started && !activation.must_retire(monoio::time::sleep(URING_DRAIN_GRACE)).await {
             return;
         }
         tracing::info!(core = core_idx, "uring serve: per-core runtime serving (H1/h2c → real pipeline)");
@@ -2483,8 +2545,8 @@ fn release_intake_capacity(acc: &mut Vec<u8>) {
 /// Only move the buffered prefix of a large incomplete body. Keeping the
 /// parsed head can double a power-of-two allocation and make extraction
 /// shift the entire payload. Never compact a complete, pipelined message.
-fn start_fixed_body(acc: &mut Vec<u8>, head: usize, len: usize, compact: bool) -> usize {
-    if compact && head <= acc.len() && acc.len() - head < len {
+fn start_fixed_body(acc: &mut Vec<u8>, head: usize, len: usize) -> usize {
+    if head <= acc.len() && acc.len() - head < len {
         acc.drain(..head);
         0
     } else {
@@ -2545,10 +2607,50 @@ unsafe impl monoio::buf::IoBufMut for AppendReadBuf {
     }
 }
 
+/// The client of a connection on a PROXY protocol listener: the address its header names, or
+/// the transport peer for LOCAL and UNKNOWN. `None` closes the connection: this peer may not
+/// send the header, or the header is missing or malformed.
+async fn proxied_peer<S>(
+    stream: &mut S,
+    core: &CoreHandler,
+    state: &ServerState,
+    peer: SocketAddr,
+    shutdown: &CoreShutdown,
+) -> Option<SocketAddr>
+where
+    S: monoio::io::AsyncReadRent,
+{
+    if !state
+        .router
+        .proxy_sender_allowed(&core.listener_name, peer.ip())
+    {
+        tracing::debug!(%peer, "proxy_protocol: unauthorized transport peer; closing");
+        return None;
+    }
+    let header = monoio::select! {
+        biased;
+        header = proxy_protocol::reader::read_and_strip(
+            stream,
+            state.serve_config.header_read_timeout,
+        ) => header,
+        _ = shutdown.request_wait_over(|| false) => return None,
+    };
+    let Ok(Some(header)) = header else {
+        tracing::debug!(%peer, "proxy_protocol: missing/malformed header; closing");
+        return None;
+    };
+    match header.src {
+        Some(client) => tracing::debug!(real_peer = %client, "proxy_protocol: peer overridden"),
+        None => tracing::debug!(%peer, "proxy_protocol: peer preserved by LOCAL/UNKNOWN"),
+    }
+    Some(header.src.unwrap_or(peer))
+}
+
 async fn read_append_timeout<S>(
     stream: &mut S,
     timeout: Option<std::time::Duration>,
     acc: &mut Vec<u8>,
+    slot: &mut write_watch::Slot,
 ) -> io::Result<usize>
 where
     S: monoio::io::AsyncReadRent,
@@ -2557,52 +2659,9 @@ where
         acc.reserve(8192);
     }
     let buf = AppendReadBuf(std::mem::take(acc));
-    match timeout {
-        Some(d) if d < std::time::Duration::from_secs(1) => {
-            match monoio::time::timeout(d, stream.read(buf)).await {
-                Ok((Ok(n), AppendReadBuf(b))) => {
-                    *acc = b;
-                    Ok(n)
-                }
-                Ok((Err(e), _)) => Err(e),
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "read timed out")),
-            }
-        }
-        Some(d) => {
-            let mut deadline: Option<write_watch::Deadline> = None;
-            let mut read_fut = std::pin::pin!(stream.read(buf));
-            let res = std::future::poll_fn(|cx| {
-                if let std::task::Poll::Ready(out) = read_fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready(Ok(out));
-                }
-                let dl = deadline.get_or_insert_with(|| {
-                    write_watch::Deadline::new(write_watch::coarse_now() + d)
-                });
-                if dl.expired() {
-                    return std::task::Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "read timed out",
-                    )));
-                }
-                dl.arm(cx.waker());
-                std::task::Poll::Pending
-            })
-            .await;
-            match res {
-                Ok((Ok(n), AppendReadBuf(b))) => {
-                    *acc = b;
-                    Ok(n)
-                }
-                Ok((Err(e), _)) => Err(e),
-                Err(e) => Err(e),
-            }
-        }
-        None => {
-            let (res, AppendReadBuf(b)) = stream.read(buf).await;
-            *acc = b;
-            res
-        }
-    }
+    let (n, AppendReadBuf(buf)) = read_within(stream, timeout, buf, slot).await?;
+    *acc = buf;
+    Ok(n)
 }
 
 /// Shared plaintext connection preface sniffer: handles optional PROXY protocol
@@ -2623,33 +2682,11 @@ where
     // (Tier 2) PROXY protocol on a PLAINTEXT listener: strip the header (fail-closed)
     // and override the peer BEFORE the H1/h2c discriminator reads the first bytes.
     if binding.proxy_protocol {
-        if !state
-            .router
-            .proxy_sender_allowed(&core.listener_name, peer.ip())
-        {
-            tracing::debug!(%peer, "proxy_protocol: unauthorized transport peer; closing");
-            return None;
-        }
-        let header = monoio::select! {
-            header = proxy_protocol::reader::read_and_strip(stream, header_read_timeout) => header,
-            _ = shutdown.cancelled() => return None,
-        };
-        match header {
-            Ok(Some(h)) => {
-                if let Some(src) = h.src {
-                    tracing::debug!(real_peer = %src, "proxy_protocol: peer overridden");
-                    peer = src;
-                } else {
-                    tracing::debug!(%peer, "proxy_protocol: peer preserved by LOCAL/UNKNOWN");
-                }
-            }
-            _ => {
-                tracing::debug!(%peer, "proxy_protocol: missing/malformed header; closing");
-                return None;
-            }
-        }
+        peer = proxied_peer(stream, core, &state, peer, shutdown).await?;
     }
     let mut acc = PooledReadScratch::take(8192);
+    let mut read_slot = write_watch::Slot::default();
+    let mut wait_over = std::pin::pin!(shutdown.request_wait_over(|| false));
     let is_h2 = loop {
         let n = acc.len().min(H2_PREFACE.len());
         if acc[..n] != H2_PREFACE[..n] {
@@ -2666,10 +2703,10 @@ where
             tracing::debug!(%peer, "uring h1: preface read timed out");
             return None;
         }
-        // (#1034) Nothing has been requested yet; the shutdown signal closes.
         let read = monoio::select! {
-            read = read_append_timeout(stream, remaining, &mut acc) => read,
-            _ = shutdown.cancelled() => return None,
+            biased;
+            read = read_append_timeout(stream, remaining, &mut acc, &mut read_slot) => read,
+            _ = wait_over.as_mut() => return None,
         };
         match read {
             Ok(n) if n > 0 => {}
@@ -2701,16 +2738,7 @@ async fn handle_tcp_conn_bridged(
         ctx.tcp_fd = tcp_fd;
         let progress = hj_h2::server::WireProgress::default();
         let stream = directio::DirectWriteSocket::new(stream, progress.clone());
-        serve_h2_bridged(
-            stream,
-            acc,
-            ctx,
-            core,
-            shutdown.token(),
-            None,
-            Some(progress),
-        )
-        .await;
+        serve_h2_bridged(stream, acc, ctx, core, shutdown, Some(progress)).await;
     } else {
         let mut ctx = BridgeCtx::plain(peer, local, Proto::Http1);
         ctx.tcp_fd = tcp_fd;
@@ -2753,7 +2781,7 @@ async fn handle_conn_bridged<S>(
             BridgeCtx::plain(peer, local, Proto::Http2)
         };
         ctx.tcp_fd = tcp_fd;
-        serve_h2_bridged(stream, acc, ctx, core, shutdown.token(), None, None).await;
+        serve_h2_bridged(stream, acc, ctx, core, shutdown, None).await;
     } else {
         let mut ctx = if peer_unix {
             BridgeCtx::unix(local, Proto::Http1)
@@ -2840,8 +2868,7 @@ async fn serve_h2_bridged<S>(
     prefix: Vec<u8>,
     ctx: BridgeCtx,
     core: CoreHandler,
-    shutdown: CancellationToken,
-    ktls_fd: Option<i32>,
+    shutdown: CoreShutdown,
     progress: Option<hj_h2::server::WireProgress>,
 ) where
     S: monoio::io::AsyncReadRent + monoio::io::AsyncWriteRent + monoio::io::Splitable + 'static,
@@ -2897,16 +2924,24 @@ async fn serve_h2_bridged<S>(
     // Fast responses borrow the TLS and peer metadata. Only the bridged
     // request needs its own context to carry the selected application snapshot.
     let dispatch = Arc::new((core, ctx));
-    let h2_memo_probed_miss = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[derive(Default)]
+    struct Seen {
+        memo_miss: std::sync::atomic::AtomicBool,
+        request: std::sync::atomic::AtomicBool,
+    }
+    let seen = Arc::new(Seen::default());
     if crate::pipeline::fast_memo::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         let probe_dispatch = Arc::clone(&dispatch);
         let replay_metrics = dispatch.0.holder.load().telemetry.clone();
         h2_cfg.replay_observer = Some(hj_h2::server::ReplayObserver(Arc::new(
             move |start, len| replay_metrics.replay_path(hj_core::Proto::Http2, start, len),
         )));
-        let probe_miss_flag = Arc::clone(&h2_memo_probed_miss);
+        let probe_seen = Arc::clone(&seen);
         h2_cfg.borrowed_memo_probe = Some(hj_h2::server::BorrowedMemoProbe(Arc::new(
             move |head, visit| {
+                probe_seen
+                    .request
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 let (core, ctx) = probe_dispatch.as_ref();
                 // A declined read-only probe grants nothing. Use a lock-free
                 // Guard (`load()`) to avoid an atomic Arc clone+drop per stream.
@@ -2930,10 +2965,11 @@ async fn serve_h2_bridged<S>(
                 // Only skip the second memo probe when `MEMO` was actually probed
                 // and missed; declines (e.g. `If-None-Match` 304s, redirects,
                 // bandwidth-capped or hint-suppressed responses) must still probe
-                // `fast_memo` inside `fast_serve_inner`. Avoid touching the heap
-                // `Arc<AtomicBool>` on hits or bypasses.
+                // `fast_memo` inside `fast_serve_inner`.
                 if outcome == crate::pipeline::BorrowedMemoOutcome::Missed {
-                    probe_miss_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    probe_seen
+                        .memo_miss
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 outcome == crate::pipeline::BorrowedMemoOutcome::Hit
             },
@@ -2958,76 +2994,42 @@ async fn serve_h2_bridged<S>(
             },
         )));
     }
-    let h2_state_cache = std::rc::Rc::new(std::cell::RefCell::new(dispatch.0.holder.local_cache()));
-    #[allow(unused_mut)]
-    let service = move |mut req: hj_core::Request, load| {
-        let dispatch = Arc::clone(&dispatch);
+    let h2_state_cache = std::cell::RefCell::new(dispatch.0.holder.local_cache());
+    let service_seen = Arc::clone(&seen);
+    let service = move |req: hj_core::Request, load| {
+        let seen = &service_seen;
+        seen.request
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // Single-threaded monoio connection: plain Relaxed load avoids `xchg`
         // on streams that didn't miss `borrowed_memo_probe`.
-        let skip_memo_probe = if h2_memo_probed_miss.load(std::sync::atomic::Ordering::Relaxed) {
-            h2_memo_probed_miss.store(false, std::sync::atomic::Ordering::Relaxed);
+        let skip_memo_probe = if seen.memo_miss.load(std::sync::atomic::Ordering::Relaxed) {
+            seen.memo_miss
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             true
         } else {
             false
         };
-        #[cfg(feature = "otel")]
-        {
-            let _ = &h2_state_cache;
-            async move {
-                let (core, ctx) = dispatch.as_ref();
-                core.dispatch_h2(ctx, req, skip_memo_probe, load).await
-            }
-        }
-        #[cfg(not(feature = "otel"))]
-        {
-            let state_cache = std::rc::Rc::clone(&h2_state_cache);
-            async move {
-                let (core, ctx) = dispatch.as_ref();
-                let state = Arc::clone(state_cache.borrow_mut().get(&core.holder));
-                let mut prepared_prefix = None;
-                let mut fast_trace = None;
-                let mut lsapi_resume = None;
-                let mut _open = None;
-                match core
-                    .fast_local(
-                        &state,
-                        ctx,
-                        &mut req,
-                        skip_memo_probe,
-                        load,
-                        &mut prepared_prefix,
-                        &mut fast_trace,
-                    )
-                    .await
-                {
-                    Some(FastLocal::Response(response)) => return response,
-                    Some(FastLocal::Executed(resume, open)) => {
-                        _open = Some(open);
-                        lsapi_resume = Some(resume);
-                    }
-                    None => {}
-                }
-                let mut ctx = ctx.clone();
-                ctx.request_generation = Some(RequestGeneration(state));
-                ctx.prepared_prefix = prepared_prefix;
-                ctx.trace = fast_trace;
-                ctx.lsapi_resume = lsapi_resume;
-                core.bridge.dispatch_response(req, ctx).await
-            }
-        }
+        let state = Arc::clone(h2_state_cache.borrow_mut().get(&dispatch.0.holder));
+        CoreHandler::dispatch_h2(Arc::clone(&dispatch), state, req, skip_memo_probe, load)
     };
-    // `ktls_fd` (Some only for a kTLS connection) lets the h2 flush writev plaintext directly
-    // from the OutQueue to the kernel-TLS socket (zero-copy); None ⇒ the coalesce path.
-    if let Err(e) = hj_h2::server::serve_local_with_stream_load(
+    let stop = CancellationToken::new();
+    let mut serve = std::pin::pin!(hj_h2::server::serve_local_with_stream_load(
         stream,
         prefix,
         service,
         h2_cfg,
-        Some(shutdown),
-        ktls_fd,
-    )
-    .await
-    {
+        Some(stop.clone()),
+    ));
+    let requested = || seen.request.load(std::sync::atomic::Ordering::Relaxed);
+    let ended = monoio::select! {
+        biased;
+        ended = serve.as_mut() => ended,
+        _ = shutdown.request_wait_over(requested) => {
+            stop.cancel();
+            serve.await
+        }
+    };
+    if let Err(e) = ended {
         tracing::debug!(error = %e, "uring serve: h2 connection ended");
     }
 }
@@ -3172,11 +3174,11 @@ async fn handle_h1_bridged<S>(
             hj_http::BandwidthThrottle::new(sc.bandwidth_limit),
         )
     };
-    // Pin `shutdown.cancelled()` ONCE per connection so idle keep-alive turns
-    // do not acquire/release `tokio::sync::Notify`'s global cross-core mutex twice
-    // per HTTP/1.1 request (~700–800k/s lock ops across cores).
-    let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
+    // One per connection, so that an idle keep-alive turn registers no new waiter.
+    let requested = std::cell::Cell::new(false);
+    let mut wait_over = std::pin::pin!(shutdown.request_wait_over(|| requested.get()));
     loop {
+        requested.set(served != 0);
         // Graceful drain: at a clean request boundary (no buffered bytes = idle
         // keep-alive), wait for either the next request OR the shutdown signal — on
         // shutdown, close the idle connection promptly instead of holding it open.
@@ -3197,7 +3199,7 @@ async fn handle_h1_bridged<S>(
             // reconnect + TLS-handshake churn). H2 has padded to >=90s for a while.
             monoio::select! {
                 biased;
-                res = read_timeout_slot(&mut stream, keep_alive_timeout, &mut read_scratch, &mut read_slot) => {
+                res = read_timeout(&mut stream, keep_alive_timeout, &mut read_scratch, &mut read_slot) => {
                     match res {
                         Ok(n) if n > 0 => {
                             read_scratch.truncate(n);
@@ -3208,6 +3210,13 @@ async fn handle_h1_bridged<S>(
                         }
                         Ok(_) => {
                             core.holder.load().metrics.h1_peer_closes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if ctx.is_tls {
+                                let _ = monoio::time::timeout(
+                                    SHUTDOWN_IDLE_GRACE,
+                                    stream.shutdown(),
+                                )
+                                .await;
+                            }
                             end.set(if served == 0 {
                                 H1ConnEnd::NoRequest
                             } else {
@@ -3226,8 +3235,8 @@ async fn handle_h1_bridged<S>(
                         }
                     }
                 }
-                _ = shutdown_fut.as_mut() => {
-                    let _ = stream.shutdown().await;
+                _ = wait_over.as_mut() => {
+                    let _ = monoio::time::timeout(SHUTDOWN_IDLE_GRACE, stream.shutdown()).await;
                     end.set(H1ConnEnd::Shutdown);
                     return;
                 }
@@ -3887,10 +3896,12 @@ async fn handle_h1_bridged<S>(
                         }
                     }
                     // (#1034) A request still arriving when shutdown is signalled has not
-                    // been processed; closing it lets the drain finish promptly.
+                    // been processed; closing it lets the drain finish promptly. Only the
+                    // first request of a connection gets a moment to finish arriving.
                     let read = monoio::select! {
-                        read = read_timeout(&mut stream, remaining, &mut read_scratch) => read,
-                        _ = shutdown.cancelled() => {
+                        biased;
+                        read = read_timeout(&mut stream, remaining, &mut read_scratch, &mut read_slot) => read,
+                        _ = wait_over.as_mut() => {
                             end.set(H1ConnEnd::Shutdown);
                             return;
                         }
@@ -3964,7 +3975,7 @@ async fn handle_h1_bridged<S>(
             keep_alive = false;
         }
         // Synchronous borrowed H1 memo fast path: probe `fast_memo` directly
-        // from the parsed head before `finish_body`, `http::Request`, `Response`,
+        // from the parsed head before `http::Request`, `Response`,
         // `Extensions`, `BridgeResp`, and `Arc<ServerState>` cloning.
         let mut skip_memo_probe = pre_skipped_memo;
         if !skip_memo_probe
@@ -4167,7 +4178,11 @@ async fn handle_h1_bridged<S>(
             BodyFraming::Chunked => true,
             BodyFraming::Reject => false,
         };
-        if carries_body && !ctx.is_tls && !state.mtls_required_vhosts.is_empty() {
+        if carries_body
+            && !ctx.is_tls
+            && !state.mtls_required_vhosts.is_empty()
+            && !hj_core::is_trusted_internal_peer(ctx.peer.ip())
+        {
             let mut probe = http::Request::new(hj_core::empty_incoming());
             *probe.method_mut() = method.clone();
             *probe.uri_mut() = uri;
@@ -4295,12 +4310,7 @@ async fn handle_h1_bridged<S>(
                     }
                 }
                 let head_len = if content_length >= 64 * 1024 {
-                    start_fixed_body(
-                        &mut acc,
-                        head_len,
-                        content_length,
-                        hj_core::upload::enabled(),
-                    )
+                    start_fixed_body(&mut acc, head_len, content_length)
                 } else {
                     head_len
                 };
@@ -4321,6 +4331,7 @@ async fn handle_h1_bridged<S>(
                         &mut stream,
                         dl.as_ref().map(|d| d.deadline),
                         &mut read_scratch,
+                        &mut read_slot,
                     )
                     .await
                     {
@@ -4475,6 +4486,7 @@ async fn handle_h1_bridged<S>(
                                 &mut stream,
                                 dl.as_ref().map(|d| d.deadline),
                                 &mut read_scratch,
+                                &mut read_slot,
                             )
                             .await
                             {
@@ -4543,60 +4555,29 @@ async fn handle_h1_bridged<S>(
         };
 
         let mut buffered_upload = None;
-        let (decode_tried, body_bytes) = if body_bytes.is_empty()
-            && body_lease.is_none()
-            && !headers.contains_key(http::header::CONTENT_ENCODING)
-        {
-            (false, bytes::Bytes::new())
-        } else if !state.fastcgi.is_empty()
-            && !body_bytes.is_empty()
-            && request_trailers.is_none()
-            && !headers.contains_key(http::header::CONTENT_ENCODING)
-            && !headers
-                .get_all(http::header::CONTENT_TYPE)
-                .iter()
-                .any(|field| {
-                    field
-                        .as_bytes()
-                        .trim_ascii_start()
-                        .get(..10)
-                        .is_some_and(|s| s.eq_ignore_ascii_case(b"multipart/"))
-                })
-            && let Some(lease) = body_lease.take()
-        {
-            let (bytes, proof) = hj_core::upload::BufferedUpload::finish(lease, body_bytes);
-            buffered_upload = Some(proof);
-            (false, bytes)
-        } else {
-            let decode_tried = request_body::finish_body_decodes(
-                &headers,
-                &body_bytes,
-                state.request_decompression,
-            );
-            match request_body::finish_body(
-                &mut headers,
-                body_bytes,
-                body_lease,
-                &state.body_budget,
-                max_body,
-                state.request_decompression,
-            )
-            .await
+        let body_bytes = match body_lease.take() {
+            Some(lease)
+                if !state.fastcgi.is_empty()
+                    && !body_bytes.is_empty()
+                    && request_trailers.is_none()
+                    && !headers.contains_key(http::header::CONTENT_ENCODING)
+                    && !headers
+                        .get_all(http::header::CONTENT_TYPE)
+                        .iter()
+                        .any(|field| {
+                            field
+                                .as_bytes()
+                                .trim_ascii_start()
+                                .get(..10)
+                                .is_some_and(|s| s.eq_ignore_ascii_case(b"multipart/"))
+                        }) =>
             {
-                Ok(bytes) => (decode_tried, bytes),
-                Err(status) => {
-                    end.set(H1ConnEnd::Refused);
-                    write_status_close(
-                        &mut stream,
-                        &mut response_buffers.send_slot,
-                        status.as_u16(),
-                        status.canonical_reason().unwrap_or("Bad Request"),
-                        &shutdown,
-                    )
-                    .await;
-                    return;
-                }
+                let (bytes, proof) = hj_core::upload::BufferedUpload::finish(lease, body_bytes);
+                buffered_upload = Some(proof);
+                bytes
             }
+            Some(lease) => hj_core::upload::finish(lease, body_bytes),
+            None => bytes::Bytes::from(body_bytes),
         };
         let body: hj_core::IncomingBody = if body_bytes.is_empty() {
             hj_core::empty_incoming()
@@ -4631,9 +4612,6 @@ async fn handle_h1_bridged<S>(
         if let Some(names) = trailer_names {
             req.extensions_mut()
                 .insert(hj_core::body::RequestTrailers(names));
-        }
-        if decode_tried {
-            req.extensions_mut().insert(request_body::DecodeTried);
         }
         if http10 {
             req.extensions_mut().insert(hj_core::Http10Request);
@@ -5464,6 +5442,7 @@ fn h1_head_capacity(headers: &http::HeaderMap) -> usize {
             .sum::<usize>()
 }
 
+#[cfg(test)]
 pub(crate) fn serialize_h1_response_head(
     status: http::StatusCode,
     headers: &http::HeaderMap,
@@ -5472,20 +5451,8 @@ pub(crate) fn serialize_h1_response_head(
     keep_alive: bool,
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    serialize_h1_response_head_into(&mut out, status, headers, body_len, is_head, keep_alive);
+    append_h1_response_head_into(&mut out, status, headers, body_len, is_head, keep_alive);
     out
-}
-
-fn serialize_h1_response_head_into(
-    out: &mut Vec<u8>,
-    status: http::StatusCode,
-    headers: &http::HeaderMap,
-    body_len: usize,
-    is_head: bool,
-    keep_alive: bool,
-) {
-    out.clear();
-    append_h1_response_head_into(out, status, headers, body_len, is_head, keep_alive);
 }
 
 fn append_h1_response_head_into(
@@ -5615,7 +5582,7 @@ async fn relay_h1_upgrade<S>(
     let from_upstream = async move {
         while let Some(item) = from_upstream.recv().await {
             let Ok(bytes) = item else { return false };
-            let (result, _) = writer.write_all(bytes.to_vec()).await;
+            let (result, _) = writer.write_all(bytes).await;
             if result.is_err() {
                 return false;
             }
@@ -5687,23 +5654,13 @@ fn append_103_early_hints(out: &mut Vec<u8>, headers: &http::HeaderMap) -> bool 
 /// Serialize an interim `103 Early Hints` response carrying the backend's
 /// preload/preconnect `Link` headers, or `None` when there are none. HTTP/1.1
 /// parity with hj-h2's h2 emitter.
+#[cfg(test)]
 fn build_103_early_hints(headers: &http::HeaderMap) -> Option<Vec<u8>> {
     let mut interim = Vec::new();
     if append_103_early_hints(&mut interim, headers) {
         Some(interim)
     } else {
         None
-    }
-}
-
-/// The final response head, preceded by its interim 103 when there is one.
-fn with_interim(interim: Option<Vec<u8>>, head: Vec<u8>) -> Vec<u8> {
-    match interim {
-        Some(mut wire) => {
-            wire.extend_from_slice(&head);
-            wire
-        }
-        None => head,
     }
 }
 
@@ -5957,10 +5914,15 @@ mod early_hints_tests {
         assert_eq!(writes[0], [&interim[..], &head[..], b"body"].concat());
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(bytes::Bytes::from_static(b"chunk")))
+        tx.try_send(bridge::StreamItem::Data("chunk".into()))
             .unwrap();
         drop(tx);
-        let writes = writes_for(bridge::BridgeBody::Stream { rx, len: Some(5) }, false);
+        let body = bridge::BridgeBody::Stream {
+            rx,
+            len: Some(5),
+            trailers: false,
+        };
+        let writes = writes_for(body, false);
         let head = serialize_h1_stream_head(
             http::StatusCode::OK,
             &hinted_headers(),
@@ -6035,7 +5997,7 @@ struct SendProgress<'a> {
     window: Option<std::time::Duration>,
     blocked: std::time::Duration,
     progressed: u64,
-    slot: Option<&'a mut write_watch::Slot>,
+    slot: &'a mut write_watch::Slot,
     /// A response whose owner wants to know how many bytes were written for it (the
     /// access line of a large body): every write this tracker sees is reported.
     counted: Option<hj_core::ResponseCompletion>,
@@ -6051,23 +6013,12 @@ impl<'a> SendProgress<'a> {
             });
         }
     }
-    #[cfg(test)]
-    fn new(window: Option<std::time::Duration>) -> Self {
-        Self {
-            window,
-            blocked: std::time::Duration::ZERO,
-            progressed: 0,
-            slot: None,
-            counted: None,
-        }
-    }
-
     fn with_slot(window: Option<std::time::Duration>, slot: &'a mut write_watch::Slot) -> Self {
         Self {
             window,
             blocked: std::time::Duration::ZERO,
             progressed: 0,
-            slot: Some(slot),
+            slot,
             counted: None,
         }
     }
@@ -6144,74 +6095,37 @@ impl<'a> SendProgress<'a> {
         };
         let mut write = std::pin::pin!(write);
         let window = self.window.unwrap_or(budget);
-        if let Some(slot) = self.slot.as_deref_mut() {
-            let mut started: Option<std::time::Instant> = None;
-            let mut watch = SendWatch::new(budget, window);
-            return std::future::poll_fn(|cx| {
-                if let Some(s) = started.as_mut()
-                    && watch.stalled(slot, s, cx.waker())
-                {
-                    return std::task::Poll::Ready(Err(send_progress_timeout()));
-                }
-                match write.as_mut().poll(cx) {
-                    std::task::Poll::Ready(out) => {
-                        let elapsed = started.map_or(std::time::Duration::ZERO, |s| {
-                            if budget >= std::time::Duration::from_secs(1) {
-                                write_watch::coarse_now().saturating_duration_since(s)
-                            } else {
-                                s.elapsed()
-                            }
-                        });
-                        std::task::Poll::Ready(Ok((out, elapsed)))
-                    }
-                    std::task::Poll::Pending => {
-                        let s = started.get_or_insert_with(|| {
-                            if budget >= std::time::Duration::from_secs(1) {
-                                write_watch::coarse_now()
-                            } else {
-                                std::time::Instant::now()
-                            }
-                        });
-                        if watch.stalled(slot, s, cx.waker()) {
-                            return std::task::Poll::Ready(Err(send_progress_timeout()));
-                        }
-                        std::task::Poll::Pending
-                    }
-                }
-            })
-            .await;
-        }
-        let mut state: Option<(std::time::Instant, write_watch::Deadline)> = None;
+        let slot = &mut *self.slot;
+        let mut started: Option<std::time::Instant> = None;
+        let mut watch = SendWatch::new(budget, window);
         std::future::poll_fn(|cx| {
-            if let Some((_, ref deadline)) = state
-                && deadline.expired()
+            if let Some(s) = started.as_mut()
+                && watch.stalled(slot, s, cx.waker())
             {
                 return std::task::Poll::Ready(Err(send_progress_timeout()));
             }
             match write.as_mut().poll(cx) {
                 std::task::Poll::Ready(out) => {
-                    let elapsed =
-                        state
-                            .as_ref()
-                            .map_or(std::time::Duration::ZERO, |(started, _)| {
-                                if budget >= std::time::Duration::from_secs(1) {
-                                    write_watch::coarse_now().saturating_duration_since(*started)
-                                } else {
-                                    started.elapsed()
-                                }
-                            });
+                    let elapsed = started.map_or(std::time::Duration::ZERO, |s| {
+                        if budget >= std::time::Duration::from_secs(1) {
+                            write_watch::coarse_now().saturating_duration_since(s)
+                        } else {
+                            s.elapsed()
+                        }
+                    });
                     std::task::Poll::Ready(Ok((out, elapsed)))
                 }
                 std::task::Poll::Pending => {
-                    let (_, deadline) = state.get_or_insert_with(|| {
-                        let started = if budget >= std::time::Duration::from_secs(1) {
+                    let s = started.get_or_insert_with(|| {
+                        if budget >= std::time::Duration::from_secs(1) {
                             write_watch::coarse_now()
                         } else {
                             std::time::Instant::now()
-                        };
-                        (started, write_watch::Deadline::new(started + budget))
+                        }
                     });
-                    deadline.arm(cx.waker());
+                    if watch.stalled(slot, s, cx.waker()) {
+                        return std::task::Poll::Ready(Err(send_progress_timeout()));
+                    }
                     std::task::Poll::Pending
                 }
             }
@@ -6368,6 +6282,8 @@ struct WriteOutcome {
     close: bool,
     failed: bool,
     close_notified: bool,
+    /// The response was cut short, and only the end of the connection marks its end.
+    unmarked: bool,
 }
 impl WriteOutcome {
     fn new(failed: bool, keep_alive: bool) -> Self {
@@ -6375,6 +6291,7 @@ impl WriteOutcome {
             close: failed || !keep_alive,
             failed,
             close_notified: false,
+            unmarked: false,
         }
     }
     fn with_close_notified(mut self, close_notified: bool) -> Self {
@@ -6541,8 +6458,26 @@ where
         bridge::BridgeBody::Full(body) => {
             let body_forbidden = hj_core::response_body_forbidden(is_head, resp.status);
             let mut close_notified = false;
-            let result = if throttle.is_none() {
-                let hdrs = resp.shared_headers.as_deref().unwrap_or(&resp.headers);
+            let hdrs = resp.shared_headers.as_deref().unwrap_or(&resp.headers);
+            let result = if let Some(throttle) = throttle.as_mut() {
+                let mut head = Vec::new();
+                if emit_103 {
+                    append_103_early_hints(&mut head, hdrs);
+                }
+                append_h1_response_head_into(
+                    &mut head,
+                    resp.status,
+                    hdrs,
+                    body.len(),
+                    is_head,
+                    keep_alive,
+                );
+                if body_forbidden || body.is_empty() {
+                    progress.write_all(stream, head).await.map(drop)
+                } else {
+                    paced_h1_body(stream, head, body, throttle, &mut progress).await
+                }
+            } else {
                 const SMALL_RESPONSE_LIMIT: usize = 15360;
                 let share = resp.shared_headers.as_ref().filter(|_| {
                     !is_head && keep_alive && !http10 && resp.status == http::StatusCode::OK
@@ -6690,22 +6625,6 @@ where
                         }
                     }
                 }
-            } else {
-                let hdrs = resp.shared_headers.as_deref().unwrap_or(&resp.headers);
-                let interim = emit_103.then(|| build_103_early_hints(hdrs)).flatten();
-                let head = with_interim(
-                    interim,
-                    serialize_h1_response_head(resp.status, hdrs, body.len(), is_head, keep_alive),
-                );
-                if body_forbidden || body.is_empty() {
-                    progress.write_all(stream, head).await.map(drop)
-                } else if let Some(t) = throttle.as_mut() {
-                    paced_h1_body(stream, head, body, t, &mut progress).await
-                } else {
-                    progress
-                        .write_vectored(stream, vec![bytes::Bytes::from(head), body])
-                        .await
-                }
             };
             WriteOutcome::new(result.is_err(), keep_alive).with_close_notified(close_notified)
         }
@@ -6726,8 +6645,8 @@ where
             .await;
             WriteOutcome::new(result.is_err(), keep_alive)
         }
-        bridge::BridgeBody::Frames { rx, len } => {
-            write_h1_frames(
+        bridge::BridgeBody::Stream { rx, len, trailers } => {
+            let mut outcome = write_h1_stream(
                 stream,
                 buffers,
                 emit_103,
@@ -6735,6 +6654,7 @@ where
                 &resp.headers,
                 rx,
                 len,
+                trailers,
                 is_head,
                 keep_alive,
                 http10,
@@ -6742,25 +6662,9 @@ where
                 &mut progress,
                 shutdown,
             )
-            .await
-        }
-        bridge::BridgeBody::Stream { rx, len } => {
-            write_h1_stream(
-                stream,
-                buffers,
-                emit_103,
-                resp.status,
-                &resp.headers,
-                rx,
-                len,
-                is_head,
-                keep_alive,
-                http10,
-                throttle,
-                &mut progress,
-                shutdown,
-            )
-            .await
+            .await;
+            outcome.unmarked = outcome.failed && http10 && (trailers || len.is_none());
+            outcome
         }
     };
     if let Some(completion) = completion {
@@ -6944,33 +6848,35 @@ mod send_progress_tests {
 
     #[test]
     fn progress_below_the_floor_fails_at_one_window_and_credit_never_banks() {
+        let mut slot = write_watch::Slot::default();
         let window = Duration::from_secs(60);
-        let mut p = SendProgress::new(Some(window));
+        let mut p = SendProgress::with_slot(Some(window), &mut slot);
         p.record(1000, Duration::from_secs(30)).unwrap();
         assert!(p.record(1000, Duration::from_secs(30)).is_err());
 
-        let mut p = SendProgress::new(Some(window));
+        let mut p = SendProgress::with_slot(Some(window), &mut slot);
         p.record(8 * 1024, Duration::from_secs(50)).unwrap();
         p.record(8 * 1024, Duration::from_secs(5)).unwrap();
         p.record(100, Duration::from_secs(59))
             .expect("16 KiB within the window starts a fresh one");
 
-        let mut p = SendProgress::new(Some(window));
+        let mut p = SendProgress::with_slot(Some(window), &mut slot);
         p.record(1 << 20, Duration::ZERO).unwrap();
         assert!(
             p.record(0, window).is_err(),
             "a fast burst must not bank credit for a later stall"
         );
 
-        let mut p = SendProgress::new(None);
+        let mut p = SendProgress::with_slot(None, &mut slot);
         assert_eq!(p.budget(1 << 20), None);
         p.record(0, Duration::from_secs(1 << 20)).unwrap();
     }
 
     #[test]
     fn one_write_may_wait_for_the_windows_its_reportable_bytes_earn() {
+        let mut slot = write_watch::Slot::default();
         let window = Duration::from_secs(60);
-        let p = SendProgress::new(Some(window));
+        let p = SendProgress::with_slot(Some(window), &mut slot);
         assert_eq!(p.budget(100), Some(window));
         assert_eq!(p.budget(16 * 1024), Some(window));
         assert_eq!(p.budget(64 * 1024), Some(window * 4));
@@ -6980,7 +6886,7 @@ mod send_progress_tests {
             "capped at the TLS grain"
         );
 
-        let mut p = SendProgress::new(Some(window));
+        let mut p = SendProgress::with_slot(Some(window), &mut slot);
         p.record(64 * 1024, window * 7 / 2)
             .expect("64 KiB in 3.5 windows is above 16 KiB per window");
         assert_eq!(p.blocked, Duration::ZERO);
@@ -7252,21 +7158,26 @@ mod send_progress_tests {
 
     /// Every body shape the H1 writer serves, each `BODY_LEN` bytes.
     fn bodies(file: &std::path::Path) -> Vec<(&'static str, bridge::BridgeBody)> {
-        let stream = |len: Option<u64>| {
-            let (tx, rx) = tokio::sync::mpsc::channel(BODY_LEN / 8192);
+        let stream = |len: Option<u64>, trailers: bool| {
+            let (tx, rx) = tokio::sync::mpsc::channel(BODY_LEN / 8192 + 1);
             for _ in 0..BODY_LEN / 8192 {
-                tx.try_send(Ok(bytes::Bytes::from(vec![b's'; 8192])))
+                tx.try_send(bridge::StreamItem::Data(vec![b's'; 8192].into()))
                     .unwrap();
             }
-            bridge::BridgeBody::Stream { rx, len }
+            if trailers {
+                tx.try_send(bridge::StreamItem::trailers(http::HeaderMap::new()))
+                    .unwrap();
+            }
+            bridge::BridgeBody::Stream { rx, len, trailers }
         };
         vec![
             (
                 "full",
                 bridge::BridgeBody::Full(bytes::Bytes::from(vec![b'b'; BODY_LEN])),
             ),
-            ("stream", stream(Some(BODY_LEN as u64))),
-            ("chunked", stream(None)),
+            ("stream", stream(Some(BODY_LEN as u64), false)),
+            ("chunked", stream(None, false)),
+            ("trailers", stream(Some(BODY_LEN as u64), true)),
             (
                 "file",
                 bridge::BridgeBody::File(hj_core::FileBody {
@@ -7373,13 +7284,17 @@ mod send_progress_tests {
         let producer = std::thread::spawn(move || {
             for _ in 0..3 {
                 std::thread::sleep(WINDOW + Duration::from_millis(100));
-                tx.blocking_send(Ok(bytes::Bytes::from_static(b"event")))
+                tx.blocking_send(bridge::StreamItem::Data("event".into()))
                     .unwrap();
             }
         });
         let (failed, _, writer) = send(
             Trickle::new(usize::MAX, Duration::ZERO),
-            bridge::BridgeBody::Stream { rx, len: None },
+            bridge::BridgeBody::Stream {
+                rx,
+                len: None,
+                trailers: false,
+            },
             None,
         );
         producer.join().unwrap();
@@ -7587,6 +7502,16 @@ mod send_progress_tests {
 #[cfg(test)]
 static H1_SENDFILE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(all(test, feature = "ktls"))]
+static KTLS_UPGRADED_CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "ktls")]
+#[inline]
+fn observe_ktls_upgrade() {
+    #[cfg(test)]
+    KTLS_UPGRADED_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline]
 fn observe_h1_sendfile(written: usize) {
     #[cfg(test)]
@@ -7639,20 +7564,21 @@ where
     Ok(())
 }
 
-/// Write a streamed H1 response: head, then drain the chunk channel. `len: Some(n)` ⇒
-/// `content-length: n` + raw bytes (resumable downloads); `None` ⇒ `transfer-encoding:
-/// chunked`. `HEAD` and body-forbidden statuses write only the head. An `Err(())` from the
-/// channel is a mid-stream upstream abort AFTER the head was sent — we can no longer 502, so
-/// close the connection (a partial body under CL, or an unterminated chunked stream, would
-/// desync the next pipelined request).
+/// Write a streamed H1 response: head, then drain the channel. `len: Some(n)` ⇒
+/// `content-length: n` + raw bytes (resumable downloads); `None`, or a body that may end in
+/// trailers ⇒ `transfer-encoding: chunked`. `HEAD` and body-forbidden statuses write only
+/// the head. An abort item is a mid-stream upstream failure AFTER the head was sent — we can
+/// no longer 502, so close the connection (a partial body under CL, or an unterminated
+/// chunked stream, would desync the next pipelined request).
 async fn write_h1_stream<S>(
     stream: &mut S,
     buffers: &mut h1_write_buffers::ResponseBuffers,
     emit_103: bool,
     status: http::StatusCode,
     headers: &http::HeaderMap,
-    mut rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
+    mut rx: tokio::sync::mpsc::Receiver<bridge::StreamItem>,
     len: Option<u64>,
+    trailers: bool,
     is_head: bool,
     keep_alive: bool,
     http10: bool,
@@ -7663,17 +7589,22 @@ async fn write_h1_stream<S>(
 where
     S: AsyncWriteRent,
 {
+    use bridge::StreamItem;
+    use tokio::sync::mpsc::error::TryRecvError;
+    let known_len = len.filter(|_| is_head || !trailers);
+    let mut framing = h1_response_framing(status, headers, known_len, is_head);
     // An HTTP/1.0 recipient cannot decode chunked framing (RFC 9112 §6.1): an
-    // unknown-length body is delimited by closing the connection instead (#609).
-    let mut framing = h1_response_framing(status, headers, len, is_head);
-    let close_delimited = http10 && framing == H1ResponseFraming::Chunked;
+    // unknown-length body is delimited by closing the connection instead (#609), and
+    // trailers are dropped.
+    let close_delimited = http10 && (trailers || framing == H1ResponseFraming::Chunked);
     if close_delimited {
         framing = H1ResponseFraming::None;
     }
     let keep_alive = keep_alive && !close_delimited;
     let (mut head_buf, has_interim) =
         stream_response_head(buffers, emit_103, status, headers, framing, keep_alive);
-    let mut stream_ended = hj_core::response_body_forbidden(is_head, status);
+    let body_forbidden = hj_core::response_body_forbidden(is_head, status);
+    let mut stream_ended = body_forbidden;
     if stream_ended {
         rx.close();
     }
@@ -7683,291 +7614,146 @@ where
     // payloads into the head buffer so small streamed responses emit one write /
     // TLS record without adding any TTFB wait. Keep 103 Early Hints head writes
     // separate from streamed body chunks (#975).
-    let mut deferred_chunk: Option<bytes::Bytes> = None;
+    let mut deferred: Option<StreamItem> = None;
     if !stream_ended && throttle.is_none() && !has_interim {
         const COALESCE_MAX: usize = 16 * 1024;
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(b)) if b.is_empty() => continue,
-                Ok(Ok(b)) => {
-                    let extra = if chunked {
-                        b.len().saturating_add(24)
-                    } else {
-                        b.len()
-                    };
-                    if head_buf.len().saturating_add(extra) <= COALESCE_MAX {
-                        if chunked {
-                            push_u64_hex(&mut head_buf, b.len() as u64);
-                            head_buf.extend_from_slice(b"\r\n");
-                            head_buf.extend_from_slice(&b);
-                            head_buf.extend_from_slice(b"\r\n");
-                        } else {
-                            head_buf.extend_from_slice(&b);
-                        }
-                        match rx.try_recv() {
-                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                if chunked {
-                                    head_buf.extend_from_slice(b"0\r\n\r\n");
-                                }
-                                stream_ended = true;
-                            }
-                            Ok(Ok(next)) if !next.is_empty() => deferred_chunk = Some(next),
-                            Ok(Ok(_)) => {}
-                            Ok(Err(())) => {
-                                // Still flush head + first valid chunk, then abort on the next loop turn?
-                                // Wait: producer aborted immediately after first chunk — send head+chunk
-                                // and return error outcome so the connection closes cleanly.
-                                let _ = progress.write_all(stream, head_buf).await;
-                                return WriteOutcome::new(true, keep_alive);
-                            }
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                        }
-                    } else {
-                        deferred_chunk = Some(b);
-                    }
-                    break;
+        let mut first = rx.try_recv();
+        while matches!(&first, Ok(StreamItem::Data(b)) if b.is_empty()) {
+            first = rx.try_recv();
+        }
+        if let Ok(StreamItem::Data(b)) = &first {
+            let extra = if chunked {
+                b.len().saturating_add(24)
+            } else {
+                b.len()
+            };
+            if head_buf.len().saturating_add(extra) <= COALESCE_MAX {
+                if chunked {
+                    push_u64_hex(&mut head_buf, b.len() as u64);
+                    head_buf.extend_from_slice(b"\r\n");
+                    head_buf.extend_from_slice(b);
+                    head_buf.extend_from_slice(b"\r\n");
+                } else {
+                    head_buf.extend_from_slice(b);
                 }
-                Ok(Err(())) => {
-                    let _ = progress.write_all(stream, head_buf).await;
-                    return WriteOutcome::new(true, keep_alive);
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    if chunked {
-                        head_buf.extend_from_slice(b"0\r\n\r\n");
-                    }
-                    stream_ended = true;
-                    break;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                first = rx.try_recv();
             }
         }
-    }
-    match progress.write_all(stream, head_buf).await {
-        Ok(head) => buffers.recycle_stream_head(head),
-        Err(_) => return WriteOutcome::new(true, keep_alive),
-    }
-    if stream_ended {
-        return WriteOutcome::new(false, keep_alive);
-    }
-    let mut stopping = false;
-    loop {
-        let item = if let Some(b) = deferred_chunk.take() {
-            Ok(b)
-        } else {
-            match next_stream_chunk(&mut rx, shutdown, &mut stopping).await {
-                Ok(Some(item)) => item,
-                Ok(None) => break,
-                // Idle on its backend through the shutdown grace: closing short of the
-                // terminator (or of Content-Length) is H1's truncation signal (#1034).
-                Err(()) => return WriteOutcome::new(true, keep_alive),
+        match first {
+            Ok(item) => deferred = Some(item),
+            Err(TryRecvError::Disconnected) => {
+                if chunked {
+                    head_buf.extend_from_slice(b"0\r\n\r\n");
+                }
+                stream_ended = true;
             }
-        };
-        match item {
-            Ok(b) => {
-                if b.is_empty() {
-                    continue;
-                }
-                if let Some(t) = throttle.as_mut() {
-                    let wait = t.acquire(b.len() as u64);
-                    if wait > 0 {
-                        monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    let mut reset_on_drop = ResetOnDrop::new(
+        (close_delimited && !body_forbidden)
+            .then_some(progress.slot.tcp_fd)
+            .flatten(),
+    );
+    let outcome = async {
+        match progress.write_all(stream, head_buf).await {
+            Ok(head) => buffers.recycle_stream_head(head),
+            Err(_) => return WriteOutcome::new(true, keep_alive),
+        }
+        if stream_ended {
+            return WriteOutcome::new(false, keep_alive);
+        }
+        let mut stopping = false;
+        let mut prefix = Vec::new();
+        loop {
+            let item = match deferred.take() {
+                Some(item) => item,
+                None => match next_stream_chunk(&mut rx, shutdown, &mut stopping).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    // Idle on its backend through the shutdown grace: closing short of the
+                    // terminator (or of Content-Length) is H1's truncation signal (#1034).
+                    Err(()) => return WriteOutcome::new(true, keep_alive),
+                },
+            };
+            match item {
+                StreamItem::Data(b) => {
+                    if b.is_empty() {
+                        continue;
                     }
-                }
-                let result = if chunked {
-                    if stream.stages_borrowed_slices() && b.len() <= 65_536 {
-                        let mut prefix = [0u8; 20];
-                        let mut plen = 0usize;
-                        {
-                            let mut tmp = [0u8; 16];
-                            let mut n = b.len() as u64;
-                            let mut i = 0usize;
-                            while n > 0 {
-                                let d = (n & 0xf) as u8;
-                                tmp[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
-                                i += 1;
-                                n >>= 4;
-                            }
-                            if i == 0 {
-                                tmp[0] = b'0';
-                                i = 1;
-                            }
-                            while i > 0 {
-                                i -= 1;
-                                prefix[plen] = tmp[i];
-                                plen += 1;
-                            }
-                            prefix[plen] = b'\r';
-                            prefix[plen + 1] = b'\n';
-                            plen += 2;
+                    if let Some(t) = throttle.as_mut() {
+                        let wait = t.acquire(b.len() as u64);
+                        if wait > 0 {
+                            monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
                         }
-                        let total_len = plen + b.len() + 2;
-                        stage_and_flush_borrowed_slices(
-                            stream,
-                            progress,
-                            &[&prefix[..plen], &b, b"\r\n"],
-                            total_len,
-                            false,
-                        )
-                        .await
-                    } else {
-                        let mut prefix = Vec::with_capacity(20);
+                    }
+                    let result = if chunked {
+                        prefix.clear();
+                        prefix.reserve(18);
                         push_u64_hex(&mut prefix, b.len() as u64);
                         prefix.extend_from_slice(b"\r\n");
-                        progress
-                            .write_vectored(
+                        if stream.stages_borrowed_slices() && b.len() <= 65_536 {
+                            let total_len = prefix.len() + b.len() + 2;
+                            stage_and_flush_borrowed_slices(
                                 stream,
-                                vec![
-                                    bytes::Bytes::from(prefix),
-                                    b,
-                                    bytes::Bytes::from_static(b"\r\n"),
-                                ],
+                                progress,
+                                &[&prefix, &b, b"\r\n"],
+                                total_len,
+                                false,
                             )
                             .await
-                    }
-                } else {
-                    progress.write_all(stream, b).await.map(drop)
-                };
-                if result.is_err() {
-                    return WriteOutcome::new(true, keep_alive);
-                }
-            }
-            Err(()) => return WriteOutcome::new(true, keep_alive), // upstream abort
-        }
-    }
-    if chunked
-        && progress
-            .write_all(stream, bytes::Bytes::from_static(b"0\r\n\r\n"))
-            .await
-            .is_err()
-    {
-        return WriteOutcome::new(true, keep_alive);
-    }
-    WriteOutcome::new(false, keep_alive)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_h1_frames<S: AsyncWriteRent>(
-    stream: &mut S,
-    buffers: &mut h1_write_buffers::ResponseBuffers,
-    emit_103: bool,
-    status: http::StatusCode,
-    headers: &http::HeaderMap,
-    mut rx: tokio::sync::mpsc::Receiver<Result<bridge::StreamFrame, ()>>,
-    length: Option<u64>,
-    is_head: bool,
-    keep_alive: bool,
-    http10: bool,
-    throttle: &mut Option<hj_http::BandwidthThrottle>,
-    progress: &mut SendProgress<'_>,
-    shutdown: &CancellationToken,
-) -> WriteOutcome {
-    let keep_alive = keep_alive && !http10;
-    let framing = if http10 {
-        H1ResponseFraming::None
-    } else {
-        h1_response_framing(
-            status,
-            headers,
-            if is_head { length } else { None },
-            is_head,
-        )
-    };
-    let (head, _) = stream_response_head(buffers, emit_103, status, headers, framing, keep_alive);
-    match progress.write_all(stream, head).await {
-        Ok(head) => buffers.recycle_stream_head(head),
-        Err(_) => return WriteOutcome::new(true, keep_alive),
-    }
-    if hj_core::response_body_forbidden(is_head, status) {
-        rx.close();
-        return WriteOutcome::new(false, keep_alive);
-    }
-    let mut stopping = false;
-    loop {
-        let envelope = match next_stream_chunk(&mut rx, shutdown, &mut stopping).await {
-            Ok(Some(Ok(envelope))) => envelope,
-            Ok(None) => break,
-            _ => return WriteOutcome::new(true, keep_alive),
-        };
-        let _trailer_lease = envelope.trailer_lease;
-        match envelope.frame.into_data() {
-            Ok(data) => {
-                if data.is_empty() {
-                    continue;
-                }
-                if let Some(throttle) = throttle.as_mut() {
-                    let wait = throttle.acquire(data.len() as u64);
-                    if wait > 0 {
-                        monoio::time::sleep(std::time::Duration::from_micros(wait)).await;
-                    }
-                }
-                let written = if http10 {
-                    progress.write_all(stream, data).await.map(drop)
-                } else if stream.stages_borrowed_slices() && data.len() <= 65_536 {
-                    use std::io::Write;
-                    const PREFIX_LEN: usize = 20;
-                    let mut prefix = [0u8; PREFIX_LEN];
-                    let mut dst = prefix.as_mut_slice();
-                    let _ = write!(dst, "{:x}\r\n", data.len());
-                    let plen = PREFIX_LEN.saturating_sub(dst.len());
-                    let pslice = prefix.get(..plen).unwrap_or_default();
-                    let total_len = plen + data.len() + 2;
-                    stage_and_flush_borrowed_slices(
-                        stream,
-                        progress,
-                        &[pslice, &data, b"\r\n"],
-                        total_len,
-                        false,
-                    )
-                    .await
-                } else {
-                    let mut prefix = Vec::with_capacity(20);
-                    push_u64_hex(&mut prefix, data.len() as u64);
-                    prefix.extend_from_slice(b"\r\n");
-                    progress
-                        .write_vectored(
-                            stream,
-                            vec![
-                                bytes::Bytes::from(prefix),
-                                data,
-                                bytes::Bytes::from_static(b"\r\n"),
-                            ],
-                        )
-                        .await
-                };
-                if written.is_err() {
-                    return WriteOutcome::new(true, keep_alive);
-                }
-            }
-            Err(frame) => {
-                let Ok(trailers) = frame.into_trailers() else {
-                    return WriteOutcome::new(true, keep_alive);
-                };
-                if hj_core::trailers::validate_trailers(&trailers, 64 * 1024).is_err() {
-                    return WriteOutcome::new(true, keep_alive);
-                }
-                if !http10 {
-                    let mut terminal = b"0\r\n".to_vec();
-                    for (name, value) in &trailers {
-                        terminal.extend_from_slice(name.as_str().as_bytes());
-                        terminal.extend_from_slice(b": ");
-                        terminal.extend_from_slice(value.as_bytes());
-                        terminal.extend_from_slice(b"\r\n");
-                    }
-                    terminal.extend_from_slice(b"\r\n");
-                    if progress.write_all(stream, terminal).await.is_err() {
+                        } else {
+                            progress
+                                .write_vectored(
+                                    stream,
+                                    vec![
+                                        bytes::Bytes::from(std::mem::take(&mut prefix)),
+                                        b,
+                                        bytes::Bytes::from_static(b"\r\n"),
+                                    ],
+                                )
+                                .await
+                        }
+                    } else {
+                        progress.write_all(stream, b).await.map(drop)
+                    };
+                    if result.is_err() {
                         return WriteOutcome::new(true, keep_alive);
                     }
                 }
-                return WriteOutcome::new(false, keep_alive);
+                StreamItem::Trailers(trailers) => {
+                    let bridge::StreamTrailers {
+                        fields,
+                        lease: _lease,
+                    } = *trailers;
+                    let mut failed =
+                        hj_core::trailers::validate_trailers(&fields, 64 * 1024).is_err();
+                    if chunked && !failed {
+                        let mut terminal = b"0\r\n".to_vec();
+                        for (name, value) in &fields {
+                            terminal.extend_from_slice(name.as_str().as_bytes());
+                            terminal.extend_from_slice(b": ");
+                            terminal.extend_from_slice(value.as_bytes());
+                            terminal.extend_from_slice(b"\r\n");
+                        }
+                        terminal.extend_from_slice(b"\r\n");
+                        failed = progress.write_all(stream, terminal).await.is_err();
+                    }
+                    return WriteOutcome::new(failed, keep_alive);
+                }
+                StreamItem::Abort => return WriteOutcome::new(true, keep_alive),
             }
         }
+        let failed = chunked
+            && progress
+                .write_all(stream, bytes::Bytes::from_static(b"0\r\n\r\n"))
+                .await
+                .is_err();
+        WriteOutcome::new(failed, keep_alive)
     }
-    let failed = !http10
-        && progress
-            .write_all(stream, bytes::Bytes::from_static(b"0\r\n\r\n"))
-            .await
-            .is_err();
-    WriteOutcome::new(failed, keep_alive)
+    .await;
+    reset_on_drop.disarm();
+    outcome
 }
 
 /// Append interim and final headers in one owned buffer. Keep interim
@@ -8117,11 +7903,50 @@ fn reuseport_std_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener>
     Ok(sock.into())
 }
 
+/// One read that fails with `TimedOut` after `timeout`. A limit under a second is exact;
+/// a longer one is watched by the core's [`write_watch`] sweeper, which costs the usual read
+/// no timer and ends a stuck one at most 100 ms late.
+async fn read_within<S, B>(
+    stream: &mut S,
+    timeout: Option<std::time::Duration>,
+    buf: B,
+    slot: &mut write_watch::Slot,
+) -> io::Result<(usize, B)>
+where
+    S: monoio::io::AsyncReadRent,
+    B: monoio::buf::IoBufMut,
+{
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "read timed out");
+    let read = stream.read(buf);
+    let (result, buf) = match timeout {
+        None => read.await,
+        Some(limit) if limit < std::time::Duration::from_secs(1) => {
+            monoio::time::timeout(limit, read)
+                .await
+                .map_err(|_| timed_out())?
+        }
+        Some(limit) => {
+            let started = write_watch::coarse_now();
+            let mut read = std::pin::pin!(read);
+            std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(out) = read.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(Ok(out));
+                }
+                if slot.poll_idle_timeout(started, limit, cx.waker()) {
+                    return std::task::Poll::Ready(Err(timed_out()));
+                }
+                std::task::Poll::Pending
+            })
+            .await?
+        }
+    };
+    Ok((result?, buf))
+}
+
 /// One read into the CONNECTION-OWNED scratch (reused across every read of the
-/// connection — monoio's rent API hands the Vec back after each op). Previously this
-/// allocated a fresh 8 KiB Vec per read, including each idle keep-alive timeout tick.
+/// connection: monoio's rent API hands the Vec back after each op).
 /// Returns the number of bytes read; data lands in `scratch[..n]`.
-async fn read_timeout_slot<S>(
+async fn read_timeout<S>(
     stream: &mut S,
     timeout: Option<std::time::Duration>,
     scratch: &mut Vec<u8>,
@@ -8130,106 +7955,13 @@ async fn read_timeout_slot<S>(
 where
     S: monoio::io::AsyncReadRent,
 {
-    let Some(d) = timeout else {
-        return read_timeout(stream, None, scratch).await;
-    };
-    if d < std::time::Duration::from_secs(1) {
-        return read_timeout(stream, Some(d), scratch).await;
-    }
     scratch.clear();
     if scratch.capacity() == 0 {
         scratch.reserve(8192);
     }
-    let buf = std::mem::take(scratch);
-    let idle_started = write_watch::coarse_now();
-    let mut read_fut = std::pin::pin!(stream.read(buf));
-    let res = std::future::poll_fn(|cx| {
-        if let std::task::Poll::Ready(out) = read_fut.as_mut().poll(cx) {
-            return std::task::Poll::Ready(Ok(out));
-        }
-        if slot.poll_idle_timeout(idle_started, d, cx.waker()) {
-            return std::task::Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "read timed out",
-            )));
-        }
-        std::task::Poll::Pending
-    })
-    .await;
-    match res {
-        Ok((Ok(n), b)) => {
-            *scratch = b;
-            Ok(n)
-        }
-        Ok((Err(e), _)) => Err(e),
-        Err(e) => Err(e),
-    }
-}
-
-async fn read_timeout<S>(
-    stream: &mut S,
-    timeout: Option<std::time::Duration>,
-    scratch: &mut Vec<u8>,
-) -> io::Result<usize>
-where
-    S: monoio::io::AsyncReadRent,
-{
-    scratch.clear();
-    if scratch.capacity() == 0 {
-        scratch.reserve(8192);
-    }
-    let buf = std::mem::take(scratch);
-    match timeout {
-        Some(d) if d < std::time::Duration::from_secs(1) => {
-            // Sub-second deadlines (e.g. tight body-deadline remainders) use
-            // monoio's exact timer wheel rather than the 100 ms lazy sweeper.
-            match monoio::time::timeout(d, stream.read(buf)).await {
-                Ok((Ok(n), b)) => {
-                    *scratch = b;
-                    Ok(n)
-                }
-                Ok((Err(e), _)) => Err(e),
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "read timed out")),
-            }
-        }
-        Some(d) => {
-            // Lazy per-core deadline slab (`write_watch::Deadline`) with
-            // `coarse_now()`: avoids both timer-wheel churn and `Instant::now()`
-            // vDSO calls on every H1 keep-alive read.
-            let mut deadline: Option<write_watch::Deadline> = None;
-            let mut read_fut = std::pin::pin!(stream.read(buf));
-            let res = std::future::poll_fn(|cx| {
-                if let std::task::Poll::Ready(out) = read_fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready(Ok(out));
-                }
-                let dl = deadline.get_or_insert_with(|| {
-                    write_watch::Deadline::new(write_watch::coarse_now() + d)
-                });
-                if dl.expired() {
-                    return std::task::Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "read timed out",
-                    )));
-                }
-                dl.arm(cx.waker());
-                std::task::Poll::Pending
-            })
-            .await;
-            match res {
-                Ok((Ok(n), b)) => {
-                    *scratch = b;
-                    Ok(n)
-                }
-                Ok((Err(e), _)) => Err(e),
-                Err(e) => Err(e),
-            }
-        }
-        None => {
-            let (res, b) = stream.read(buf).await;
-            *scratch = b;
-            res
-        }
-    }
+    let (n, buf) = read_within(stream, timeout, std::mem::take(scratch), slot).await?;
+    *scratch = buf;
+    Ok(n)
 }
 
 /// (#1035) The H1 request-body deadline: `connTimeout` from the parsed head, extended
@@ -8273,6 +8005,7 @@ async fn read_before_deadline<S>(
     stream: &mut S,
     deadline: Option<std::time::Instant>,
     scratch: &mut Vec<u8>,
+    slot: &mut write_watch::Slot,
 ) -> io::Result<usize>
 where
     S: monoio::io::AsyncReadRent,
@@ -8285,7 +8018,7 @@ where
             "request body deadline exceeded",
         ));
     }
-    read_timeout(stream, timeout, scratch).await
+    read_timeout(stream, timeout, scratch, slot).await
 }
 
 /// (Tier 2) Serve HTTP over a unix domain socket: the SAME per-connection
@@ -8384,13 +8117,19 @@ fn per_core_uds(
                 return;
             }
         };
-        if ready.send(Ok(())).is_err() || !activation.wait().await {
+        let started = ready.send(Ok(())).is_ok() && activation.wait().await;
+        if !started
+            && !activation
+                .must_retire(monoio::time::sleep(URING_DRAIN_GRACE))
+                .await
+        {
             retirement.cancel();
             return;
         }
         tracing::info!(path = %path.display(), "uring UDS listener serving (H1/h2c → real pipeline, one core)");
         let core_shutdown = CoreShutdown::from_parent(shutdown);
-        accept_drain_loop_unix(listener, core_shutdown, core, &mut retirement).await;
+        let raced = activation.raced_unix_connections();
+        accept_drain_loop_unix(listener, core_shutdown, core, &mut retirement, raced).await;
     });
 }
 
@@ -8401,6 +8140,7 @@ async fn accept_drain_loop_unix(
     shutdown: CoreShutdown,
     core: CoreHandler,
     retirement: &mut worker_group::UdsAcceptRetirement,
+    raced: impl Iterator<Item = std::os::unix::net::UnixStream>,
 ) {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -8434,6 +8174,28 @@ async fn accept_drain_loop_unix(
         );
         connection_task::spawn(connection_task::track(fut, &inflight, permit, None));
     };
+    // A connection accepted while the listener retires belongs to the successor. Without one
+    // this generation still answers it.
+    let hand_over = |stream: monoio::net::UnixStream| {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        // As in `detach_accepted`: nothing has used this just-accepted stream yet.
+        let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(stream.into_raw_fd()) };
+        if let Some(stream) = retirement.transfer(stream)
+            && let Ok(stream) = monoio::net::UnixStream::from_std(stream)
+        {
+            serve(stream);
+        }
+    };
+    let retiring = shutdown.is_cancelled() || !core.holder.is_current_trust_epoch();
+    for stream in raced {
+        if let Ok(stream) = monoio::net::UnixStream::from_std(stream) {
+            if retiring {
+                hand_over(stream);
+            } else {
+                serve(stream);
+            }
+        }
+    }
     let mut shutdown_fut = std::pin::pin!(shutdown.cancelled());
     loop {
         crate::memtrim::collect_if_requested_on_thread();
@@ -8444,17 +8206,20 @@ async fn accept_drain_loop_unix(
             _ = shutdown_fut.as_mut() => {
                 // Keep the accept op alive through cancellation: dropping it makes the
                 // driver discard an already-completed CQE without closing its fd, and
-                // that client would hang until process exit (#670). A stream accepted
-                // in the race is served by this (draining) generation.
+                // that client would hang until process exit (#670).
                 canceller.cancel();
                 if let Ok((stream, _addr)) = accept.await {
-                    serve(stream);
+                    hand_over(stream);
                 }
                 break;
             }
             accepted = &mut accept => {
                 match accepted {
-                    Ok((stream, _addr)) => serve(stream),
+                    Ok((stream, _addr)) if core.holder.is_current_trust_epoch() => serve(stream),
+                    Ok((stream, _addr)) => {
+                        hand_over(stream);
+                        break;
+                    }
                     Err(e) => {
                         tracing::debug!(error = %e, "uring UDS accept failed");
                         accept_error_backoff(&e).await;
@@ -8485,4 +8250,4 @@ async fn accept_drain_loop_unix(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

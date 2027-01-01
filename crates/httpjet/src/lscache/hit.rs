@@ -21,19 +21,6 @@ use crate::state::ServerState;
 
 use super::{CachePrecondition, HDR_CACHE_STATUS};
 
-/// Marker attached by `build_hit_response` for status-200 GET page-cache hits so
-/// `fast_serve_inner` can promote the finalized `HeaderMap` into a thread-local
-/// `hj_core::SharedHeaders` cache, enabling `hj-h2` HPACK + 103 Early Hints wire replay.
-///
-/// `entry` is set by the caller that holds the entry's `Arc`; without it the headers
-/// are not shared. The thread-local cache keeps the `Weak`, which keeps the
-/// allocation, so no other entry can be allocated at an address it is keyed on.
-#[derive(Clone)]
-pub(crate) struct PageHitSharedKey {
-    pub(crate) entry: Option<std::sync::Weak<CachedResponse>>,
-    pub(crate) age_sec: u64,
-}
-
 /// (PC1) Pick a precompressed variant the client accepts, in the compress
 /// transform's own priority (its enabled codecs, zstd > brotli > gzip), so a hit
 /// serves what a miss would. Returns the (Content-Encoding token, body) or `None`
@@ -263,11 +250,10 @@ pub(super) fn build_hit_response(
         }
     }
     if status == StatusCode::OK && !is_head {
-        resp.extensions_mut()
-            .insert(super::PageHitMeta::from_shared_key(PageHitSharedKey {
-                entry: None,
-                age_sec,
-            }));
+        resp.extensions_mut().insert(super::PageHitMeta {
+            entry: None,
+            public_memo: None,
+        });
     }
     Some(resp)
 }
@@ -628,6 +614,55 @@ pub(super) fn weak_etag(bytes: &[u8]) -> String {
     format!("W/\"pc{h:016x}\"")
 }
 
+/// Same validator as `weak_etag` on concatenated identity data. A partial
+/// word is carried across chunks. Only the final remainder is mixed bytewise.
+pub(super) fn segmented_etag<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut pending = 0u64;
+    let mut bits = 0;
+    for mut data in parts {
+        while bits != 0
+            && let Some((&b, rest)) = data.split_first()
+        {
+            data = rest;
+            pending |= u64::from(b) << bits;
+            bits += 8;
+            if bits == 64 {
+                h = (h ^ pending).wrapping_mul(PRIME);
+                pending = 0;
+                bits = 0;
+            }
+        }
+        let (words, tail) = data.as_chunks::<8>();
+        for word in words {
+            h = (h ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
+        }
+        for &byte in tail {
+            pending |= u64::from(byte) << bits;
+            bits += 8;
+        }
+    }
+    for _ in 0..bits / 8 {
+        h = (h ^ (pending & 255)).wrapping_mul(PRIME);
+        pending >>= 8;
+    }
+    format!("W/\"pc{h:016x}\"")
+}
+
+#[cfg(test)]
+#[test]
+fn segmented_validators_preserve_every_word_boundary_and_the_final_remainder() {
+    let bytes: Vec<u8> = (0..=255).rev().collect();
+    for n in 0..=bytes.len() {
+        let flat = &bytes[..n];
+        for size in [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 65] {
+            let pieces = flat.chunks(size).flat_map(|chunk| [chunk, &[][..]]);
+            assert_eq!(segmented_etag(pieces), weak_etag(flat), "{n} / {size}");
+        }
+    }
+}
+
 /// (PC2) Precompute the variant(s) a hit will serve (see [`fill_encodings`]),
 /// so cache hits skip recompression. Only for
 /// compressible content types above the compress min size, and kept only if it is
@@ -748,27 +783,9 @@ fn encode_compact_variant(body: &[u8], initial_len: usize) -> Option<Vec<u8>> {
     (encoded.len() < initial_len).then_some(encoded)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ZstdCompaction {
-    Off,
-    HotPublic,
-    Full,
-}
-
-fn zstd_compaction() -> ZstdCompaction {
-    static COMPACT: std::sync::OnceLock<ZstdCompaction> = std::sync::OnceLock::new();
-    *COMPACT.get_or_init(
-        || match std::env::var_os("HJ_PAGECACHE_ZSTD_COMPACT_VARIANTS") {
-            Some(value) if value == "1" => ZstdCompaction::Full,
-            None if cfg!(target_arch = "x86_64") => ZstdCompaction::HotPublic,
-            _ => ZstdCompaction::Off,
-        },
-    )
-}
-
-pub(super) fn compact_zstd_enabled() -> bool {
-    zstd_compaction() != ZstdCompaction::Off
-}
+/// Re-encode a hot public page's stored zstd variant more densely. Measured worth its CPU
+/// on x86-64; off elsewhere.
+pub(super) const COMPACT_ZSTD: bool = cfg!(target_arch = "x86_64");
 
 pub(super) fn compact_stored_zstd(
     headers: &[(http::HeaderName, HeaderValue)],
@@ -781,17 +798,6 @@ pub(super) fn compact_stored_zstd(
     let mut encoded = encode_compact_variant(&body, frame.len())?;
     encoded.shrink_to_fit();
     Some(Bytes::from(encoded))
-}
-
-fn encode_fill_variant(enc: Encoding, body: &[u8], compact_zstd: bool) -> Option<Vec<u8>> {
-    let baseline = encode_bytes(enc, body, &FILL_LEVELS)?;
-    if compact_zstd
-        && enc == Encoding::Zstd
-        && let Some(encoded) = encode_compact_variant(body, baseline.len())
-    {
-        return Some(encoded);
-    }
-    Some(baseline)
 }
 
 /// (PC2-lazy) Cheap predicate — could this body plausibly yield a useful precompressed variant
@@ -834,7 +840,6 @@ pub(super) fn precompress_variants(
     accept_encoding: AcceptEncoding,
     capsule_shell: bool,
     at_rest_zstd: bool,
-    compact_now: bool,
 ) -> Vec<(String, Bytes)> {
     if !eligible_for_variants(
         state,
@@ -846,10 +851,6 @@ pub(super) fn precompress_variants(
     ) {
         return Vec::new();
     }
-    let compact_zstd = !capsule_shell
-        && compact_zstd_eligible(headers, body.len())
-        && zstd_compaction() == ZstdCompaction::Full
-        && compact_now;
     fill_encodings(
         state.compress.cf_send_zstd(),
         accept_encoding,
@@ -858,7 +859,7 @@ pub(super) fn precompress_variants(
         at_rest_zstd,
     )
     .into_iter()
-    .filter_map(|enc| match encode_fill_variant(enc, body, compact_zstd) {
+    .filter_map(|enc| match encode_bytes(enc, body, &FILL_LEVELS) {
         Some(mut encoded) if encoded.len() < body.len() => {
             // Stored for the entry's whole TTL: exact-size it, or the encoder's
             // growth/compress-bound capacity pins an identity-scale block per variant
@@ -880,11 +881,11 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn compact_zstd_variant_preserves_identity_and_never_grows() {
+    fn compact_zstd_variant_preserves_identity_and_is_smaller() {
         let source = b"<p>Example cached article with repeated sections</p>".repeat(1024);
-        let old = encode_fill_variant(Encoding::Zstd, &source, false).unwrap();
-        let new = encode_fill_variant(Encoding::Zstd, &source, true).unwrap();
-        assert!(new.len() <= old.len());
+        let old = encode_bytes(Encoding::Zstd, &source, &FILL_LEVELS).unwrap();
+        let new = encode_compact_variant(&source, old.len()).unwrap();
+        assert!(new.len() < old.len());
         assert_eq!(
             hj_compress::decode_bytes(Encoding::Zstd, &new).unwrap(),
             source

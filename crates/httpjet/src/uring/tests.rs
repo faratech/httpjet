@@ -2,7 +2,7 @@ use super::*;
 
 /// Run a test with its own descriptor table and process-global state. A stale
 /// exact filter exits successfully with zero tests, so check the count as well.
-pub(super) fn ran_in_child(name: &str) -> bool {
+pub(crate) fn ran_in_child(name: &str) -> bool {
     const CHILD: &str = "HTTPJET_ISOLATED_URING_TEST";
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return false;
@@ -22,53 +22,118 @@ pub(super) fn ran_in_child(name: &str) -> bool {
     true
 }
 
+/// Hold every descriptor this process may still open, except `free`. Only for a test
+/// that [`ran_in_child`].
+pub(crate) fn leave_descriptors(free: usize) -> Vec<std::fs::File> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = Rlimit {
+        current: Some(128),
+        maximum: getrlimit(Resource::Nofile).maximum,
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let open = || std::fs::File::open("/dev/null").ok();
+    let mut held: Vec<_> = std::iter::from_fn(open).collect();
+    held.truncate(held.len() - free);
+    held
+}
+
 #[cfg(test)]
 mod chunked_tests {
     use super::codec::*;
     use super::*;
 
     #[test]
+    fn an_idle_worker_sleeps_for_30_seconds_unless_something_is_due() {
+        use std::time::{Duration, Instant};
+
+        let away = true;
+        assert_eq!(housekeeping_wait(None, !away), Duration::from_secs(30));
+        assert_eq!(housekeeping_wait(None, away), Duration::from_secs(2));
+        let now = Instant::now();
+        let soon = Duration::from_millis(50);
+        assert_eq!(housekeeping_wait(Some(now), !away), soon);
+        let later = housekeeping_wait(Some(now + Duration::from_secs(10)), !away);
+        assert!(later <= Duration::from_secs(10) && later > Duration::from_secs(5));
+        let hour = Some(now + Duration::from_secs(3600));
+        assert_eq!(housekeeping_wait(hour, !away), Duration::from_secs(30));
+        assert_eq!(housekeeping_wait(hour, away), Duration::from_secs(2));
+    }
+
+    /// Each read gets what is left until the deadline, not a limit of its own: the bytes that
+    /// arrive in time do not move it.
+    #[test]
     fn h1_request_body_reads_share_one_absolute_deadline() {
         use std::io::Write;
+        use std::time::{Duration, Instant};
 
+        const LIMIT: Duration = Duration::from_secs(2);
+        const LEFT: Duration = Duration::from_millis(300);
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = std_listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(std_listener.local_addr().unwrap()).unwrap();
         std_listener.set_nonblocking(true).unwrap();
-        let client = std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
-            for byte in b"abc" {
-                if stream.write_all(&[*byte]).is_err() {
-                    break;
-                }
-                stream.flush().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(70));
-            }
-        });
-
         let mut runtime = build_core_runtime().unwrap();
         runtime.block_on(async move {
             let listener = TcpListener::from_std(std_listener).unwrap();
             let (mut stream, _) = listener.accept().await.unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+            let deadline = Instant::now() + LIMIT;
             let mut scratch = Vec::with_capacity(8);
-            assert_eq!(
-                read_before_deadline(&mut stream, Some(deadline), &mut scratch)
-                    .await
-                    .unwrap(),
-                1
+            let mut slot = write_watch::Slot::default();
+            for _ in 0..2 {
+                client.write_all(b"x").unwrap();
+                let read =
+                    read_before_deadline(&mut stream, Some(deadline), &mut scratch, &mut slot);
+                assert_eq!(read.await.unwrap(), 1);
+            }
+
+            let pause = (deadline - LEFT).saturating_duration_since(Instant::now());
+            monoio::time::sleep(pause).await;
+            let read = read_before_deadline(&mut stream, Some(deadline), &mut scratch, &mut slot);
+            let error = read.await.expect_err("nothing more arrives");
+            let late = Instant::now().checked_duration_since(deadline);
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                late.is_some_and(|late| late < LIMIT - LEFT),
+                "the read ended {late:?} after the deadline"
             );
-            assert_eq!(
-                read_before_deadline(&mut stream, Some(deadline), &mut scratch)
-                    .await
-                    .unwrap(),
-                1
-            );
-            let error = read_before_deadline(&mut stream, Some(deadline), &mut scratch)
-                .await
-                .expect_err("third trickled byte must not receive a fresh timeout");
+
+            client.write_all(b"x").unwrap();
+            let read = read_before_deadline(&mut stream, Some(deadline), &mut scratch, &mut slot);
+            let error = read.await.expect_err("the deadline has passed");
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         });
-        client.join().unwrap();
+    }
+
+    /// Limits of a second and more are left to the core's sweeper, not to a timer. The clock
+    /// it goes by is put back here, so that the limit is nearly over when the read starts.
+    #[test]
+    fn a_read_limit_of_a_second_or_more_ends_a_silent_read() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        const LIMIT: Duration = Duration::from_secs(30);
+        const LEFT: Duration = Duration::from_millis(150);
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(std_listener.local_addr().unwrap()).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        build_core_runtime().unwrap().block_on(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut scratch = Vec::with_capacity(8);
+            let mut slot = write_watch::Slot::default();
+            client.write_all(b"x").unwrap();
+            let read = read_timeout(&mut stream, Some(LIMIT), &mut scratch, &mut slot);
+            assert_eq!(read.await.unwrap(), 1);
+
+            let started = Instant::now();
+            write_watch::set_coarse_now(started + LEFT - LIMIT);
+            let read = read_timeout(&mut stream, Some(LIMIT), &mut scratch, &mut slot);
+            let error = monoio::time::timeout(LIMIT / 2, read)
+                .await
+                .expect("the limit never fired")
+                .expect_err("nothing more arrives");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= LEFT);
+        });
     }
 
     #[test]
@@ -264,6 +329,22 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         }
     }
 
+    /// One event, then the backend breaks off.
+    struct CutBody(Option<bytes::Bytes>);
+
+    impl http_body::Body for CutBody {
+        type Data = bytes::Bytes;
+        type Error = hj_core::BoxError;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, Self::Error>>> {
+            let event = self.0.take().map(http_body::Frame::data);
+            std::task::Poll::Ready(Some(event.ok_or_else(|| "cut".into())))
+        }
+    }
+
     struct ChannelBody(tokio::sync::mpsc::Receiver<bytes::Bytes>);
 
     impl http_body::Body for ChannelBody {
@@ -418,6 +499,24 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             if req.uri().path() == "/slow" {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 return hj_core::text_response(http::StatusCode::OK, "slow-done");
+            }
+
+            if req.uri().path() == "/cut" {
+                return event_stream(CutBody(Some(bytes::Bytes::from_static(b"data: 1\n\n"))));
+            }
+
+            if req.uri().path() == "/cut-large" {
+                return event_stream(CutBody(Some(bytes::Bytes::from(vec![b'a'; 512 * 1024]))));
+            }
+
+            if req.uri().path() == "/big" {
+                return http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .body(hj_core::Body::Full(bytes::Bytes::from(vec![
+                        b'b';
+                        512 * 1024
+                    ])))
+                    .unwrap();
             }
 
             if req.uri().path() == "/endless" {
@@ -615,7 +714,7 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     ) -> (
         rustls::pki_types::CertificateDer<'static>,
         monoio_rustls::TlsAcceptor,
-        Arc<hj_tls::KtlsConfigTemplate>,
+        Arc<hj_tls::TlsConfigTemplate>,
     ) {
         hj_tls::install_crypto_provider().unwrap();
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -1606,8 +1705,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = std_listener.local_addr().unwrap();
         std_listener.set_nonblocking(true).unwrap();
+        // Here, so that a client that cannot connect fails the test and does not leave it
+        // waiting in accept.
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
         let client = std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
@@ -1964,15 +2065,21 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(bytes::Bytes::from_static(b"stream-sentinel")))
-            .unwrap();
+        tx.try_send(bridge::StreamItem::Data(bytes::Bytes::from_static(
+            b"stream-sentinel",
+        )))
+        .unwrap();
         let streamed = capture_h1_response(bridge::BridgeResp {
             suppress_h2_hints: false,
             completion: None,
             status: http::StatusCode::NO_CONTENT,
             headers: http::HeaderMap::new(),
             shared_headers: None,
-            body: bridge::BridgeBody::Stream { rx, len: Some(15) },
+            body: bridge::BridgeBody::Stream {
+                rx,
+                len: Some(15),
+                trailers: false,
+            },
             bw_rate: None,
         });
 
@@ -1990,8 +2097,10 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     #[test]
     fn chunked_stream_writer_preserves_wire_framing() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(bytes::Bytes::from_static(b"chunk-data")))
-            .unwrap();
+        tx.try_send(bridge::StreamItem::Data(bytes::Bytes::from_static(
+            b"chunk-data",
+        )))
+        .unwrap();
         drop(tx);
         let wire = capture_h1_response(bridge::BridgeResp {
             suppress_h2_hints: false,
@@ -1999,7 +2108,11 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
             shared_headers: None,
-            body: bridge::BridgeBody::Stream { rx, len: None },
+            body: bridge::BridgeBody::Stream {
+                rx,
+                len: None,
+                trailers: false,
+            },
             bw_rate: None,
         });
         let split = wire
@@ -2017,9 +2130,12 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     #[test]
     fn http10_unknown_length_stream_is_close_delimited() {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        tx.try_send(Ok(bytes::Bytes::from_static(b"chunk-data")))
+        tx.try_send(bridge::StreamItem::Data(bytes::Bytes::from_static(
+            b"chunk-data",
+        )))
+        .unwrap();
+        tx.try_send(bridge::StreamItem::Data(bytes::Bytes::from_static(b"more")))
             .unwrap();
-        tx.try_send(Ok(bytes::Bytes::from_static(b"more"))).unwrap();
         drop(tx);
         let (wire, failed) = capture_h1_response_options(
             bridge::BridgeResp {
@@ -2028,7 +2144,11 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),
                 shared_headers: None,
-                body: bridge::BridgeBody::Stream { rx, len: None },
+                body: bridge::BridgeBody::Stream {
+                    rx,
+                    len: None,
+                    trailers: false,
+                },
                 bw_rate: None,
             },
             &mut None,
@@ -2052,7 +2172,8 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     #[test]
     fn http10_known_length_stream_keeps_content_length() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(bytes::Bytes::from_static(b"abc"))).unwrap();
+        tx.try_send(bridge::StreamItem::Data(bytes::Bytes::from_static(b"abc")))
+            .unwrap();
         drop(tx);
         let (wire, failed) = capture_h1_response_options(
             bridge::BridgeResp {
@@ -2061,7 +2182,11 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),
                 shared_headers: None,
-                body: bridge::BridgeBody::Stream { rx, len: Some(3) },
+                body: bridge::BridgeBody::Stream {
+                    rx,
+                    len: Some(3),
+                    trailers: false,
+                },
                 bw_rate: None,
             },
             &mut None,
@@ -2074,6 +2199,106 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         assert!(text.contains("content-length: 3\r\n"), "{text}");
         assert!(!text.contains("transfer-encoding"), "{text}");
         assert!(text.ends_with("\r\n\r\nabc"), "{text}");
+    }
+
+    /// A body that can end in trailers is chunked even if its length is known. HTTP/1.0
+    /// cannot carry trailers: raw bytes delimited by the close.
+    #[test]
+    fn stream_writer_frames_trailers_for_each_http1_version() {
+        let response = |len| {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            for data in ["chunk-data", "", "more"] {
+                tx.try_send(bridge::StreamItem::Data(data.into())).unwrap();
+            }
+            let mut fields = http::HeaderMap::new();
+            fields.insert("x-checksum", "ok".parse().unwrap());
+            tx.try_send(bridge::StreamItem::trailers(fields)).unwrap();
+            bridge::BridgeResp {
+                suppress_h2_hints: false,
+                completion: None,
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                shared_headers: None,
+                body: bridge::BridgeBody::Stream {
+                    rx,
+                    len,
+                    trailers: true,
+                },
+                bw_rate: None,
+            }
+        };
+        for len in [None, Some(14)] {
+            for (is_head, http10) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (wire, failed) =
+                    capture_h1_response_options(response(len), &mut None, is_head, false, http10);
+                assert!(!failed);
+                let wire = String::from_utf8(wire).unwrap();
+                let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+                let head = head.to_ascii_lowercase();
+                assert_eq!(
+                    head.contains("transfer-encoding: chunked"),
+                    !is_head && !http10,
+                    "{head}"
+                );
+                assert_eq!(
+                    head.contains("content-length: 14"),
+                    is_head && !http10 && len.is_some(),
+                    "{head}"
+                );
+                assert_eq!(
+                    body,
+                    match (is_head, http10) {
+                        (true, _) => "",
+                        (false, true) => "chunk-datamore",
+                        (false, false) =>
+                            "a\r\nchunk-data\r\n4\r\nmore\r\n0\r\nx-checksum: ok\r\n\r\n",
+                    }
+                );
+            }
+        }
+    }
+
+    /// A backend that fails after the head leaves the body unterminated, and the
+    /// connection is closed.
+    #[test]
+    fn an_aborted_stream_is_never_terminated() {
+        for trailers in [false, true] {
+            for data in [&[][..], &["part"], &["part", "two"]] {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                for data in data {
+                    tx.try_send(bridge::StreamItem::Data((*data).into()))
+                        .unwrap();
+                }
+                tx.try_send(bridge::StreamItem::Abort).unwrap();
+                let (wire, failed) = capture_h1_response_options(
+                    bridge::BridgeResp {
+                        suppress_h2_hints: false,
+                        completion: None,
+                        status: http::StatusCode::OK,
+                        headers: http::HeaderMap::new(),
+                        shared_headers: None,
+                        body: bridge::BridgeBody::Stream {
+                            rx,
+                            len: None,
+                            trailers,
+                        },
+                        bw_rate: None,
+                    },
+                    &mut None,
+                    false,
+                    false,
+                    false,
+                );
+                assert!(failed);
+                let wire = String::from_utf8(wire).unwrap();
+                let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+                let sent: String = data
+                    .iter()
+                    .map(|data| format!("{:x}\r\n{data}\r\n", data.len()))
+                    .collect();
+                assert_eq!(body, sent);
+            }
+        }
     }
 
     #[test]
@@ -2216,26 +2441,17 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let head = b"POST /upload HTTP/1.1\r\ncontent-length: 65536\r\n\r\n";
         let next = b"GET /next HTTP/1.1\r\nhost: example.test\r\n\r\n";
         let body: Vec<_> = (0..65536).map(|v| v as u8).collect();
-        for compact in [false, true] {
-            for split in [0, 3, 8192, 65535, 65536] {
-                let mut acc = head.to_vec();
-                acc.extend_from_slice(&body[..split]);
-                let offset = start_fixed_body(&mut acc, head.len(), body.len(), compact);
-                assert_eq!(
-                    offset,
-                    if compact && split < body.len() {
-                        0
-                    } else {
-                        head.len()
-                    }
-                );
-                for chunk in body[split..].chunks(7001) {
-                    hj_core::upload::append(&mut acc, chunk);
-                }
-                hj_core::upload::append(&mut acc, next);
-                assert_eq!(take_fixed_body(&mut acc, offset, body.len()), body);
-                assert_eq!(acc, next);
+        for split in [0, 3, 8192, 65535, 65536] {
+            let mut acc = head.to_vec();
+            acc.extend_from_slice(&body[..split]);
+            let offset = start_fixed_body(&mut acc, head.len(), body.len());
+            assert_eq!(offset, if split < body.len() { 0 } else { head.len() });
+            for chunk in body[split..].chunks(7001) {
+                hj_core::upload::append(&mut acc, chunk);
             }
+            hj_core::upload::append(&mut acc, next);
+            assert_eq!(take_fixed_body(&mut acc, offset, body.len()), body);
+            assert_eq!(acc, next);
         }
     }
 
@@ -3014,6 +3230,888 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "ktls")]
+    fn ktls_client_config(
+        certificate: rustls::pki_types::CertificateDer<'static>,
+        alpn: &[&[u8]],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(config)
+    }
+
+    /// Connect a TLS 1.3 client and coalesce Client `Finished` together with
+    /// `pipelined` application data (and an optional TLS `close_notify`) into
+    /// one TCP write so the server's `read_io` sees plaintext immediately after
+    /// `Finished` and leaves `NewSessionTicket` records queued before kTLS handoff.
+    #[cfg(feature = "ktls")]
+    fn ktls_pipelined_connect(
+        address: SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+        pipelined: &[u8],
+        send_close_notify: bool,
+        tcp_half_close: bool,
+        recv_buf_size: Option<usize>,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        use std::io::Write;
+
+        let mut socket = if let Some(size) = recv_buf_size {
+            let domain = match address {
+                SocketAddr::V4(_) => socket2::Domain::IPV4,
+                SocketAddr::V6(_) => socket2::Domain::IPV6,
+            };
+            let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(size).unwrap();
+            sock.connect(&address.into()).unwrap();
+            let s: std::net::TcpStream = sock.into();
+            s
+        } else {
+            std::net::TcpStream::connect(address).unwrap()
+        };
+        socket.set_nodelay(true).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost")
+            .unwrap()
+            .to_owned();
+        let mut conn = rustls::ClientConnection::new(config, name).unwrap();
+        loop {
+            while conn.wants_write() && conn.is_handshaking() {
+                conn.write_tls(&mut socket).unwrap();
+            }
+            if !conn.is_handshaking() {
+                break;
+            }
+            let n = conn.read_tls(&mut socket).unwrap();
+            assert!(n > 0, "unexpected EOF during TLS 1.3 handshake");
+            conn.process_new_packets().unwrap();
+        }
+        if !pipelined.is_empty() {
+            conn.writer().write_all(pipelined).unwrap();
+        }
+        if send_close_notify {
+            conn.send_close_notify();
+        }
+        let mut burst = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut burst).unwrap();
+        }
+        if !burst.is_empty() {
+            socket.write_all(&burst).unwrap();
+            socket.flush().unwrap();
+        }
+        if tcp_half_close {
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        rustls::StreamOwned::new(conn, socket)
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_pipelined_finished_h1_close_keepalive_and_resumption() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-pipelined-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("dummy.bin");
+        std::fs::write(&source, b"dummy").unwrap();
+        let (tokio_runtime, core, observed_direct) = ktls_file_test_core(&root, source, 5, None);
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"http/1.1"]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+        let stop_server = CancellationToken::new();
+        let stop_on_client_exit = stop_server.clone();
+        let client = std::thread::spawn(move || {
+            struct CancelOnDrop(CancellationToken);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let _cancel = CancelOnDrop(stop_on_client_exit);
+            // Connection 1: pipelined ClientFinished + HTTP/1.1 GET (Connection: close).
+            // Must flush deferred NewSessionTickets before kTLS upgrade, serve the
+            // pipelined GET, and finish with a clean TLS close_notify (no UnexpectedEof).
+            let mut s1 = ktls_pipelined_connect(
+                local,
+                client_cfg.clone(),
+                b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                false,
+                false,
+                None,
+            );
+            let mut wire1 = Vec::new();
+            s1.read_to_end(&mut wire1)
+                .expect("kTLS Connection: close reply must end with TLS close_notify");
+            assert_eq!(
+                s1.conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                s1.conn.handshake_kind(),
+                Some(rustls::HandshakeKind::Full),
+                "first connection must be a full TLS 1.3 handshake"
+            );
+            let body1 = &wire1[wire1
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("response 1 head")
+                + 4..];
+            assert_eq!(body1, b"short-after-key-update");
+
+            // Connection 2: reuse the same ClientConfig so rustls resumes using the
+            // NewSessionTicket flushed before kTLS upgrade on Connection 1, then run
+            // keep-alive + final Connection: close.
+            let mut s2 = ktls_pipelined_connect(
+                local,
+                client_cfg.clone(),
+                b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                false,
+                false,
+                None,
+            );
+            let head2a = read_h1_head(&mut s2);
+            let len2a = h1_content_length(&head2a);
+            let mut body2a = vec![0u8; len2a];
+            s2.read_exact(&mut body2a).unwrap();
+            assert_eq!(body2a, b"short-after-key-update");
+            assert_eq!(
+                s2.conn.handshake_kind(),
+                Some(rustls::HandshakeKind::Resumed),
+                "flushed NewSessionTicket from kTLS connection 1 must enable TLS 1.3 resumption"
+            );
+
+            s2.write_all(b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            s2.flush().unwrap();
+            let mut wire2b = Vec::new();
+            s2.read_to_end(&mut wire2b)
+                .expect("kTLS keep-alive final close must end with TLS close_notify");
+            let body2b = &wire2b[wire2b
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("response 2b head")
+                + 4..];
+            assert_eq!(body2b, b"short-after-key-update");
+
+            // Burst of 10 pipelined Connection: close requests: zero dropped handshakes.
+            for idx in 0..10 {
+                let mut s = ktls_pipelined_connect(
+                    local,
+                    client_cfg.clone(),
+                    b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    false,
+                    false,
+                    None,
+                );
+                let mut wire = Vec::new();
+                s.read_to_end(&mut wire)
+                    .unwrap_or_else(|e| panic!("pipelined kTLS burst request {idx} failed: {e:?}"));
+                let body = &wire[wire
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("burst response head")
+                    + 4..];
+                assert_eq!(body, b"short-after-key-update");
+            }
+        });
+
+        let mut runtime = build_core_runtime().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            for _ in 0..12 {
+                let Some((stream, peer)) = (monoio::select! {
+                    biased;
+                    res = listener.accept() => res.ok(),
+                    _ = stop_server.cancelled() => None,
+                }) else {
+                    break;
+                };
+                handle_tls_bridged(
+                    stream,
+                    peer,
+                    local,
+                    core.clone(),
+                    acceptor.clone(),
+                    crate::uring::ClientAuth::None,
+                    Some(template.clone()),
+                    CancellationToken::new(),
+                    ListenerBinding::default(),
+                )
+                .await;
+            }
+        });
+        drop(runtime);
+        client.join().unwrap();
+        assert!(observed_direct.load(Ordering::Relaxed));
+        assert!(
+            KTLS_UPGRADED_CONNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(upgraded_before)
+                >= 12,
+            "all 12 pipelined TLS 1.3 connections must upgrade to kTLS"
+        );
+        drop(tokio_runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_pipelined_finished_with_client_close_notify_half_close() {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-halfclose-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("dummy.bin");
+        std::fs::write(&source, b"dummy").unwrap();
+        let (tokio_runtime, core, observed_direct) = ktls_file_test_core(&root, source, 5, None);
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"http/1.1"]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+        let stop_server = CancellationToken::new();
+        let stop_on_client_exit = stop_server.clone();
+        let client = std::thread::spawn(move || {
+            struct CancelOnDrop(CancellationToken);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let _cancel = CancelOnDrop(stop_on_client_exit);
+            // Case A: Connection: close + client close_notify + TCP SHUT_WR pipelined with Finished.
+            // Linux rejects TCP_ULP on TCP_CLOSE_WAIT with ENOTCONN; server must fall back
+            // losslessly to userspace TLS and still deliver the full body + close_notify.
+            let mut s1 = ktls_pipelined_connect(
+                local,
+                client_cfg.clone(),
+                b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                true,
+                true,
+                None,
+            );
+            let mut wire1 = Vec::new();
+            s1.read_to_end(&mut wire1)
+                .expect("TCP+TLS half-closed Connection: close must deliver body + close_notify");
+            let body1 = &wire1[wire1
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("case A head")
+                + 4..];
+            assert_eq!(body1, b"short-after-key-update");
+
+            // Case B: Connection: close + client close_notify (WITHOUT TCP SHUT_WR) pipelined with Finished.
+            // Socket stays TCP_ESTABLISHED so it upgrades to kTLS, serves the pipelined GET,
+            // and closes cleanly with kTLS close_notify.
+            let mut s2 = ktls_pipelined_connect(
+                local,
+                client_cfg.clone(),
+                b"GET /short HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                true,
+                false,
+                None,
+            );
+            let mut wire2 = Vec::new();
+            s2.read_to_end(&mut wire2)
+                .expect("TLS half-closed kTLS Connection: close must deliver body + close_notify");
+            let body2 = &wire2[wire2
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("case B head")
+                + 4..];
+            assert_eq!(body2, b"short-after-key-update");
+
+            // Case C: keep-alive GET + client close_notify (WITHOUT TCP SHUT_WR) pipelined with Finished.
+            // Server must upgrade to kTLS, serve the request, observe the already-received
+            // close_notify immediately without waiting for keepAliveTimeout, and close cleanly
+            // with server close_notify.
+            let started = std::time::Instant::now();
+            let mut s3 = ktls_pipelined_connect(
+                local,
+                client_cfg,
+                b"GET /short HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                true,
+                false,
+                None,
+            );
+            let mut wire3 = Vec::new();
+            s3.read_to_end(&mut wire3)
+                .expect("TLS half-closed keep-alive kTLS request must deliver body + close_notify");
+            let body3 = &wire3[wire3
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("case C head")
+                + 4..];
+            assert_eq!(body3, b"short-after-key-update");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "server waited for idle timeout instead of honoring pipelined client close_notify ({:?})",
+                started.elapsed()
+            );
+        });
+
+        let mut runtime = build_core_runtime().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            for _ in 0..3 {
+                let Some((stream, peer)) = (monoio::select! {
+                    biased;
+                    res = listener.accept() => res.ok(),
+                    _ = stop_server.cancelled() => None,
+                }) else {
+                    break;
+                };
+                handle_tls_bridged(
+                    stream,
+                    peer,
+                    local,
+                    core.clone(),
+                    acceptor.clone(),
+                    crate::uring::ClientAuth::None,
+                    Some(template.clone()),
+                    CancellationToken::new(),
+                    ListenerBinding::default(),
+                )
+                .await;
+            }
+        });
+        drop(runtime);
+        client.join().unwrap();
+        assert!(observed_direct.load(Ordering::Relaxed));
+        assert!(
+            KTLS_UPGRADED_CONNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(upgraded_before)
+                >= 2,
+            "both TCP_ESTABLISHED TLS half-closed connections must upgrade to kTLS"
+        );
+        drop(tokio_runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_large_response_to_slow_reader_delivers_full_body_and_close_notify() {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-slowreader-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let body_len = 4 * 1024 * 1024;
+        let expected: Vec<u8> = (0..body_len).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_in_handler = bytes::Bytes::from(expected.clone());
+        let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = tokio_runtime.block_on(async {
+            let mut config = hj_core::config::ServerConfig::default();
+            config.server_root = root.clone();
+            crate::state::ServerState::new(
+                Arc::new(config),
+                None,
+                None,
+                None,
+                Arc::new(hj_compress::PageDictRegistry::empty()),
+                1,
+                crate::state::XfCapsuleConfig::disabled(),
+                None,
+                false,
+                None,
+                false,
+                crate::state::RewriteTuning::default(),
+            )
+            .unwrap()
+        });
+        let bridge = bridge::spawn_bridge(1, move |_req: hj_core::Request, _ctx| {
+            let payload = expected_in_handler.clone();
+            async move { http::Response::new(hj_core::Body::Full(payload)) }
+        })
+        .unwrap();
+        let core = CoreHandler {
+            bridge,
+            holder: ServingView::new(Arc::new(arc_swap::ArcSwap::from(state))),
+            listener_name: Arc::from("test"),
+        };
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"http/1.1"]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+        let client = std::thread::spawn(move || {
+            let mut stream = ktls_pipelined_connect(
+                local,
+                client_cfg,
+                b"GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                false,
+                false,
+                Some(32 * 1024),
+            );
+            // Let the server saturate the kernel TCP send buffer before reading.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut wire = Vec::with_capacity(body_len + 512);
+            let mut chunk = [0u8; 16 * 1024];
+            let mut since_pause = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        wire.extend_from_slice(&chunk[..n]);
+                        since_pause += n;
+                        if since_pause >= 64 * 1024 {
+                            since_pause = 0;
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                    Err(e) => panic!(
+                        "slow reader over kTLS must receive clean close_notify after full body (got {} bytes, err {e:?})",
+                        wire.len()
+                    ),
+                }
+            }
+            let head_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("large response head")
+                + 4;
+            assert_eq!(wire.len() - head_end, expected.len());
+            assert_eq!(&wire[head_end..], expected.as_slice());
+        });
+
+        let mut runtime = build_core_runtime().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_tls_bridged(
+                stream,
+                peer,
+                local,
+                core,
+                acceptor,
+                crate::uring::ClientAuth::None,
+                Some(template),
+                CancellationToken::new(),
+                ListenerBinding::default(),
+            )
+            .await;
+        });
+        drop(runtime);
+        client.join().unwrap();
+        assert!(
+            KTLS_UPGRADED_CONNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(upgraded_before)
+                >= 1,
+            "slow-reader connection must upgrade to kTLS"
+        );
+        drop(tokio_runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_h2_multiple_requests_key_update_and_clean_close_notify() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-h2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (tokio_runtime, core) = websocket_test_core_with(16);
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"h2"]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let encode_get = |stream_id: u32, path: &str| -> Vec<u8> {
+            let mut encoder = hj_h2::hpack::Encoder::new();
+            let mut block = Vec::new();
+            for (name, value) in [
+                (":method", "GET"),
+                (":path", path),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+            ] {
+                encoder.encode_header(&mut block, name, value);
+            }
+            let mut wire = Vec::new();
+            hj_h2::frame::write_frame(
+                &mut wire,
+                hj_h2::frame::kind::HEADERS,
+                hj_h2::frame::flags::END_HEADERS | hj_h2::frame::flags::END_STREAM,
+                stream_id,
+                &block,
+            );
+            wire
+        };
+
+        let read_h2_frame = |io: &mut dyn Read| -> (u8, u8, u32, Vec<u8>) {
+            let mut hdr = [0u8; hj_h2::frame::FrameHeader::LEN];
+            io.read_exact(&mut hdr).unwrap();
+            let parsed = hj_h2::frame::FrameHeader::parse(&hdr).unwrap();
+            let mut payload = vec![0u8; parsed.length as usize];
+            io.read_exact(&mut payload).unwrap();
+            (parsed.kind, parsed.flags, parsed.stream_id, payload)
+        };
+
+        let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+        let client = std::thread::spawn(move || {
+            let mut initial = H2_PREFACE.to_vec();
+            hj_h2::frame::write_settings(&mut initial, &[]);
+            initial.extend_from_slice(&encode_get(1, "/hint"));
+            let mut stream =
+                ktls_pipelined_connect(local, client_cfg, &initial, false, false, None);
+            assert_eq!(stream.conn.alpn_protocol(), Some(&b"h2"[..]));
+
+            let mut bodies: std::collections::HashMap<u32, Vec<u8>> =
+                std::collections::HashMap::new();
+            let mut ended: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            while !ended.contains(&1) {
+                let (kind, flags, sid, payload) = read_h2_frame(&mut stream);
+                if kind == hj_h2::frame::kind::SETTINGS && (flags & hj_h2::frame::flags::ACK) == 0 {
+                    let mut ack = Vec::new();
+                    hj_h2::frame::write_settings_ack(&mut ack);
+                    stream.write_all(&ack).unwrap();
+                    stream.flush().unwrap();
+                } else if kind == hj_h2::frame::kind::DATA {
+                    bodies.entry(sid).or_default().extend_from_slice(&payload);
+                    if (flags & hj_h2::frame::flags::END_STREAM) != 0 {
+                        ended.insert(sid);
+                    }
+                } else if kind == hj_h2::frame::kind::HEADERS
+                    && (flags & hj_h2::frame::flags::END_STREAM) != 0
+                {
+                    ended.insert(sid);
+                }
+            }
+            assert_eq!(bodies.get(&1).map(Vec::as_slice), Some(&b"hinted"[..]));
+
+            // Trigger a TLS 1.3 KeyUpdate mid-connection over split kTLS, then issue
+            // two more H2 requests under the rotated traffic keys.
+            stream.conn.refresh_traffic_keys().unwrap();
+            let mut next = encode_get(3, "/reject");
+            next.extend_from_slice(&encode_get(5, "/hint"));
+            stream.write_all(&next).unwrap();
+            stream.flush().unwrap();
+
+            while !(ended.contains(&3) && ended.contains(&5)) {
+                let (kind, flags, sid, payload) = read_h2_frame(&mut stream);
+                if kind == hj_h2::frame::kind::DATA {
+                    bodies.entry(sid).or_default().extend_from_slice(&payload);
+                    if (flags & hj_h2::frame::flags::END_STREAM) != 0 {
+                        ended.insert(sid);
+                    }
+                } else if kind == hj_h2::frame::kind::HEADERS
+                    && (flags & hj_h2::frame::flags::END_STREAM) != 0
+                {
+                    ended.insert(sid);
+                }
+            }
+            assert_eq!(bodies.get(&3).map(Vec::as_slice), Some(&b"rejected"[..]));
+            assert_eq!(bodies.get(&5).map(Vec::as_slice), Some(&b"hinted"[..]));
+
+            // Close H2 cleanly: send GOAWAY + client close_notify and expect server's
+            // KtlsWriteHalf::shutdown to emit TLS close_notify (no UnexpectedEof).
+            let mut goaway = Vec::new();
+            hj_h2::frame::write_frame(&mut goaway, hj_h2::frame::kind::GOAWAY, 0, 0, &[0u8; 8]);
+            stream.write_all(&goaway).unwrap();
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+
+            let mut tail = Vec::new();
+            stream
+                .read_to_end(&mut tail)
+                .expect("H2 over kTLS must close cleanly with TLS close_notify");
+        });
+
+        let mut runtime = build_core_runtime().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_tls_bridged(
+                stream,
+                peer,
+                local,
+                core,
+                acceptor,
+                crate::uring::ClientAuth::None,
+                Some(template),
+                CancellationToken::new(),
+                ListenerBinding::default(),
+            )
+            .await;
+        });
+        drop(runtime);
+        client.join().unwrap();
+        assert!(
+            KTLS_UPGRADED_CONNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(upgraded_before)
+                >= 1,
+            "H2 TLS 1.3 connection must upgrade to kTLS"
+        );
+        drop(tokio_runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_cut_http10_reply_resets_without_close_notify() {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-cut10-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"http/1.1"]);
+
+        for (path, reset, abandon) in [
+            ("/cut", true, false),
+            ("/sse", false, false),
+            ("/endless", true, true),
+        ] {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let local = std_listener.local_addr().unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let abandon_now = CancellationToken::new();
+            let trigger = abandon_now.clone();
+            let acceptor_c = acceptor.clone();
+            let template_c = template.clone();
+            let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+            let server = std::thread::spawn(move || {
+                let mut runtime = build_core_runtime().unwrap();
+                runtime.block_on(async move {
+                    let listener = TcpListener::from_std(std_listener).unwrap();
+                    let (stream, peer) = listener.accept().await.unwrap();
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    connection_task::spawn(async move {
+                        handle_tls_bridged(
+                            stream,
+                            peer,
+                            local,
+                            core,
+                            acceptor_c,
+                            crate::uring::ClientAuth::None,
+                            Some(template_c),
+                            CancellationToken::new(),
+                            ListenerBinding::default(),
+                        )
+                        .await;
+                        let _ = done_tx.send(());
+                    });
+                    if abandon {
+                        monoio::select! {
+                            _ = trigger.cancelled() => connection_task::abandon_tasks().await,
+                            _ = done_rx => {}
+                        }
+                    } else {
+                        let _ = done_rx.await;
+                    }
+                });
+            });
+
+            let request = format!("GET {path} HTTP/1.0\r\nHost: x\r\n\r\n");
+            let mut stream = ktls_pipelined_connect(
+                local,
+                client_cfg.clone(),
+                request.as_bytes(),
+                false,
+                false,
+                None,
+            );
+            let mut wire = Vec::new();
+            let end = if abandon {
+                let mut buf = [0u8; 512];
+                while !wire.windows(9).any(|w| w == b"data: 1\n\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF before first chunk");
+                    wire.extend_from_slice(&buf[..n]);
+                }
+                abandon_now.cancel();
+                stream.read_to_end(&mut wire)
+            } else {
+                stream.read_to_end(&mut wire)
+            };
+            server.join().unwrap();
+
+            assert!(
+                KTLS_UPGRADED_CONNS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(upgraded_before)
+                    >= 1,
+                "case {path}: must upgrade to kTLS"
+            );
+            let text = String::from_utf8(wire).unwrap();
+            let case = format!("kTLS {path} abandon={abandon}: {end:?} {text:?}");
+            assert!(text.contains("data: 1\n\n"), "{case}");
+            if reset {
+                let err = end.expect_err(&format!("{case}: cut HTTP/1.0 reply ended cleanly"));
+                assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "{case}");
+            } else {
+                end.unwrap_or_else(|e| panic!("{case}: complete HTTP/1.0 reply failed: {e:?}"));
+                assert!(text.contains("data: 2\n\n"), "{case}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "ktls")]
+    #[test]
+    fn ktls_h1_sendfile_close_delivers_full_file_and_clean_close_notify() {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        let sendfile_before = H1_SENDFILE_BYTES.load(Ordering::Relaxed);
+        let upgraded_before = KTLS_UPGRADED_CONNS.load(Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "httpjet-ktls-sendfile-close-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("static.bin");
+        let expected: Vec<u8> = (0..(2 * 1024 * 1024 + 123))
+            .map(|i| ((i * 17) % 251) as u8)
+            .collect();
+        std::fs::write(&source, &expected).unwrap();
+        let source_len = expected.len() as u64;
+        let (tokio_runtime, core, observed_direct) =
+            ktls_file_test_core(&root, source, source_len, None);
+        let (certificate, acceptor, template) = ktls_test_configs(&root);
+        let client_cfg = ktls_client_config(certificate, &[b"http/1.1"]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let expected_c = expected.clone();
+        let client = std::thread::spawn(move || {
+            let mut stream = ktls_pipelined_connect(
+                local,
+                client_cfg,
+                b"GET /static HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                false,
+                false,
+                None,
+            );
+            let mut wire = Vec::with_capacity(expected_c.len() + 512);
+            stream
+                .read_to_end(&mut wire)
+                .expect("kTLS sendfile Connection: close must end with clean TLS close_notify");
+            let head_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("file response head")
+                + 4;
+            assert_eq!(wire.len() - head_end, expected_c.len());
+            assert_eq!(&wire[head_end..], expected_c.as_slice());
+        });
+
+        let mut runtime = build_core_runtime().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_tls_bridged(
+                stream,
+                peer,
+                local,
+                core,
+                acceptor,
+                crate::uring::ClientAuth::None,
+                Some(template),
+                CancellationToken::new(),
+                ListenerBinding::default(),
+            )
+            .await;
+        });
+        drop(runtime);
+        client.join().unwrap();
+        assert!(observed_direct.load(Ordering::Relaxed));
+        assert!(
+            H1_SENDFILE_BYTES
+                .load(Ordering::Relaxed)
+                .saturating_sub(sendfile_before)
+                >= source_len,
+            "static file over kTLS must traverse sendfile"
+        );
+        assert!(
+            KTLS_UPGRADED_CONNS
+                .load(Ordering::Relaxed)
+                .saturating_sub(upgraded_before)
+                >= 1,
+            "static file connection must upgrade to kTLS"
+        );
+        drop(tokio_runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn h1_websocket_non_switching_response_uses_normal_framing() {
         let (_tokio_runtime, core) = websocket_test_core();
@@ -3736,6 +4834,16 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
     /// One production per-core plaintext worker (`per_core_bridged`) around `core`.
     fn spawn_test_http_group(core: CoreHandler) -> (WorkerGroup, SocketAddr) {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = std_listener.local_addr().unwrap();
+        let group = prepare_test_http_group(core, std_listener);
+        group.activate();
+        (group, local)
+    }
+
+    fn prepare_test_http_group(
+        core: CoreHandler,
+        std_listener: std::net::TcpListener,
+    ) -> WorkerGroup {
         std_listener.set_nonblocking(true).unwrap();
         let local = std_listener.local_addr().unwrap();
         let mut group = WorkerGroup::new(&CancellationToken::new());
@@ -3764,12 +4872,17 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
             )
             .unwrap();
         wait_for_worker_readiness("test", 1, ready_rx).unwrap();
-        group.activate();
-        (group, local)
+        group
     }
 
     /// One production per-core TLS worker (`per_core_https`) around `core`.
-    fn spawn_test_https_group(core: CoreHandler) -> (WorkerGroup, SocketAddr) {
+    fn spawn_test_https_group(
+        core: CoreHandler,
+    ) -> (
+        WorkerGroup,
+        SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+    ) {
         hj_tls::install_crypto_provider().unwrap();
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key =
@@ -3816,7 +4929,7 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
             .unwrap();
         wait_for_worker_readiness("test", 1, ready_rx).unwrap();
         group.activate();
-        (group, local)
+        (group, local, signed.cert.der().clone())
     }
 
     fn wait_for_connections(core: &CoreHandler, count: u64) {
@@ -3859,7 +4972,7 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
         );
 
         let (_tokio_runtime, core) = websocket_test_core();
-        let (group, address) = spawn_test_https_group(core.clone());
+        let (group, address, _) = spawn_test_https_group(core.clone());
         // Connected, never sends a ClientHello.
         let _silent = connect(address);
         wait_for_connections(&core, 1);
@@ -3869,6 +4982,891 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
             drained < std::time::Duration::from_secs(1),
             "a pre-ClientHello connection held the drain for {drained:?}"
         );
+    }
+
+    const SLOW_GET: &[u8] = b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    /// The whole answer to one [`SLOW_GET`] or `h2c_get("/slow")`, which also ends the connection.
+    fn is_last_slow_answer(wire: &[u8], h2: bool) -> bool {
+        if !h2 {
+            let text = String::from_utf8_lossy(wire).to_ascii_lowercase();
+            return text.starts_with("http/1.1 200 ok\r\n")
+                && text.contains("connection: close\r\n")
+                && text.ends_with("slow-done");
+        }
+        let frames = h2_frames(wire);
+        let whole = frames.iter().any(|(kind, flags, sid, data)| {
+            (*kind, *sid) == (hj_h2::frame::kind::DATA, 1)
+                && flags & hj_h2::frame::flags::END_STREAM != 0
+                && data.ends_with(b"slow-done")
+        });
+        whole
+            && frames.iter().any(|(kind, _, _, data)| {
+                *kind == hj_h2::frame::kind::GOAWAY && data.starts_with(&1u32.to_be_bytes())
+            })
+    }
+
+    fn test_tls_client(
+        stream: std::net::TcpStream,
+        certificate: rustls::pki_types::CertificateDer<'static>,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = "localhost".try_into().unwrap();
+        let tls = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        rustls::StreamOwned::new(tls, stream)
+    }
+
+    /// Only the end of the connection tells an HTTP/1.0 client where a reply of unknown length
+    /// ends, so a reply that was cut short must not end like a whole one.
+    #[test]
+    fn a_cut_http10_reply_does_not_end_like_a_whole_one() {
+        use std::io::{Read, Write};
+
+        for tls in [false, true] {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let (_group, address, certificate) = if tls {
+                let (group, address, certificate) = spawn_test_https_group(core);
+                (group, address, Some(certificate))
+            } else {
+                let (group, address) = spawn_test_http_group(core);
+                (group, address, None)
+            };
+            for (path, version, reset) in [
+                ("/cut", "1.0", true),
+                ("/sse", "1.0", false),
+                // The missing last chunk says it.
+                ("/cut", "1.1", false),
+            ] {
+                let mut stream = connect(address);
+                let request = format!("GET {path} HTTP/{version}\r\nHost: x\r\n\r\n");
+                let mut wire = Vec::new();
+                let end = if let Some(certificate) = certificate.clone() {
+                    let mut stream = test_tls_client(stream, certificate);
+                    stream.write_all(request.as_bytes()).unwrap();
+                    stream.read_to_end(&mut wire)
+                } else {
+                    stream.write_all(request.as_bytes()).unwrap();
+                    stream.read_to_end(&mut wire)
+                };
+                let wire = String::from_utf8(wire).unwrap();
+                let case = format!("tls {tls} {path} {version}: {end:?} {wire:?}");
+                assert!(wire.contains("data: 1\n\n"), "{case}");
+                assert_eq!(wire.contains("data: 2\n\n"), path == "/sse", "{case}");
+                assert!(!wire.contains("\r\n0\r\n"), "{case}");
+                match end {
+                    Ok(_) => assert!(!reset, "{case}"),
+                    Err(error) => {
+                        assert!(
+                            reset && error.kind() == io::ErrorKind::ConnectionReset,
+                            "{case}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fn connect_with_small_recv_buf(address: SocketAddr) -> std::net::TcpStream {
+        let domain = match address {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+        sock.set_recv_buffer_size(64 * 1024).unwrap();
+        sock.connect(&address.into()).unwrap();
+        let stream: std::net::TcpStream = sock.into();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        stream
+    }
+
+    /// Setting SO_LINGER 0 immediately after a cut HTTP/1.0 reply discards bytes still sitting
+    /// in the server's kernel send queue, truncating what a slow reader actually receives.
+    #[test]
+    fn a_cut_http10_reply_delivers_written_bytes_to_a_slow_client_before_reset() {
+        use std::io::{Read, Write};
+
+        for tls in [false, true] {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let (_group, address, certificate) = if tls {
+                let (group, address, certificate) = spawn_test_https_group(core);
+                (group, address, Some(certificate))
+            } else {
+                let (group, address) = spawn_test_http_group(core);
+                (group, address, None)
+            };
+            let stream = connect_with_small_recv_buf(address);
+            let request = b"GET /cut-large HTTP/1.0\r\nHost: x\r\n\r\n";
+            let mut wire = Vec::new();
+            let end = if let Some(certificate) = certificate {
+                let mut stream = test_tls_client(stream, certificate);
+                stream.write_all(request).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stream.read_to_end(&mut wire)
+            } else {
+                let mut stream = stream;
+                stream.write_all(request).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stream.read_to_end(&mut wire)
+            };
+            let head_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .expect("response head");
+            let body = &wire[head_end..];
+            assert_eq!(
+                body.len(),
+                512 * 1024,
+                "tls {tls}: reset discarded queued bytes ({end:?})"
+            );
+            assert!(body.iter().all(|&b| b == b'a'));
+            let err = end.expect_err("cut HTTP/1.0 reply must still end with a reset");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "tls {tls}");
+        }
+    }
+
+    /// A pipelined HTTP/1.0 keep-alive client that sent a second request before reading the
+    /// first must not lose bytes of the complete first reply when the second reply is cut.
+    #[test]
+    fn a_cut_http10_reply_preserves_an_earlier_pipelined_complete_reply() {
+        use std::io::{Read, Write};
+
+        for tls in [false, true] {
+            let (_tokio_runtime, core) = websocket_test_core_with(4);
+            let (_group, address, certificate) = if tls {
+                let (group, address, certificate) = spawn_test_https_group(core);
+                (group, address, Some(certificate))
+            } else {
+                let (group, address) = spawn_test_http_group(core);
+                (group, address, None)
+            };
+            let stream = connect_with_small_recv_buf(address);
+            let pipelined = concat!(
+                "GET /big HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+                "GET /cut HTTP/1.0\r\nHost: x\r\n\r\n",
+            );
+            let mut wire = Vec::new();
+            let end = if let Some(certificate) = certificate {
+                let mut stream = test_tls_client(stream, certificate);
+                stream.write_all(pipelined.as_bytes()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stream.read_to_end(&mut wire)
+            } else {
+                let mut stream = stream;
+                stream.write_all(pipelined.as_bytes()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stream.read_to_end(&mut wire)
+            };
+            let first_head_end = wire
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .expect("first response head");
+            let after_first_head = &wire[first_head_end..];
+            assert!(
+                after_first_head.len() >= 512 * 1024,
+                "tls {tls}: complete first reply truncated to {} bytes ({end:?})",
+                after_first_head.len()
+            );
+            assert!(
+                after_first_head[..512 * 1024].iter().all(|&b| b == b'b'),
+                "tls {tls}: first reply body corrupted"
+            );
+            let second = String::from_utf8_lossy(&after_first_head[512 * 1024..]);
+            assert!(
+                second.contains("data: 1\n\n"),
+                "tls {tls}: second cut reply partial body missing: {second:?}"
+            );
+            let err = end.expect_err("cut second HTTP/1.0 reply must still end with a reset");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "tls {tls}");
+        }
+    }
+
+    /// An HTTP/1.0 reply of unknown length that is still streaming when the core abandons
+    /// tasks at the drain limit must reset the TCP connection instead of closing cleanly
+    /// like a complete reply, while a reply that finishes normally still closes cleanly.
+    #[test]
+    fn an_abandoned_http10_reply_of_unknown_length_resets_the_connection() {
+        use std::io::{Read, Write};
+
+        for tls in [false, true] {
+            for (path, abandon) in [("/endless", true), ("/sse", false)] {
+                let (_tokio_runtime, core) = websocket_test_core();
+                let (acceptor, certificate) = if tls {
+                    hj_tls::install_crypto_provider().unwrap();
+                    let signed =
+                        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                    let key = rustls::pki_types::PrivateKeyDer::try_from(
+                        signed.signing_key.serialize_der(),
+                    )
+                    .unwrap();
+                    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![signed.cert.der().clone()], key)
+                    .unwrap();
+                    (
+                        Some(monoio_rustls::TlsAcceptor::from(Arc::new(cfg))),
+                        Some(signed.cert.der().clone()),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = std_listener.local_addr().unwrap();
+                std_listener.set_nonblocking(true).unwrap();
+                let abandon_now = CancellationToken::new();
+                let trigger = abandon_now.clone();
+                let server = std::thread::spawn(move || {
+                    let mut runtime = build_core_runtime().unwrap();
+                    runtime.block_on(async move {
+                        let listener = TcpListener::from_std(std_listener).unwrap();
+                        let (stream, peer) = listener.accept().await.unwrap();
+                        let conn_shutdown = CancellationToken::new();
+                        let binding = ListenerBinding::default();
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                        if let Some(acceptor) = acceptor {
+                            connection_task::spawn(async move {
+                                handle_tls_bridged(
+                                    stream,
+                                    peer,
+                                    address,
+                                    core,
+                                    acceptor,
+                                    ClientAuth::None,
+                                    None,
+                                    conn_shutdown,
+                                    binding,
+                                )
+                                .await;
+                                let _ = done_tx.send(());
+                            });
+                        } else {
+                            connection_task::spawn(async move {
+                                handle_conn_bridged(
+                                    stream,
+                                    peer,
+                                    address,
+                                    core,
+                                    conn_shutdown,
+                                    binding,
+                                    false,
+                                )
+                                .await;
+                                let _ = done_tx.send(());
+                            });
+                        }
+                        if abandon {
+                            trigger.cancelled().await;
+                            connection_task::abandon_tasks().await;
+                        } else {
+                            let _ = done_rx.await;
+                        }
+                    });
+                });
+
+                let stream = connect(address);
+                let request = format!("GET {path} HTTP/1.0\r\nHost: x\r\n\r\n");
+                let mut wire = Vec::new();
+                fn exchange(
+                    io: &mut (impl Read + Write),
+                    request: &[u8],
+                    abandon: bool,
+                    abandon_now: &CancellationToken,
+                    wire: &mut Vec<u8>,
+                ) -> io::Result<usize> {
+                    io.write_all(request)?;
+                    if abandon {
+                        let mut buf = [0u8; 512];
+                        while !wire.windows(9).any(|w| w == b"data: 1\n\n") {
+                            let n = io.read(&mut buf)?;
+                            assert!(n > 0, "unexpected EOF before first chunk");
+                            wire.extend_from_slice(&buf[..n]);
+                        }
+                        abandon_now.cancel();
+                    }
+                    io.read_to_end(wire)
+                }
+                let end = if let Some(certificate) = certificate {
+                    let mut tls_stream = test_tls_client(stream, certificate);
+                    exchange(
+                        &mut tls_stream,
+                        request.as_bytes(),
+                        abandon,
+                        &abandon_now,
+                        &mut wire,
+                    )
+                } else {
+                    let mut stream = stream;
+                    exchange(
+                        &mut stream,
+                        request.as_bytes(),
+                        abandon,
+                        &abandon_now,
+                        &mut wire,
+                    )
+                };
+                server.join().unwrap();
+
+                let text = String::from_utf8(wire).unwrap();
+                assert!(text.contains("data: 1\n\n"), "tls {tls} {path}: {text:?}");
+                if abandon {
+                    let err = end.expect_err(&format!(
+                        "tls {tls} {path}: abandoned HTTP/1.0 reply ended cleanly"
+                    ));
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset,
+                        "tls {tls} {path}: {err:?}"
+                    );
+                } else {
+                    end.unwrap_or_else(|e| {
+                        panic!("tls {tls} {path}: complete reply failed: {e:?}")
+                    });
+                    assert!(text.contains("data: 2\n\n"), "tls {tls} {path}: {text:?}");
+                }
+            }
+        }
+    }
+
+    /// A client cannot know that the listener it has just reached is retiring.
+    #[test]
+    fn a_first_request_already_sent_is_answered_when_the_listener_retires() {
+        use std::io::{Read, Write};
+
+        for (h2, request) in [(false, SLOW_GET.to_vec()), (true, h2c_get("/slow"))] {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut stream = connect(local);
+            stream.write_all(&request).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let shutdown = CancellationToken::new();
+            shutdown.cancel();
+            std::thread::spawn(move || {
+                let mut runtime = build_core_runtime().unwrap();
+                runtime.block_on(async move {
+                    let listener = TcpListener::from_std(listener).unwrap();
+                    let (stream, peer) = listener.accept().await.unwrap();
+                    let binding = ListenerBinding::default();
+                    handle_conn_bridged(stream, peer, local, core, shutdown, binding, false).await;
+                });
+            });
+            let mut wire = Vec::new();
+            stream.read_to_end(&mut wire).unwrap();
+            assert!(is_last_slow_answer(&wire, h2), "h2 {h2}: {wire:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_request_sent_just_after_the_listener_retires_is_answered() {
+        use std::io::{Read, Write};
+
+        // A loaded machine can take longer than the grace between two steps of a client, so
+        // one answer in five tries is enough. Without the grace there is none.
+        let answered = |kind: &str| {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let (group, address, certificate) = if kind == "tls" {
+                let (group, address, certificate) = spawn_test_https_group(core.clone());
+                (group, address, Some(certificate))
+            } else {
+                let (group, address) = spawn_test_http_group(core.clone());
+                (group, address, None)
+            };
+            let mut stream = connect(address);
+            let mut request = SLOW_GET.to_vec();
+            if kind == "h2c" {
+                request = h2c_get("/slow").split_off(H2_PREFACE.len());
+                stream.write_all(H2_PREFACE).unwrap();
+            }
+            wait_for_connections(&core, 1);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let stopper = std::thread::spawn(move || drop(group));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut wire = Vec::new();
+            if let Some(certificate) = certificate {
+                let mut stream = test_tls_client(stream, certificate);
+                let _ = stream.write_all(&request);
+                let _ = stream.read_to_end(&mut wire);
+            } else {
+                let _ = stream.write_all(&request);
+                let _ = stream.read_to_end(&mut wire);
+            }
+            stopper.join().unwrap();
+            is_last_slow_answer(&wire, kind == "h2c")
+        };
+        for kind in ["h1", "h2c", "tls"] {
+            assert!((0..5).any(|_| answered(kind)), "{kind}");
+        }
+    }
+
+    /// Only a connection that is still owed its first answer gets the grace.
+    #[test]
+    fn an_answered_connection_closes_first_when_its_listener_retires() {
+        use std::io::{Read, Write};
+
+        // How much longer the silent connection stayed open. A loaded machine can notice a
+        // close late, so one clear gap in five tries is enough.
+        let gap = || {
+            let (_tokio_runtime, core) = websocket_test_core_with(100);
+            let (group, address) = spawn_test_http_group(core.clone());
+            let mut answered = connect(address);
+            answered.write_all(SLOW_GET).unwrap();
+            let head = read_h1_head(&mut answered);
+            let mut body = vec![0; h1_content_length(&head)];
+            answered.read_exact(&mut body).unwrap();
+            let mut h2 = connect(address);
+            h2.write_all(&h2c_get("/slow")).unwrap();
+            let mut wire = Vec::new();
+            while !wire.ends_with(b"slow-done") {
+                let mut byte = [0];
+                h2.read_exact(&mut byte).unwrap();
+                wire.push(byte[0]);
+            }
+            let silent = connect(address);
+            wait_for_connections(&core, 3);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let stopper = std::thread::spawn(move || drop(group));
+            let closed = [answered, h2, silent].map(|mut stream| {
+                std::thread::spawn(move || {
+                    stream.read_to_end(&mut Vec::new()).unwrap();
+                    std::time::Instant::now()
+                })
+            });
+            let [answered, h2, silent] = closed.map(|thread| thread.join().unwrap());
+            stopper.join().unwrap();
+            silent.saturating_duration_since(answered.max(h2))
+        };
+        assert!((0..5).any(|_| gap() > FIRST_REQUEST_GRACE / 2));
+    }
+
+    #[test]
+    fn a_unix_stream_accepted_while_its_listener_retires_goes_to_the_successor() {
+        use std::io::{Read, Write};
+
+        // The accept loop can also see the new configuration before the signal.
+        for (has_successor, published) in [(true, false), (true, true), (false, false)] {
+            let (tokio_runtime, mut core) = websocket_test_core();
+            let state = core.holder.load_full();
+            let live = Arc::new(arc_swap::ArcSwap::from(state.clone()));
+            core.holder = ServingView::new(live.clone());
+            let path = std::env::temp_dir().join(format!(
+                "hj-uds-raced-{}-{has_successor}-{published}.sock",
+                std::process::id()
+            ));
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let adopt =
+                || monoio::net::UnixListener::from_std(listener.try_clone().unwrap()).unwrap();
+            let parent = CancellationToken::new();
+            let group = || WorkerGroup::for_uds_epoch(&parent, Arc::new(()), path.clone());
+            let mut old = group();
+            let owned = Arc::new(listener.try_clone().unwrap());
+            let mut retirement = old.register_uds_acceptor(owned, None).unwrap();
+            old.activate();
+            let successor = has_successor.then(|| {
+                let source = old.uds_handoff_source().unwrap();
+                let (listener, predecessor, _) = source.prepare(&path).unwrap().into_parts();
+                let mut next = group();
+                let stopped = next.register_uds_acceptor(Arc::new(listener), None);
+                next.follow_uds_acceptor(predecessor).unwrap();
+                next.activate();
+                (next, stopped.unwrap())
+            });
+
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client.set_nonblocking(true).unwrap();
+            let mut wire = Vec::new();
+            build_core_runtime().unwrap().block_on(async {
+                let tick = || monoio::time::sleep(std::time::Duration::from_millis(20));
+                let shutdown = CoreShutdown::from_parent(CancellationToken::new());
+                let mut accepting = std::pin::pin!(accept_drain_loop_unix(
+                    adopt(),
+                    shutdown.clone(),
+                    core.clone(),
+                    &mut retirement,
+                    std::iter::empty(),
+                ));
+                // The kernel completes the accept, and the loop sees the signal first.
+                std::future::poll_fn(|cx| {
+                    assert!(accepting.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                tick().await;
+                client.write_all(SLOW_GET).unwrap();
+                if published {
+                    let _runtime = tokio_runtime.enter();
+                    let mut next = ServerState::reload(&state, state.server.clone()).unwrap();
+                    Arc::get_mut(&mut next).unwrap().trust_epoch = Arc::new(());
+                    live.store(next);
+                } else {
+                    shutdown.0.cancel_local();
+                }
+                let limit = std::time::Duration::from_secs(10);
+                let stopped_in_time = monoio::time::timeout(limit, accepting).await.is_ok();
+                assert!(stopped_in_time, "{has_successor} {published}");
+                if let Some((next, mut stopped)) = successor {
+                    let error = client.read(&mut [0]).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    let gate = next.activation_gate();
+                    core.holder = ServingView::new(live);
+                    shutdown.0.cancel_local();
+                    accept_drain_loop_unix(
+                        adopt(),
+                        shutdown,
+                        core,
+                        &mut stopped,
+                        gate.raced_unix_connections(),
+                    )
+                    .await;
+                }
+            });
+            client.read_to_end(&mut wire).unwrap();
+            assert!(
+                is_last_slow_answer(&wire, false),
+                "{has_successor} {published}: {wire:?}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tcp_stream_accepted_while_its_listener_retires_is_not_dropped() {
+        use std::io::{Read, Write};
+
+        for has_successor in [false, true] {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut group = WorkerGroup::new(&CancellationToken::new());
+            let retirement = group.register_acceptor(&listener).unwrap();
+            let gate = has_successor.then(|| {
+                let mut successor = WorkerGroup::new(&CancellationToken::new());
+                successor.register_acceptor(&listener).unwrap();
+                let handoff = group.accept_handoff().unwrap();
+                successor.follow_acceptors(handoff).unwrap();
+                successor.activate();
+                successor.activation_gate()
+            });
+            let mut client = connect(local);
+            build_core_runtime().unwrap().block_on(async {
+                let shutdown = CoreShutdown::from_parent(CancellationToken::new());
+                let stop = shutdown.clone();
+                let mut accepting = std::pin::pin!(accept_drain_loop(
+                    0,
+                    TcpListener::from_std(listener).unwrap(),
+                    shutdown.token(),
+                    false,
+                    core.clone(),
+                    retirement,
+                    None,
+                    None,
+                    move |stream, peer| {
+                        let binding = ListenerBinding::default();
+                        let core = core.pin_connection();
+                        handle_tcp_conn_bridged(stream, peer, local, core, stop.clone(), binding)
+                    },
+                ));
+                // The kernel completes the accept, and the loop sees the signal first.
+                std::future::poll_fn(|cx| {
+                    assert!(accepting.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                client.write_all(SLOW_GET).unwrap();
+                monoio::time::sleep(std::time::Duration::from_millis(20)).await;
+                shutdown.0.cancel_local();
+                let limit = std::time::Duration::from_secs(10);
+                let stopped = monoio::time::timeout(limit, accepting).await;
+                assert!(stopped.is_ok(), "{has_successor}");
+            });
+            if let Some(gate) = gate {
+                let stream = gate.raced_connections().unwrap().try_recv().unwrap();
+                assert_eq!(stream.peer_addr().unwrap(), client.local_addr().unwrap());
+                continue;
+            }
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(is_last_slow_answer(&wire, false), "{wire:?}");
+        }
+    }
+
+    /// Without a successor the client is answered, otherwise the successor has its connection.
+    fn assert_not_dropped(
+        case: &str,
+        gate: Option<worker_group::ActivationGate>,
+        received: impl FnOnce(worker_group::ActivationGate) -> bool,
+        client: &mut impl std::io::Read,
+    ) {
+        let Some(gate) = gate else {
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(is_last_slow_answer(&wire, false), "{case}: {wire:?}");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let opened = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait()).await
+        });
+        assert!(opened.is_ok_and(|opened| opened), "{case}");
+        assert!(received(gate), "{case}");
+    }
+
+    /// A generation that is stopped while it still waits for its predecessor is the one the
+    /// predecessor leaves its last connections to. It passes them on, or answers them itself
+    /// when nobody comes after it.
+    #[test]
+    fn a_tcp_generation_stopped_before_it_serves_drops_no_connection() {
+        use std::io::Write;
+
+        for has_successor in [false, true] {
+            let parent = CancellationToken::new();
+            let (_tokio_runtime, core) = websocket_test_core();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut old = WorkerGroup::new(&parent);
+            let mut old_retirement = old.register_acceptor(&listener).unwrap();
+            old.activate();
+            let source = old.tcp_handoff_source().unwrap().prepare(local).unwrap();
+            let middle = prepare_test_http_group(core, listener.try_clone().unwrap());
+            middle.follow_acceptors(source.predecessor).unwrap();
+            middle.activate();
+            let next = has_successor.then(|| {
+                let source = middle.tcp_handoff_source().unwrap().prepare(local).unwrap();
+                let mut next = WorkerGroup::new(&parent);
+                let retirement = next.register_acceptor(&source.listeners[0]).unwrap();
+                next.follow_acceptors(source.predecessor).unwrap();
+                next.activate();
+                (next, retirement)
+            });
+            middle.stop();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut client = connect(local);
+            client.write_all(SLOW_GET).unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let (left, _) = listener.accept().unwrap();
+            left.set_nonblocking(true).unwrap();
+            assert!(old_retirement.transfer(left).is_none());
+            old_retirement.cancel();
+            assert_not_dropped(
+                &format!("tcp {has_successor}"),
+                next.as_ref().map(|(next, _)| next.activation_gate()),
+                |gate| gate.raced_connections().unwrap().try_recv().is_ok(),
+                &mut client,
+            );
+        }
+    }
+
+    /// As [`a_tcp_generation_stopped_before_it_serves_drops_no_connection`].
+    #[test]
+    fn a_unix_generation_stopped_before_it_serves_drops_no_connection() {
+        use std::io::Write;
+
+        for has_successor in [false, true] {
+            let parent = CancellationToken::new();
+            let (_tokio_runtime, core) = websocket_test_core();
+            let path = std::env::temp_dir().join(format!(
+                "hj-uds-unstarted-{}-{has_successor}.sock",
+                std::process::id()
+            ));
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let share = || Arc::new(listener.try_clone().unwrap());
+            let group = || WorkerGroup::for_uds_epoch(&parent, Arc::new(()), path.clone());
+            let mut old = group();
+            let old_listener = share();
+            let mut old_retirement = old.register_uds_acceptor(old_listener, None).unwrap();
+            old.activate();
+            let source = old.uds_handoff_source().unwrap().prepare(&path).unwrap();
+            let mut middle = group();
+            let retirement = middle.register_uds_acceptor(share(), None).unwrap();
+            middle.follow_uds_acceptor(source.into_parts().1).unwrap();
+            let activation = middle.activation_gate();
+            let (ready, ready_rx) = std::sync::mpsc::channel();
+            let worker = (path.clone(), listener.try_clone().unwrap());
+            middle
+                .spawn(std::thread::Builder::new(), move |shutdown| {
+                    let (path, listener) = worker;
+                    listener.set_nonblocking(true).unwrap();
+                    per_core_uds(
+                        core, path, listener, shutdown, ready, activation, retirement,
+                    );
+                })
+                .unwrap();
+            wait_for_worker_readiness("test", 1, ready_rx).unwrap();
+            middle.activate();
+            let next = has_successor.then(|| {
+                let source = middle.uds_handoff_source().unwrap().prepare(&path).unwrap();
+                let mut next = group();
+                let retirement = next.register_uds_acceptor(share(), None).unwrap();
+                next.follow_uds_acceptor(source.into_parts().1).unwrap();
+                next.activate();
+                (next, retirement)
+            });
+            middle.stop();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            client.write_all(SLOW_GET).unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let (left, _) = listener.accept().unwrap();
+            left.set_nonblocking(true).unwrap();
+            assert!(old_retirement.transfer(left).is_none());
+            old_retirement.cancel();
+            std::fs::remove_file(&path).unwrap();
+            assert_not_dropped(
+                &format!("unix {has_successor}"),
+                next.as_ref().map(|(next, _)| next.activation_gate()),
+                |gate| gate.raced_unix_connections().next().is_some(),
+                &mut client,
+            );
+        }
+    }
+
+    /// A stop (SIGTERM) arriving while a candidate generation is prepared (holding handoff
+    /// receivers, e.g. during an admin-API validate or pre-publish step) but not yet activated
+    /// must not hand the retiring listener's last connections to the unactivated candidate,
+    /// whose workers will exit without reading that queue.
+    #[test]
+    fn a_stop_while_a_candidate_is_prepared_but_unactivated_drops_no_connection() {
+        use std::io::{Read, Write};
+
+        // 1. TCP
+        {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let local = listener.local_addr().unwrap();
+            let parent = CancellationToken::new();
+            let mut old = WorkerGroup::new(&parent);
+            let retirement = old.register_acceptor(&listener).unwrap();
+            old.activate();
+            let source = old.tcp_handoff_source().unwrap().prepare(local).unwrap();
+            let mut candidate = WorkerGroup::new(&parent);
+            let _cand_ret = candidate.register_acceptor(&source.listeners[0]).unwrap();
+            candidate.follow_acceptors(source.predecessor).unwrap();
+            // Intentionally NOT activating `candidate` — simulates SIGTERM before publish.
+            let mut client = connect(local);
+            build_core_runtime().unwrap().block_on(async {
+                let shutdown = CoreShutdown::from_parent(CancellationToken::new());
+                let stop = shutdown.clone();
+                let mut accepting = std::pin::pin!(accept_drain_loop(
+                    0,
+                    TcpListener::from_std(listener).unwrap(),
+                    shutdown.token(),
+                    false,
+                    core.clone(),
+                    retirement,
+                    None,
+                    None,
+                    move |stream, peer| {
+                        let binding = ListenerBinding::default();
+                        let core = core.pin_connection();
+                        handle_tcp_conn_bridged(stream, peer, local, core, stop.clone(), binding)
+                    },
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(accepting.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                client.write_all(SLOW_GET).unwrap();
+                monoio::time::sleep(std::time::Duration::from_millis(20)).await;
+                shutdown.0.cancel_local();
+                let stopped =
+                    monoio::time::timeout(std::time::Duration::from_secs(10), accepting).await;
+                assert!(stopped.is_ok(), "tcp old loop did not finish");
+            });
+            drop(candidate);
+            drop(old);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(
+                is_last_slow_answer(&wire, false),
+                "tcp connection dropped to unactivated candidate: {wire:?}"
+            );
+        }
+
+        // 2. Unix domain socket
+        {
+            let (_tokio_runtime, core) = websocket_test_core();
+            let path = std::env::temp_dir().join(format!(
+                "hj-uds-unactivated-cand-{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let parent = CancellationToken::new();
+            let group = || WorkerGroup::for_uds_epoch(&parent, Arc::new(()), path.clone());
+            let mut old = group();
+            let mut retirement = old
+                .register_uds_acceptor(Arc::new(listener.try_clone().unwrap()), None)
+                .unwrap();
+            old.activate();
+            let source = old.uds_handoff_source().unwrap();
+            let (cand_listener, predecessor, _) = source.prepare(&path).unwrap().into_parts();
+            let mut candidate = group();
+            let _cand_ret = candidate
+                .register_uds_acceptor(Arc::new(cand_listener), None)
+                .unwrap();
+            candidate.follow_uds_acceptor(predecessor).unwrap();
+            // Intentionally NOT activating `candidate`.
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            build_core_runtime().unwrap().block_on(async {
+                let shutdown = CoreShutdown::from_parent(CancellationToken::new());
+                let mut accepting = std::pin::pin!(accept_drain_loop_unix(
+                    monoio::net::UnixListener::from_std(listener.try_clone().unwrap()).unwrap(),
+                    shutdown.clone(),
+                    core.clone(),
+                    &mut retirement,
+                    std::iter::empty(),
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(accepting.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                monoio::time::sleep(std::time::Duration::from_millis(20)).await;
+                client.write_all(SLOW_GET).unwrap();
+                shutdown.0.cancel_local();
+                let stopped =
+                    monoio::time::timeout(std::time::Duration::from_secs(10), accepting).await;
+                assert!(stopped.is_ok(), "uds old loop did not finish");
+            });
+            drop(candidate);
+            drop(old);
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                is_last_slow_answer(&wire, false),
+                "uds connection dropped to unactivated candidate: {wire:?}"
+            );
+        }
     }
 
     #[test]
@@ -4612,14 +6610,305 @@ Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n
                     Vec::new(),
                     BridgeCtx::plain(peer.unwrap_or(real_peer), local, Proto::Http2),
                     core,
-                    CancellationToken::new(),
-                    None,
+                    CancellationToken::new().into(),
                     None,
                 )
                 .await;
             });
         });
         local
+    }
+
+    /// A whole `200` text reply on the LSAPI wire.
+    fn php_reply(text: &[u8]) -> Vec<u8> {
+        fn packet(kind: hj_lsapi::PacketType, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![b'L', b'S', kind as u8, hj_lsapi::proto::HOST_LSAPI_ENDIAN];
+            out.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        let line = b"Content-Type: text/plain\0";
+        let mut header = Vec::new();
+        header.extend_from_slice(&1i32.to_le_bytes());
+        header.extend_from_slice(&200i32.to_le_bytes());
+        header.extend_from_slice(&(line.len() as u16).to_le_bytes());
+        header.extend_from_slice(line);
+        let mut reply = packet(hj_lsapi::PacketType::RespHeader, &header);
+        reply.extend(packet(hj_lsapi::PacketType::RespStream, text));
+        reply.extend(packet(hj_lsapi::PacketType::RespEnd, b""));
+        reply
+    }
+
+    /// A serving core with the whole pipeline behind it, whose PHP listens on `socket`.
+    async fn php_core(
+        config: Arc<hj_core::config::ServerConfig>,
+        socket: &std::path::Path,
+    ) -> CoreHandler {
+        let mut template = hj_lsapi::SupervisorConfig::from_php_config(
+            &hj_core::config::PhpConfig::default(),
+            socket,
+            "",
+            "",
+        );
+        template.children = 32;
+        let wait = std::time::Duration::from_secs(5);
+        let lsapi = hj_lsapi::LsapiRegistry::new_external(template, wait, None, 1 << 20);
+        // As at serve startup: without the pool the first requests go to dispatch.
+        lsapi.start_default().await.unwrap();
+        let state = ServerState::new(
+            config,
+            Some(lsapi),
+            None,
+            None,
+            Arc::new(hj_compress::PageDictRegistry::empty()),
+            1,
+            crate::state::XfCapsuleConfig::disabled(),
+            None,
+            false,
+            None,
+            false,
+            crate::state::RewriteTuning::default(),
+        )
+        .unwrap();
+        let holder = Arc::new(arc_swap::ArcSwap::from(state));
+        let listener_name: Arc<str> = "http".into();
+        CoreHandler {
+            bridge: build_pipeline_bridge(
+                holder.clone(),
+                listener_name.clone(),
+                bridge::BridgeAdmission::dynamic(|| 64),
+            ),
+            holder: ServingView::new(holder),
+            listener_name,
+        }
+    }
+
+    /// Answers with the `n` of `/run.php?n=<n>`, once `open` requests are here at a time.
+    async fn held_php(
+        listener: tokio::net::UnixListener,
+        open: usize,
+        ran: Arc<std::sync::Mutex<Vec<usize>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let all_here = Arc::new(tokio::sync::Barrier::new(open));
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (all_here, ran) = (all_here.clone(), ran.clone());
+            tokio::spawn(async move {
+                let mut head = [0u8; 8];
+                while stream.read_exact(&mut head).await.is_ok() {
+                    let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                    let mut body = vec![0; size - 8];
+                    stream.read_exact(&mut body).await.unwrap();
+                    if head[2] != hj_lsapi::PacketType::BeginRequest as u8 {
+                        continue;
+                    }
+                    let uri = b"/run.php?n=";
+                    let at = body.windows(uri.len()).position(|w| w == uri).unwrap();
+                    let n: String = body[at + uri.len()..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .map(|&b| char::from(b))
+                        .collect();
+                    ran.lock().unwrap().push(n.parse().unwrap());
+                    all_here.wait().await;
+                    stream.write_all(&php_reply(n.as_bytes())).await.unwrap();
+                }
+            });
+        }
+    }
+
+    /// PHP answers nobody until it has every request, so all the streams of the one
+    /// connection run their script from the serving core at the same time.
+    #[test]
+    fn a_busy_h2_connection_runs_every_script_once_from_the_core() {
+        if ran_in_child(
+            "uring::tests::chunked_tests::a_busy_h2_connection_runs_every_script_once_from_the_core",
+        ) {
+            return;
+        }
+        use http_body_util::BodyExt;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::time::Duration;
+
+        const STREAMS: usize = 12;
+        let root = std::env::temp_dir().join(format!("hj-e2e-busy-h2-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("run.php"), b"<?php").unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (bridged, server_root) = runtime.block_on(async {
+            let socket = root.join("php.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let peer = tokio::spawn(held_php(listener, STREAMS, ran.clone()));
+            let config = crate::pipeline::e2e::build_state(root.clone())
+                .server
+                .clone();
+            let server_root = config.server_root.clone();
+            let core = php_core(config, &socket).await;
+            let causes = core.holder.load_full().metrics.fast_bridge.clone();
+            let socket = tokio::net::TcpStream::connect(serve_h2c_once_from(core, None))
+                .await
+                .unwrap();
+            let (client, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            let mut requests = tokio::task::JoinSet::new();
+            for n in 0..STREAMS {
+                let mut client = client.clone();
+                requests.spawn(async move {
+                    let request = http::Request::builder()
+                        .uri(format!("http://canon.test/run.php?n={n}"))
+                        .body(http_body_util::Empty::<bytes::Bytes>::new())
+                        .unwrap();
+                    let reply = client.send_request(request).await.unwrap();
+                    assert_eq!(reply.status(), 200);
+                    let body = reply.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, n.to_string());
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(done) = requests.join_next().await {
+                    done.unwrap();
+                }
+            })
+            .await
+            .expect("every request reaches PHP");
+            peer.abort();
+            let bridged = causes
+                .snapshot()
+                .filter(|(why, n)| *why == "script" && *n > 0)
+                .count();
+            (bridged, server_root)
+        });
+        assert_eq!(bridged, 0, "a script left the serving core");
+        let mut ran = std::mem::take(&mut *ran.lock().unwrap());
+        ran.sort_unstable();
+        assert_eq!(ran, (0..STREAMS).collect::<Vec<_>>());
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
+    }
+
+    /// Answers with the content length and coding PHP was told, then the body it was sent.
+    async fn echo_php(listener: tokio::net::UnixListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 8];
+                while stream.read_exact(&mut head).await.is_ok() {
+                    let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                    let mut begin = vec![0; size - 8];
+                    stream.read_exact(&mut begin).await.unwrap();
+                    if head[2] != hj_lsapi::PacketType::BeginRequest as u8 {
+                        continue;
+                    }
+                    let len = i32::from_le_bytes(begin[4..8].try_into().unwrap());
+                    let mut body = vec![0; len as usize];
+                    stream.read_exact(&mut body).await.unwrap();
+                    let coded = begin.windows(4).any(|w| w == b"gzip");
+                    let mut text = format!("{len} coded={coded} ").into_bytes();
+                    text.extend(body);
+                    stream.write_all(&php_reply(&text)).await.unwrap();
+                }
+            });
+        }
+    }
+
+    /// PHP gets a gzip upload decoded. One that decodes past the body limit is refused like
+    /// any other request, and one that does not decode reaches PHP as it was sent; both leave
+    /// the connection open.
+    #[test]
+    fn h1_gzip_uploads_are_decoded_refused_or_forwarded_on_one_connection() {
+        use std::io::{Read, Write};
+
+        const LIMIT: usize = 64 * 1024;
+        let gzip = |input: &[u8]| {
+            hj_compress::encode_bytes(hj_compress::Encoding::Gzip, input, &Default::default())
+                .unwrap()
+        };
+        let root = std::env::temp_dir().join(format!("hj-e2e-h1-coded-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("run.php"), b"<?php").unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = runtime.block_on(async {
+            let socket = root.join("php.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(echo_php(listener));
+            let mut config = hj_core::config::ServerConfig::clone(
+                &crate::pipeline::e2e::build_state(root.clone()).server,
+            );
+            config.tuning.max_req_body_size = LIMIT as u64;
+            php_core(Arc::new(config), &socket).await
+        });
+        let state = core.holder.load_full();
+        let budget = state.body_budget.clone();
+        let server_root = state.server.server_root.clone();
+        drop(state);
+        let (address, _) = serve_h1_once(core, CancellationToken::new());
+        let mut stream = connect(address);
+        let mut post = |body: &[u8]| {
+            let head = format!(
+                "POST /run.php HTTP/1.1\r\nHost: canon.test\r\nContent-Encoding: gzip\r\n\
+                 Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(&[head.as_bytes(), body].concat()).unwrap();
+            let head = String::from_utf8(read_h1_head(&mut stream)).unwrap();
+            let head = head.to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("a framed reply")
+                .parse()
+                .unwrap();
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            assert!(head.contains("\r\ndate: "), "{head}");
+            assert!(!head.contains("connection: close"), "{head}");
+            (head[..12].to_owned(), body)
+        };
+
+        let (status, body) = post(&gzip(b"hello=world"));
+        assert_eq!(status, "http/1.1 200");
+        assert_eq!(body, b"11 coded=false hello=world");
+
+        let (status, body) = post(&gzip(&vec![b'x'; LIMIT + 1]));
+        assert_eq!(status, "http/1.1 413");
+        assert!(!body.starts_with(b"65537"), "PHP must not run");
+
+        let mut broken = gzip(b"hello=world");
+        let footer = broken.len() - 8;
+        broken[footer] ^= 1;
+        let (status, body) = post(&broken);
+        assert_eq!(status, "http/1.1 200");
+        let expected = [format!("{} coded=true ", broken.len()).as_bytes(), &broken].concat();
+        assert_eq!(body, expected);
+
+        drop(stream);
+        let started = std::time::Instant::now();
+        while budget.in_flight() != 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "an upload kept its budget"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+        crate::pipeline::e2e::remove_root(server_root);
     }
 
     #[test]
@@ -5186,7 +7475,7 @@ mod uds_tests {
             }
             assert_eq!(sock_path.exists(), inherit);
             drop(client);
-            std::fs::remove_dir_all(&dir).unwrap();
+            crate::pipeline::e2e::remove_root(&dir);
             return;
         }
         workers.activate();
@@ -5315,10 +7604,7 @@ fn the_default_slice_is_just_below_the_kernels() {
 /// pass its slice on to a blocking thread.
 #[test]
 fn a_pipeline_workers_slice_is_between_the_serving_threads_and_phps() {
-    assert_eq!(pipeline_slice(None, 2_800_000), 2_625_000);
-    assert_eq!(pipeline_slice(Some("nonsense"), 2_800_000), 2_625_000);
-    assert_eq!(pipeline_slice(Some("0"), 2_800_000), 0);
-    assert_eq!(pipeline_slice(Some(" 1968 "), 2_100_000), 1_968_000);
+    assert_eq!(pipeline_slice(2_800_000), 2_625_000);
 
     let slice = || thread_slice_attr().unwrap().unwrap().sched_runtime;
     let kernel = slice();

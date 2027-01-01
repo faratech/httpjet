@@ -1,3 +1,33 @@
+httpjet (0.4.2-1) stable; urgency=medium
+
+  * Architecture: unify request routing, on-core PHP dispatch, LSAPI framing
+    and connection pooling, HTTP/2 serving, HTTP/3 response writing/caching,
+    TLS configuration, and upstream failover onto single paths, removing
+    obsolete tuning switches while keeping existing CLI flags accepted.
+  * Page cache: deduplicate repeated long response header lines across cached
+    pages (shared_lines) and unify the in-memory and file-tier metadata
+    representation, increasing default-budget page capacity by ~37%.
+  * HTTP/2 and TLS: fix io_uring socket writes stalling with EAGAIN when a
+    peer half-closes (TCP FIN) during large downloads (plain H2, TLS H2, and
+    TLS HTTP/1.1 keep-alive); tighten HTTP/2 shutdown drain for post-signal
+    header blocks with monotonic NO_ERROR GOAWAY.
+  * HTTP/1.0 and restarts: drain the kernel send queue before resetting a cut
+    close-delimited HTTP/1.0 reply, reset replies abandoned at the shutdown
+    drain limit, and hand off raced accepts only to activated generations.
+  * HTTP/3: fix QUIC loss/pacing edge cases, unify datagram sending and
+    decoded/raw memo refusal logging, and remove the superseded legacy engine
+    (--h3-engine legacy remains accepted with a warning).
+  * Proxy and gRPC: fix shared gRPC liveness checks, deadline-exceeded status
+    reporting, spurious post-END_STREAM resets, and upstream failover recovery.
+  * Security and auth: coalesce concurrent Basic Auth checks with per-site
+    waiting caps, enforce the bcrypt cost limit (14) uniformly in .htaccess
+    and [[basic_auth]], and fail closed (500/503) on symlink/open errors.
+  * Kernel TLS (--features ktls): flush deferred TLS 1.3 post-handshake
+    records before kernel secret extraction, fall back cleanly on half-closed
+    sockets, and emit TLS close_notify on orderly shutdown.
+
+ -- httpjet <mjfara@gmail.com>  Fri, 01 Jan 2027 16:13:00 +0000
+
 httpjet (0.4.1-1) stable; urgency=medium
 
   * Containers: start again after a kill that left the readiness marker.

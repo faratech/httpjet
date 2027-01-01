@@ -86,7 +86,6 @@ fn traced_fast_and_bridged_requests() {
         tls: None,
         request_generation: None,
         prepared_prefix: None,
-        queued_at: None,
         trace: None,
         lsapi_resume: None,
         response_budget: crate::uring::bridge::connection_response_budget(),
@@ -116,11 +115,13 @@ fn traced_fast_and_bridged_requests() {
             .header("host", "canon.test")
             .body(hj_core::empty_incoming())
             .unwrap();
-        let response = cache_core.dispatch_h2(&ctx, req, false, 1.into()).await;
+        let state = cache_core.holder.load_full();
+        let cached = Arc::new((cache_core, ctx.clone()));
+        let response = CoreHandler::dispatch_h2(cached, state, req, false, 1.into()).await;
         assert_eq!(response.status(), 200);
         let _ = bridge::buffer_body(response.into_body()).await;
-        drop(cache_core);
-        std::fs::remove_dir_all(cache_server_root).unwrap();
+        crate::pipeline::e2e::remove_root(cache_server_root);
+        let dispatch = Arc::new((core.clone(), ctx.clone()));
         for method in ["GET", "POST"] {
             let req = http::Request::builder()
                 .method(method)
@@ -129,7 +130,9 @@ fn traced_fast_and_bridged_requests() {
                 .header("baggage", "secret=value")
                 .body(hj_core::empty_incoming())
                 .unwrap();
-            let response = core.dispatch_h2(&ctx, req, false, 1.into()).await;
+            let state = core.holder.load_full();
+            let response =
+                CoreHandler::dispatch_h2(Arc::clone(&dispatch), state, req, false, 1.into()).await;
             let _ = bridge::buffer_body(response.into_body()).await;
         }
         let mut h3_ctx = ctx.clone();
@@ -330,7 +333,7 @@ fn traced_fast_and_bridged_requests() {
     drop(runtime);
     drop(monoio);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
 
 fn websocket_roundtrip(
@@ -455,5 +458,5 @@ fn websocket_roundtrip(
     );
     assert!(head.to_ascii_lowercase().contains(&parent));
     assert!(!head.to_ascii_lowercase().contains("baggage:"));
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }

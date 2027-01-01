@@ -162,7 +162,7 @@ impl AdmissionFilter {
     /// The block of `key` and its [`DEPTH`] distinct counters in it.
     #[inline]
     fn slots(&self, key: u64) -> (&Block, [usize; DEPTH]) {
-        // The key is an FNV-1a hash, whose high bits mix poorly. Fold them down and
+        // Do not rely on the high bits of the key being well mixed. Fold them down and
         // multiply: the block index is the top bits of the product, ready first so the
         // one cache line can be fetched while the slots are derived from a second fold.
         let h = (key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -625,8 +625,8 @@ mod tests {
         }
     }
 
-    /// The cache's key hash is FNV-1a over the key fields. URLs that differ only in a
-    /// trailing number are its worst case; they must spread as well as random keys.
+    /// URLs that differ only in a trailing number are the worst case of a weak key hash,
+    /// here FNV-1a over the key fields; they must spread as well as random keys.
     #[test]
     fn sequential_urls_hashed_like_cache_keys_stay_below_the_noise_floor() {
         let fnv = |url: &str| {

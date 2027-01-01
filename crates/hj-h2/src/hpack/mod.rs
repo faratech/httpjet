@@ -236,11 +236,6 @@ struct ValueIndex {
 impl ValueIndex {
     const THRESHOLD: usize = 33;
 
-    fn enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("HJ_H2_FIELD_INDEX").is_none_or(|v| v != "0"))
-    }
-
     #[inline]
     fn key(value: &[u8]) -> u64 {
         use std::hash::Hasher;
@@ -277,7 +272,7 @@ impl SeqList {
             }
             SeqList::Many(v) => {
                 v.push(seqno);
-                if v.len() == ValueIndex::THRESHOLD && ValueIndex::enabled() {
+                if v.len() == ValueIndex::THRESHOLD {
                     self.promote(seqno, dynamic);
                 }
             }
@@ -437,14 +432,7 @@ struct SharedResponses {
 impl SharedResponses {
     const MAX_BLOCK: usize = 8192;
     const MAX_BYTES: usize = 16 * Self::MAX_BLOCK;
-
-    fn block_limit() -> usize {
-        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *LIMIT.get_or_init(|| match std::env::var("HJ_H2_SHORT_HEADERS").as_deref() {
-            Ok("32") => 32,
-            _ => 64,
-        })
-    }
+    const MAX_BLOCKS: usize = 64;
 
     #[inline]
     fn lookup_mut(
@@ -518,7 +506,7 @@ impl SharedResponses {
         // Release an oversized buffer when returning to small blocks.
         // Otherwise 16 former 8 KiB blocks can consume the entire budget
         // even after every payload has been replaced with a few bytes.
-        let share = Self::MAX_BYTES / Self::block_limit();
+        let share = Self::MAX_BYTES / Self::MAX_BLOCKS;
         if bytes.capacity() < len
             || (bytes.capacity() > share && len <= share)
             || self.reserved + bytes.capacity() > Self::MAX_BYTES
@@ -566,7 +554,7 @@ impl SharedResponses {
         if latest.headers.strong_count() == 0 {
             return self.blocks.pop_back();
         }
-        if self.blocks.len() < Self::block_limit() {
+        if self.blocks.len() < Self::MAX_BLOCKS {
             return None;
         }
         if self.keep > 0
@@ -1573,14 +1561,14 @@ mod tests {
         let mut enc = Encoder::new();
         let pos = enc.table_position();
         assert_eq!(enc.shared_responses.blocks.capacity(), 0);
-        let maps: Vec<_> = (0..=SharedResponses::block_limit())
+        let maps: Vec<_> = (0..=SharedResponses::MAX_BLOCKS)
             .map(|_| Arc::new(http::HeaderMap::new()))
             .collect();
-        for (i, map) in maps.iter().take(SharedResponses::block_limit()).enumerate() {
+        for (i, map) in maps.iter().take(SharedResponses::MAX_BLOCKS).enumerate() {
             let marker = i as u8;
             enc.remember_shared_response(map, pos, &[marker], &[marker, 99]);
         }
-        for (i, map) in maps.iter().take(SharedResponses::block_limit()).enumerate() {
+        for (i, map) in maps.iter().take(SharedResponses::MAX_BLOCKS).enumerate() {
             let (hints, wire) = enc.replay_shared_response_with_hints(map).unwrap();
             assert_eq!(hints, [i as u8]);
             assert_eq!(wire, [i as u8, 99]);
@@ -1611,7 +1599,7 @@ mod tests {
         assert_eq!(found, (&b"early"[..], &b"redirect"[..]));
         assert_eq!(
             enc.shared_responses.blocks.len(),
-            SharedResponses::block_limit()
+            SharedResponses::MAX_BLOCKS
         );
         assert!(enc.replay_shared_response_with_hints(&maps[1]).is_none());
         assert!(enc.replay_shared_response_with_hints(&maps[2]).is_some());
@@ -1701,7 +1689,7 @@ mod tests {
     #[test]
     fn cycling_over_capacity_preserves_replays_and_adapts_to_new_maps() {
         let mut encoder = Encoder::new();
-        let limit = SharedResponses::block_limit();
+        let limit = SharedResponses::MAX_BLOCKS;
         let pressure = limit + limit / 2;
         let fields: Vec<_> = (0..pressure + limit)
             .map(|_| Arc::new(http::HeaderMap::new()))
@@ -1752,7 +1740,7 @@ mod tests {
             SharedResponses::MAX_BYTES
         );
         drop(large);
-        let fields: Vec<_> = (0..SharedResponses::block_limit())
+        let fields: Vec<_> = (0..SharedResponses::MAX_BLOCKS)
             .map(|_| Arc::new(http::HeaderMap::new()))
             .collect();
         for map in &fields {
@@ -1760,7 +1748,7 @@ mod tests {
         }
         assert_eq!(
             encoder.shared_responses.blocks.len(),
-            SharedResponses::block_limit()
+            SharedResponses::MAX_BLOCKS
         );
         for map in &fields {
             assert_eq!(encoder.replay_shared_response(map).unwrap(), b"new");
@@ -1784,7 +1772,7 @@ mod tests {
                 enc.remember_shared_response(&map, pos, &[], &block[..len]);
                 assert_eq!(enc.replay_shared_response(&map).unwrap(), &block[..len]);
                 let cache = &enc.shared_responses;
-                assert!(cache.blocks.len() <= SharedResponses::block_limit());
+                assert!(cache.blocks.len() <= SharedResponses::MAX_BLOCKS);
                 assert!(cache.reserved <= SharedResponses::MAX_BYTES);
                 assert_eq!(
                     cache.reserved,
@@ -1986,10 +1974,10 @@ mod tests {
         // newest globally. Evict down to this one remaining ETag.
         enc.insert("etag", &0u32.to_be_bytes());
         let last = enc.ins_count - 1;
-        assert_eq!(
-            matches!(enc.name_index.get("etag"), Some(SeqList::Indexed(_))),
-            ValueIndex::enabled()
-        );
+        assert!(matches!(
+            enc.name_index.get("etag"),
+            Some(SeqList::Indexed(_))
+        ));
         enc.insert("vary", b"accept");
         enc.name_index
             .get_mut("etag")

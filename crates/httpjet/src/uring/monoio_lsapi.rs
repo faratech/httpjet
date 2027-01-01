@@ -3,7 +3,7 @@
 //!
 //! Runs directly on the monoio worker thread — no Tokio channel hop, no
 //! `tokio::spawn`, no `UnixStream::into_split`, and no Tokio timer-wheel
-//! insert/remove (`write_watch::Deadline` provides lazy per-core timeouts).
+//! insert/remove (`write_watch::Slot` provides lazy per-core timeouts).
 //! Keeps a small thread-local LIFO pool of idle UDS connections keyed by
 //! `(socket_path, pool_generation)`.
 //!
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use hj_core::{Body, ReqCtx, Request, Response};
 use hj_lsapi::handler::{MONOIO_INLINE_BODY_CAP, log_lsapi_stderr, parse_inline_response_head_raw};
-use hj_lsapi::proto::HOST_LSAPI_ENDIAN;
+use hj_lsapi::proto::{BeforeHead, before_head, parse_packet_header};
 use hj_lsapi::{
     LsapiPool, LsapiScript, MonoioPermit, MonoioPoolTarget, MonoioRelease, MonoioWorker,
     PACKET_HEADER_LEN, PacketType,
@@ -78,10 +78,6 @@ const TAIL_READ_SIZE: usize = 512;
 const POOL_CAP: usize = 16;
 /// Maximum response body size collected inline on-core (256 KiB).
 const MAX_BODY_CAP: usize = MONOIO_INLINE_BODY_CAP;
-
-const VERSION_B0: u8 = b'L';
-const VERSION_B1: u8 = b'S';
-const ENDIAN_BIT: u8 = 1;
 
 static NEXT_WORKER_LSAPI_SHARD: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -257,38 +253,19 @@ fn try_parse_packet(
     pos: usize,
 ) -> Result<Option<(PacketType, bool, usize, usize)>, ()> {
     let rem = buf.get(pos..).unwrap_or_default();
-    if rem.len() < PACKET_HEADER_LEN {
-        return Ok(None);
-    }
-    let Some(hdr) = rem.get(..PACKET_HEADER_LEN) else {
+    let Some(header) = rem.first_chunk() else {
         return Ok(None);
     };
-    if hdr.first().copied() != Some(VERSION_B0) || hdr.get(1).copied() != Some(VERSION_B1) {
-        return Err(());
-    }
-    let Some(ptype) = hdr.get(2).copied().and_then(PacketType::from_u8) else {
-        return Err(());
-    };
-    let sender_endian = hdr.get(3).copied().unwrap_or(0) & ENDIAN_BIT;
-    // Match `RespHeader::parse_flagged`: lsphp writes body fields host-native LE
-    // and stamps `HOST_LSAPI_ENDIAN` (which is 1 on aarch64, #1304).
-    let little_endian = sender_endian == HOST_LSAPI_ENDIAN;
-    let len_bytes: [u8; 4] = hdr.get(4..8).and_then(|s| s.try_into().ok()).ok_or(())?;
-    let raw_len = if sender_endian == HOST_LSAPI_ENDIAN {
-        i32::from_ne_bytes(len_bytes)
-    } else {
-        i32::from_ne_bytes(len_bytes).swap_bytes()
-    };
-    if raw_len < PACKET_HEADER_LEN as i32 || raw_len as usize > hj_lsapi::proto::MAX_PACKET_LEN {
-        return Err(());
-    }
-    let total_len = raw_len as usize;
-    if rem.len() < total_len {
+    let head = parse_packet_header(header).map_err(|_| ())?;
+    if rem.len() < head.len {
         return Ok(None);
     }
-    let body_start = pos + PACKET_HEADER_LEN;
-    let next_pos = pos + total_len;
-    Ok(Some((ptype, little_endian, body_start, next_pos)))
+    Ok(Some((
+        head.ptype,
+        head.little_endian,
+        pos + PACKET_HEADER_LEN,
+        pos + head.len,
+    )))
 }
 
 enum AttemptResult {
@@ -379,7 +356,7 @@ impl LiveParts {
 
 /// What one request's on-core attempt left for the caller.
 pub(crate) enum InlineDispatch {
-    /// The whole response was read; `finish_fast_lsapi` decides whether to finalize it here.
+    /// The whole response was read; `settle_inline_dispatch` decides whether to finalize it here.
     /// Carries `(response, sent_at, acquire, ttfb)` where `ttfb` is `RespHeader` arrival
     /// relative to `sent_at` (distinct from total `sent_at.elapsed()`).
     Response(Response, Instant, Duration, Duration),
@@ -485,30 +462,12 @@ async fn connect_with_eagain_retry(path: &std::path::Path) -> std::io::Result<Un
     }
 }
 
-/// `HJ_LSAPI_LOCAL_HANDOFF=0` sends every slot through the pool-wide queue.
-static LOCAL_HANDOFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var_os("HJ_LSAPI_LOCAL_HANDOFF").is_none_or(|v| v != "0")
-});
-
 /// When a busy worker has this many local waiters, a worker with no
 /// active PHP requests can ask it for a turn. No protocol gets priority.
 const BACKLOG: usize = 8;
 
-/// At most one handoff per interval of releases from a busy core.
-/// Zero restores the previous local handoff and semaphore queues.
-pub(crate) fn turn_interval() -> u8 {
-    static INTERVAL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
-        if !*LOCAL_HANDOFF {
-            return 0;
-        }
-        std::env::var("HJ_LSAPI_TURN_INTERVAL")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .filter(|&n| n == 0 || n >= 2)
-            .unwrap_or(8)
-    });
-    *INTERVAL
-}
+/// At most one handoff per this many releases from a busy core.
+const TURN_INTERVAL: u8 = 8;
 
 pub(crate) static TURNS: std::sync::LazyLock<crate::state::ShardedAtomic> =
     std::sync::LazyLock::new(crate::state::ShardedAtomic::default);
@@ -525,7 +484,6 @@ struct CoreShare {
     held: Cell<usize>,
     waiters: RefCell<VecDeque<Rc<Waiter>>>,
     cooldown: Cell<u8>,
-    interval: u8,
 }
 
 struct Waiter {
@@ -550,7 +508,6 @@ impl CoreShare {
                 held: Cell::new(0),
                 waiters: RefCell::default(),
                 cooldown: Cell::new(0),
-                interval: turn_interval(),
             });
             shares.push(Rc::clone(&share));
             share
@@ -563,7 +520,7 @@ impl CoreShare {
             self.pool.waiting_cores().fetch_add(1, Ordering::Relaxed);
         }
         waiters.push_back(waiter);
-        if waiters.len() == BACKLOG && self.interval != 0 {
+        if waiters.len() == BACKLOG {
             self.pool.backlogged_cores().fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -577,7 +534,7 @@ impl CoreShare {
         let removed = waiters.remove(at)?;
         if waiters.is_empty() {
             self.pool.waiting_cores().fetch_sub(1, Ordering::Relaxed);
-        } else if waiters.len() == BACKLOG - 1 && self.interval != 0 {
+        } else if waiters.len() == BACKLOG - 1 {
             self.pool.backlogged_cores().fetch_sub(1, Ordering::Relaxed);
         }
         Some(removed)
@@ -632,8 +589,7 @@ impl LeasedPermit<'_> {
         let share = Rc::clone(&self.share.0);
         if let Some(left) = share.cooldown.get().checked_sub(1) {
             share.cooldown.set(left);
-        } else if share.interval != 0
-            && matches!(self.permit, MonoioPermit::Borrowed(_))
+        } else if matches!(self.permit, MonoioPermit::Borrowed(_))
             && share.waiters.borrow().len() >= BACKLOG
         {
             // A transferred permit is owned, so it cannot pass between
@@ -641,7 +597,7 @@ impl LeasedPermit<'_> {
             match share.pool.pass_monoio_turn(self.permit) {
                 Some(permit) => self.permit = permit,
                 None => {
-                    share.cooldown.set(share.interval - 1);
+                    share.cooldown.set(TURN_INTERVAL - 1);
                     return;
                 }
             }
@@ -704,10 +660,8 @@ async fn queue_for_permit<'a>(
         }
         match &queued {
             Some(queued) => queued.waiter.waker.borrow_mut().clone_from(cx.waker()),
-            None if !*LOCAL_HANDOFF => {}
             None => {
-                if share.interval != 0 && share.held.get() == 0 && share.waiters.borrow().is_empty()
-                {
+                if share.held.get() == 0 && share.waiters.borrow().is_empty() {
                     turn = pool.request_monoio_turn();
                     if let Some(receiver) = &mut turn {
                         match std::pin::Pin::new(receiver).poll(cx) {
@@ -884,11 +838,9 @@ async fn dispatch_inline(
                 return_begin_buf(begin);
                 let carried_body = body.is_some();
                 let worker = worker.with_pid_hint(worker_pid_hint);
-                let effective_pid_hint = worker.pid_hint();
                 let release = move |stream| MonoioRelease {
                     stream,
                     worker,
-                    worker_pid_hint: effective_pid_hint,
                     generation,
                     shard,
                     carried_body,
@@ -1095,11 +1047,11 @@ async fn run_once(
     // wakes once with the complete request). Only freeze / await `io_uring` on
     // the rare `EAGAIN` or partial-write fallback.
     let mut pending_body: Option<Bytes> = request_body.filter(|b| !b.is_empty()).cloned();
-    let begin_buf = {
+    let begin_len = begin_buf.len();
+    let sent_now = {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        let begin_len = begin_buf.len();
-        let rc = if let Some(ref body) = pending_body {
+        let sent = if let Some(ref body) = pending_body {
             let mut iov = [
                 libc::iovec {
                     iov_base: begin_buf.as_ptr() as *mut libc::c_void,
@@ -1128,103 +1080,60 @@ async fn run_once(
                 )
             }
         };
-        if rc >= 0 {
-            let written = rc as usize;
-            if written >= begin_len {
-                let body_written = written - begin_len;
-                if let Some(body) = pending_body.as_mut() {
-                    if body_written >= body.len() {
-                        pending_body = None;
-                    } else if body_written > 0 {
-                        *body = body.slice(body_written..);
-                    }
-                }
-                begin_buf
-            } else if written > 0 {
-                let begin_buf = begin_buf.freeze();
-                let tail = begin_buf.slice(written..);
-                match with_slot(slot, next_deadline(), stream.write_all(tail)).await {
-                    Ok((Ok(_), tail)) => {
-                        drop(tail);
-                        begin_buf.try_into_mut().unwrap_or_default()
-                    }
-                    Ok((Err(e), tail)) => {
-                        drop(tail);
-                        let ret = begin_buf.try_into_mut().unwrap_or_default();
-                        if reused
-                            && matches!(
-                                e.kind(),
-                                io::ErrorKind::BrokenPipe
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::UnexpectedEof
-                            )
-                        {
-                            return (AttemptResult::RetryFresh, ret);
-                        }
-                        return (AttemptResult::Fallback, ret);
-                    }
-                    // The deadline dropped a write the kernel may still complete, so lsphp may
-                    // hold the whole request: not sent again.
-                    Err(()) => return (timed_out(), BytesMut::new()),
-                }
-            } else {
-                let begin_buf = begin_buf.freeze();
-                match with_slot(slot, next_deadline(), stream.write_all(begin_buf)).await {
-                    Ok((Ok(_), buf)) => buf.try_into_mut().unwrap_or_default(),
-                    Ok((Err(e), buf)) => {
-                        let ret = buf.try_into_mut().unwrap_or_default();
-                        if reused
-                            && matches!(
-                                e.kind(),
-                                io::ErrorKind::BrokenPipe
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::UnexpectedEof
-                            )
-                        {
-                            return (AttemptResult::RetryFresh, ret);
-                        }
-                        return (AttemptResult::Fallback, ret);
-                    }
-                    Err(()) => return (timed_out(), BytesMut::new()),
-                }
-            }
+        let error = io::Error::last_os_error();
+        if sent >= 0 {
+            Ok(sent as usize)
+        } else if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            Ok(0)
         } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
-                let begin_buf = begin_buf.freeze();
-                match with_slot(slot, next_deadline(), stream.write_all(begin_buf)).await {
-                    Ok((Ok(_), buf)) => buf.try_into_mut().unwrap_or_default(),
-                    Ok((Err(e), buf)) => {
-                        let ret = buf.try_into_mut().unwrap_or_default();
-                        if reused
-                            && matches!(
-                                e.kind(),
-                                io::ErrorKind::BrokenPipe
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::UnexpectedEof
-                            )
-                        {
-                            return (AttemptResult::RetryFresh, ret);
-                        }
-                        return (AttemptResult::Fallback, ret);
+            Err(error)
+        }
+    };
+    // lsphp runs nothing before it has the whole BEGIN_REQUEST, so a failed write may go
+    // elsewhere: to a fresh connection when it had closed this reused one.
+    let not_sent = |e: io::Error| {
+        if reused
+            && matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+        {
+            AttemptResult::RetryFresh
+        } else {
+            AttemptResult::Fallback
+        }
+    };
+    let begin_buf = match sent_now {
+        Ok(written) if written >= begin_len => {
+            let body_written = written - begin_len;
+            pending_body = pending_body
+                .filter(|body| body_written < body.len())
+                .map(|body| body.slice(body_written..));
+            begin_buf
+        }
+        Ok(written) => {
+            let begin_buf = begin_buf.freeze();
+            let rest = begin_buf.slice(written..);
+            match with_slot(slot, next_deadline(), stream.write_all(rest)).await {
+                Ok((result, rest)) => {
+                    drop(rest);
+                    let begin_buf = begin_buf.try_into_mut().unwrap_or_default();
+                    if let Err(e) = result {
+                        return (not_sent(e), begin_buf);
                     }
-                    // The deadline dropped a write the kernel may still complete, so lsphp may
-                    // hold the whole request: not sent again.
-                    Err(()) => return (timed_out(), BytesMut::new()),
+                    begin_buf
                 }
-            } else if reused
-                && matches!(
-                    err.kind(),
-                    io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::UnexpectedEof
-                )
-            {
-                return (AttemptResult::RetryFresh, begin_buf);
-            } else {
-                return (AttemptResult::Fallback, begin_buf);
+                // The deadline dropped a write the kernel may still complete, so lsphp may
+                // hold the whole request: not sent again.
+                Err(()) => return (timed_out(), BytesMut::new()),
             }
         }
+        Err(e) => return (not_sent(e), begin_buf),
     };
 
     // Any remaining body bytes not absorbed by the vectored `sendmsg` above.
@@ -1331,8 +1240,14 @@ async fn run_once(
             Ok(Some((ptype, little_endian, body_start, next_pos))) => {
                 let first_packet = !std::mem::replace(&mut saw_packet, true);
                 let body_slice = acc.get(body_start..next_pos).unwrap_or_default();
-                match ptype {
-                    PacketType::RespHeader => {
+                match before_head(
+                    ptype,
+                    body_slice,
+                    first_packet,
+                    reused,
+                    &mut accept_worker_pid,
+                ) {
+                    BeforeHead::Head => {
                         let parsed = parse_inline_response_head_raw(
                             body_slice,
                             little_endian,
@@ -1350,40 +1265,22 @@ async fn run_once(
                             }
                         }
                     }
-                    PacketType::StderrStream => {
-                        if accept_worker_pid {
-                            accept_worker_pid = false;
-                            if let Some(pid) = hj_lsapi::handler::lsapi_worker_pid(body_slice) {
-                                worker_pid_hint = Some(pid);
-                                hj_lsapi::pool::record_known_lsphp_pid(pid);
-                                pos = next_pos;
-                                continue;
-                            }
-                        }
-                        log_lsapi_stderr(body_slice);
-                        pos = next_pos;
+                    BeforeHead::Pid(pid) => {
+                        worker_pid_hint = Some(pid);
+                        hj_lsapi::pool::record_known_lsphp_pid(pid);
                     }
-                    PacketType::ReqReceived => {
-                        accept_worker_pid = false;
-                        pos = next_pos;
-                    }
-                    PacketType::InternalError => {
+                    BeforeHead::Stderr => log_lsapi_stderr(body_slice),
+                    BeforeHead::Ack => {}
+                    BeforeHead::Retired => {
                         return_read_buf(acc);
-                        return (failed("lsapi internal error"), begin_buf);
+                        return (AttemptResult::RetryFresh, begin_buf);
                     }
-                    PacketType::ConnClose | PacketType::RespEnd => {
+                    BeforeHead::Fail(reason) => {
                         return_read_buf(acc);
-                        // lsapilib closing a kept-alive connection between two requests:
-                        // it has not read this one.
-                        if ptype == PacketType::ConnClose && first_packet && reused {
-                            return (AttemptResult::RetryFresh, begin_buf);
-                        }
-                        return (failed("lsapi response ended before headers"), begin_buf);
-                    }
-                    _ => {
-                        pos = next_pos;
+                        return (failed(reason), begin_buf);
                     }
                 }
+                pos = next_pos;
             }
             Ok(None) => {
                 match read_more(
@@ -1679,6 +1576,7 @@ async fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hj_lsapi::proto::HOST_LSAPI_ENDIAN;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1743,7 +1641,6 @@ mod tests {
             held: Cell::new(0),
             waiters: RefCell::default(),
             cooldown: Cell::new(0),
-            interval: 8,
         })
     }
 
@@ -2116,13 +2013,17 @@ mod tests {
     }
 
     fn target(path: &std::path::Path) -> MonoioPoolTarget {
+        target_reading_for(path, TEST_READ_TIMEOUT)
+    }
+
+    fn target_reading_for(path: &std::path::Path, read_timeout: Duration) -> MonoioPoolTarget {
         let pool = Arc::new(
             hj_lsapi::LsapiPool::new(path, 4, Duration::from_secs(1))
                 .idle_ttl(Duration::from_secs(5)),
         );
         MonoioPoolTarget {
             socket_path: path.to_path_buf(),
-            handler: Arc::new(hj_lsapi::Lsapi::new(pool.clone()).read_timeout(TEST_READ_TIMEOUT)),
+            handler: Arc::new(hj_lsapi::Lsapi::new(pool.clone()).read_timeout(read_timeout)),
             pool,
         }
     }
@@ -2539,6 +2440,123 @@ mod tests {
         });
     }
 
+    /// Park one connection to `listener` with a small send buffer. Returns the backend's end
+    /// and the buffer's size.
+    fn park_small_send_buffer(
+        listener: &UnixListener,
+        target: &MonoioPoolTarget,
+    ) -> (std::os::unix::net::UnixStream, usize) {
+        let client = std::os::unix::net::UnixStream::connect(&target.socket_path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let socket = socket2::SockRef::from(&client);
+        socket.set_send_buffer_size(4096).unwrap();
+        let capacity = socket.send_buffer_size().unwrap();
+        target.pool.release_monoio(
+            MonoioRelease {
+                stream: client,
+                worker: MonoioWorker::default(),
+                generation: target.pool.generation(),
+                shard: worker_lsapi_shard(),
+                carried_body: false,
+            },
+            MonoioPermit::Borrowed(target.pool.try_acquire_monoio_permit().unwrap()),
+        );
+        (peer, capacity)
+    }
+
+    /// Read one request slowly, its BEGIN_REQUEST and `body`, answer it, and check that
+    /// nothing follows. Ends with the BEGIN_REQUEST.
+    fn take_slowly(
+        mut peer: std::os::unix::net::UnixStream,
+        body: &'static [u8],
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            // Let the first write fill the buffer.
+            std::thread::sleep(Duration::from_millis(50));
+            let mut begin = vec![0; PACKET_HEADER_LEN];
+            peer.read_exact(&mut begin).unwrap();
+            let length = u32::from_le_bytes([begin[4], begin[5], begin[6], begin[7]]);
+            begin.resize(length as usize, 0);
+            peer.read_exact(&mut begin[PACKET_HEADER_LEN..]).unwrap();
+            let mut got = vec![0; body.len()];
+            peer.read_exact(&mut got).unwrap();
+            assert!(got == body, "the body did not arrive as sent");
+            let mut answer = Vec::new();
+            let head = resp_header_body(200, &[]);
+            put_packet(&mut answer, PacketType::RespHeader, &head);
+            put_packet(&mut answer, PacketType::RespStream, b"ok");
+            put_packet(&mut answer, PacketType::RespEnd, b"");
+            peer.write_all(&answer).unwrap();
+            let timeout = Some(Duration::from_millis(50));
+            peer.set_read_timeout(timeout).unwrap();
+            let more = peer.read(&mut [0; 1]);
+            assert!(!matches!(more, Ok(1)), "bytes after the request");
+            begin
+        })
+    }
+
+    /// Park one connection whose send buffer is smaller than the BEGIN_REQUEST of the request
+    /// it returns, so that the write cannot finish at once. Also returns the backend's end and
+    /// the packet.
+    fn request_larger_than_the_socket_buffer(
+        listener: &UnixListener,
+        target: &MonoioPoolTarget,
+    ) -> (
+        std::os::unix::net::UnixStream,
+        Request,
+        ReqCtx,
+        LsapiScript,
+        BytesMut,
+    ) {
+        let (peer, capacity) = park_small_send_buffer(listener, target);
+        let script = LsapiScript {
+            script: PathBuf::from("/web/test/index.php"),
+            script_name: Some("/index.php".into()),
+            path_info: None,
+            special_env: Vec::new(),
+        };
+        // An oversized BEGIN_REQUEST is rejected by the encoder before any write.
+        let request = http::Request::builder()
+            .method("GET")
+            .uri("/index.php")
+            .header("Host", "test")
+            .header("X-Fill", "x".repeat(24 * 1024))
+            .body(hj_core::empty_incoming())
+            .expect("request");
+        let context = ctx();
+        let mut packet = BytesMut::new();
+        target
+            .handler
+            .encode_bodyless_begin_request(&request, &context, &script, &mut packet)
+            .expect("fixture must reach the write path");
+        assert!(packet.len() > capacity);
+        (peer, request, context, script, packet)
+    }
+
+    /// A BEGIN_REQUEST that does not fit the socket buffer is written in parts, each byte once.
+    #[test]
+    fn a_begin_write_larger_than_the_socket_buffer_arrives_whole() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let path = tmp_sock("partial-write");
+            let listener = UnixListener::bind(&path).expect("bind");
+            let target = target(&path);
+            let (peer, request, context, script, packet) =
+                request_larger_than_the_socket_buffer(&listener, &target);
+            let backend = take_slowly(peer, b"");
+            let result = dispatch_bodyless(&target, &request, &context, &script).await;
+            assert_eq!(describe(&result), "response");
+            assert!(
+                backend.join().unwrap() == packet,
+                "the request did not arrive as encoded"
+            );
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
     /// A BEGIN_REQUEST write that stalls past its deadline may still be completed by the
     /// kernel, so lsphp may hold the whole request: it is a final 504, never sent again.
     #[test]
@@ -2547,47 +2565,9 @@ mod tests {
         runtime.block_on(async {
             let path = tmp_sock("stalled-write");
             let listener = UnixListener::bind(&path).expect("bind");
-            // Force backpressure with a small socket buffer. An oversized
-            // BEGIN_REQUEST is rejected by the encoder before any write.
-            let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
-            let (mut peer, _) = listener.accept().unwrap();
-            listener.set_nonblocking(true).unwrap();
-            client.set_nonblocking(true).unwrap();
-            let socket = socket2::SockRef::from(&client);
-            socket.set_send_buffer_size(4096).unwrap();
-            let capacity = socket.send_buffer_size().unwrap();
             let target = target(&path);
-            target.pool.release_monoio(
-                MonoioRelease {
-                    stream: client,
-                    worker: MonoioWorker::default(),
-                    worker_pid_hint: None,
-                    generation: target.pool.generation(),
-                    shard: worker_lsapi_shard(),
-                    carried_body: false,
-                },
-                MonoioPermit::Borrowed(target.pool.try_acquire_monoio_permit().unwrap()),
-            );
-            let script = LsapiScript {
-                script: PathBuf::from("/web/test/index.php"),
-                script_name: Some("/index.php".into()),
-                path_info: None,
-                special_env: Vec::new(),
-            };
-            let mut request = http::Request::builder()
-                .method("GET")
-                .uri("/index.php")
-                .header("Host", "test");
-            let filler = "x".repeat(24 * 1024);
-            request = request.header("X-Fill", filler.as_str());
-            let request = request.body(hj_core::empty_incoming()).expect("request");
-            let context = ctx();
-            let mut packet = BytesMut::new();
-            target
-                .handler
-                .encode_bodyless_begin_request(&request, &context, &script, &mut packet)
-                .expect("fixture must reach the write path");
-            assert!(packet.len() > capacity);
+            let (mut peer, request, context, script, packet) =
+                request_larger_than_the_socket_buffer(&listener, &target);
             let result = dispatch_bodyless(&target, &request, &context, &script).await;
             let InlineDispatch::Executed(resume) = &result else {
                 panic!(
@@ -2644,6 +2624,60 @@ mod tests {
             }
             assert_eq!(backend.report(), (1, 1));
             let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// A packet that cannot come before the head means the stream is out of step (#1197).
+    /// Skipping it returned a 200 without its first chunk and pooled the socket.
+    #[test]
+    fn a_packet_before_the_head_is_a_final_502_and_its_socket_is_not_reused() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let mut backends = Vec::new();
+            for (name, ptype) in [
+                ("early-stream", PacketType::RespStream),
+                ("early-begin", PacketType::BeginRequest),
+                ("early-abort", PacketType::AbortRequest),
+            ] {
+                let backend = mock_lsphp(name, move |n, conn| {
+                    let mut out = Vec::new();
+                    if n == 1 {
+                        put_packet(&mut out, ptype, b"chunk-1 ");
+                    }
+                    put_packet(
+                        &mut out,
+                        PacketType::RespHeader,
+                        &resp_header_body(200, &[]),
+                    );
+                    put_packet(&mut out, PacketType::RespStream, b"chunk-2");
+                    put_packet(&mut out, PacketType::RespEnd, b"");
+                    conn.send(&out);
+                });
+                let target = target(&backend.path);
+                let first = dispatch(&target, "GET").await;
+                let InlineDispatch::Executed(resume) = &first else {
+                    panic!("{name}: got {}", describe(&first));
+                };
+                match resume.take() {
+                    Some(hj_lsapi::LsapiOutcome::Failed { err, .. }) => {
+                        assert_eq!(err.status(), http::StatusCode::BAD_GATEWAY, "{name}");
+                    }
+                    _ => panic!("{name}: a broken response is a failure"),
+                }
+                assert_eq!(target.pool.inflight(), 0, "{name}: slot given back");
+                let next = dispatch(&target, "GET").await;
+                assert_eq!(describe(&next), "response", "{name}");
+                backends.push((name, backend));
+            }
+            // `report` blocks the runtime, whose coarse clock the next deadline would use.
+            for (name, backend) in backends {
+                assert_eq!(
+                    backend.report(),
+                    (2, 2),
+                    "{name}: the bad socket was reused"
+                );
+                let _ = std::fs::remove_file(&backend.path);
+            }
         });
     }
 
@@ -2785,7 +2819,13 @@ mod tests {
             let mut bodies = Vec::new();
             let mut last = Instant::now();
             let mut open: Vec<(std::os::unix::net::UnixStream, Vec<u8>)> = Vec::new();
-            while last.elapsed() < Duration::from_millis(600) {
+            // The first request may come late on a busy machine; after it, 600 ms of quiet
+            // show that no other one follows.
+            let quiet = |requests| match requests {
+                0 if !steps.is_empty() => Duration::from_secs(10),
+                _ => Duration::from_millis(600),
+            };
+            while last.elapsed() < quiet(requests) {
                 if let Ok((stream, _)) = listener.accept() {
                     stream.set_nonblocking(true).expect("nonblocking stream");
                     open.push((stream, Vec::new()));
@@ -2939,7 +2979,7 @@ mod tests {
         let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
         runtime.block_on(async {
             let path = tmp_sock("post-absent");
-            let target = target(&path);
+            let target = target_reading_for(&path, Duration::from_secs(10));
             let script = LsapiScript {
                 script: PathBuf::from("/web/test/index.php"),
                 script_name: Some("/index.php".into()),
@@ -2955,39 +2995,47 @@ mod tests {
                 .body(hj_core::empty_incoming())
                 .expect("request");
             let body = bytes::Bytes::from_static(POST_BODY);
-            let (result, resent) = dispatch_preread_post_until_sent(
+            // A longer window where the machine was too busy for three attempts in this one.
+            for window in [120, 1_000, 10_000].map(Duration::from_millis) {
+                let started = Instant::now();
+                let (result, resent) = dispatch_preread_post_until_sent(
+                    &target,
+                    &request,
+                    &ctx(),
+                    &script,
+                    &body,
+                    window,
+                    Duration::from_millis(20),
+                )
+                .await;
+                assert!(
+                    matches!(result, InlineDispatch::NotSent),
+                    "got {}",
+                    describe(&result)
+                );
+                assert!(started.elapsed() >= window, "it gave up early");
+                if resent >= 2 {
+                    break;
+                }
+                assert!(window.as_secs() < 10, "tried {resent} more times");
+            }
+            // PHP comes up while the request is waiting for it. This thread starts it, after
+            // the first attempt went to the kernel.
+            let ctx = ctx();
+            let waiting = dispatch_preread_post_until_sent(
                 &target,
                 &request,
-                &ctx(),
+                &ctx,
                 &script,
                 &body,
-                Duration::from_millis(120),
+                Duration::from_secs(10),
                 Duration::from_millis(20),
-            )
-            .await;
-            assert!(
-                matches!(result, InlineDispatch::NotSent),
-                "got {}",
-                describe(&result)
             );
-            assert!(resent >= 2, "tried {resent} more times");
-            // PHP comes up while the request is waiting for it.
-            let late_path = path.clone();
-            let started = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(80));
-                mock_post_lsphp_at(late_path, vec![PostStep::Answer])
-            });
-            let (result, resent) = dispatch_preread_post_until_sent(
-                &target,
-                &request,
-                &ctx(),
-                &script,
-                &body,
-                Duration::from_secs(2),
-                Duration::from_millis(20),
-            )
-            .await;
-            let backend = started.join().expect("mock");
+            let php = async {
+                monoio::time::sleep(Duration::from_millis(80)).await;
+                mock_post_lsphp_at(path.clone(), vec![PostStep::Answer])
+            };
+            let ((result, resent), backend) = monoio::join!(waiting, php);
             assert!(
                 matches!(&result, InlineDispatch::Response(r, _, _, _) if r.status() == 200),
                 "got {}",
@@ -3018,6 +3066,30 @@ mod tests {
             assert_eq!((connections, requests), (1, 2));
             assert!(bodies.iter().all(|b| b == POST_BODY));
             let _ = std::fs::remove_file(&backend.path);
+        });
+    }
+
+    /// The first write takes BEGIN_REQUEST and as much of the body as fits the socket buffer.
+    /// Only the rest may follow.
+    #[test]
+    fn a_post_body_larger_than_the_socket_buffer_arrives_once() {
+        let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
+        runtime.block_on(async {
+            let path = tmp_sock("partial-body");
+            let listener = UnixListener::bind(&path).expect("bind");
+            let target = target(&path);
+            let (peer, capacity) = park_small_send_buffer(&listener, &target);
+            // No part of it looks like another.
+            let body: Vec<u8> = (0..hj_lsapi::ONCORE_POST_MAX as u32)
+                .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+                .collect();
+            let body: &'static [u8] = body.leak();
+            let backend = take_slowly(peer, body);
+            let result = post(&target, body).await;
+            assert_eq!(describe(&result), "response");
+            let begin = backend.join().unwrap();
+            assert!(begin.len() < capacity / 2 && capacity < body.len());
+            let _ = std::fs::remove_file(&path);
         });
     }
 
@@ -3116,8 +3188,10 @@ mod tests {
         let path = tmp_sock("post-unread");
         let listener = UnixListener::bind(&path).expect("bind mock socket");
         let (tx, served) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let mut connections = 0usize;
+            let mut open = Vec::new();
             for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
@@ -3138,14 +3212,15 @@ mod tests {
                 put_packet(&mut out, PacketType::RespStream, b"ok");
                 put_packet(&mut out, PacketType::RespEnd, b"");
                 stream.write_all(&out).expect("response");
-                // Keep the socket open, body still unread, while the next request runs.
+                // The socket stays open, body still unread, while the next request runs.
+                open.push(stream);
                 let _ = tx.send(connections);
-                std::thread::sleep(Duration::from_millis(400));
             }
+            let _ = finished.recv();
         });
         let mut runtime = super::super::build_core_runtime().expect("monoio runtime");
         runtime.block_on(async {
-            let target = target(&path);
+            let target = target_reading_for(&path, Duration::from_secs(10));
             for expected in 1..=2usize {
                 let result = post(&target, POST_BODY).await;
                 assert!(
@@ -3160,6 +3235,7 @@ mod tests {
                 );
             }
             assert_eq!(target.pool.stats().unread_body_drops, 2);
+            drop(finish);
             let _ = std::fs::remove_file(&path);
         });
     }

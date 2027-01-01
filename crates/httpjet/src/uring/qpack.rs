@@ -289,7 +289,9 @@ pub(crate) fn qpack_decode(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     qpack_decode_limited(buf, usize::MAX).map(|(headers, _)| headers)
 }
 
-#[cfg(test)]
+/// [`qpack_decode`] with a field-section limit; also returns the decoded size. The
+/// fuzz targets include this file, and cargo-fuzz compiles with `--cfg fuzzing`.
+#[cfg(any(test, fuzzing))]
 pub(crate) fn qpack_decode_limited(
     buf: &[u8],
     max_field_section_size: usize,

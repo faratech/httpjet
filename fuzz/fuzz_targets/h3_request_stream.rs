@@ -16,9 +16,7 @@ mod h3_wire;
 #[allow(dead_code)]
 mod qpack;
 
-use h3_wire::{
-    DecodedFieldSection, H3FrameCounter, H3RequestHead, H3RequestLimits, RequestFrameError,
-};
+use h3_wire::{H3FrameCounter, H3RequestHead, H3RequestLimits, RequestFrameError};
 use libfuzzer_sys::fuzz_target;
 
 const HEADER_LIMITS: [usize; 4] = [16, 256, 4096, 64 * 1024];
@@ -28,7 +26,7 @@ const BODY_LIMITS: [usize; 4] = [0, 16, 1024, 1024 * 1024];
 enum Head {
     Pending,
     Undecodable,
-    Decoded(DecodedFieldSection, Option<usize>),
+    Inspected(Option<usize>),
 }
 
 /// Everything the receive path and dispatch can observe of one request stream.
@@ -37,19 +35,13 @@ struct Received {
     result: Result<(), RequestFrameError>,
     header_bytes: usize,
     body_bytes: usize,
-    head_footprint: usize,
     malformed: bool,
     field: Option<Vec<u8>>,
     trailers: Option<Vec<u8>>,
     body: Vec<u8>,
     head: Head,
-    /// The request handed to dispatch at FIN: field section, body, trailers, decoded head.
-    request: Option<(
-        Vec<u8>,
-        Vec<u8>,
-        Option<Vec<u8>>,
-        Option<DecodedFieldSection>,
-    )>,
+    /// The request handed to dispatch at FIN: field section, body, trailers.
+    request: Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
 }
 
 fn check_bounds(frames: &H3FrameCounter, body: &[u8], limits: H3RequestLimits) {
@@ -65,15 +57,11 @@ fn check_bounds(frames: &H3FrameCounter, body: &[u8], limits: H3RequestLimits) {
     );
     assert!(body.len() <= frames.body_bytes, "more body than declared");
     assert!(frames.body_bytes <= limits.max_body_bytes, "body limit");
-    if let H3RequestHead::Decoded {
-        fields,
-        content_length,
+    if let H3RequestHead::Inspected {
+        content_length: Some(declared),
     } = &frames.head
     {
-        assert!(fields.1 <= limits.max_header_bytes, "decoded head limit");
-        if let Some(declared) = content_length {
-            assert!(body.len() <= *declared, "body past its content-length");
-        }
+        assert!(body.len() <= *declared, "body past its content-length");
     }
 }
 
@@ -92,16 +80,12 @@ fn receive(wire: &[u8], step: usize, limits: H3RequestLimits) -> Received {
     let head = match &frames.head {
         H3RequestHead::Pending => Head::Pending,
         H3RequestHead::Undecodable => Head::Undecodable,
-        H3RequestHead::Decoded {
-            fields,
-            content_length,
-        } => Head::Decoded(fields.clone(), *content_length),
+        H3RequestHead::Inspected { content_length } => Head::Inspected(*content_length),
     };
     let mut received = Received {
         result,
         header_bytes: frames.header_bytes,
         body_bytes: frames.body_bytes,
-        head_footprint: frames.head_footprint,
         malformed: frames.malformed,
         field: frames.field.clone(),
         trailers: frames.trailers.clone(),
@@ -112,7 +96,7 @@ fn receive(wire: &[u8], step: usize, limits: H3RequestLimits) -> Received {
     if result.is_ok() {
         received.request = frames
             .finish(body, None)
-            .map(|(parsed, head)| (parsed.field, parsed.body.to_vec(), parsed.trailers, head));
+            .map(|parsed| (parsed.field, parsed.body.to_vec(), parsed.trailers));
     }
     received
 }
@@ -132,12 +116,26 @@ fn varint(wire: &[u8], pos: &mut usize) -> Option<u64> {
     )
 }
 
+/// What the receive path may conclude about `field`, from a full decode of it: its
+/// content-length when every value is one and the same number, `None` otherwise.
+fn inspect(field: &[u8], limits: H3RequestLimits) -> Head {
+    let Some((headers, size)) = qpack::qpack_decode_limited(field, limits.max_header_bytes) else {
+        return Head::Undecodable;
+    };
+    assert!(size <= limits.max_header_bytes, "decoded head limit");
+    let values = headers
+        .iter()
+        .filter(|(name, _)| name == b"content-length")
+        .map(|(_, value)| value.as_slice());
+    Head::Inspected(codec::resolve_content_length(values).ok().flatten())
+}
+
 /// Check a stream the parser took without an error against a plain walk of its
 /// frames (RFC 9114 §4.1: HEADERS, then DATA frames, then optional trailers).
 fn check_against_walk(received: &Received, wire: &[u8], limits: H3RequestLimits) {
     let (mut field, mut trailers, mut body) = (None, None, Vec::new());
     let (mut header_bytes, mut body_bytes) = (0usize, 0usize);
-    let (mut malformed, mut cut, mut body_frames) = (false, false, 0usize);
+    let (mut malformed, mut cut, mut head) = (false, false, Head::Pending);
     let mut pos = 0;
     while pos < wire.len() {
         let (Some(kind), Some(length)) = (varint(wire, &mut pos), varint(wire, &mut pos)) else {
@@ -162,10 +160,12 @@ fn check_against_walk(received: &Received, wire: &[u8], limits: H3RequestLimits)
             }
             0x00 => {
                 body_bytes = body_bytes.saturating_add(length);
+                if let (Head::Pending, Some(field)) = (&head, field.as_deref()) {
+                    head = inspect(field, limits);
+                }
                 malformed |= field.is_none() || trailers.is_some();
                 if !malformed {
                     body.extend_from_slice(payload);
-                    body_frames += 1;
                 }
             }
             _ => assert!(
@@ -181,18 +181,13 @@ fn check_against_walk(received: &Received, wire: &[u8], limits: H3RequestLimits)
     assert_eq!(received.body_bytes, body_bytes, "declared body bytes");
     assert_eq!(received.malformed, malformed, "frame sequence verdict");
 
-    let request = match field {
-        Some(field) if !malformed && !cut => {
-            // Dispatch reuses the head decoded when the first DATA frame arrived.
-            let head = if body_frames > 0 {
-                qpack::qpack_decode_limited(&field, limits.max_header_bytes)
-            } else {
-                None
-            };
-            Some((field, body, trailers, head))
-        }
-        _ => None,
-    };
+    assert_eq!(
+        received.head, head,
+        "the head inspected at the first DATA frame"
+    );
+    let request = field
+        .filter(|_| !malformed && !cut)
+        .map(|field| (field, body, trailers));
     assert_eq!(received.request, request, "the request handed to dispatch");
 }
 

@@ -14,7 +14,7 @@ pub(crate) struct TcpTlsPolicy {
     config: Arc<rustls::ServerConfig>,
     quic: Option<Arc<rustls::ServerConfig>>,
     client_auth: uring::ClientAuth,
-    ktls: Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    ktls: Option<Arc<hj_tls::TlsConfigTemplate>>,
     certificates: hj_tls::CertReloadHandle,
     #[cfg(feature = "ocsp")]
     ocsp: Option<Arc<hj_tls::ocsp::Stapling>>,

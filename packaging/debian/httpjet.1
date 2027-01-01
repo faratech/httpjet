@@ -42,22 +42,6 @@ accept this option.
 Show the server version.
 .SH ENVIRONMENT
 .TP
-.B HJ_RESUME_RENDERED_PAGE=0
-Disable passing the approved request context to a pipeline worker
-when a large HTTP/2 or HTTP/3 PHP response needs compression.
-PHP still runs once.
-.TP
-.B HJ_H2_PAGE_FIFO=0
-Prefer direct assignment to a parked worker when handing off a completed
-HTTP/2 PHP page. By default a running worker takes the oldest ready page.
-HTTP/3 scheduling is independent of this setting.
-.TP
-.B HJ_LSAPI_TURN_INTERVAL
-Minimum number of PHP slot releases between transfers from a backlogged
-serving thread to another worker with no active slot in that pool.
-The default is 8. Values from 2 through 255 select a different interval.
-Zero disables the transfer. The pool size is unchanged.
-.TP
 .B HJ_PHP_ZSTD_OVERLAP=0
 Disable sharing a zstd frame with an identical PHP page while the
 original response is still in flight. Each request runs the script,
@@ -66,7 +50,7 @@ negotiates compression and applies its own response headers.
 .B HJ_H3_ZSTD_PEERS=0
 Limit HTTP/3 frame sharing to a single worker. By default a QUIC
 worker can check one other in-flight frame after a local miss.
-HTTP/2 always checks only the local worker.
+HTTP/2 checks only the local worker unless HJ_H2_ZSTD_PEERS=1 is set.
 .TP
 .B HJ_FAST_HTML_ZSTD=h3
 Limit the speed preset to eligible buffered HTTP/3 PHP pages on QUIC

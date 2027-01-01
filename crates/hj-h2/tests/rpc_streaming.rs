@@ -1,11 +1,12 @@
 //! Public wire entry points must dispatch and echo RPCs before request EOF.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hj_core::{Body, Request, Response};
@@ -48,7 +49,48 @@ impl HttpBody for Echo {
     }
 }
 
-fn service(request: Request) -> std::future::Ready<Response> {
+/// `/late` and `/late-trailers` end a call as the proxy does, with a status a moment after its
+/// deadline. `/big` is a download that fills the socket.
+fn service(request: Request) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+    let path = request.uri().path().to_owned();
+    if path == "/big" {
+        let body = Body::Full(vec![0; 32 << 20].into());
+        return Box::pin(std::future::ready(Response::new(body)));
+    }
+    if path == "/big-2m" {
+        let body = Body::Full(vec![0; 2 << 20].into());
+        return Box::pin(std::future::ready(Response::new(body)));
+    }
+    if !path.starts_with("/late") {
+        return Box::pin(respond(request));
+    }
+    let deadline = request.extensions().get::<hj_core::grpc::Deadline>();
+    let end = deadline.unwrap().0 + Duration::from_millis(5);
+    let (over, ended) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let _ = over.send(());
+    });
+    let mut status = http::HeaderMap::new();
+    status.insert("grpc-status", "4".parse().unwrap());
+    Box::pin(async move {
+        let _request = request;
+        let mut response = Response::new(Body::Empty);
+        if path == "/late" {
+            let _ = ended.await;
+            *response.headers_mut() = status;
+        } else {
+            let trailers = futures_util::stream::once(async move {
+                let _ = ended.await;
+                Ok(http_body::Frame::trailers(status))
+            });
+            *response.body_mut() = Body::Stream(http_body_util::StreamBody::new(trailers).boxed());
+        }
+        response
+    })
+}
+
+fn respond(request: Request) -> std::future::Ready<Response> {
     if request.method() == http::Method::GET {
         let mut response = hj_core::text_response(http::StatusCode::OK, "next");
         response
@@ -76,27 +118,28 @@ fn service(request: Request) -> std::future::Ready<Response> {
     )
 }
 
-#[derive(Clone, Copy)]
-enum Transport {
-    Tokio,
-    #[cfg(feature = "monoio")]
-    Uring,
+fn start() -> (
+    Client,
+    std::thread::JoinHandle<()>,
+    Arc<hj_core::budget::BodyBufferBudget>,
+) {
+    start_with(None)
 }
 
-fn start(
-    transport: Transport,
+/// `body_limit`: idle timeout and ceiling of a request body.
+fn start_with(
+    body_limit: Option<Duration>,
 ) -> (
     Client,
     std::thread::JoinHandle<()>,
     Arc<hj_core::budget::BodyBufferBudget>,
 ) {
-    start_with(transport, None)
+    start_with_streams(body_limit, 2)
 }
 
-/// `body_limit`: idle timeout and ceiling of a request body.
-fn start_with(
-    transport: Transport,
+fn start_with_streams(
     body_limit: Option<Duration>,
+    max_concurrent_streams: u32,
 ) -> (
     Client,
     std::thread::JoinHandle<()>,
@@ -108,7 +151,7 @@ fn start_with(
     let config = server::Config {
         rpc_streaming: true,
         initial_window_size: 16 * 1024,
-        max_concurrent_streams: 2,
+        max_concurrent_streams,
         body_budget: Some(budget.clone()),
         max_request_body: 1024 * 1024,
         request_body_timeout: body_limit,
@@ -119,36 +162,19 @@ fn start_with(
     let task = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();
-        match transport {
-            Transport::Tokio => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    server::serve(
-                        tokio::net::TcpStream::from_std(stream).unwrap(),
-                        service,
-                        config,
-                        None,
-                    )
-                    .await
-                })
-                .unwrap(),
-            #[cfg(feature = "monoio")]
-            Transport::Uring => monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-                .enable_timer()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    server::serve_local(
-                        monoio::net::TcpStream::from_std(stream).unwrap(),
-                        service,
-                        config,
-                    )
-                    .await
-                })
-                .unwrap(),
-        }
+        monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap()
+            .block_on(async {
+                server::serve_local(
+                    monoio::net::TcpStream::from_std(stream).unwrap(),
+                    service,
+                    config,
+                )
+                .await
+            })
+            .unwrap()
     });
     let stream = std::net::TcpStream::connect(address).unwrap();
     stream
@@ -163,6 +189,7 @@ fn start_with(
         decoder: hpack::Decoder::new(4096, 65536),
         credits: HashMap::new(),
         sections: Vec::new(),
+        path: "/echo",
     };
     client.stream.write_all(hj_h2::conn::PREFACE).unwrap();
     client.send(|wire| frame::write_settings(wire, &[]));
@@ -175,6 +202,7 @@ struct Client {
     decoder: hpack::Decoder,
     credits: HashMap<u32, i64>,
     sections: Vec<(u32, bool, Vec<(String, String)>)>,
+    path: &'static str,
 }
 
 impl Client {
@@ -188,7 +216,7 @@ impl Client {
         let mut block = Vec::new();
         for (name, value) in [
             (":method", if rpc { "POST" } else { "GET" }),
-            (":path", "/echo"),
+            (":path", self.path),
             (":scheme", "http"),
             (":authority", "rpc.test"),
         ] {
@@ -252,6 +280,9 @@ impl Client {
             }),
             _ => {}
         }
+        if head.kind == frame::kind::DATA && head.flags & frame::flags::END_STREAM != 0 {
+            self.sections.push((head.stream_id, true, Vec::new()));
+        }
         (head, payload)
     }
 
@@ -297,8 +328,9 @@ impl Client {
     }
 }
 
-fn bidi_and_table_reuse(transport: Transport) {
-    let (mut client, server, budget) = start(transport);
+#[test]
+fn uring_rpc_is_bidirectional_and_keeps_hpack_synchronized() {
+    let (mut client, server, budget) = start();
     client.head(1, true, "5S");
     client.head(3, true, "5S");
     assert!(
@@ -354,9 +386,10 @@ fn bidi_and_table_reuse(transport: Transport) {
 }
 
 /// #1497: a call that mostly listens was reset when its request body idled.
-fn quiet_call_outlives_the_body_limits(transport: Transport) {
+#[test]
+fn uring_quiet_rpc_outlives_the_body_limits() {
     let limit = Duration::from_millis(150);
-    let (mut client, server, budget) = start_with(transport, Some(limit));
+    let (mut client, server, budget) = start_with(Some(limit));
     client.head(1, true, "5S");
     client.headers(1, false);
     let message = [0, 0, 0, 0, 2, b'{', b'}'];
@@ -373,9 +406,10 @@ fn quiet_call_outlives_the_body_limits(transport: Transport) {
 
 /// #1505: the call's own handler has answered; a refusal of its trailers is not a second
 /// response head.
-fn oversized_trailers_reset_the_call(transport: Transport) {
+#[test]
+fn uring_rpc_with_oversized_trailers_is_reset() {
     for split in [false, true] {
-        let (mut client, server, budget) = start(transport);
+        let (mut client, server, budget) = start();
         client.head(1, true, "5S");
         client.headers(1, false);
         client.echo(1, &[0, 0, 0, 0, 2, b'{', b'}']);
@@ -410,8 +444,43 @@ fn oversized_trailers_reset_the_call(transport: Transport) {
     }
 }
 
-fn deadline_while_output_window_is_zero(transport: Transport) {
-    let (mut client, server, budget) = start(transport);
+/// The reset at a deadline is for a client that takes no data. It must not overtake the answer
+/// of a handler that keeps the deadline itself.
+#[test]
+fn uring_rpc_answer_at_the_deadline_comes_first() {
+    for path in ["/late", "/late-trailers"] {
+        for busy in [false, true] {
+            let (mut client, server, budget) = start();
+            let window = (frame::settings::INITIAL_WINDOW_SIZE, i32::MAX as u32);
+            client.send(|wire| {
+                frame::write_settings(wire, &[window]);
+                frame::write_window_update(wire, 0, i32::MAX as u32 - 65_535);
+            });
+            client.path = path;
+            client.head(1, true, "50m");
+            let end = frame::flags::END_STREAM;
+            client.send(|wire| frame::write_frame(wire, frame::kind::DATA, end, 1, b""));
+            if busy {
+                // The download blocks the connection until long after the deadline.
+                client.path = "/big";
+                client.head(3, false, "");
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let status = client.headers(1, true);
+            let missed = ("grpc-status".to_owned(), "4".to_owned());
+            assert!(status.contains(&missed), "{path}, busy: {busy}, {status:?}");
+            if busy {
+                client.headers(3, true); // The end of the download.
+            }
+            client.finish(server);
+            assert_eq!(budget.in_flight(), 0);
+        }
+    }
+}
+
+#[test]
+fn uring_rpc_deadline_cancels_a_window_blocked_response() {
+    let (mut client, server, budget) = start();
     client.send(|wire| frame::write_settings(wire, &[(frame::settings::INITIAL_WINDOW_SIZE, 0)]));
     client.head(1, true, "100m");
     client.send(|wire| {
@@ -437,42 +506,53 @@ fn deadline_while_output_window_is_zero(transport: Transport) {
     client.finish(server);
     assert_eq!(budget.in_flight(), 0);
 }
+/// Trailers already queued with `END_STREAM` (`st.done == true`) must not be followed by a
+/// spurious `RST_STREAM(CANCEL)` if sibling streams saturate the write batch before `pump_streams`
+/// removes the finished stream from `outstreams`.
+#[test]
+fn uring_rpc_finished_trailers_behind_busy_siblings_emit_no_spurious_reset() {
+    let n_big = 18u32;
+    let rpc_sid = n_big * 2 + 1;
+    for _ in 0..4 {
+        let (mut client, server, budget) = start_with_streams(None, 32);
+        let window = (frame::settings::INITIAL_WINDOW_SIZE, i32::MAX as u32);
+        client.send(|wire| {
+            frame::write_settings(wire, &[window]);
+            frame::write_window_update(wire, 0, i32::MAX as u32 - 65_535);
+        });
+        client.path = "/big-2m";
+        for i in 0..n_big {
+            client.head(i * 2 + 1, false, "");
+        }
+        client.path = "/late-trailers";
+        client.head(rpc_sid, true, "50m");
+        let end = frame::flags::END_STREAM;
+        client.send(|wire| frame::write_frame(wire, frame::kind::DATA, end, rpc_sid, b""));
+        std::thread::sleep(Duration::from_millis(250));
 
-#[test]
-fn tokio_rpc_is_bidirectional_and_keeps_hpack_synchronized() {
-    bidi_and_table_reuse(Transport::Tokio);
-}
-#[test]
-fn tokio_quiet_rpc_outlives_the_body_limits() {
-    quiet_call_outlives_the_body_limits(Transport::Tokio);
-}
-
-#[cfg(feature = "monoio")]
-#[test]
-fn uring_quiet_rpc_outlives_the_body_limits() {
-    quiet_call_outlives_the_body_limits(Transport::Uring);
-}
-
-#[test]
-fn tokio_rpc_with_oversized_trailers_is_reset() {
-    oversized_trailers_reset_the_call(Transport::Tokio);
-}
-#[cfg(feature = "monoio")]
-#[test]
-fn uring_rpc_with_oversized_trailers_is_reset() {
-    oversized_trailers_reset_the_call(Transport::Uring);
-}
-#[test]
-fn tokio_rpc_deadline_cancels_a_window_blocked_response() {
-    deadline_while_output_window_is_zero(Transport::Tokio);
-}
-#[cfg(feature = "monoio")]
-#[test]
-fn uring_rpc_is_bidirectional_and_keeps_hpack_synchronized() {
-    bidi_and_table_reuse(Transport::Uring);
-}
-#[cfg(feature = "monoio")]
-#[test]
-fn uring_rpc_deadline_cancels_a_window_blocked_response() {
-    deadline_while_output_window_is_zero(Transport::Uring);
+        let mut ended_big = 0u32;
+        let mut saw_trailers = false;
+        while ended_big < n_big || !saw_trailers {
+            let (head, _) = client.read();
+            if head.stream_id == rpc_sid {
+                assert_ne!(
+                    head.kind,
+                    frame::kind::RST_STREAM,
+                    "spurious RST_STREAM on completed RPC stream {rpc_sid}"
+                );
+                if head.kind == frame::kind::HEADERS && head.flags & frame::flags::END_STREAM != 0 {
+                    saw_trailers = true;
+                }
+            } else if head.flags & frame::flags::END_STREAM != 0 && head.stream_id < rpc_sid {
+                ended_big += 1;
+            }
+        }
+        let status = client.headers(rpc_sid, true);
+        assert!(
+            status.contains(&("grpc-status".to_owned(), "4".to_owned())),
+            "{status:?}"
+        );
+        client.finish(server);
+        assert_eq!(budget.in_flight(), 0);
+    }
 }

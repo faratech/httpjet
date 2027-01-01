@@ -32,7 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::jail::{Credentials, JailConfig, resolve_credentials};
 use crate::limits::ResourceLimits;
-use crate::proto::{MAX_PACKET_LEN, PACKET_HEADER_LEN, PacketType, build_begin_request_framed};
+use crate::proto::{
+    PACKET_HEADER_LEN, PacketType, build_begin_request_framed, parse_packet_header,
+};
 
 /// A requested chroot must actually be applied: it needs the validated
 /// pinned directory AND a credential drop to chroot under. Without
@@ -612,7 +614,7 @@ pub struct LsphpSupervisor {
     promotion_hook: Mutex<Option<PromotionHook>>,
     subreaper_ready: bool,
     /// Cancelled on shutdown so the long grace waits inside [`Self::drain`]
-    /// (which can be entered via [`Self::kill_and_restart`]) abort promptly
+    /// (which can be entered via [`Self::restart_debounced`]) abort promptly
     /// instead of blocking the monitor ticker for the full grace window. Default
     /// is a never-fired token, so until the owner wires shutdown to it the
     /// behavior is byte-for-byte today's (wait out the grace).
@@ -1202,8 +1204,8 @@ impl LsphpSupervisor {
     /// guard restores a stable state if the returned future is dropped.
     /// Graceful stop, ABORTABLE by the shutdown/abort token: SIGUSR1 the master, wait up
     /// to `GRACE_TIMEOUT` for it to exit OR until `self.cancel` fires, then SIGKILL + reap.
-    /// Used by the respawn paths ([`Self::restart_debounced`], [`Self::kill_and_restart`])
-    /// so a respawn/kill in flight when shutdown begins can't pin the monitor ticker.
+    /// Used by the respawn path ([`Self::restart_debounced`]) so a respawn in flight when
+    /// shutdown begins can't pin the monitor ticker.
     pub async fn drain(&self) -> io::Result<()> {
         let _lifecycle = self.lifecycle.lock().await;
         self.drain_inner_locked(true).await
@@ -1360,29 +1362,6 @@ impl LsphpSupervisor {
                 g.restart_failures = g.restart_failures.saturating_add(1);
                 Err(e)
             }
-        }
-    }
-
-    /// Forceful restart: gracefully signal the wedged worker, reap it, and start a fresh
-    /// one — UNCONDITIONALLY, bypassing the [`Self::restart_debounced`] window.
-    /// Used when a worker is wedged (e.g. exceeded `maxProcessTime`) rather than
-    /// merely dead. Mirrors OLS `killProcess` + `restart`.
-    ///
-    /// This delegates to [`Self::drain`] (which takes `g.child`, sets `Draining`,
-    /// signals + waits + reaps) followed by [`Self::start`]. A Tier-2 kill is an
-    /// explicit decision that the worker MUST be replaced *now*, so the
-    /// `min_restart_interval` debounce — meant only to dampen crash-loops — would
-    /// be wrong here: it could silently refuse to respawn (leaving PHP dead and
-    /// the state stuck `Good` with an un-reaped child) when a recent restart had
-    /// just bumped `last_restart`. The debounce is therefore kept solely for the
-    /// ordinary crash-respawn path via [`Self::restart_debounced`].
-    pub async fn kill_and_restart(&self) -> io::Result<()> {
-        let _lifecycle = self.lifecycle.lock().await;
-        if self.can_hot_reload() {
-            self.hot_reload_locked(|_| {}).await.map(|_| ())
-        } else {
-            self.drain_inner_locked(true).await?;
-            self.start_locked().await
         }
     }
 
@@ -1917,31 +1896,15 @@ async fn read_lsapi_packet(
 ) -> io::Result<(PacketType, Vec<u8>)> {
     let mut header = [0u8; PACKET_HEADER_LEN];
     stream.read_exact(&mut header).await?;
-    if &header[..2] != b"LS" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "readiness peer returned invalid LSAPI magic",
-        ));
-    }
-    let packet_type = PacketType::from_u8(header[2]).ok_or_else(|| {
+    let head = parse_packet_header(&header).map_err(|reason| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "readiness peer returned an unknown LSAPI packet type",
+            format!("readiness peer: {reason}"),
         )
     })?;
-    // The probe and lsphp are co-located, so the native field representation is
-    // authoritative even on the aarch64 LSAPI build whose flag predates modern
-    // little-endian architectures.
-    let length = u32::from_ne_bytes(header[4..8].try_into().expect("four-byte slice")) as usize;
-    if !(PACKET_HEADER_LEN..=MAX_PACKET_LEN).contains(&length) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "readiness peer returned an invalid LSAPI packet length",
-        ));
-    }
-    let mut body = vec![0; length - PACKET_HEADER_LEN];
+    let mut body = vec![0; head.len - PACKET_HEADER_LEN];
     stream.read_exact(&mut body).await?;
-    Ok((packet_type, body))
+    Ok((head.ptype, body))
 }
 
 #[derive(Debug)]
@@ -3355,6 +3318,22 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32};
 
+    /// Write an executable script. A child writes it: a writable descriptor in this process
+    /// could be inherited by another test's child and leave the script busy when it is started.
+    fn write_program(path: &Path, source: &str) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(source.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+
     #[test]
     fn bind_socket_path_rejects_non_socket_occupant() {
         let path = std::env::temp_dir().join(format!("hj-bind-socket-path-{}", std::process::id()));
@@ -3673,10 +3652,7 @@ while True:
 "#,
             flag = crate::proto::HOST_LSAPI_ENDIAN,
         );
-        std::fs::write(&program, source).unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        write_program(&program, &source);
         program
     }
 
@@ -3707,10 +3683,7 @@ while True:
 "#,
             accepted = accepted,
         );
-        std::fs::write(&program, source).unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        write_program(&program, &source);
         (program, accepted)
     }
 
@@ -4849,10 +4822,7 @@ while True:
             pid_file = pid_file,
             unexpected_signal_file = unexpected_signal_file,
         );
-        std::fs::write(&program, source).unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        write_program(&program, &source);
 
         let mut child = Command::new(&program)
             .env(GENERATION_MARKER_ENV, &marker)
@@ -4942,10 +4912,7 @@ while True:
 "#,
             pid_file = pid_file,
         );
-        std::fs::write(&program, source).unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        write_program(&program, &source);
 
         let mut child = Command::new(&program)
             .env(GENERATION_MARKER_ENV, &marker)
@@ -5020,10 +4987,7 @@ if child == 0:
 "#,
             pid_file = pid_file,
         );
-        std::fs::write(&program, source).unwrap();
-        let mut permissions = std::fs::metadata(&program).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&program, permissions).unwrap();
+        write_program(&program, &source);
 
         let mut master = Command::new(&program)
             .env(GENERATION_MARKER_ENV, &marker)

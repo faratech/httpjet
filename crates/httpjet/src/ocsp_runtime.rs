@@ -26,7 +26,7 @@ pub(crate) fn prepare(
     http_addr: SocketAddr,
     https_addr: Option<SocketAddr>,
     tcp: &mut Option<Arc<rustls::ServerConfig>>,
-    ktls: &mut Option<Arc<hj_tls::KtlsConfigTemplate>>,
+    ktls: &mut Option<Arc<hj_tls::TlsConfigTemplate>>,
     quic: &mut Option<Arc<rustls::ServerConfig>>,
     handles: impl Iterator<Item = hj_tls::CertReloadHandle>,
 ) -> anyhow::Result<Option<Arc<hj_tls::ocsp::Stapling>>> {

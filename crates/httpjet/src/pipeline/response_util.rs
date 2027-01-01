@@ -148,7 +148,7 @@ async fn render_path_error_document(
             .iter()
             .map(|(_, ht)| ht.clone())
             .collect();
-        let index_url = super::index_file_url(state, ctx, rel, &chain);
+        let index_url = super::index_file_url(state, ctx, rel, &chain).ok()?;
         let targets = [rel, index_url.as_deref().unwrap_or(rel)];
         if super::native_mw::enters_login_area(&ctx.vhost, request_path, &targets) {
             return None;
@@ -244,6 +244,7 @@ async fn render_path_error_document(
             index_files,
             &target_chain_with_dirs,
         )
+        .ok()?
     {
         let configured_handler =
             super::configured_script_handler_for_script(ctx, &script_name, &script_abs);

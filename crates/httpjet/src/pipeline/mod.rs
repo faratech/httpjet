@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use hj_compress::{ExpiresBase, ExpiresHeaders};
 use hj_core::{Body, Handler, Proto, Recycled, ReqCtx, Request, Response, ResponseTransform};
 use hj_fastcgi::FastCgiScript;
-use hj_lsapi::{JailConfig, LsapiScript, SpecialEnvType};
+use hj_lsapi::{JailConfig, LsapiScript};
 use hj_proxy::{ProxyTarget, is_websocket_upgrade};
 use hj_rewrite::Htaccess;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, LAST_MODIFIED};
@@ -38,7 +38,6 @@ pub(crate) mod ack_first;
 #[cfg(test)]
 pub(crate) mod e2e;
 pub(crate) mod early_bridge;
-pub(crate) mod early_route;
 pub(crate) mod esi;
 #[cfg(test)]
 mod expires_tests;
@@ -46,14 +45,15 @@ pub(crate) mod fast_bridge;
 pub(crate) mod fast_memo;
 mod forward_auth;
 mod htaccess_apply;
+mod login_check;
 mod native_mw;
-pub(crate) mod prefix_memo;
 mod proxy_glue;
 pub(crate) use proxy_glue::FirstByteRoute;
 mod response_util;
 mod rewrite_glue;
 mod scoped_auth;
-pub(crate) use scoped_auth::{AuthLimiter, set_auth_user_file_roots};
+pub(crate) use login_check::LoginChecks;
+pub(crate) use scoped_auth::set_auth_user_file_roots;
 mod suffix_routing;
 
 pub(crate) use rewrite_glue::{
@@ -80,7 +80,7 @@ use rewrite_glue::{
     RewriteTrace, RwResult, build_uri, decode_request_path, normalized_request_path,
     percent_encode_path, resolved_rel_path, run_rewrite_traced, url_parent_dir,
 };
-use suffix_routing::split_script_path;
+use suffix_routing::{lsapi_script, set_rewritten_script_env, split_script_path};
 
 /// Whether a `<context>` / WebSocket mount `uri` matches request `path`, with a
 /// SEGMENT boundary: `/extended` matches `/extended` and `/extended/foo` but NOT
@@ -132,24 +132,28 @@ fn index_file_url(
     ctx: &ReqCtx,
     path: &str,
     chain: &[Arc<Htaccess>],
-) -> Option<String> {
+) -> std::io::Result<Option<String>> {
     if !path.ends_with('/') {
-        return None;
+        return Ok(None);
     }
     let index_files = effective_index_files(state, ctx, chain);
-    let url = match split_script_path(state, ctx, path, index_files, chain) {
+    let url = match split_script_path(state, ctx, path, index_files, chain)? {
         // The split names the directory, not the script, in its URL part.
         Some((script, _, _)) => {
-            let file = script.strip_prefix(&ctx.vhost.doc_root).ok()?;
+            let Ok(file) = script.strip_prefix(&ctx.vhost.doc_root) else {
+                return Ok(None);
+            };
             format!("/{}", file.to_string_lossy())
         }
         None => {
-            scoped_auth::static_candidates(state, ctx, path, chain)
-                .pop()?
-                .0
+            let Some((url, _)) = scoped_auth::static_candidates(state, ctx, path, chain).pop()
+            else {
+                return Ok(None);
+            };
+            url
         }
     };
-    Some(resolved_rel_path(&url))
+    Ok(Some(resolved_rel_path(&url)))
 }
 
 /// (OPS2) RAII ±1 around the lifetime of one `handle()` call so graceful shutdown
@@ -264,9 +268,10 @@ fn docroot_target_may_exist(state: &ServerState, doc_root: &Path, path: &str) ->
             const { std::cell::RefCell::new(std::ffi::OsString::new()) };
     }
     let rel = path.trim_start_matches('/');
+    let exists = |target: &Path| matches!(state.stat_cache.tests(target), Ok(Some(_)));
     JOIN_SCRATCH.with(|cell| {
         let Ok(mut buf) = cell.try_borrow_mut() else {
-            return state.stat_cache.tests(&doc_root.join(rel)).is_some();
+            return exists(&doc_root.join(rel));
         };
         buf.clear();
         buf.push(doc_root.as_os_str());
@@ -276,7 +281,7 @@ fn docroot_target_may_exist(state: &ServerState, doc_root: &Path, path: &str) ->
             }
             buf.push(rel);
         }
-        let hit = state.stat_cache.tests(Path::new(&*buf)).is_some();
+        let hit = exists(Path::new(&*buf));
         if buf.capacity() > 4096 {
             *buf = std::ffi::OsString::new();
         }
@@ -484,24 +489,23 @@ fn build_memo_log_prefix(
     let clf_ts = hj_log::clf_time_bytes(date_sec)?;
     let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(date_sec);
     let mut rendered = Vec::with_capacity(256);
-    hj_log::render_access_line_with_host_reqid_u64_into(
-        &mut rendered,
-        format,
+    hj_log::AccessLine {
         client_ip,
         ts,
-        method.as_str(),
-        uri.path(),
-        uri.query(),
-        proto.as_str(),
+        method: method.as_str(),
+        path: uri.path(),
+        query: uri.query(),
+        protocol: proto.as_str(),
         status,
-        body_bytes,
+        bytes: body_bytes,
         referer,
         user_agent,
         host,
-        None,
-        0,
+        remote_user: None,
+        request_id: Some(0),
         peer_unix,
-    );
+    }
+    .render_into(&mut rendered, format);
     const SENTINEL: &[u8] = b" reqid=0000000000000000\n";
     if !rendered.ends_with(SENTINEL) {
         return None;
@@ -572,6 +576,73 @@ fn record_prefixed_access_line(
 ) {
     chunk_access_line_slotted(log, log_chunk_slot, now, |buf| {
         buf.extend_from_slice(prefix);
+        let mut tail = [b'\n'; 17];
+        write_hex_u64_nl(&mut tail, req_id);
+        buf.extend_from_slice(&tail);
+    });
+}
+
+/// Locate the `"<status> <bytes>"` slice right after the closing `"` of the
+/// CLF request line, given the verified timestamp offset `ts_off`.
+fn clf_status_bytes_span(prefix: &[u8], ts_off: u16) -> Option<(usize, usize)> {
+    let mut i = usize::from(ts_off).checked_add(29)?;
+    while let Some(&b) = prefix.get(i) {
+        if b == b'\\' {
+            i = i.checked_add(2)?;
+            continue;
+        }
+        if b == b'"' {
+            let status_off = i.checked_add(2)?;
+            if prefix.get(i..status_off) != Some(b"\" ") {
+                return None;
+            }
+            let status_end = prefix
+                .get(status_off..)?
+                .iter()
+                .position(|&c| c == b' ')
+                .map(|p| status_off + p)?;
+            let bytes_start = status_end.checked_add(1)?;
+            let bytes_end = prefix
+                .get(bytes_start..)?
+                .iter()
+                .position(|&c| c == b' ')
+                .map(|p| bytes_start + p)?;
+            return Some((status_off, bytes_end));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Emit a CLF access line from a cached 200 prefix when the transport had to
+/// refuse the reply with an empty-body error status (such as 500 or 503).
+fn record_prefixed_access_line_with_status(
+    log: &Arc<hj_log::AccessLogger>,
+    log_chunk_slot: usize,
+    now: std::time::Instant,
+    prefix: &[u8],
+    ts_off: u16,
+    status: u16,
+    req_id: u64,
+) {
+    let Some((status_off, bytes_end)) = clf_status_bytes_span(prefix, ts_off) else {
+        return;
+    };
+    let (Some(head), Some(tail_prefix)) = (prefix.get(..status_off), prefix.get(bytes_end..))
+    else {
+        return;
+    };
+    let status_and_bytes = [
+        b'0' + ((status / 100) % 10) as u8,
+        b'0' + ((status / 10) % 10) as u8,
+        b'0' + (status % 10) as u8,
+        b' ',
+        b'-',
+    ];
+    chunk_access_line_slotted(log, log_chunk_slot, now, |buf| {
+        buf.extend_from_slice(head);
+        buf.extend_from_slice(&status_and_bytes);
+        buf.extend_from_slice(tail_prefix);
         let mut tail = [b'\n'; 17];
         write_hex_u64_nl(&mut tail, req_id);
         buf.extend_from_slice(&tail);
@@ -684,77 +755,13 @@ pub(crate) use borrowed_memo::{
 mod fast_serve;
 #[cfg(test)]
 pub(crate) use fast_serve::fast_serve;
-pub(crate) use fast_serve::fast_serve_uring;
-use fast_serve::{early_cache_decline, fast_serve_inner};
+use fast_serve::fast_serve_inner;
 mod page_core;
 pub(crate) use page_core::OpenPhp;
 pub(crate) use page_core::h3 as h3_pages;
 mod oncore_lsapi;
 use oncore_lsapi::*;
 pub(crate) use oncore_lsapi::{RenderedPage, fast_serve_uring_local, render_handbacks};
-
-/// When on-core PHP is disabled, avoid doing a memo probe and a full
-/// rewrite walk on the QUIC core for a script the pipeline must run.
-pub(crate) fn h3_should_early_bridge_script(
-    state: &ServerState,
-    listener: &str,
-    req: &Request,
-) -> bool {
-    let path = req.uri().path();
-    if path.starts_with("/__hj_cache_")
-        || state.server.health_path.as_deref() == Some(path)
-        || path.contains('%')
-        || path.contains("/.")
-        || path.contains("//")
-    {
-        return false;
-    }
-    let method = req.method();
-    if method == http::Method::POST {
-        state.metrics.fast_bridge.bump(FastBridge::Method);
-        return true;
-    }
-    if method != http::Method::GET && method != http::Method::HEAD {
-        return false;
-    }
-    if !matches!(
-        state.early_bridge.mode(),
-        early_bridge::Mode::Scripts | early_bridge::Mode::On
-    ) {
-        return false;
-    }
-    // Quick lexical tail filter: skip router/ACL work when the final path segment
-    // has no extension at all (e.g. `/threads/123/` or `/`).
-    if !path.rsplit('/').next().is_some_and(|seg| seg.contains('.')) {
-        return false;
-    }
-    let route_key = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.host()));
-    let Some((vhost_name, vhost_cfg, _)) = state.router.resolve_ref_with_match(listener, route_key)
-    else {
-        return false;
-    };
-    if vhost_cfg.disabled || !suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, path) {
-        return false;
-    }
-    if req.headers().contains_key(http::header::COOKIE) {
-        let Some(store) = state.page_cache.as_ref() else {
-            state.metrics.fast_bridge.bump(FastBridge::CookiedScript);
-            return true;
-        };
-        if has_member_cookie(req.headers(), store.config()) {
-            return false;
-        }
-    }
-    if let Some(why) = early_cache_decline(state, vhost_name, path) {
-        state.metrics.fast_bridge.bump(why);
-        return true;
-    }
-    false
-}
 
 /// (#349) The vary-set a memo entry for this request must carry: the raw value
 /// of every request header the chain's `SetEnvIf`/`RewriteCond` read, and a
@@ -904,28 +911,30 @@ pub(crate) fn cookie_header_joined(headers: &http::HeaderMap) -> Option<Cow<'_, 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn static_branch_bridge(
-    state: &ServerState,
+    view: RouteView<'_>,
     ctx: &ReqCtx,
-    chain: &[Arc<Htaccess>],
-    path: &str,
-    relative_path: &str,
-    method: &str,
-    host_foreign: bool,
-    proxy_rewrite: bool,
-    local_rewrite: bool,
-    rewrite_env_empty: bool,
     split_out: Option<&mut Option<(PathBuf, String, String)>>,
 ) -> Option<FastBridge> {
+    let RouteView {
+        state,
+        route_chain: chain,
+        route_path: path,
+        host_foreign,
+        proxy_rewrite,
+        local_rewrite,
+        env_settled,
+        ..
+    } = view;
+    let method = view.req.method().as_str();
     if host_foreign {
         return Some(FastBridge::HostForeign);
     }
     if proxy_rewrite {
         return Some(FastBridge::Rewritten);
     }
-    if ((local_rewrite || !rewrite_env_empty) && access_denied(chain, path, method, ctx))
-        || (local_rewrite && access_deny_dir(&state.acl, &ctx.vhost.doc_root, relative_path))
+    if ((local_rewrite || !env_settled) && access_denied(chain, path, method, ctx))
+        || (local_rewrite && access_deny_dir(&state.acl, &ctx.vhost.doc_root, view.route_rel))
     {
         return Some(FastBridge::AccessDenied);
     }
@@ -954,17 +963,22 @@ fn static_branch_bridge(
     {
         return Some(FastBridge::Script);
     }
-    if let Some(split) = split_script_path(state, ctx, path, index_files, chain) {
-        if let Some(out) = split_out {
-            *out = Some(split);
+    match split_script_path(state, ctx, path, index_files, chain) {
+        Ok(Some(split)) => {
+            if let Some(out) = split_out {
+                *out = Some(split);
+            }
+            return Some(FastBridge::Script);
         }
-        return Some(FastBridge::Script);
+        Ok(None) => {}
+        Err(_) => return Some(FastBridge::Script),
     }
     None
 }
 
 /// dispatch()'s post-rewrite gates (step 4) for the on-core cache-hit branch: the
-/// post-rewrite `.htaccess` access decision (now seeing any `[E=]` env), `accessDenyDir`,
+/// post-rewrite `.htaccess` access decision (now seeing any `[E=]` env; skipped for an
+/// unrewritten path when `env_settled`: no rule of the chain reads it), `accessDenyDir`,
 /// and the resolved-script re-deny (PATH_INFO / DirectoryIndex, `<Files>` scoped to the
 /// file the request MAPS TO). `true` = dispatch() would 403 → the caller bridges so the
 /// tokio path renders it instead of a stale hit. `opened` is a script the caller
@@ -978,11 +992,11 @@ fn fast_post_rewrite_bridges(
     cur_rel: &str,
     request: ResourceRequest<'_>,
     rewritten: bool,
-    rewrite_env_empty: bool,
+    env_settled: bool,
     opened: Option<&scoped_auth::OpenedScript>,
 ) -> bool {
     let method = request.method;
-    if (rewritten || !rewrite_env_empty)
+    if (rewritten || !env_settled)
         && (access_denied(chain, cur_path, method, ctx)
             || access_deny_dir(&state.acl, &ctx.vhost.doc_root, cur_rel))
     {
@@ -998,7 +1012,9 @@ fn fast_post_rewrite_bridges(
     ) {
         return true;
     }
-    let script_split = split_script_path(state, ctx, cur_path, index_files, chain);
+    let Ok(script_split) = split_script_path(state, ctx, cur_path, index_files, chain) else {
+        return true;
+    };
     let alternate_static_root = static_location_override(ctx, cur_path).is_some();
     if script_split.is_none()
         && (!suffix_routing::vhost_scripts_enabled(state, ctx) || alternate_static_root)
@@ -1166,125 +1182,24 @@ fn record_fast_memo_log_only(
     };
     let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(date_sec);
     chunk_access_line_at(log, now, |buf, format| {
-        hj_log::render_access_line_with_host_reqid_u64_into(
-            buf,
-            format,
+        hj_log::AccessLine {
             client_ip,
             ts,
-            method.as_str(),
-            uri.path(),
-            uri.query(),
-            proto.as_str(),
+            method: method.as_str(),
+            path: uri.path(),
+            query: uri.query(),
+            protocol: proto.as_str(),
             status,
-            body_bytes,
+            bytes: body_bytes,
             referer,
             user_agent,
             host,
-            None,
-            req_id,
+            remote_user: None,
+            request_id: Some(req_id),
             peer_unix,
-        );
-    });
-}
-
-/// Thread-local 16-slot direct-mapped cache of finalized, hop-by-hop-stripped
-/// `Arc<HeaderMap>` values for on-core HTTP/2 page-cache hits (`PC_zstd`, `PC_gzip`,
-/// etc.). Sharing the same `Arc<HeaderMap>` pointer across hits within the same second
-/// lets `hj-h2::server::send::begin_ready_response` take its 1-`memcpy` HPACK + 103
-/// Early Hints wire-replay path instead of re-scanning `Link` headers and re-encoding
-/// ~25–40 headers per response.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PageHitSharedCacheKey {
-    generation: u64,
-    entry_ptr: usize,
-    age_sec: u64,
-    date_bytes: [u8; 29],
-    ce_tag: u8,
-    body_len: usize,
-    headers_len: usize,
-}
-
-struct PageHitSharedCacheEntry {
-    key: PageHitSharedCacheKey,
-    headers: Arc<http::HeaderMap>,
-    /// Keeps the entry's allocation, so `key.entry_ptr` can name no other entry.
-    _entry: std::sync::Weak<hj_pagecache::CachedResponse>,
-}
-
-thread_local! {
-    static PAGE_HIT_SHARED_HEADERS: std::cell::RefCell<[Option<PageHitSharedCacheEntry>; 16]> =
-        const { std::cell::RefCell::new([const { None }; 16]) };
-}
-
-fn promote_page_hit_shared_headers(generation: u64, resp: &mut Response) {
-    let Some(lscache::PageHitSharedKey {
-        entry: Some(entry),
-        age_sec,
-    }) = lscache::take_page_hit_shared_key(resp)
-    else {
-        return;
-    };
-    let entry_ptr = entry.as_ptr() as usize;
-    if resp.headers().contains_key(http::header::SET_COOKIE) {
-        return;
-    }
-    let Some(date_raw) = resp
-        .headers()
-        .get(http::header::DATE)
-        .map(http::HeaderValue::as_bytes)
-    else {
-        return;
-    };
-    let Ok(date_bytes) = <[u8; 29]>::try_from(date_raw) else {
-        return;
-    };
-    let ce_tag = match resp
-        .headers()
-        .get(http::header::CONTENT_ENCODING)
-        .map(http::HeaderValue::as_bytes)
-    {
-        None => 0,
-        Some(b"zstd") => 1,
-        Some(b"br") => 2,
-        Some(b"gzip") => 3,
-        Some(_) => return,
-    };
-    let body_len = match resp.body() {
-        Body::Empty => 0,
-        Body::Full(b) => b.len(),
-        _ => return,
-    };
-    let key = PageHitSharedCacheKey {
-        generation,
-        entry_ptr,
-        age_sec,
-        date_bytes,
-        ce_tag,
-        body_len,
-        headers_len: resp.headers().len(),
-    };
-    let slot_idx = ((entry_ptr >> 6) ^ (ce_tag as usize)) & 15;
-    let shared = PAGE_HIT_SHARED_HEADERS.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(Some(hit)) = cache.get(slot_idx)
-            && hit.key == key
-        {
-            let _ = std::mem::take(resp.headers_mut());
-            return Arc::clone(&hit.headers);
         }
-        let mut owned = std::mem::take(resp.headers_mut());
-        hj_core::strip_hop_by_hop_response(&mut owned);
-        let arc = Arc::new(owned);
-        if let Some(slot) = cache.get_mut(slot_idx) {
-            *slot = Some(PageHitSharedCacheEntry {
-                key,
-                headers: Arc::clone(&arc),
-                _entry: entry,
-            });
-        }
-        arc
+        .render_into(buf, format);
     });
-    resp.extensions_mut().insert(hj_core::SharedHeaders(shared));
 }
 
 struct LsapiSharedCacheEntry {
@@ -1400,7 +1315,7 @@ fn record_served_response_with_vhost_idx(
     req: &Request,
     req_start: std::time::Instant,
     vhost_idx: usize,
-    mut resp: Response,
+    resp: Response,
 ) -> Response {
     let status = resp.status().as_u16();
     let now = std::time::Instant::now();
@@ -1410,9 +1325,7 @@ fn record_served_response_with_vhost_idx(
         now.saturating_duration_since(req_start),
         vhost_idx,
     );
-    state
-        .telemetry
-        .measure_delivery(proto, req_start, &mut resp);
+    state.telemetry.note_upstream_error(&resp);
     let Some(log) = state.access_logger_for(&ctx.vhost_name) else {
         return resp;
     };
@@ -1444,24 +1357,23 @@ fn record_served_response_with_vhost_idx(
                 None
             };
             chunk_access_line_at(log, now, |buf, format| {
-                hj_log::render_access_line_with_host_reqid_u64_into(
-                    buf,
-                    format,
-                    ctx.client_ip,
-                    ctx.request_time,
-                    req.method().as_str(),
-                    req.uri().path(),
-                    req.uri().query(),
-                    proto.as_str(),
+                hj_log::AccessLine {
+                    client_ip: ctx.client_ip,
+                    ts: ctx.request_time,
+                    method: req.method().as_str(),
+                    path: req.uri().path(),
+                    query: req.uri().query(),
+                    protocol: proto.as_str(),
                     status,
-                    body_bytes,
+                    bytes: body_bytes,
                     referer,
                     user_agent,
                     host,
-                    ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
-                    ctx.request_id.as_u64(),
-                    ctx.peer_unix,
-                );
+                    remote_user: ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
+                    request_id: Some(ctx.request_id.as_u64()),
+                    peer_unix: ctx.peer_unix,
+                }
+                .render_into(buf, format);
             });
             return resp;
         }
@@ -1487,7 +1399,7 @@ fn record_served_response_with_vhost_idx(
         user_agent: header_bytes(req, http::header::USER_AGENT),
         host: header_bytes(req, http::header::HOST),
         remote_user: log_remote_user(ctx),
-        request_id: Some(ctx.request_id.to_string()),
+        request_id: Some(ctx.request_id.as_u64()),
         peer_unix: ctx.peer_unix,
     };
     // LSWS `logHeaders` selects the Referer / User-Agent / Host fields of this line
@@ -1515,32 +1427,42 @@ fn record_unrouted(
         req_start.elapsed(),
         state.telemetry.vhost_idx(""),
     );
-    state
-        .telemetry
-        .measure_delivery(proto, req_start, &mut resp);
+    state.telemetry.note_upstream_error(&resp);
     if let Some(log) = &state.access_log {
-        let log_uri = match req.uri().query() {
-            Some(q) => format!("{}?{}", req.uri().path(), q),
-            None => req.uri().path().to_string(),
-        };
-        let record = hj_log::AccessRecord {
-            client_ip: peer_ip,
-            ts: std::time::SystemTime::now(),
-            method: method_static(req.method()),
-            uri: log_uri,
-            protocol: proto.as_str(),
-            status: resp.status().as_u16(),
-            bytes: 0, // filled with the REAL bytes by log_access
-            referer: header_bytes(req, http::header::REFERER),
-            user_agent: header_bytes(req, http::header::USER_AGENT),
-            host: header_bytes(req, http::header::HOST),
-            remote_user: None,
-            request_id: Some(hj_core::reqid::next().to_string()),
-            peer_unix,
-        };
+        let record = unrouted_record(proto, peer_ip, peer_unix, req, resp.status());
         resp = log_access(log, resp, record, None);
     }
     resp
+}
+
+/// The record of a response without a [`ReqCtx`]. The request id is new, so even a
+/// :80 mTLS-bounce probe is joinable across the logs. `log_access` fills in the bytes.
+fn unrouted_record(
+    proto: Proto,
+    peer_ip: IpAddr,
+    peer_unix: bool,
+    req: &Request,
+    status: StatusCode,
+) -> hj_log::AccessRecord {
+    let uri = match req.uri().query() {
+        Some(q) => format!("{}?{}", req.uri().path(), q),
+        None => req.uri().path().to_string(),
+    };
+    hj_log::AccessRecord {
+        client_ip: peer_ip,
+        ts: std::time::SystemTime::now(),
+        method: method_static(req.method()),
+        uri,
+        protocol: proto.as_str(),
+        status: status.as_u16(),
+        bytes: 0,
+        referer: header_bytes(req, http::header::REFERER),
+        user_agent: header_bytes(req, http::header::USER_AGENT),
+        host: header_bytes(req, http::header::HOST),
+        remote_user: None,
+        request_id: Some(hj_core::reqid::next().as_u64()),
+        peer_unix,
+    }
 }
 
 /// An already cached single range keeps its inclusive file offsets and the
@@ -1573,7 +1495,6 @@ fn buffer_static_file(
         }
         let buffered = static_cached_bytes(
             &state.static_cache,
-            None,
             vhost_id,
             file,
             verified_id,
@@ -1611,7 +1532,6 @@ fn buffer_static_file(
     };
     match static_cached_bytes(
         &state.static_cache,
-        Some(&state.static_cache),
         vhost_id,
         selected,
         verified_id,
@@ -2210,7 +2130,7 @@ async fn handle_inner(
                 user_agent: None,
                 host: header_bytes(&req, http::header::HOST),
                 remote_user: None,
-                request_id: Some(hj_core::reqid::next().to_string()),
+                request_id: Some(hj_core::reqid::next().as_u64()),
                 peer_unix,
             };
             response = log_access(log, response, record, None);
@@ -2244,36 +2164,13 @@ async fn handle_inner(
         }
     }
 
-    if proto == Proto::Http3
-        && state.lsapi.is_some()
-        && req.extensions().get::<hj_lsapi::LsapiResume>().is_none()
-        && oncore_lsapi::tokio_h3_fast_lsapi_eligible(&state, listener, &req)
-        && let Some(resp) = oncore_lsapi::try_handle_tokio_h3_fast_lsapi(
-            &state,
-            listener,
-            peer_ip,
-            local_addr,
-            peer_port,
-            is_tls,
-            client_auth_requested,
-            peer_unix,
-            proto,
-            tls.as_ref(),
-            &mut req,
-        )
-        .await
-    {
-        return resp;
-    }
-
-    let (checked, early_route) = match prepared_prefix.map(Recycled::into_inner) {
-        Some(PreparedPrefix::Checked(p)) if p.generation == state.generation => (Some(p), None),
-        Some(PreparedPrefix::Route(r)) => (None, Some(r)),
+    let checked = match prepared_prefix.map(Recycled::into_inner) {
+        Some(PreparedPrefix::Checked(p)) if p.generation == state.generation => Some(p),
         Some(PreparedPrefix::Decoded(path)) => {
             req.extensions_mut().insert(path);
-            (None, None)
+            None
         }
-        _ => (None, None),
+        _ => None,
     };
     let (
         resolved_name,
@@ -2303,12 +2200,7 @@ async fn handle_inner(
         )
     } else {
         let route_key = request_route_key_ref(&req, sni);
-        let lookup = if let Some(hint) = early_route {
-            hint.resolve(&state, listener, proto, is_tls, &req, route_key)
-        } else {
-            state.router.resolve_with_match(listener, route_key)
-        };
-        let (resolved, route_kind) = match lookup {
+        let (resolved, route_kind) = match state.router.resolve_with_match(listener, route_key) {
             Some(r) => r,
             None => {
                 // A host that resolves to a real vhost whose per-vhost config file failed to load is an
@@ -2736,9 +2628,7 @@ async fn handle_inner(
         state.telemetry.vhost_idx(&ctx.vhost_name),
     );
 
-    state
-        .telemetry
-        .measure_delivery(proto, req_start, &mut resp);
+    state.telemetry.note_upstream_error(&resp);
     // (#248) Mirror 5xx responses into the vhost's own error file when it
     // declares one — even if access logging is disabled (--no-access-log).
     if resp.status().is_server_error() {
@@ -2770,24 +2660,23 @@ async fn handle_inner(
                 None => ("/", None),
             };
             pipeline_access_line(log, req_start, |buf, format| {
-                hj_log::render_access_line_with_host_reqid_u64_into(
-                    buf,
-                    format,
+                hj_log::AccessLine {
                     client_ip,
-                    ctx.request_time,
-                    &log_method,
+                    ts: ctx.request_time,
+                    method: &log_method,
                     path,
                     query,
-                    proto.as_str(),
-                    resp.status().as_u16(),
-                    body_bytes,
-                    referer.as_ref().map(http::HeaderValue::as_bytes),
-                    user_agent.as_ref().map(http::HeaderValue::as_bytes),
-                    host_hdr.as_ref().map(http::HeaderValue::as_bytes),
-                    ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
-                    ctx.request_id.as_u64(),
-                    ctx.peer_unix,
-                );
+                    protocol: proto.as_str(),
+                    status: resp.status().as_u16(),
+                    bytes: body_bytes,
+                    referer: referer.as_ref().map(http::HeaderValue::as_bytes),
+                    user_agent: user_agent.as_ref().map(http::HeaderValue::as_bytes),
+                    host: host_hdr.as_ref().map(http::HeaderValue::as_bytes),
+                    remote_user: ctx.get_env(hj_lsapi::cgi::AUTH_USER_ENV),
+                    request_id: Some(ctx.request_id.as_u64()),
+                    peer_unix: ctx.peer_unix,
+                }
+                .render_into(buf, format);
             });
         } else {
             let log_uri = log_pq
@@ -2808,7 +2697,7 @@ async fn handle_inner(
                 user_agent: user_agent.as_ref().map(|v| v.as_bytes().to_vec()),
                 host: host_hdr.as_ref().map(|v| v.as_bytes().to_vec()),
                 remote_user: log_remote_user(&ctx),
-                request_id: Some(ctx.request_id.to_string()),
+                request_id: Some(ctx.request_id.as_u64()),
                 peer_unix: ctx.peer_unix,
             };
             resp = log_access(log, resp, record, notes);
@@ -4681,6 +4570,56 @@ async fn drain_response(resp: Response) {
     }
 }
 
+/// A request whose rewrite, access rules, contexts and logins have been judged. What is
+/// left is to answer it: from the page cache, a proxy, a script or a file.
+struct Routed {
+    esi_enabled: bool,
+    uncached_esi_fragment: bool,
+    has_request_trailers: bool,
+    extended_websocket: bool,
+    htaccess_enabled: bool,
+    scripts_enabled: bool,
+    precompressed_script_candidate: bool,
+    unresolved_script_candidate: bool,
+    disabled_script_candidate: bool,
+    /// A login guards the route, so the public page cache is neither read nor filled.
+    auth_protected: bool,
+    /// The rewrite set `[E=Cache-Vary:...]`.
+    cache_vary_env: bool,
+    /// The target as it arrived. It holds the query, and the path if `orig_path` is `None`.
+    target: Option<http::uri::PathAndQuery>,
+    /// The decoded, normalized request path, where that is not the raw one.
+    orig_path: Option<String>,
+    /// The path and query after a rewrite.
+    rewrite: Option<(String, String)>,
+    /// The docroot-relative form of a rewritten path.
+    rel_path: Option<String>,
+    /// The rules that render the response.
+    chain: Arc<[Arc<Htaccess>]>,
+    /// The rules of the request path, with their directories.
+    chain_with_dirs: Arc<[(PathBuf, Arc<Htaccess>)]>,
+    /// The rules that govern the final path, where they are not all of `chain`.
+    target_chain: Option<Vec<Arc<Htaccess>>>,
+    /// Rules outside `chain_with_dirs` that the rewrite ran.
+    rewrite_extra: Vec<(PathBuf, Arc<Htaccess>)>,
+    /// The rules and path that produced `proxy_target`, where a hop led there.
+    hop_render: Option<(Vec<Arc<Htaccess>>, String)>,
+    /// A `[P]` target: its URL, Host, and whether a rule substituted the authority.
+    proxy_target: Option<(String, Option<String>, bool)>,
+    script_split: Option<(PathBuf, String, String)>,
+    /// The opened file behind `script_split`.
+    pinned_script_target: Option<PathBuf>,
+    authenticated_realms: Vec<hj_rewrite::AuthRealm>,
+}
+
+/// The value, if it no longer borrows.
+fn owned_part<T: ToOwned + ?Sized>(value: Cow<'_, T>) -> Option<T::Owned> {
+    match value {
+        Cow::Owned(value) => Some(value),
+        Cow::Borrowed(_) => None,
+    }
+}
+
 async fn dispatch(
     state: &Arc<ServerState>,
     host_foreign: bool,
@@ -4689,6 +4628,25 @@ async fn dispatch(
     mut req: Request,
     waf_check: &mut Option<Box<crate::waf::ResponseCheck>>,
 ) -> Response {
+    match route_request(state, host_foreign, ctx, &mut req, waf_check).await {
+        Ok(routed) => serve_routed(state, host_foreign, req_host, ctx, req, routed).await,
+        Err(response) => response,
+    }
+}
+
+/// Everything that is decided about a request before any cache or handler is asked. `Err` is
+/// a finished response: a refusal, a redirect or an ACME challenge. The steps come in the
+/// order of Apache's and LiteSpeed's phases, and that order is the access control: the
+/// limits on the target and the body, the WAF, the `.htaccess` environment, access and login
+/// for the requested path, the rewrite, then access, contexts and login for the final path
+/// and the script it maps to.
+async fn route_request(
+    state: &Arc<ServerState>,
+    host_foreign: bool,
+    ctx: &mut ReqCtx,
+    req: &mut Request,
+    waf_check: &mut Option<Box<crate::waf::ResponseCheck>>,
+) -> Result<Routed, Response> {
     let esi_enabled = esi::enabled(state, &ctx.vhost_name);
     if esi_enabled && state.page_cache.is_some() {
         // LiteSpeed-aware PHP applications use this CGI variable to enable
@@ -4713,7 +4671,7 @@ async fn dispatch(
     // `max_header_list_size`); this guards the URL the rewrite/stat path handles.
     let target_len = req.uri().path().len() + req.uri().query().map_or(0, |q| q.len() + 1);
     if target_len > state.serve_config.max_req_url_len {
-        return error_page(StatusCode::URI_TOO_LONG);
+        return Err(error_page(StatusCode::URI_TOO_LONG));
     }
 
     // (#1 security) Hyper does NOT percent-decode the URI path, but the terminal
@@ -4732,7 +4690,7 @@ async fn dispatch(
     let raw_path = target.as_ref().map_or("", http::uri::PathAndQuery::path);
     let decoded_path = match DecodedPath::for_dispatch(raw_path, req.extensions_mut()) {
         Some(p) => p,
-        None => return error_page(StatusCode::BAD_REQUEST),
+        None => return Err(error_page(StatusCode::BAD_REQUEST)),
     };
     // (M1 security) Canonicalize the decoded path *before* anything consumes it:
     // collapse `.`/`..`/empty segments while keeping the leading `/`. Apache
@@ -4782,11 +4740,11 @@ async fn dispatch(
             ctx,
             &orig_path,
             state.serve_config.max_req_body_size as u64,
-            &mut req,
+            req,
         )
         .await
     {
-        return error_page(status);
+        return Err(error_page(status));
     }
     // Run the configured WAF before rewrite, cache lookup and terminal dispatch.
     // The sidecar can decide on omitted bodies. The embedded connector requires
@@ -4796,22 +4754,22 @@ async fn dispatch(
             .extensions()
             .get::<hj_core::body::StreamingRequest>()
             .is_none()
-            && exact_request_body_size(&req).is_some_and(|length| length <= waf.inspect_body_max());
-        match waf.inspect(ctx, &mut req, &orig_path, include_body).await {
+            && exact_request_body_size(req).is_some_and(|length| length <= waf.inspect_body_max());
+        match waf.inspect(ctx, req, &orig_path, include_body).await {
             Ok(crate::waf::RequestDecision::Allow(check)) => *waf_check = check,
             Ok(crate::waf::RequestDecision::Block(status)) => {
                 let mut response = error_page(status);
                 // A request-specific denial may carry a heuristically
                 // cacheable status such as 404 or 410.
                 deny_foreign_host_cdn_caching(&mut response);
-                return response;
+                return Err(response);
             }
             Err(error) if waf.failure_policy() == crate::waf::FailurePolicy::Open => {
                 tracing::warn!(request_id = %ctx.request_id, %error, "WAF inspection failure allowed by explicit fail-open policy");
             }
             Err(error) => {
                 tracing::error!(request_id = %ctx.request_id, %error, "WAF inspection failure rejected request");
-                return error_page(StatusCode::SERVICE_UNAVAILABLE);
+                return Err(error_page(StatusCode::SERVICE_UNAVAILABLE));
             }
         }
         if waf.checks_response() {
@@ -4862,21 +4820,33 @@ async fn dispatch(
     // the variables. HTTPS must be seeded first so `Header ... env=HTTPS` (HSTS)
     // and `%{ENV:HTTPS}` observe it, exactly as Apache/OLS set it. ----------------
     seed_server_env(ctx);
-    let set_env_basename = set_env_scope_basename(state, ctx, &orig_path, &chain);
+    let set_env_basename = checked(
+        ctx,
+        Path::new(orig_path.as_ref()),
+        set_env_scope_basename(state, ctx, &orig_path, &chain),
+    )?
+    .flatten();
     if let Err(reason) = apply_set_env_scoped(
         ctx,
         &chain,
-        &req,
+        req,
         &orig_path,
         orig_query,
         set_env_basename.as_deref(),
     ) {
         tracing::error!(request_id = %ctx.request_id, reason, "SetEnvIf evaluation failed closed");
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     if req.extensions().get::<AcmePlaintextOnly>().is_some() {
-        return acme_plaintext_static(state, ctx, &chain, &orig_path, req).await;
+        return Err(acme_plaintext_static(
+            state,
+            ctx,
+            &chain,
+            &orig_path,
+            std::mem::replace(req, Request::new(hj_core::empty_incoming())),
+        )
+        .await);
     }
 
     // ---- 2b. Access control on the ORIGINAL request path, BEFORE rewrite ---
@@ -4891,7 +4861,7 @@ async fn dispatch(
     if access_denied(&chain, &orig_path, req.method().as_str(), ctx)
         || access_deny_dir(&state.acl, &ctx.vhost.doc_root, &orig_rel)
     {
-        return error_doc_or_page(
+        return Err(error_doc_or_page(
             state,
             ctx,
             req.headers(),
@@ -4900,7 +4870,7 @@ async fn dispatch(
             &orig_path,
             StatusCode::FORBIDDEN,
         )
-        .await;
+        .await);
     }
 
     // Authorize the source resource before rewrite can return a redirect,
@@ -4909,7 +4879,7 @@ async fn dispatch(
     if let Err(resp) = scoped_auth::enforce_chain(
         state,
         ctx,
-        forward_auth::login_headers(&req),
+        forward_auth::login_headers(req),
         &chain,
         &orig_rel,
         &orig_path,
@@ -4917,7 +4887,7 @@ async fn dispatch(
     )
     .await
     {
-        return response_util::auth_refusal(
+        return Err(response_util::auth_refusal(
             state,
             ctx,
             req.headers(),
@@ -4926,22 +4896,27 @@ async fn dispatch(
             &orig_path,
             resp,
         )
-        .await;
+        .await);
     }
     let original_indexes = effective_index_files(state, ctx, &chain);
-    let original_script_split = split_script_path(state, ctx, &orig_path, original_indexes, &chain);
+    let original_script_split = checked(
+        ctx,
+        Path::new(orig_path.as_ref()),
+        split_script_path(state, ctx, &orig_path, original_indexes, &chain),
+    )?
+    .flatten();
     let scripts_enabled = suffix_routing::vhost_scripts_enabled(state, ctx);
-    let mut original_target = scripts_enabled
-        .then(|| {
-            original_script_split
-                .as_ref()
-                .and_then(|(path, _, _)| opened_target(state, path).ok())
-        })
-        .flatten();
+    let mut original_target = match original_script_split.as_ref().filter(|_| scripts_enabled) {
+        Some((path, _, _)) => match checked_target(state, ctx, path) {
+            Ok(target) => target,
+            Err(resp) => return Err(resp),
+        },
+        None => None,
+    };
     if let Err(resp) = scoped_auth::enforce_mapped_resources(
         state,
         ctx,
-        ResourceRequest::after_route_rules(&req, orig_query),
+        ResourceRequest::after_route_rules(req, orig_query),
         &orig_path,
         &orig_path,
         &chain,
@@ -4957,7 +4932,7 @@ async fn dispatch(
     )
     .await
     {
-        return response_util::auth_refusal(
+        return Err(response_util::auth_refusal(
             state,
             ctx,
             req.headers(),
@@ -4966,7 +4941,7 @@ async fn dispatch(
             &orig_path,
             resp,
         )
-        .await;
+        .await);
     }
 
     // ---- 3. Rewrite -------------------------------------------------------
@@ -4980,7 +4955,7 @@ async fn dispatch(
     let mut rw_result = run_rewrite_traced(
         state,
         ctx,
-        &req,
+        req,
         &chain_with_dirs,
         &cur_path,
         &cur_query,
@@ -4995,7 +4970,7 @@ async fn dispatch(
     // rewritten path is still checked below like any rewrite target.
     // A rewrite `[E=Cache-Vary:…]` makes this request vary per URL (see lscache).
     let mut cache_vary_env = false;
-    let hop_render: Option<(Vec<Arc<Htaccess>>, &str)> = match rewrite_trace.hops.last() {
+    let hop_render: Option<(Vec<Arc<Htaccess>>, String)> = match rewrite_trace.hops.last() {
         None => None,
         Some(last) => {
             cache_vary_env |= merge_rewrite_env(ctx, rw_result.take_env());
@@ -5005,7 +4980,7 @@ async fn dispatch(
                 if let Err(resp) = enforce_hop_access(
                     state,
                     ctx,
-                    &mut req,
+                    req,
                     &hop_chain,
                     &hop.path,
                     &hop.query,
@@ -5014,12 +4989,12 @@ async fn dispatch(
                 )
                 .await
                 {
-                    return resp;
+                    return Err(resp);
                 }
             }
             Some((
                 last.chain.iter().map(|(_, h)| h.clone()).collect(),
-                last.path.as_str(),
+                last.path.clone(),
             ))
         }
     };
@@ -5046,17 +5021,11 @@ async fn dispatch(
         )
     {
         let targets: Vec<&str> = hop_paths.iter().map(String::as_str).collect();
-        if let Some(refusal) = native_mw::enforce_rewrite_target(
-            state,
-            ctx,
-            &mut req,
-            &orig_path,
-            &targets,
-            host_foreign,
-        )
-        .await
+        if let Some(refusal) =
+            native_mw::enforce_rewrite_target(state, ctx, req, &orig_path, &targets, host_foreign)
+                .await
         {
-            return refusal;
+            return Err(refusal);
         }
     }
     // A terminal outcome is rendered with the chain (and path) whose rules produced it.
@@ -5071,11 +5040,12 @@ async fn dispatch(
     match rw_result {
         RwResult::Failed { reason } => {
             tracing::error!(request_id = %ctx.request_id, reason, "rewrite evaluation failed closed");
-            return error_page(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
         }
+        RwResult::Unreadable(status) => return Err(error_page(status)),
         RwResult::InvalidTarget => {
             tracing::debug!(request_id = %ctx.request_id, "rewritten target does not decode");
-            return error_doc_or_page(
+            return Err(error_doc_or_page(
                 state,
                 ctx,
                 req.headers(),
@@ -5084,7 +5054,7 @@ async fn dispatch(
                 &orig_path,
                 StatusCode::BAD_REQUEST,
             )
-            .await;
+            .await);
         }
         RwResult::Proxy {
             target_url,
@@ -5093,7 +5063,7 @@ async fn dispatch(
             authority_substituted,
         } => {
             if extended_websocket {
-                return error_page(StatusCode::NOT_FOUND);
+                return Err(error_page(StatusCode::NOT_FOUND));
             }
             // Merge the rewrite chain's env (incl. preceding `[E=]` rulesets) into ctx.env so
             // env-gated `Header ... env=` directives fire on the proxied response, and so
@@ -5119,7 +5089,7 @@ async fn dispatch(
                 Some(req.headers()),
                 &mut resp,
             );
-            return resp;
+            return Err(resp);
         }
         RwResult::Status { code, env } => {
             // (#8) [R=NNN] with a non-3xx status: respond with that bare status,
@@ -5131,7 +5101,7 @@ async fn dispatch(
             if let Ok(status) = StatusCode::from_u16(code)
                 && code >= 400
             {
-                return error_doc_or_page(
+                return Err(error_doc_or_page(
                     state,
                     ctx,
                     req.headers(),
@@ -5140,7 +5110,7 @@ async fn dispatch(
                     &orig_path,
                     status,
                 )
-                .await;
+                .await);
             }
             let mut resp = status_response(code);
             apply_response_headers_for_request(
@@ -5151,11 +5121,11 @@ async fn dispatch(
                 Some(req.headers()),
                 &mut resp,
             );
-            return resp;
+            return Err(resp);
         }
         RwResult::Forbidden { env } => {
             merge_rewrite_env(ctx, env);
-            return error_doc_or_page(
+            return Err(error_doc_or_page(
                 state,
                 ctx,
                 req.headers(),
@@ -5164,11 +5134,11 @@ async fn dispatch(
                 &orig_path,
                 StatusCode::FORBIDDEN,
             )
-            .await;
+            .await);
         }
         RwResult::Gone { env } => {
             merge_rewrite_env(ctx, env);
-            return error_doc_or_page(
+            return Err(error_doc_or_page(
                 state,
                 ctx,
                 req.headers(),
@@ -5177,7 +5147,7 @@ async fn dispatch(
                 &orig_path,
                 StatusCode::GONE,
             )
-            .await;
+            .await);
         }
         RwResult::Rewritten { path, query, env } => {
             cur_path = Cow::Owned(path);
@@ -5238,11 +5208,19 @@ async fn dispatch(
 
     // Route rules that guard the destination, or a path on the way there, but not the
     // requested path.
-    let index_url = (native_active
+    let index_url = if native_active
         && proxy_target.is_none()
-        && matching_proxy_context(ctx, &cur_path).is_none())
-    .then(|| index_file_url(state, ctx, &cur_path, &target_chain))
-    .flatten();
+        && matching_proxy_context(ctx, &cur_path).is_none()
+    {
+        checked(
+            ctx,
+            Path::new(cur_path.as_ref()),
+            index_file_url(state, ctx, &cur_path, &target_chain),
+        )?
+        .flatten()
+    } else {
+        None
+    };
     let mut route_targets: Vec<&str> = Vec::new();
     if native_active {
         route_targets.push(&rel_path);
@@ -5254,14 +5232,14 @@ async fn dispatch(
         && let Some(refusal) = native_mw::enforce_rewrite_target(
             state,
             ctx,
-            &mut req,
+            req,
             &orig_path,
             &route_targets,
             host_foreign,
         )
         .await
     {
-        return refusal;
+        return Err(refusal);
     }
 
     // A rewrite may route an originally unbounded URI into a context with a
@@ -5274,11 +5252,11 @@ async fn dispatch(
             ctx,
             cur_path.as_ref(),
             state.serve_config.max_req_body_size as u64,
-            &mut req,
+            req,
         )
         .await
     {
-        return error_page(status);
+        return Err(error_page(status));
     }
 
     // ---- 4. ACCESS enforcement (#1): a denied path is a 403 BEFORE any
@@ -5290,14 +5268,15 @@ async fn dispatch(
             state,
             ctx,
             &chain,
-            ResourceRequest::new(&req, &cur_query),
+            ResourceRequest::new(req, &cur_query),
             &cur_path,
         ) {
             Ok(Cow::Owned(scoped)) => Some(scoped),
             Ok(Cow::Borrowed(_)) => None,
-            Err(reason) => {
-                tracing::error!(request_id = %ctx.request_id, reason, "destination SetEnvIf evaluation failed closed");
-                return error_page(StatusCode::INTERNAL_SERVER_ERROR);
+            Err(error) => {
+                let status = error.status();
+                tracing::error!(request_id = %ctx.request_id, status = status.as_u16(), cause = %error, "destination SetEnvIf evaluation failed closed");
+                return Err(error_page(status));
             }
         }
     } else {
@@ -5309,7 +5288,7 @@ async fn dispatch(
         req.method().as_str(),
         destination_ctx.as_ref().unwrap_or(ctx),
     ) {
-        return error_doc_or_page(
+        return Err(error_doc_or_page(
             state,
             ctx,
             req.headers(),
@@ -5318,7 +5297,7 @@ async fn dispatch(
             &orig_path,
             StatusCode::FORBIDDEN,
         )
-        .await;
+        .await);
     }
     // (M4 security) `accessDenyDir` enforcement: the resolved docroot-relative
     // path is mapped to its absolute on-disk path and tested against the
@@ -5329,8 +5308,9 @@ async fn dispatch(
     // not enforced. We gate ALL terminal handlers (proxy / LSAPI / static) here,
     // alongside the chain access check above, so e.g. a request for any
     // `.htaccess` is a 403 regardless of which handler would otherwise serve it.
-    if access_deny_dir(&state.acl, &ctx.vhost.doc_root, &rel_path) {
-        return error_doc_or_page(
+    // An unrewritten path had this exact check before the rewrite.
+    if rewritten && access_deny_dir(&state.acl, &ctx.vhost.doc_root, &rel_path) {
+        return Err(error_doc_or_page(
             state,
             ctx,
             req.headers(),
@@ -5339,7 +5319,7 @@ async fn dispatch(
             &orig_path,
             StatusCode::FORBIDDEN,
         )
-        .await;
+        .await);
     }
     if context_slash_redirect(&ctx.vhost.contexts, &cur_path) {
         let mut location = percent_encode_path(&format!("{cur_path}/"));
@@ -5356,10 +5336,10 @@ async fn dispatch(
             Some(req.headers()),
             &mut resp,
         );
-        return resp;
+        return Err(resp);
     }
     if let Some(status) = context_refusal(&ctx.vhost.contexts, &cur_path) {
-        return error_doc_or_page(
+        return Err(error_doc_or_page(
             state,
             ctx,
             req.headers(),
@@ -5368,7 +5348,7 @@ async fn dispatch(
             &orig_path,
             status,
         )
-        .await;
+        .await);
     }
     // (#1, PATH_INFO deny bypass) `<Files>`/`<FilesMatch>` are scoped by Apache to
     // the file the request MAPS TO — i.e. the resolved script — not the trailing
@@ -5389,7 +5369,12 @@ async fn dispatch(
     let script_split = if !scripts_enabled {
         None
     } else if rewritten {
-        split_script_path(state, ctx, &cur_path, index_files, &target_chain)
+        checked(
+            ctx,
+            Path::new(cur_path.as_ref()),
+            split_script_path(state, ctx, &cur_path, index_files, &target_chain),
+        )?
+        .flatten()
     } else {
         original_script_split
     };
@@ -5420,15 +5405,17 @@ async fn dispatch(
         // opened descriptor and retain that exact target as lsphp's SCRIPT_FILENAME. An
         // unrewritten request keeps the script the source checks opened and authorized.
         let target = if rewritten {
-            allowed_script_target(&state.stat_cache, &state.acl, script_abs)
+            match checked_target(state, ctx, script_abs) {
+                Ok(target) => target,
+                Err(resp) => return Err(resp),
+            }
         } else {
-            original_target
-                .take()
-                .filter(|target| !state.acl.deny_dir_match(target))
+            original_target.take()
         }
+        .filter(|target| !state.acl.deny_dir_match(target))
         .filter(|target| !script_through_withdrawn_symlink(ctx, &target_chain, script_abs, target));
         let Some(target) = target else {
-            return error_doc_or_page(
+            return Err(error_doc_or_page(
                 state,
                 ctx,
                 req.headers(),
@@ -5437,7 +5424,7 @@ async fn dispatch(
                 &orig_path,
                 StatusCode::FORBIDDEN,
             )
-            .await;
+            .await);
         };
         pinned_script_target = Some(target);
         // Re-run the access decision against the RESOLVED script whenever it differs from the
@@ -5468,7 +5455,7 @@ async fn dispatch(
                     destination_ctx.as_ref().unwrap_or(ctx),
                 ) || access_deny_dir(&state.acl, &ctx.vhost.doc_root, &script_rel))
             {
-                return error_doc_or_page(
+                return Err(error_doc_or_page(
                     state,
                     ctx,
                     req.headers(),
@@ -5477,7 +5464,7 @@ async fn dispatch(
                     &orig_path,
                     StatusCode::FORBIDDEN,
                 )
-                .await;
+                .await);
             }
         }
     }
@@ -5488,7 +5475,7 @@ async fn dispatch(
     if let Err(resp) = scoped_auth::enforce_mapped_resources(
         state,
         ctx,
-        ResourceRequest::after_route_rules(&req, &cur_query),
+        ResourceRequest::after_route_rules(req, &cur_query),
         &orig_path,
         &cur_path,
         &target_chain,
@@ -5500,7 +5487,7 @@ async fn dispatch(
     )
     .await
     {
-        return response_util::auth_refusal(
+        return Err(response_util::auth_refusal(
             state,
             ctx,
             req.headers(),
@@ -5509,7 +5496,7 @@ async fn dispatch(
             &orig_path,
             resp,
         )
-        .await;
+        .await);
     }
 
     // A rewrite into another directory is an internal redirect: that directory's own
@@ -5537,7 +5524,7 @@ async fn dispatch(
             Some(req.headers()),
             &mut resp,
         );
-        return resp;
+        return Err(resp);
     }
     // Late RequestHeader fixups run only after the final resource's access and
     // authentication decisions. The originating client identity remains pinned.
@@ -5567,10 +5554,102 @@ async fn dispatch(
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%error, request_id = %ctx.request_id, "request header mutation failed");
-                return error_page(StatusCode::INTERNAL_SERVER_ERROR);
+                return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
             }
         }
     }
+
+    // Auth-protected routes (forward_auth / jwt_auth / basic_auth) must never read
+    // from or populate the public page cache, preventing cross-user data leakage
+    // even if a backend omits `Cache-Control: private`. `orig_path` and `rel_path`
+    // are already decoded and dot-normalized; match directly without a second decode.
+    let auth_protected = native_mw::auth_guarded(&ctx.vhost, &orig_path, &route_targets);
+
+    let rewrite = rewritten.then(|| (cur_path.into_owned(), cur_query.into_owned()));
+    let rel_path = owned_part(rel_path);
+    let target_chain = owned_part(target_chain);
+    let orig_path = owned_part(orig_path).or_else(|| owned_part(decoded_path));
+    Ok(Routed {
+        esi_enabled,
+        uncached_esi_fragment,
+        has_request_trailers,
+        extended_websocket,
+        htaccess_enabled,
+        scripts_enabled,
+        precompressed_script_candidate,
+        unresolved_script_candidate,
+        disabled_script_candidate,
+        auth_protected,
+        cache_vary_env,
+        target,
+        orig_path,
+        rewrite,
+        rel_path,
+        chain,
+        chain_with_dirs,
+        target_chain,
+        rewrite_extra: rewrite_trace.extra,
+        hop_render,
+        proxy_target,
+        script_split,
+        pinned_script_target,
+        authenticated_realms,
+    })
+}
+
+/// Answer a routed request. The checks that need an opened file (a symlink's target, its
+/// rules and realm) still follow here.
+async fn serve_routed(
+    state: &Arc<ServerState>,
+    host_foreign: bool,
+    req_host: String,
+    ctx: &mut ReqCtx,
+    mut req: Request,
+    routed: Routed,
+) -> Response {
+    let Routed {
+        esi_enabled,
+        uncached_esi_fragment,
+        has_request_trailers,
+        extended_websocket,
+        htaccess_enabled,
+        scripts_enabled,
+        precompressed_script_candidate,
+        unresolved_script_candidate,
+        disabled_script_candidate,
+        auth_protected,
+        cache_vary_env,
+        target,
+        orig_path,
+        rewrite,
+        rel_path,
+        chain,
+        chain_with_dirs,
+        target_chain,
+        rewrite_extra,
+        hop_render,
+        proxy_target,
+        script_split,
+        pinned_script_target,
+        mut authenticated_realms,
+    } = routed;
+    let (raw_path, orig_query) = target.as_ref().map_or(("", ""), |target| {
+        (target.path(), target.query().unwrap_or(""))
+    });
+    let orig_path = orig_path.map_or(Cow::Borrowed(raw_path), Cow::Owned);
+    let rewritten = rewrite.is_some();
+    let (cur_path, cur_query): (Cow<'_, str>, Cow<'_, str>) = match rewrite {
+        Some((path, query)) => (path.into(), query.into()),
+        None => (Cow::Borrowed(&orig_path), Cow::Borrowed(orig_query)),
+    };
+    let rel_path = match rel_path {
+        Some(path) => Cow::Owned(path),
+        None => Cow::Borrowed(rewrite_glue::rel_from_normalized(&orig_path)),
+    };
+    let target_chain = match target_chain {
+        Some(governing) => Cow::Owned(governing),
+        None => Cow::Borrowed(&*chain),
+    };
 
     // ---- 4c. Origin full-page cache lookup (LSCache equivalent) ----------
     // Runs AFTER rewrite/ACL merged the `[E=no-cache]` env (so logged-in/AJAX
@@ -5627,7 +5706,7 @@ async fn dispatch(
             ctx,
             chain_with_dirs
                 .iter()
-                .chain(rewrite_trace.extra.iter())
+                .chain(rewrite_extra.iter())
                 .map(|(_, h)| &**h)
                 .chain(chain.iter().map(|h| &**h)),
         );
@@ -5750,13 +5829,13 @@ async fn dispatch(
         // From every chain whose conds actually ran (the request's chain plus any
         // destination chain a cross-directory rewrite ran, #826) plus the vhost's
         // inline rules.
-        let vary_chain: Cow<'_, [(PathBuf, Arc<Htaccess>)]> = if rewrite_trace.extra.is_empty() {
+        let vary_chain: Cow<'_, [(PathBuf, Arc<Htaccess>)]> = if rewrite_extra.is_empty() {
             Cow::Borrowed(&chain_with_dirs)
         } else {
             Cow::Owned(
                 chain_with_dirs
                     .iter()
-                    .chain(rewrite_trace.extra.iter())
+                    .chain(rewrite_extra.iter())
                     .cloned()
                     .collect(),
             )
@@ -5768,11 +5847,6 @@ async fn dispatch(
     } else {
         (None, None)
     };
-    // Auth-protected routes (forward_auth / jwt_auth / basic_auth) must never read
-    // from or populate the public page cache, preventing cross-user data leakage
-    // even if a backend omits `Cache-Control: private`. `orig_path` and `rel_path`
-    // are already decoded and dot-normalized; match directly without a second decode.
-    let auth_protected = native_mw::auth_guarded(&ctx.vhost, &orig_path, &route_targets);
     let cache_on = cache_on && !auth_protected;
     let mut cc = lscache::CacheCtx {
         enabled: cache_on,
@@ -6073,26 +6147,7 @@ async fn dispatch(
             lscache::CacheOutcome::Miss(key_hash) => {
                 let tag = lscache::identity_tag(&cache_identity);
                 match state.page_cache_inflight.enter(key_hash, tag) {
-                    lscache::Enter::Leader(mut guard) => {
-                        if (state.publications.enabled()
-                            || state
-                                .page_cache
-                                .as_ref()
-                                .is_some_and(|s| s.shadow().is_some()))
-                            && !ctx.vhost.has_login_rules()
-                            && !cc.has_range
-                            && !cc.host_foreign
-                            && !req.headers().contains_key(http::header::AUTHORIZATION)
-                            && !req
-                                .headers()
-                                .contains_key(http::header::PROXY_AUTHORIZATION)
-                            && !req.headers().contains_key(http::header::COOKIE)
-                            && !req.headers().contains_key(http::header::IF_NONE_MATCH)
-                            && !req.headers().contains_key(http::header::IF_MODIFIED_SINCE)
-                            && !req.headers().contains_key(http::header::RANGE)
-                        {
-                            guard.allow_publication();
-                        }
+                    lscache::Enter::Leader(guard) => {
                         // Genuine miss: this request renders (and maybe stores).
                         state
                             .telemetry
@@ -6262,18 +6317,30 @@ async fn dispatch(
     {
         return error_page(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    if !scripts_enabled
-        && disabled_script_candidate
-        && suffix_routing::disabled_path_resolves_to_script(state, ctx, &cur_path, &target_chain)
-    {
-        tracing::error!(
-            request_id = %ctx.request_id,
-            vhost = %ctx.vhost_name,
-            path = %cur_path,
-            "script-shaped path requested while execution is disabled; refusing to serve as static"
-        );
-        return lscache::cache_store(state, ctx, &cc, error_page(StatusCode::SERVICE_UNAVAILABLE))
-            .await;
+    if !scripts_enabled && disabled_script_candidate {
+        match checked(
+            ctx,
+            Path::new(cur_path.as_ref()),
+            suffix_routing::disabled_path_resolves_to_script(state, ctx, &cur_path, &target_chain),
+        ) {
+            Ok(Some(true)) => {
+                tracing::error!(
+                    request_id = %ctx.request_id,
+                    vhost = %ctx.vhost_name,
+                    path = %cur_path,
+                    "script-shaped path requested while execution is disabled; refusing to serve as static"
+                );
+                return lscache::cache_store(
+                    state,
+                    ctx,
+                    &cc,
+                    error_page(StatusCode::SERVICE_UNAVAILABLE),
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(resp) => return resp,
+        }
     }
     // Reuse the split resolved once above (B5) — `cur_path` is unchanged since.
     if let Some((script_abs, script_name, path_info)) = script_split {
@@ -6340,9 +6407,7 @@ async fn dispatch(
             }
             req.extensions_mut().insert(fcgi_script);
             if rewritten {
-                ctx.set_env("SCRIPT_NAME", script_name.clone());
-                ctx.set_env("QUERY_STRING", cur_query.clone());
-                ctx.set_env("REDIRECT_URL", orig_path.clone());
+                set_rewritten_script_env(ctx, &script_name, &cur_query, &orig_path);
             }
             let response_request_headers =
                 htaccess_apply::snapshot_response_request_headers(&chain, req.headers());
@@ -6394,36 +6459,8 @@ async fn dispatch(
                     .await;
                 }
             };
-            // `.htaccess` php_value/php_admin_value/php_flag/php_admin_flag — resolved
-            // across the docroot→deepest chain (admin LOCKS a name) — ride to lsphp in
-            // the LSAPI special-env section. This is what makes the site's
-            // `php_value auto_prepend_file "…/pagecache.php"` fast-path fire, exactly as
-            // under LiteSpeed. Empty (the common case) ⇒ zero-cost identical wire bytes.
-            // `script_name`/`script_basename` honor each directive's enclosing
-            // `<Files*>` scope: the basename is the RESOLVED script (e.g. `index.php`
-            // for a DirectoryIndex hit), so a `<Files "crontab.html">` override does
-            // not leak onto sibling scripts and 500 them via `require 'none'`.
-            let script_basename = script_abs
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let special_env: Vec<(SpecialEnvType, String, String)> =
-                hj_rewrite::php_directives(&target_chain, &script_name, script_basename)
-                    .into_iter()
-                    .map(|d| {
-                        let ty = if d.admin {
-                            SpecialEnvType::Admin
-                        } else {
-                            SpecialEnvType::User
-                        };
-                        (ty, d.name, d.value)
-                    })
-                    .collect();
             if rewritten {
-                // Preserve REQUEST_URI and give CGI the rewritten script and query.
-                ctx.set_env("SCRIPT_NAME", script_name.clone());
-                ctx.set_env("QUERY_STRING", cur_query.clone());
-                ctx.set_env("REDIRECT_URL", orig_path.clone());
+                set_rewritten_script_env(ctx, &script_name, &cur_query, &orig_path);
             }
             let Some(script) = pinned_script_target else {
                 tracing::error!(
@@ -6432,16 +6469,13 @@ async fn dispatch(
                 );
                 return error_page(StatusCode::SERVICE_UNAVAILABLE);
             };
-            req.extensions_mut().insert(LsapiScript {
+            req.extensions_mut().insert(lsapi_script(
+                &target_chain,
                 script,
-                script_name: Some(script_name),
-                path_info: if path_info.is_empty() {
-                    None
-                } else {
-                    Some(path_info)
-                },
-                special_env,
-            });
+                &script_abs,
+                script_name,
+                path_info,
+            ));
             // LSAPI returns the original request head. Only the copyable id must
             // be captured before dispatch; identity strings wait for log selection.
             let slow_log = state.php_slow.as_ref().map(|sl| (sl, ctx.request_id));
@@ -6598,7 +6632,7 @@ async fn dispatch(
                 &req_head.headers,
                 &chain,
                 &rel_path,
-                Some(script_basename),
+                script_abs.file_name().and_then(|s| s.to_str()),
                 &orig_path,
                 &cur_path,
                 &mut resp,
@@ -6855,10 +6889,7 @@ async fn dispatch(
     // next GET let the worker try the normal on-core path before declining.
     if cur_path.as_ref() != orig_path
         && looks_like_route(&orig_path)
-        && matches!(
-            state.early_bridge.mode(),
-            early_bridge::Mode::On | early_bridge::Mode::Shadow
-        )
+        && state.early_bridge.mode() == early_bridge::Mode::On
         && req.method() == http::Method::GET
         && resp.status() == StatusCode::OK
         && matches!(resp.body(), Body::File(file) if file.range.is_none()
@@ -6871,15 +6902,7 @@ async fn dispatch(
             .early_bridge
             .remember_static_alias(state.generation, &ctx.vhost_name, &orig_path);
     }
-    if matches!(resp.body(), Body::Full(_) | Body::File(_))
-        && _sf_leader
-            .as_mut()
-            .is_some_and(lscache::InflightLeader::offer_buffered_only)
-    {
-        lscache::cache_store_leading(state, ctx, &cc, resp, &mut _sf_leader).await
-    } else {
-        lscache::cache_store(state, ctx, &cc, resp).await
-    }
+    lscache::cache_store(state, ctx, &cc, resp).await
 }
 
 /// A listing leaves out what the directory's own rules refuse (a `<Files>` deny,
@@ -7015,7 +7038,8 @@ fn canonical_root(root: &Path) -> Option<PathBuf> {
         {
             return canonical.clone();
         }
-        let canonical = root.canonicalize().ok();
+        // A failure to look is not remembered.
+        let canonical = crate::statcache::unless_absent(root.canonicalize()).ok()?;
         *last = Some((
             root.to_path_buf(),
             canonical.clone(),
@@ -7089,6 +7113,34 @@ fn allowed_script_target(
 /// [`opened_target_path`], at most once per second for a file reached without a symlink.
 fn opened_target(state: &ServerState, path: &Path) -> std::io::Result<PathBuf> {
     state.stat_cache.opened(path, opened_target_path)
+}
+
+/// [`opened_target`] for a check that must neither pass nor refuse because the server
+/// could not look (no free descriptor, no memory, a failing disk): `Err` is the 5xx to
+/// answer. `Ok(None)` is a path that names no file to serve.
+fn checked_target(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    path: &Path,
+) -> Result<Option<PathBuf>, Response> {
+    checked(ctx, path, opened_target(state, path))
+}
+
+/// What a look at `path` `found`; `Ok(None)` when the path names nothing usable. `Err` is
+/// the 5xx to answer when the server could not look.
+fn checked<T>(ctx: &ReqCtx, path: &Path, found: std::io::Result<T>) -> Result<Option<T>, Response> {
+    match found.map_err(hj_core::HandlerError::from_open) {
+        Ok(found) => Ok(Some(found)),
+        Err(error @ hj_core::HandlerError::Io(_)) => {
+            let status = error.status();
+            tracing::warn!(
+                request_id = %ctx.request_id, vhost = %ctx.vhost_name, path = %path.display(),
+                status = status.as_u16(), cause = %error, "5xx serving error"
+            );
+            Err(error_page(status))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 fn opened_target_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -7270,11 +7322,12 @@ pub(super) fn chain_access_ctx<'c>(
     chain: &[Arc<Htaccess>],
     request: ResourceRequest<'_>,
     path: &str,
-) -> Result<Cow<'c, ReqCtx>, &'static str> {
+) -> Result<Cow<'c, ReqCtx>, hj_core::HandlerError> {
     if !htaccess_apply::chain_env_feeds_access(chain) {
         return Ok(Cow::Borrowed(ctx));
     }
-    let basename = set_env_scope_basename(state, ctx, path, chain);
+    let basename = set_env_scope_basename(state, ctx, path, chain)
+        .map_err(hj_core::HandlerError::from_open)?;
     let mut scoped = ctx.clone();
     apply_set_env_iter_with_headers(
         &mut scoped,
@@ -7284,7 +7337,8 @@ pub(super) fn chain_access_ctx<'c>(
         path,
         request.query,
         basename.as_deref(),
-    )?;
+    )
+    .map_err(|reason| hj_core::HandlerError::Other(reason.into()))?;
     Ok(Cow::Owned(scoped))
 }
 
@@ -7293,28 +7347,28 @@ fn set_env_scope_basename(
     ctx: &ReqCtx,
     path: &str,
     chain: &[Arc<Htaccess>],
-) -> Option<String> {
+) -> std::io::Result<Option<String>> {
     if !chain.iter().any(|ht| ht.has_scoped_set_env) {
-        return None;
+        return Ok(None);
     }
     let index_files = effective_index_files(state, ctx, chain);
-    if let Some((script, _, _)) = split_script_path(state, ctx, path, index_files, chain) {
-        return script.file_name()?.to_str().map(str::to_owned);
+    if let Some((script, _, _)) = split_script_path(state, ctx, path, index_files, chain)? {
+        return Ok(script
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned));
     }
     if !suffix_routing::directory_like(path) {
-        return None;
+        return Ok(None);
     }
     let dir = ctx.vhost.doc_root.join(path.trim_start_matches('/'));
-    index_files
+    Ok(index_files
         .iter()
         .find(|index| {
             hj_static::safe_index_name(index)
-                && state
-                    .stat_cache
-                    .tests(&dir.join(index.as_str()))
-                    .is_some_and(|tests| tests.is_file)
+                && state.stat_cache.may_be_file(&dir.join(index.as_str()))
         })
-        .cloned()
+        .cloned())
 }
 
 fn apply_static_file_overrides(
@@ -7940,27 +7994,7 @@ fn mtls_gate(
             );
         }
         if let Some(log) = &state.access_log {
-            let log_uri = match req.uri().query() {
-                Some(q) => format!("{}?{}", req.uri().path(), q),
-                None => req.uri().path().to_string(),
-            };
-            let record = hj_log::AccessRecord {
-                client_ip: peer_ip,
-                ts: std::time::SystemTime::now(),
-                method: method_static(req.method()),
-                uri: log_uri,
-                protocol: proto.as_str(),
-                status: resp.status().as_u16(),
-                bytes: 0, // filled with the REAL bytes by log_access
-                referer: header_bytes(req, http::header::REFERER),
-                user_agent: header_bytes(req, http::header::USER_AGENT),
-                host: header_bytes(req, http::header::HOST),
-                remote_user: None,
-                // No `ctx` yet (bounced before trust resolution): mint a fresh id so
-                // even a :80 mTLS-bounce probe is joinable across the logs.
-                request_id: Some(hj_core::reqid::next().to_string()),
-                peer_unix: false,
-            };
+            let record = unrouted_record(proto, peer_ip, false, req, resp.status());
             resp = log_access(log, resp, record, None);
         }
         // Mirror the main response funnel (see below): record this 301 in the
@@ -8252,9 +8286,10 @@ async fn enforce_hop_access(
         hop_path,
     ) {
         Ok(access_ctx) => access_denied(hop_chain, hop_path, req.method().as_str(), &access_ctx),
-        Err(reason) => {
-            tracing::error!(request_id = %ctx.request_id, reason, "hop SetEnvIf evaluation failed closed");
-            return Err(error_page(StatusCode::INTERNAL_SERVER_ERROR));
+        Err(error) => {
+            let status = error.status();
+            tracing::error!(request_id = %ctx.request_id, status = status.as_u16(), cause = %error, "hop SetEnvIf evaluation failed closed");
+            return Err(error_page(status));
         }
     };
     if denied || access_deny_dir(&state.acl, &ctx.vhost.doc_root, &hop_rel) {
@@ -8529,8 +8564,8 @@ fn deny_foreign_host_cdn_caching(resp: &mut Response) {
     );
 }
 
-/// Load a static file into memory via the unified cache and replace the response
-/// body with `Body::Full`. This serves hot files from RAM/tmpfs and lets the gzip
+/// Load a static file into memory via the static cache and replace the response
+/// body with `Body::Full`. This serves hot files from RAM and lets the gzip
 /// transform compress them (it can only compress in-memory bodies). Large files
 /// are left as `Body::File` to stream from disk.
 pub(super) fn maybe_cache_static(
@@ -8589,7 +8624,6 @@ pub(super) fn maybe_cache_static(
     };
     if let Some(buffered) = static_cached_bytes(
         static_cache,
-        None,
         vhost_id,
         selected,
         verified_id,
@@ -8639,11 +8673,9 @@ impl BufferedStatic {
     }
 }
 
-/// The cached body of `selected`, read and stored on a miss. `headers` are the response's,
-/// recorded with a stored entry.
+/// The cached body of `selected`, read and stored on a miss. `headers` are the response's.
 fn static_cached_bytes(
     cache: &hj_pagecache::PageStore,
-    async_store_cache: Option<&Arc<hj_pagecache::PageStore>>,
     vhost_id: u32,
     selected: &hj_core::FileBody,
     verified_id: Option<hj_static::VerifiedFileId>,
@@ -8755,56 +8787,11 @@ fn static_cached_bytes(
         return None;
     }
     let bytes = bytes::Bytes::from(bytes);
-    let content_type = Arc::<str>::from(
-        headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream"),
-    );
-    let etag = header_value_string(headers, http::header::ETAG);
-    let last_modified = header_value_string(headers, http::header::LAST_MODIFIED);
-    if matches!(read_mode, StaticReadMode::Direct)
-        && cache.has_disk()
-        && let Some(async_cache) = async_store_cache
-        && let Some(handle) = lscache::pipeline_handle()
-    {
-        let cache = Arc::clone(async_cache);
-        let path = path.to_path_buf();
-        let bytes_for_store = bytes.clone();
-        handle.spawn_blocking(move || {
-            let _ = cache.store_static(
-                vhost_id,
-                &path,
-                fresh_id,
-                bytes_for_store,
-                content_type,
-                etag,
-                last_modified,
-            );
-        });
-    } else {
-        let _ = cache.store_static(
-            vhost_id,
-            path,
-            fresh_id,
-            bytes.clone(),
-            content_type,
-            etag,
-            last_modified,
-        );
-    }
+    cache.store_static(vhost_id, path, fresh_id, bytes.clone());
     Some(BufferedStatic {
         bytes,
         encodings: None,
     })
-}
-
-fn header_value_string(headers: &http::HeaderMap, name: http::header::HeaderName) -> String {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string()
 }
 
 /// Raw header bytes for the access log: hj-log escapes non-ASCII as `\xNN`, so a

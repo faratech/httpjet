@@ -80,6 +80,7 @@ pub(super) static COPIED: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETAINED: AtomicU64 = AtomicU64::new(0);
 pub(super) static SAVED: AtomicU64 = AtomicU64::new(0);
 pub(super) static STORED: AtomicU64 = AtomicU64::new(0);
+pub(super) static UNJOINED: AtomicU64 = AtomicU64::new(0);
 pub(super) static EARLY: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn render(out: &mut String) {
@@ -93,6 +94,7 @@ pub(super) fn render(out: &mut String) {
         ("retained", RETAINED.load(Relaxed)),
         ("avoided", SAVED.load(Relaxed)),
         ("stored", STORED.load(Relaxed)),
+        ("unjoined", UNJOINED.load(Relaxed)),
     ] {
         let _ = writeln!(
             out,
@@ -113,6 +115,10 @@ impl Chunks {
     pub(super) fn len(&self) -> usize {
         self.len
     }
+    pub(super) fn slices(&self) -> impl Iterator<Item = &[u8]> {
+        self.parts.iter().map(|part| part.data.as_ref())
+    }
+
     pub(super) fn held(&self) -> u64 {
         self.charged
     }
@@ -206,7 +212,7 @@ impl Chunks {
         if !self.reserve(lease, other + tail.capacity() as u64, len) {
             return None;
         }
-        let pooled = len > hj_core::BODY_BUF_CAP && super::reuse_large_fills();
+        let pooled = len > hj_core::BODY_BUF_CAP;
         let mut joined = if pooled {
             let occupied = self
                 .held()

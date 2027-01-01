@@ -62,13 +62,12 @@ mod input;
 mod rules;
 
 pub use auth::AuthRealm;
-pub use cache::{HtaccessCache, HtaccessChain, exceeds_chain_depth, settle_prefilter_builds};
-pub use directives::{
-    AccessDecision, EnvAssignment, ErrorDoc, HeaderOp, ReqAttrs, chain_response_headers,
+pub use cache::{
+    FileStamp, HtaccessCache, HtaccessChain, exceeds_chain_depth, settle_prefilter_builds,
 };
+pub use directives::{AccessDecision, EnvAssignment, ErrorDoc, ReqAttrs};
 pub use directives::{
-    HeaderOpKind, PreparedHeaderOp, PreparedResponseOp, chain_prepared_headers,
-    for_each_prepared_header, for_each_response_header, for_each_response_header_with_request,
+    HeaderOpKind, PreparedHeaderOp, PreparedResponseOp, for_each_response_header_with_request,
 };
 pub use error::RewriteError;
 pub use htaccess::{
@@ -100,4 +99,3 @@ pub use header_value::{HeaderValueContext, HeaderValueTemplate};
 
 pub use directives::{apply_request_headers, apply_request_headers_with_context};
 pub use htaccess::allowed_echo_header;
-pub use htaccess::chain_cookie_env_is_pure_suffix;

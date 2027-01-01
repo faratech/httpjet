@@ -296,12 +296,6 @@ pub(super) fn begin_ready_response(
                     out.frames(|b| write_field_block(b, stream_id, 0, hints, mf));
                 }
                 let bytes = shared.body;
-                #[cfg(feature = "monoio")]
-                if let Some(timing) = out.timing.as_mut()
-                    && bytes.len() <= 2048
-                {
-                    timing.short_ready();
-                }
                 // Taken before the empty-body return: credit left behind would outlive its
                 // stream and keep this connection off the batched replay path.
                 let credit = if pending_window.is_empty() {
@@ -377,12 +371,6 @@ pub(super) fn begin_ready_response(
                     Body::Full(b) => b,
                     _ => Bytes::new(),
                 };
-                #[cfg(feature = "monoio")]
-                if let Some(timing) = out.timing.as_mut()
-                    && bytes.len() <= 2048
-                {
-                    timing.short_ready();
-                }
                 // Taken before the empty-body return: credit left behind would outlive its
                 // stream and keep this connection off the batched replay path.
                 let credit = if pending_window.is_empty() {
@@ -453,15 +441,6 @@ pub(super) fn begin_ready_response(
             )
         }
     };
-    #[cfg(feature = "monoio")]
-    if let Some(timing) = out.timing.as_mut()
-        && (is_head
-            || matches!(&body, Body::Empty)
-            || matches!(&body, Body::Full(bytes) if bytes.len() <= 2048)
-            || matches!(&body, Body::File(file) if file.len <= 2048))
-    {
-        timing.short_ready();
-    }
     // ResponseCompletion is opt-in (currently OpenTelemetry). The normal
     // production response has no extensions, so avoid a TypeId/hash-table
     // lookup on every H2 response.
@@ -545,16 +524,8 @@ pub(super) fn begin_ready_response(
     // A shared (memoized) header map is remembered with its 103 block once an encode left
     // the dynamic table where it was, and replayed from the top of this function after that.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let replay_candidate = {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        shared_for_replay.filter(|_| {
-            matches!(&body, Body::Empty | Body::Full(_))
-                && *ENABLED.get_or_init(|| {
-                    std::env::var_os("HJ_H2_HEADER_REPLAY").as_deref()
-                        != Some(std::ffi::OsStr::new("0"))
-                })
-        })
-    };
+    let replay_candidate =
+        shared_for_replay.filter(|_| matches!(&body, Body::Empty | Body::Full(_)));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let replay_before = replay_candidate.and_then(|_| enc.table_position());
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -888,32 +859,12 @@ fn try_read_file_chunk_nowait(
     want: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = hj_core::recycle::BODY_BUFS.take_buf(want, hj_core::recycle::BODY_BUF_CAP);
-    buf.resize(want, 0);
-    let mut iov = [std::io::IoSliceMut::new(&mut buf[..want])];
-    match rustix::io::preadv2(reader, &mut iov, off, rustix::io::ReadWriteFlags::NOWAIT) {
-        Ok(n) if n == want || n == 0 => {
-            buf.truncate(n);
-            Ok(Some(buf))
-        }
-        Ok(_) => {
-            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
-            Ok(None)
-        }
-        Err(
-            rustix::io::Errno::AGAIN
-            | rustix::io::Errno::INTR
-            | rustix::io::Errno::OPNOTSUPP
-            | rustix::io::Errno::NOSYS
-            | rustix::io::Errno::INVAL,
-        ) => {
-            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
-            Ok(None)
-        }
-        Err(e) => {
-            hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
-            Err(std::io::Error::from(e))
-        }
+    let read = hj_core::read_resident(reader, &mut buf, off, want);
+    if let Ok(Some(_)) = read {
+        return Ok(Some(buf));
     }
+    hj_core::recycle::BODY_BUFS.give_buf(buf, hj_core::recycle::BODY_BUF_CAP);
+    read.map(|_| None)
 }
 
 fn file_stream_body(
@@ -1392,16 +1343,6 @@ pub(super) fn cancel_outstream(outstreams: &mut FxHashMap<u32, OutStream>, sid: 
     }
 }
 
-/// Apply a completed chunk pull to its stream: re-home the body and buffer the chunk, mark
-/// EOF, or reset the stream on a body error.
-/// Kill switch for [`pump_streams_merged`]: env `HJ_H2_HEADERS_MERGE=0` (read once).
-fn headers_merge_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("HJ_H2_HEADERS_MERGE").as_deref() != Some(std::ffi::OsStr::new("0"))
-    })
-}
-
 /// Most passes [`pump_streams_merged`] makes over chunks that are already queued.
 const MERGE_PASSES: usize = 8;
 /// A pass is worth making only while a whole frame still fits in the flush's DATA budget.
@@ -1427,7 +1368,7 @@ pub(super) fn pump_streams_merged(
 ) -> bool {
     let before = pulls.pending.len();
     let mut again = pump_streams(outstreams, send_schedule, out, send_conn, pulls, peer);
-    if pulls.pending.len() <= before || !headers_merge_enabled() {
+    if pulls.pending.len() <= before {
         return again;
     }
     for _ in 0..MERGE_PASSES {
@@ -1452,6 +1393,8 @@ pub(super) fn pump_streams_merged(
     again
 }
 
+/// Apply a completed chunk pull to its stream: re-home the body and buffer the chunk, mark
+/// EOF, or reset the stream on a body error.
 pub(super) fn apply_pull(
     sid: u32,
     body: hj_core::StreamBody,
@@ -2006,7 +1949,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = OutQueue {
-            data_remaining: Some(6),
+            data_remaining: 6,
             ..Default::default()
         };
         let mut conn_window = 10;
@@ -2024,7 +1967,7 @@ mod tests {
         assert_eq!(conn_window, 4);
         assert_eq!(streams[&1].pending_slice(), b"ghij");
         out.clear();
-        out.data_remaining = Some(6);
+        out.data_remaining = 6;
         assert!(!pump_streams(
             &mut streams,
             &mut schedule,
@@ -2334,5 +2277,104 @@ mod tests {
                 .expect("pull result");
         assert_eq!(sid, 3);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_full_batch_keeps_arrival_order_across_long_and_short_responses() {
+        const FRAME: usize = 16 * 1024;
+        let mut enc = Encoder::new();
+        let mut out = OutQueue {
+            data_remaining: 4 * FRAME,
+            ..Default::default()
+        };
+        let mut outstreams = FxHashMap::default();
+        let mut schedule = SendSchedule::default();
+        let mut pending_window = FxHashMap::default();
+        let mut send_conn = 16 * 1024 * 1024;
+        let peer = PeerSettings {
+            max_frame_size: FRAME as u32,
+            initial_window: 16 * 1024 * 1024,
+            ..PeerSettings::default()
+        };
+        let mut scratch = Vec::new();
+        for (sid, len) in [
+            (1, 8 * FRAME),
+            (3, 8 * FRAME),
+            (5, 8 * FRAME),
+            (7, 8 * FRAME),
+            (9, 1024),
+        ] {
+            begin_response(
+                sid,
+                false,
+                Response::new(Body::Full(Bytes::from(vec![sid as u8; len]))),
+                &mut enc,
+                &mut out,
+                &mut outstreams,
+                &mut schedule,
+                &mut pending_window,
+                &mut send_conn,
+                &peer,
+                &mut scratch,
+            );
+        }
+        assert!(pump_streams_merged(
+            &mut outstreams,
+            &mut schedule,
+            &mut out,
+            &mut send_conn,
+            &mut new_pulls(),
+            &mut FxHashMap::default(),
+            &peer,
+            &mut enc,
+        ));
+        for sid in [1, 3, 5, 7] {
+            assert_eq!(outstreams[&sid].pending_len(), 7 * FRAME, "stream {sid}");
+        }
+        assert_eq!(outstreams[&9].pending_len(), 1024);
+        assert_eq!(schedule.ready, [9, 1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn cancelled_connection_waiters_are_dropped_before_credit_returns() {
+        let mut enc = Encoder::new();
+        let mut out = OutQueue::default();
+        let mut outstreams = FxHashMap::default();
+        let mut schedule = SendSchedule::default();
+        let mut pending_window = FxHashMap::default();
+        let mut send_conn = 0;
+        let peer = PeerSettings::default();
+        let mut scratch = Vec::new();
+        let mut pulls = new_pulls();
+        let sids = || (0..40u32).map(|n| 1 + 2 * n);
+        for sid in sids() {
+            begin_response(
+                sid,
+                false,
+                Response::new(Body::Full(Bytes::from(vec![sid as u8; 1024]))),
+                &mut enc,
+                &mut out,
+                &mut outstreams,
+                &mut schedule,
+                &mut pending_window,
+                &mut send_conn,
+                &peer,
+                &mut scratch,
+            );
+        }
+        let mut pump = |streams: &mut _, schedule: &mut _, conn: &mut _| {
+            pump_streams(streams, schedule, &mut out, conn, &mut pulls, &peer)
+        };
+        assert!(!pump(&mut outstreams, &mut schedule, &mut send_conn));
+        assert_eq!(schedule.connection_wait.len(), 40);
+        for sid in sids().skip(1) {
+            cancel_outstream(&mut outstreams, sid);
+        }
+        assert!(!pump(&mut outstreams, &mut schedule, &mut send_conn));
+        assert_eq!(schedule.connection_wait, [1]);
+        send_conn = 65_535;
+        assert!(!pump(&mut outstreams, &mut schedule, &mut send_conn));
+        assert!(outstreams.is_empty());
+        assert_eq!(send_conn, 65_535 - 1024);
     }
 }

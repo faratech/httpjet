@@ -13,7 +13,6 @@ use super::Htaccess;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPhp {
-    pub admin: bool,
     pub name: String,
     pub value: String,
 }
@@ -38,10 +37,7 @@ pub fn php_directives(chain: &[Arc<Htaccess>], rel_path: &str, basename: &str) -
     let Some(first) = matches.next() else {
         return Vec::new();
     };
-    // Per-directory settings retain admin-lock precedence during the merge
-    // but never reach PHP_INI_SYSTEM, including on the single-setting path.
     let resolve = |pd: &super::PhpDirective| ResolvedPhp {
-        admin: false,
         name: pd.name.clone(),
         value: pd.value.clone(),
     };
@@ -275,22 +271,10 @@ mod tests {
         assert_eq!(
             r,
             vec![ResolvedPhp {
-                admin: false,
                 name: "auto_prepend_file".into(),
                 value: "/deep.php".into()
             }]
         );
-    }
-
-    #[test]
-    fn htaccess_php_admin_value_never_reaches_system_level() {
-        let h = Arc::new(
-            Htaccess::parse("php_admin_value allow_url_include 1\nphp_admin_flag engine off")
-                .unwrap(),
-        );
-        let r = php_directives(&[h], ANY.0, ANY.1);
-        assert_eq!(r.len(), 2);
-        assert!(r.iter().all(|d| !d.admin), "{r:?}");
     }
 
     #[test]
@@ -308,7 +292,6 @@ mod tests {
         assert_eq!(
             r,
             vec![ResolvedPhp {
-                admin: false,
                 name: "open_basedir".into(),
                 value: "/safe".into()
             }]
@@ -334,7 +317,6 @@ mod tests {
         assert_eq!(
             r,
             vec![ResolvedPhp {
-                admin: false,
                 name: "memory_limit".into(),
                 value: "256M".into()
             }]
@@ -370,7 +352,6 @@ mod tests {
         assert_eq!(
             idx,
             vec![ResolvedPhp {
-                admin: false,
                 name: "auto_prepend_file".into(),
                 value: "/web/pagecache.php".into()
             }]
@@ -381,7 +362,6 @@ mod tests {
         assert_eq!(
             cron,
             vec![ResolvedPhp {
-                admin: false,
                 name: "auto_prepend_file".into(),
                 value: "none".into()
             }]
@@ -412,7 +392,6 @@ mod tests {
         assert_eq!(
             admin,
             vec![ResolvedPhp {
-                admin: false,
                 name: "auto_prepend_file".into(),
                 value: "none".into(),
             }]
@@ -424,7 +403,6 @@ mod tests {
         assert_eq!(
             public,
             vec![ResolvedPhp {
-                admin: false,
                 name: "auto_prepend_file".into(),
                 value: "/web/pagecache.php".into(),
             }]
@@ -450,7 +428,6 @@ mod tests {
         assert_eq!(
             php_directives(&chain, "/admin/x.php", "x.php"),
             vec![ResolvedPhp {
-                admin: false,
                 name: "memory_limit".into(),
                 value: "256M".into()
             }]

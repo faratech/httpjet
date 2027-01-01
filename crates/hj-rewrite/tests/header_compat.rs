@@ -2,7 +2,12 @@
 //! boundary. These tests deliberately pin gaps; changing an assertion requires
 //! updating `docs/header-directive-compatibility.md` in the same review.
 
-use hj_rewrite::{HeaderOp, Htaccess, PreparedResponseOp, for_each_response_header};
+use hj_rewrite::{
+    HeaderOpKind, Htaccess, PreparedResponseOp, for_each_response_header_with_request,
+};
+
+mod common;
+use common::{header_op, header_ops};
 
 const SUPPORTED: &str = include_str!("fixtures/header_compat/supported.htaccess");
 const IGNORED: &str = include_str!("fixtures/header_compat/ignored-actions.htaccess");
@@ -13,35 +18,15 @@ fn implemented_response_actions_are_emitted_in_source_order() {
     let ht = Htaccess::parse(SUPPORTED).unwrap();
     let env = vec![("FEATURE".to_string(), "enabled".to_string())];
     assert_eq!(
-        ht.response_headers("/index.html", 200, &env),
+        header_ops(&ht, "/index.html", 200, &env),
         vec![
-            HeaderOp::Set {
-                name: "X-Set".into(),
-                value: "replacement".into(),
-            },
-            HeaderOp::Add {
-                name: "Set-Cookie".into(),
-                value: "a=1".into(),
-            },
-            HeaderOp::Append {
-                name: "Vary".into(),
-                value: "Accept-Encoding".into(),
-            },
-            HeaderOp::Merge {
-                name: "Cache-Control".into(),
-                value: "no-store".into(),
-            },
-            HeaderOp::Unset {
-                name: "X-Remove".into(),
-            },
-            HeaderOp::Set {
-                name: "X-Always".into(),
-                value: "present".into(),
-            },
-            HeaderOp::Set {
-                name: "X-Env".into(),
-                value: "enabled".into(),
-            },
+            header_op(HeaderOpKind::Set, "x-set", "replacement"),
+            header_op(HeaderOpKind::Add, "set-cookie", "a=1"),
+            header_op(HeaderOpKind::Append, "vary", "Accept-Encoding"),
+            header_op(HeaderOpKind::Merge, "cache-control", "no-store"),
+            header_op(HeaderOpKind::Unset, "x-remove", ""),
+            header_op(HeaderOpKind::Set, "x-always", "present"),
+            header_op(HeaderOpKind::Set, "x-env", "enabled"),
         ]
     );
 }
@@ -50,11 +35,8 @@ fn implemented_response_actions_are_emitted_in_source_order() {
 fn onsuccess_is_status_gated_while_always_survives_an_error() {
     let ht = Htaccess::parse(SUPPORTED).unwrap();
     assert_eq!(
-        ht.response_headers("/index.html", 500, &[]),
-        vec![HeaderOp::Set {
-            name: "X-Always".into(),
-            value: "present".into(),
-        }]
+        header_ops(&ht, "/index.html", 500, &[]),
+        vec![header_op(HeaderOpKind::Set, "x-always", "present")]
     );
 }
 
@@ -63,50 +45,41 @@ fn supported_actions_are_emitted_among_unimplemented_actions() {
     let ht = Htaccess::parse(IGNORED).unwrap();
     assert!(ht.has_resp_op);
     assert!(ht.has_request_headers());
-    let operations = ht.response_headers("/index.html", 200, &[]);
+    let operations = header_ops(&ht, "/index.html", 200, &[]);
     assert_eq!(operations.len(), 3);
     assert_eq!(
         operations[0],
-        HeaderOp::SetIfEmpty {
-            name: "X-Default".into(),
-            value: "fallback".into()
-        }
+        header_op(HeaderOpKind::SetIfEmpty, "x-default", "fallback")
     );
-    assert!(matches!(
-        &operations[1],
-        HeaderOp::RegexEdit { all: false, .. }
-    ));
-    assert!(matches!(
-        &operations[2],
-        HeaderOp::RegexEdit { all: true, .. }
-    ));
+    assert_eq!(operations[1].kind, HeaderOpKind::Edit);
+    assert_eq!(operations[2].kind, HeaderOpKind::EditAll);
 }
 
 #[test]
 fn parsed_semantic_gaps_remain_explicit() {
     let ht = Htaccess::parse(SEMANTIC_GAPS).unwrap();
 
-    let success = ht.response_headers("/index.html", 200, &[]);
-    assert!(success.contains(&HeaderOp::Merge {
-        name: "X-List".into(),
-        value: "no-cache".into(),
-    }));
+    let success = header_ops(&ht, "/index.html", 200, &[]);
+    assert!(success.contains(&header_op(HeaderOpKind::Merge, "x-list", "no-cache")));
     let mut echoed = false;
-    for_each_response_header([&ht], "/index.html", None, "/index.html", 200, &[], |op| {
-        if let PreparedResponseOp::Echo(pattern) = op {
-            echoed = pattern.matches("x-request-test");
-        }
-    });
+    for_each_response_header_with_request(
+        [&ht],
+        "/index.html",
+        None,
+        "/index.html",
+        200,
+        &[],
+        None,
+        |op| {
+            if let PreparedResponseOp::Echo(pattern) = op {
+                echoed = pattern.matches("x-request-test");
+            }
+        },
+    );
     assert!(echoed);
     assert!(!ht.page_cache_keyed());
-    assert!(success.contains(&HeaderOp::Set {
-        name: "X-Early".into(),
-        value: "late-only".into(),
-    }));
-    assert!(success.contains(&HeaderOp::Set {
-        name: "X-Colon".into(),
-        value: "value".into(),
-    }));
+    assert!(success.contains(&header_op(HeaderOpKind::Set, "x-early", "late-only")));
+    assert!(success.contains(&header_op(HeaderOpKind::Set, "x-colon", "value")));
 }
 
 #[test]
@@ -127,9 +100,9 @@ fn unsupported_header_guards_reject_the_access_file() {
 #[test]
 fn supported_header_guards_preserve_conjunctions_and_regex_operators() {
     let ht = Htaccess::parse(r##"Header set Cache-Control public "expr=%{REQUEST_URI} =~ m#^/public/# && %{REQUEST_URI} !~ m#private#""##).unwrap();
-    assert_eq!(ht.response_headers("/public/file", 200, &[]).len(), 1);
-    assert!(ht.response_headers("/public/private", 200, &[]).is_empty());
-    assert!(ht.response_headers("/other", 200, &[]).is_empty());
+    assert_eq!(header_ops(&ht, "/public/file", 200, &[]).len(), 1);
+    assert!(header_ops(&ht, "/public/private", 200, &[]).is_empty());
+    assert!(header_ops(&ht, "/other", 200, &[]).is_empty());
 }
 
 #[test]
@@ -153,8 +126,8 @@ fn either_quote_style_and_malformed_guards_fail_closed() {
     }
     let ht = Htaccess::parse("Header set X-Review guarded 'expr=%{REQUEST_URI} =~ m#^/public/#'")
         .unwrap();
-    assert_eq!(ht.response_headers("/public/file", 200, &[]).len(), 1);
-    assert!(ht.response_headers("/other", 200, &[]).is_empty());
+    assert_eq!(header_ops(&ht, "/public/file", 200, &[]).len(), 1);
+    assert!(header_ops(&ht, "/other", 200, &[]).is_empty());
 }
 
 #[test]
@@ -323,14 +296,14 @@ Header always set X-Other matched "expr=%{REQUEST_STATUS} -ne 201"
     )
     .unwrap();
     for (status, expected) in [
-        (200, "X-Other"),
-        (201, "X-Exact"),
-        (202, "X-Other"),
-        (201, "X-Exact"),
+        (200, "x-other"),
+        (201, "x-exact"),
+        (202, "x-other"),
+        (201, "x-exact"),
     ] {
-        let ops = ht.response_headers("/file", status, &[]);
+        let ops = header_ops(&ht, "/file", status, &[]);
         assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].name(), expected);
+        assert_eq!(ops[0].name, expected);
     }
     assert!(
         Htaccess::parse(r#"RequestHeader set X-Invalid value "expr=%{REQUEST_STATUS} == 200""#)

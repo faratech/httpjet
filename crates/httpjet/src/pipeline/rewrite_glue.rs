@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -30,6 +30,9 @@ pub(super) enum RwResult {
     Failed {
         reason: &'static str,
     },
+    /// A file the rules ask about could not be looked at, which is not the same as absent.
+    /// Holds the 5xx to answer.
+    Unreadable(http::StatusCode),
     Proxy {
         target_url: String,
         proxy_host: Option<String>,
@@ -82,7 +85,9 @@ impl RwResult {
             | RwResult::Gone { env }
             | RwResult::Rewritten { env, .. }
             | RwResult::Unchanged { env } => std::mem::take(env),
-            RwResult::Failed { .. } | RwResult::InvalidTarget => Vec::new(),
+            RwResult::Failed { .. } | RwResult::Unreadable(_) | RwResult::InvalidTarget => {
+                Vec::new()
+            }
         }
     }
 }
@@ -135,7 +140,39 @@ struct OutcomeSlot {
     key: OutcomeKey,
 }
 
+// One bounded hint per bucket. This never supplies a response or a rewrite
+// decision. Only the regular table, with a full key and TTL check, can do so.
+const ADMISSION_SLOTS: usize = 8192;
+
+struct RewriteAdmission {
+    recent: Box<[AtomicU64]>,
+    deferred: crate::state::ShardedAtomic,
+}
+
+impl RewriteAdmission {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            recent: (0..ADMISSION_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            deferred: Default::default(),
+        })
+    }
+
+    fn repeated(&self, hash: u64) -> bool {
+        let Some(slot) = self.recent.get(hash as usize & (ADMISSION_SLOTS - 1)) else {
+            return true;
+        };
+        // The low bit already selects a bucket. Set it so zero means unused.
+        let tag = hash | 1;
+        if slot.swap(tag, Ordering::Relaxed) == tag {
+            return true;
+        }
+        self.deferred.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
 pub(crate) struct RewriteOutcomeCache {
+    admission: Option<Box<RewriteAdmission>>,
     /// (#313) Hash-first: keyed by an FxHash over the borrowed key parts so a
     /// lookup never builds the 7-String OutcomeKey; the stored full key verifies
     /// equality on hit (a rare hash collision degrades to a miss / replaces on
@@ -166,11 +203,19 @@ const OUTCOME_SWEEP_FLOOR: usize = 4096;
 
 impl RewriteOutcomeCache {
     pub(crate) fn empty_generation(&self) -> Self {
-        Self::new(self.ttl)
+        Self::with_admission(self.ttl, self.admission.is_some())
     }
 
     pub(crate) fn new(ttl: Duration) -> Self {
+        Self::with_admission(
+            ttl,
+            std::env::var_os("HJ_REWRITE_ADMIT").is_some_and(|v| v == "1"),
+        )
+    }
+
+    fn with_admission(ttl: Duration, enable: bool) -> Self {
         RewriteOutcomeCache {
+            admission: (enable && !ttl.is_zero()).then(RewriteAdmission::new),
             map: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             ttl,
             cap: 65_536,
@@ -180,9 +225,16 @@ impl RewriteOutcomeCache {
         }
     }
 
+    pub(crate) fn deferred(&self) -> u64 {
+        self.admission
+            .as_ref()
+            .map_or(0, |gate| gate.deferred.load(Ordering::Relaxed))
+    }
+
     #[cfg(test)]
     fn with_cap(ttl: Duration, cap: usize) -> Self {
         RewriteOutcomeCache {
+            admission: None,
             map: DashMap::with_hasher(rustc_hash::FxBuildHasher),
             ttl,
             cap,
@@ -935,7 +987,18 @@ fn run_rewrite_rules(
     // A rewrite that ran rules outside `chain` depends on inputs the key (built from
     // `chain`'s reads) does not cover, and a hop whose access the caller must enforce
     // has to reach it (a hit carries no hops).
-    if trace.needs_dispatch(chain, &result) {
+    if trace.needs_dispatch(chain, &result) || matches!(result, RwResult::Unreadable(_)) {
+        return result;
+    }
+    // A constant destination (such as /index.php) can still be reached
+    // through thousands of distinct source paths. Apply the hint to the
+    // same exact key as the memo, including its query elision rules.
+    if state
+        .rewrite_outcomes
+        .admission
+        .as_ref()
+        .is_some_and(|gate| !gate.repeated(hash))
+    {
         return result;
     }
     // Check the actual outcome as well. No caller's query is retained in
@@ -1341,6 +1404,45 @@ fn destination_chain(
     (!same).then_some(dest)
 }
 
+/// [`evaluate_chain`], or [`RwResult::Unreadable`] when it asked about a file that could
+/// not be looked at: its answer then rests on a guess.
+fn run_rewrite_inner(
+    state: &ServerState,
+    ctx: &ReqCtx,
+    method: &str,
+    headers: &http::HeaderMap,
+    raw_request_target: &str,
+    chain: &[(PathBuf, Arc<Htaccess>)],
+    path: &str,
+    query: &str,
+    trace: &mut RewriteTrace,
+) -> RwResult {
+    let unreadable = std::cell::Cell::new(None);
+    // A3 (final): the front-controller `!-f`/`!-d` tests stat the request path on
+    // every request; serve them from a 1 s TTL-coalesced cache (Metadata isn't
+    // storable, so cache the derived FileTests) to drop the last redundant statx.
+    let stat = |p: &Path| match super::checked(ctx, p, state.stat_cache.tests(p)) {
+        Ok(tests) => tests.flatten(),
+        Err(refusal) => {
+            unreadable.set(Some(refusal.status()));
+            None
+        }
+    };
+    let result = evaluate_chain(
+        state,
+        ctx,
+        method,
+        headers,
+        raw_request_target,
+        chain,
+        path,
+        query,
+        trace,
+        &stat,
+    );
+    unreadable.get().map_or(result, RwResult::Unreadable)
+}
+
 /// Evaluate the inline rewrite rules then the `.htaccess` chain (uncached).
 ///
 /// A non-`[END]` rewrite re-enters per-directory processing for the new URI, as
@@ -1356,7 +1458,7 @@ fn destination_chain(
 /// the outcome then depends on rules outside the caller's chain, so the outcome
 /// cache must not store it and page-cache/memo keys must include their reads.
 /// Every move into a different chain is appended to `trace.hops`.
-fn run_rewrite_inner(
+fn evaluate_chain(
     state: &ServerState,
     ctx: &ReqCtx,
     method: &str,
@@ -1366,6 +1468,7 @@ fn run_rewrite_inner(
     path: &str,
     query: &str,
     trace: &mut RewriteTrace,
+    stat: &dyn Fn(&Path) -> Option<hj_rewrite::FileTests>,
 ) -> RwResult {
     // Rule sets: inline first, then the docroot→leaf htaccess chain.
     let inline = state.inline_rules.get(&ctx.vhost_name).cloned();
@@ -1376,10 +1479,6 @@ fn run_rewrite_inner(
     }
 
     let docroot = ctx.vhost.doc_root.clone();
-    // A3 (final): the front-controller `!-f`/`!-d` tests stat the request path on
-    // every request; serve them from a 1 s TTL-coalesced cache (Metadata isn't
-    // storable, so cache the derived FileTests) to drop the last redundant statx.
-    let stat = |p: &Path| state.stat_cache.tests(p);
     // Resolve request headers LAZILY from the live request instead of copying the
     // whole header set into `RewriteInput` up front — the engine only reads the
     // few headers a rule actually references (`%{HTTP:..}` / `%{HTTP_*}`).
@@ -1427,7 +1526,7 @@ fn run_rewrite_inner(
     // ctx.env directly rather than cloning every entry into a fresh BTreeMap per
     // request (the engine only reads it; `[E=]` sets land in EvalState's overlay).
     input.env_seed = Some(&ctx.env);
-    input.stat = StatSource::LiveTests(&stat);
+    input.stat = StatSource::LiveTests(stat);
 
     // (audit) %{THE_REQUEST} must resolve from the VERBATIM pre-decode target.
     // Attach raw target and formatted client/server IP strings lazily only when
@@ -1993,6 +2092,41 @@ mod tests {
     }
 
     #[test]
+    fn admission_only_delays_insertion_and_resets_with_the_generation() {
+        let ttl = Duration::from_secs(1);
+        let first = Arc::new(RewriteOutcomeCache::with_admission(ttl, true));
+        let gate = first.admission.as_ref().unwrap();
+        assert!(!gate.repeated(0));
+        assert!(gate.repeated(0));
+        assert!(!gate.repeated(ADMISSION_SLOTS as u64));
+        assert!(!gate.repeated(0));
+        assert_eq!(first.deferred(), 3);
+        let key = okey("/first");
+        let hash = RewriteOutcomeCache::key_hash(&key);
+        assert!(!gate.repeated(hash));
+        assert!(gate.repeated(hash));
+        assert!(first.get(&key).is_none());
+        let answer = RwResult::Unchanged { env: vec![] };
+        first.insert_hashed(hash, key.clone(), answer.clone());
+        assert!(first.probe(hash, &|k| k.path == "/second").is_none());
+        assert_eq!(first.get(&key), Some(answer));
+        let next = first.empty_generation();
+        assert_eq!(next.deferred(), 0);
+        assert!(!next.admission.as_ref().unwrap().repeated(hash));
+        assert!(next.get(&key).is_none());
+        assert!(
+            RewriteOutcomeCache::with_admission(Duration::ZERO, true)
+                .admission
+                .is_none()
+        );
+        assert!(
+            RewriteOutcomeCache::with_admission(ttl, false)
+                .admission
+                .is_none()
+        );
+    }
+
+    #[test]
     fn host_header_port_parses_named_and_v6_hosts() {
         let port = |h: &str| {
             let mut m = http::HeaderMap::new();
@@ -2554,6 +2688,21 @@ mod tests {
         };
         let chain =
             parse("RewriteCond %{HTTP_USER_AGENT} ^Reader$\nRewriteRule ^source$ /target.php [L]");
+        if state.rewrite_outcomes.admission.is_some() {
+            // A cold miss is evaluated normally but retains neither the
+            // outcome nor its query. The next sighting can populate the memo.
+            assert_eq!(
+                run(&chain, "first=only", "Reader"),
+                RwResult::Rewritten {
+                    path: "/target.php".into(),
+                    query: Some("first=only".into()),
+                    env: Vec::new(),
+                }
+            );
+            assert_eq!(hits(), 0);
+            assert_eq!(state.rewrite_outcomes.deferred(), 1);
+            assert_eq!(state.rewrite_outcomes.count.load(Ordering::Relaxed), 0);
+        }
         for (n, query) in ["a=1", "q=%26&z=one+two", "", "a=2&a=3"].iter().enumerate() {
             assert_eq!(
                 run(&chain, query, "Reader"),

@@ -202,7 +202,8 @@ impl Handler for FastCgi {
         let mut wire = BytesMut::with_capacity(16 * 1024);
         let mut conn = self.pool.acquire().await.map_err(map_pool_error)?;
         let (mut conn, mut record) = if body.len() > STDIN_INLINE_WRITE_MAX {
-            write_head(&mut conn, &params, self.read_timeout).await?;
+            let head = encode_request(&params, None, keep_conn);
+            write_request(&mut conn, head, self.read_timeout).await?;
             let mut conn = Conn::split(conn, body, lease, self.read_timeout);
             let record = next_record(conn.reader(), &mut wire, response_timeout).await?;
             (conn, record)
@@ -211,7 +212,8 @@ impl Handler for FastCgi {
             let mut lease = Some(lease);
             let record = loop {
                 let first = async {
-                    write_request(&mut conn, &params, &body, keep_conn, self.read_timeout).await?;
+                    let request = encode_request(&params, Some(&body), keep_conn);
+                    write_request(&mut conn, request, self.read_timeout).await?;
                     // Only empty requests may be retried. Release the inline
                     // payload (including any transport lease) before waiting.
                     body = Bytes::new();
@@ -390,54 +392,32 @@ fn safe_extra_env_name(name: &str) -> bool {
     )
 }
 
-async fn write_head(
-    conn: &mut PooledConnection,
-    params: &[Bytes],
-    timeout: Duration,
-) -> Result<(), HandlerError> {
-    let begin = begin_request(REQUEST_ID, false).expect("constant request id");
-    let total = begin.len() + params.iter().map(Bytes::len).sum::<usize>();
-    let mut buf = BytesMut::with_capacity(total);
-    buf.extend_from_slice(&begin);
-    for record in params {
-        buf.extend_from_slice(record);
+/// BEGIN_REQUEST and PARAMS and, if `body` is given, all of STDIN.
+fn encode_request(params: &[Bytes], body: Option<&[u8]>, keep_conn: bool) -> BytesMut {
+    let begin = begin_request(REQUEST_ID, keep_conn).expect("constant request id");
+    let mut stdin = Vec::new();
+    if let Some(body) = body {
+        stdin = encode_stream(RecordType::Stdin, REQUEST_ID, body)
+            .expect("bounded request id and chunks");
+        stdin.push(end_stream(RecordType::Stdin, REQUEST_ID).expect("constant request id"));
     }
-    let operation = async {
-        conn.write_all(&buf).await?;
-        conn.flush().await
-    };
-    tokio::time::timeout(timeout, operation)
-        .await
-        .map_err(|_| HandlerError::GatewayTimeout)?
-        .map_err(HandlerError::Io)
+    let records = params.iter().chain(&stdin);
+    let total = begin.len() + records.clone().map(Bytes::len).sum::<usize>();
+    let mut out = BytesMut::with_capacity(total);
+    out.extend_from_slice(&begin);
+    for record in records {
+        out.extend_from_slice(record);
+    }
+    out
 }
 
 async fn write_request(
     conn: &mut PooledConnection,
-    params: &[Bytes],
-    body: &[u8],
-    keep_conn: bool,
+    request: BytesMut,
     timeout: Duration,
 ) -> Result<(), HandlerError> {
-    let begin = begin_request(REQUEST_ID, keep_conn).expect("constant request id");
-    let stdin_recs =
-        encode_stream(RecordType::Stdin, REQUEST_ID, body).expect("bounded request id and chunks");
-    let end = end_stream(RecordType::Stdin, REQUEST_ID).expect("constant request id");
-    let total = begin.len()
-        + params.iter().map(Bytes::len).sum::<usize>()
-        + stdin_recs.iter().map(Bytes::len).sum::<usize>()
-        + end.len();
-    let mut buf = BytesMut::with_capacity(total);
-    buf.extend_from_slice(&begin);
-    for record in params {
-        buf.extend_from_slice(record);
-    }
-    for record in &stdin_recs {
-        buf.extend_from_slice(record);
-    }
-    buf.extend_from_slice(&end);
     let operation = async {
-        conn.write_all(&buf).await?;
+        conn.write_all(&request).await?;
         conn.flush().await
     };
     tokio::time::timeout(timeout, operation)
@@ -465,7 +445,7 @@ struct StdinPump {
     /// Dropping (or sending on) this cancels an unfinished pump, which then shuts
     /// the write half down.
     cancel: Option<oneshot::Sender<()>>,
-    task: JoinHandle<Option<WriteHalf<PooledConnection>>>,
+    task: JoinHandle<()>,
 }
 
 impl Conn {
@@ -518,7 +498,7 @@ async fn pump_stdin(
     lease: BodyBufferLease,
     timeout: Duration,
     mut cancelled: oneshot::Receiver<()>,
-) -> Option<WriteHalf<PooledConnection>> {
+) {
     let operation = async {
         for chunk in body.chunks(u16::MAX as usize) {
             for record in encode_stream(RecordType::Stdin, REQUEST_ID, chunk)
@@ -539,7 +519,7 @@ async fn pump_stdin(
         Ok::<(), std::io::Error>(())
     };
     // Biased toward the writes: once the application has drained STDIN the rest
-    // completes in one poll, so a cancel racing a finished pump still reuses.
+    // completes in one poll, so a cancel does not cut a finished pump short.
     let result = tokio::select! {
         biased;
         result = operation => result.map_err(Some),
@@ -547,15 +527,11 @@ async fn pump_stdin(
     };
     drop(body);
     drop(lease);
-    match result {
-        Ok(()) => Some(write),
-        Err(error) => {
-            if let Some(error) = error {
-                tracing::debug!(target: "hj_fastcgi", %error, "FastCGI STDIN pump failed");
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(1), write.shutdown()).await;
-            None
+    if let Err(error) = result {
+        if let Some(error) = error {
+            tracing::debug!(target: "hj_fastcgi", %error, "FastCGI STDIN pump failed");
         }
+        let _ = tokio::time::timeout(Duration::from_secs(1), write.shutdown()).await;
     }
 }
 
@@ -1147,6 +1123,36 @@ mod tests {
             assert_eq!(body, format!("body-{iteration}"));
         }
         server.await.unwrap();
+    }
+
+    #[test]
+    fn encoded_request_carries_the_whole_body_only_when_it_is_given() {
+        let params = encode_name_value_pairs(REQUEST_ID, [("A", "B")], 64).unwrap();
+        for size in [0, 1, 65_535, 65_536, 200_000] {
+            let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            for (given, keep_conn) in [(Some(body.as_slice()), true), (None, false)] {
+                let mut wire = encode_request(&params, given, keep_conn);
+                let mut records = Vec::new();
+                while let Some(record) = parse_record(&mut wire).unwrap() {
+                    records.push(record);
+                }
+                assert!(wire.is_empty());
+                assert_eq!(records[0].kind, RecordType::BeginRequest);
+                assert_eq!(records[0].content[2], u8::from(keep_conn));
+                assert_eq!(&records[1].content[..], b"\x01\x01AB");
+                assert_eq!(records[2].kind, RecordType::Params);
+                assert!(records[2].content.is_empty());
+                let stdin = &records[3..];
+                assert!(stdin.iter().all(|record| record.kind == RecordType::Stdin));
+                assert_eq!(given.is_some(), !stdin.is_empty());
+                if let Some((end, chunks)) = stdin.split_last() {
+                    assert!(end.content.is_empty());
+                    assert!(chunks.iter().all(|record| !record.content.is_empty()));
+                    let sent: Vec<u8> = chunks.iter().flat_map(|r| r.content.to_vec()).collect();
+                    assert_eq!(sent, body);
+                }
+            }
+        }
     }
 
     /// #813: an application that writes a large response before draining a large

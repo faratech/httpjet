@@ -33,6 +33,9 @@ pub struct OwnedIoVec {
     first: usize,
     remaining: usize,
 }
+/// Most iovecs Linux accepts in one vectored write (`UIO_MAXIOV`).
+const IOV_MAX: usize = 1024;
+
 #[derive(Default)]
 pub struct IoVecStorage(Vec<libc::iovec>);
 // SAFETY: an `IoVecStorage` only exists with its entries cleared (`into_reusable_parts`
@@ -181,8 +184,10 @@ unsafe impl monoio::buf::IoVecBuf for OwnedIoVec {
         unsafe { self.iovecs.as_ptr().add(self.first) }
     }
 
+    /// The rest beyond `IOV_MAX` is for the next write: [`write_all_owned`] goes on until
+    /// nothing remains.
     fn read_iovec_len(&self) -> usize {
-        self.iovecs.len() - self.first
+        (self.iovecs.len() - self.first).min(IOV_MAX)
     }
 }
 

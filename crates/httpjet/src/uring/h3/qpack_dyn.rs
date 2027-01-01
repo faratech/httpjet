@@ -2,7 +2,7 @@
 //!
 //! Only activates when the peer advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY >= 1024`
 //! and a response carries at least `MIN_DYNAMIC_HEADERS` headers (so tiny 4–5 header
-//! responses stay on the cross-connection `H3_COALESCED_WIRE` fast path).
+//! responses stay on the cross-connection `wire_cache` fast path).
 //!
 //! Non-blocking invariant: a stream field section ONLY references dynamic entries whose
 //! absolute index is strictly less than `known_received_count` (acknowledged by the peer

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hj_config::model::{Listener, ListenerTls, ServerConfig};
-use hj_tls::{build_server_config, build_server_config_alpn, install_crypto_provider};
+use hj_tls::{PreparedListenerTls, install_crypto_provider};
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -171,8 +171,10 @@ fn quic_clientverify2_handshake_completes_without_client_cert() {
         }),
     };
 
-    let cfg = build_server_config_alpn(&server, &listener, vec![b"h3".to_vec()])
-        .expect("QUIC clientVerify=2 config must build");
+    let cfg = PreparedListenerTls::prepare(&server, &listener, false, true, false)
+        .expect("QUIC clientVerify=2 config must build")
+        .quic
+        .unwrap();
 
     // Handshake must complete: the optional verifier allows a missing client cert.
     // Rejection of non-internal peers happens post-handshake in h3::serve_h3_connection.
@@ -213,8 +215,9 @@ fn tcp_clientverify2_handshake_completes_without_client_cert() {
         }),
     };
 
-    let cfg =
-        build_server_config(&server, &listener).expect("TCP clientVerify=2 config must build");
+    let cfg = PreparedListenerTls::prepare(&server, &listener, false, false, false)
+        .expect("TCP clientVerify=2 config must build")
+        .tcp;
 
     handshake_without_client_cert(cfg, &leaf_pem)
         .expect("TCP optional verifier must complete handshake without client cert");

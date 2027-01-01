@@ -831,8 +831,11 @@ impl Transaction<'_> {
         if let Some(commit) = managed_commit.as_mut() {
             commit.publish_catalog();
         }
-        if let Some(cache) = &next.page_cache {
-            cache.activate_generation(next.generation);
+        if let Some(resources) = &resources {
+            // Claim predecessor handoff queues before publishing the new trust epoch so a
+            // retiring worker that sees the swap immediately transfers to this committed
+            // successor rather than treating its queue as unclaimed.
+            resources.claim_predecessors();
         }
         self.owner.holder.store(next.clone());
         self.owner

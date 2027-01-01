@@ -49,7 +49,15 @@ const TLS_RX: libc::c_int = 2;
 const TLS_SET_RECORD_TYPE: libc::c_int = 1;
 
 /// TLS record content types.
+const CONTENT_ALERT: u8 = 21;
 const CONTENT_HANDSHAKE: u8 = 22;
+/// TLS 1.3 `close_notify` alert payload: warning (1), close_notify (0) (RFC 8446 §6.1).
+const CLOSE_NOTIFY_ALERT: [u8; 2] = [1, 0];
+/// Maximum time kTLS `shutdown()` waits for TX send-buffer space to emit `close_notify`.
+/// Matches H1's `LINGER_TIME` and H2's `FINAL_FLUSH_TIMEOUT` so a slow reader draining a
+/// large response still gets a clean `close_notify`, while a stalled 0-window peer cannot
+/// hang connection teardown indefinitely.
+const CLOSE_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// TLS 1.3 post-handshake handshake message type for KeyUpdate.
 const HS_KEY_UPDATE: u8 = 24;
 /// KeyUpdate.request_update value.
@@ -194,6 +202,11 @@ fn crypto_info_header(cipher_type: u32) -> kb::tls_crypto_info {
     }
 }
 
+/// Whether `suite` is a TLS 1.3 cipher suite supported by our Linux kTLS upgrade path.
+pub(crate) fn supports_suite(suite: SupportedCipherSuite) -> bool {
+    SuiteKind::from_suite(suite).is_some()
+}
+
 /// Whether `secret` (a key-log traffic secret) derives exactly `key`/`iv`, the keys
 /// rustls is CURRENTLY using. A TLS 1.3 KeyUpdate that rustls processed during the
 /// handshake rotates its keys past the logged secret; programming the kernel from the
@@ -298,10 +311,12 @@ struct Cmsg<const N: usize> {
     data: [u8; N],
 }
 
-/// Emit `payload` as a TLS record of `content_type` over the kTLS socket `fd`
-/// (`sendmsg` with a `TLS_SET_RECORD_TYPE` control message). The kernel AEAD-encrypts it
-/// with the current TX key.
-async fn send_record(fd: RawFd, content_type: u8, payload: &[u8]) -> io::Result<()> {
+/// Attempt to emit `payload` as one atomic TLS record of `content_type` over the kTLS
+/// socket `fd` (`sendmsg` with a `TLS_SET_RECORD_TYPE` control message), retrying only
+/// `EINTR`. The kernel AEAD-encrypts it with the current TX key.
+/// Returns `WouldBlock` immediately on `EAGAIN` so callers can either fail fast (KeyUpdate
+/// under `LocalRekeyLock`) or drop the lock and await writability (`close_notify`).
+fn try_send_record(fd: RawFd, content_type: u8, payload: &[u8]) -> io::Result<()> {
     let mut cmsg = Cmsg::<1> {
         hdr: libc::cmsghdr {
             cmsg_len: (std::mem::offset_of!(Cmsg::<1>, data) + 1) as _,
@@ -323,19 +338,24 @@ async fn send_record(fd: RawFd, content_type: u8, payload: &[u8]) -> io::Result<
         msg_controllen: cmsg.hdr.cmsg_len as _,
         msg_flags: 0,
     };
-    retry_record_send(payload.len(), || {
+    retry_record_send_sync(payload.len(), || {
         // SAFETY: msg/iov/cmsg are valid for the synchronous sendmsg; payload outlives the call.
-        let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+        let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
         if rc < 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok(rc as usize)
         }
     })
-    .await
 }
 
-async fn retry_record_send(
+/// Emit `payload` as a TLS record of `content_type` over the kTLS socket `fd`, failing fast
+/// on `EAGAIN` (used by `KeyUpdate` inside `KtlsReadHalf`, which holds `LocalRekeyLock`).
+async fn send_record(fd: RawFd, content_type: u8, payload: &[u8]) -> io::Result<()> {
+    try_send_record(fd, content_type, payload)
+}
+
+fn retry_record_send_sync(
     expected: usize,
     mut send: impl FnMut() -> io::Result<usize>,
 ) -> io::Result<()> {
@@ -362,12 +382,147 @@ async fn retry_record_send(
                     // the connection. Close cleanly on TX backpressure instead.
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "kTLS KeyUpdate blocked by TX backpressure",
+                        "kTLS control record blocked by TX backpressure",
                     ));
                 }
                 return Err(error);
             }
         }
+    }
+}
+
+#[cfg(test)]
+async fn retry_record_send(
+    expected: usize,
+    send: impl FnMut() -> io::Result<usize>,
+) -> io::Result<()> {
+    retry_record_send_sync(expected, send)
+}
+
+/// Tracks bounded writability waits while flushing kTLS `close_notify` after a full
+/// send buffer (`EAGAIN`). Uses `monoio::buf_ring::poll_writable_fd` (which handles Linux
+/// io_uring `EPOLLRDHUP` via `epoll(EPOLLOUT)` fallback) and guards against tight spinning
+/// if `POLLOUT` fires immediately while kTLS still needs space for a full TLS record.
+struct CloseNotifyWait {
+    deadline: std::time::Instant,
+    immediate_polls: std::cell::Cell<u32>,
+    backoff: std::cell::Cell<std::time::Duration>,
+}
+
+impl CloseNotifyWait {
+    fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + timeout,
+            immediate_polls: std::cell::Cell::new(0),
+            backoff: std::cell::Cell::new(std::time::Duration::from_millis(1)),
+        }
+    }
+
+    async fn wait(&self, fd: RawFd) -> io::Result<()> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "kTLS close_notify timed out waiting for TX space",
+            ));
+        }
+        let started = std::time::Instant::now();
+        match monoio::time::timeout(remaining, monoio::buf_ring::poll_writable_fd(fd)).await {
+            Ok(Ok(())) => {
+                if started.elapsed() < std::time::Duration::from_micros(50) {
+                    let polls = self.immediate_polls.get().saturating_add(1);
+                    self.immediate_polls.set(polls);
+                    if polls > 1 {
+                        let left = self
+                            .deadline
+                            .saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "kTLS close_notify timed out waiting for TX space",
+                            ));
+                        }
+                        let delay = self.backoff.get();
+                        monoio::time::sleep(delay.min(left)).await;
+                        self.backoff
+                            .set((delay * 2).min(std::time::Duration::from_millis(10)));
+                    }
+                } else {
+                    self.immediate_polls.set(0);
+                    self.backoff.set(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => {
+                let left = self
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "kTLS close_notify timed out waiting for TX space",
+                    ));
+                }
+                let delay = self.backoff.get();
+                monoio::time::sleep(delay.min(left)).await;
+                self.backoff
+                    .set((delay * 2).min(std::time::Duration::from_millis(10)));
+                Ok(())
+            }
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "kTLS close_notify timed out waiting for TX space",
+            )),
+        }
+    }
+}
+
+async fn send_close_notify_with<S, W, Fut>(mut try_send: S, mut wait_writable: W) -> io::Result<()>
+where
+    S: FnMut() -> io::Result<()>,
+    W: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
+    loop {
+        match try_send() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
+        }
+        wait_writable().await?;
+    }
+}
+
+async fn send_close_notify_locked<S, W, Fut>(
+    rekey_lock: &LocalRekeyLock,
+    mut try_send: S,
+    mut wait_writable: W,
+) -> io::Result<()>
+where
+    S: FnMut(RawFd) -> io::Result<()>,
+    W: FnMut(RawFd) -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
+    loop {
+        let fd = {
+            let mut rekey = rekey_lock.lock().await;
+            if rekey.close_notify_sent {
+                return Ok(());
+            }
+            match try_send(rekey.fd) {
+                Ok(()) => {
+                    rekey.close_notify_sent = true;
+                    return Ok(());
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => rekey.fd,
+                Err(err) => return Err(err),
+            }
+            // Drop `LocalRekeyLock` before awaiting socket writability so `KtlsReadHalf`
+            // can process inbound KeyUpdate / Alert records without deadlocking.
+        };
+        wait_writable(fd).await?;
     }
 }
 
@@ -381,6 +536,8 @@ struct RekeyState {
     rx_secret: Vec<u8>,
     tx_secret: Vec<u8>,
     key_updates: u32,
+    close_notify_sent: bool,
+    rx_closed: bool,
 }
 
 /// Cap per-connection TLS 1.3 KeyUpdate messages on kTLS to prevent unbounded
@@ -407,8 +564,17 @@ impl RekeyState {
     }
 }
 
-/// Upgrade `fd` to a kTLS socket (TX + RX) from the captured TLS 1.3 traffic secrets and
-/// return the live [`RekeyState`]. `suite` must be a kTLS-supported TLS 1.3 suite.
+/// Attach the Linux kernel `tls` ULP to `fd` before consuming the userspace rustls
+/// session. Call this prior to `Stream::into_parts()` so non-`TCP_ESTABLISHED` sockets
+/// (e.g. `TCP_CLOSE_WAIT` after a pipelined client `SHUT_WR`, which Linux rejects with
+/// `ENOTCONN`) or unavailable kernel `tls` ULP can fall back losslessly to userspace TLS.
+pub(crate) fn enable_tcp_ulp(fd: RawFd) -> io::Result<()> {
+    setsockopt(fd, SOL_TCP, TCP_ULP, c"tls".as_ptr() as *const _, 3)
+}
+
+/// Upgrade `fd` (which already has `TCP_ULP = "tls"` attached via [`enable_tcp_ulp`])
+/// to a kTLS socket (TX + RX) from the captured TLS 1.3 traffic secrets and return the
+/// live [`RekeyState`]. `suite` must be a kTLS-supported TLS 1.3 suite.
 ///
 /// `tx_seq`/`rx_seq` are the record sequence numbers the connection has reached for each
 /// direction (from `dangerous_extract_secrets`) — non-zero on TX when rustls has already
@@ -422,8 +588,8 @@ fn upgrade_server(
     rx_seq: u64,
     tx_secret: Vec<u8>,
     tx_seq: u64,
+    peer_closed: bool,
 ) -> io::Result<RekeyState> {
-    setsockopt(fd, SOL_TCP, TCP_ULP, c"tls".as_ptr() as *const _, 3)?;
     set_tls_key(fd, TLS_TX, kind, &tx_secret, tx_seq)?;
     set_tls_key(fd, TLS_RX, kind, &rx_secret, rx_seq)?;
     // Ensure the fd is non-blocking so the direct-write fast path (KtlsStream::write) can fall
@@ -442,6 +608,8 @@ fn upgrade_server(
         rx_secret,
         tx_secret,
         key_updates: 0,
+        close_notify_sent: false,
+        rx_closed: peer_closed,
     })
 }
 
@@ -486,7 +654,10 @@ async fn handle_rx_control(state: &mut RekeyState) -> io::Result<RxControl> {
     });
 
     match record_type {
-        Some(TlsGetRecordType::Alert) => Ok(RxControl::Closed),
+        Some(TlsGetRecordType::Alert) => {
+            state.rx_closed = true;
+            Ok(RxControl::Closed)
+        }
         Some(TlsGetRecordType::Handshake) => {
             // Post-handshake handshake record: validate exact TLS 1.3 KeyUpdate
             // framing (RFC 8446 §4.6.3) and enforce per-connection cap (#1312).
@@ -503,9 +674,10 @@ async fn handle_rx_control(state: &mut RekeyState) -> io::Result<RxControl> {
                     ));
                 }
                 state.rekey_rx()?;
-                if data[4] == UPDATE_REQUESTED {
+                if data[4] == UPDATE_REQUESTED && !state.close_notify_sent {
                     // RFC 8446 §4.6.3: we MUST send our own KeyUpdate (not_requested) before
-                    // our next application data, then our TX key advances.
+                    // our next application data, then our TX key advances. Skip if we already
+                    // sent close_notify (RFC 8446 §6.1 forbids records after close_notify).
                     state.send_key_update().await?;
                     state.rekey_tx()?;
                 }
@@ -581,24 +753,59 @@ impl LocalRekeyLock {
         }
     }
 
-    async fn lock(&self) -> LocalRekeyGuard<'_> {
-        std::future::poll_fn(|cx| {
-            if !self.locked.get() {
-                self.locked.set(true);
-                let guard = std::mem::ManuallyDrop::new(self.state.borrow_mut());
-                std::task::Poll::Ready(LocalRekeyGuard { lock: self, guard })
-            } else {
-                // Only one waiter is kept: sound because the read and write halves are the
-                // lock's only two holders, so at most one of them can ever be queued.
+    fn lock(&self) -> LocalRekeyLockFuture<'_> {
+        LocalRekeyLockFuture {
+            lock: self,
+            queued: false,
+        }
+    }
+}
+
+struct LocalRekeyLockFuture<'a> {
+    lock: &'a LocalRekeyLock,
+    queued: bool,
+}
+
+impl<'a> std::future::Future for LocalRekeyLockFuture<'a> {
+    type Output = LocalRekeyGuard<'a>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if !self.lock.locked.get() {
+            if self.queued {
+                self.queued = false;
+                let _ = self.lock.waiter.borrow_mut().take();
+            }
+            self.lock.locked.set(true);
+            let guard = std::mem::ManuallyDrop::new(self.lock.state.borrow_mut());
+            std::task::Poll::Ready(LocalRekeyGuard {
+                lock: self.lock,
+                guard,
+            })
+        } else {
+            // Only one waiter is kept: sound because the read and write halves are the
+            // lock's only two holders, so at most one of them can ever be queued. Re-polling
+            // the same queued future (e.g. inside `select!`/`join!`) updates its waker in place.
+            if !self.queued {
                 debug_assert!(
-                    self.waiter.borrow().is_none(),
+                    self.lock.waiter.borrow().is_none(),
                     "LocalRekeyLock has a third concurrent holder"
                 );
-                *self.waiter.borrow_mut() = Some(cx.waker().clone());
-                std::task::Poll::Pending
+                self.queued = true;
             }
-        })
-        .await
+            *self.lock.waiter.borrow_mut() = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl Drop for LocalRekeyLockFuture<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            let _ = self.lock.waiter.borrow_mut().take();
+        }
     }
 }
 
@@ -608,6 +815,7 @@ impl LocalRekeyLock {
 pub(crate) struct KtlsReadHalf<R> {
     inner: R,
     rekey: Rc<LocalRekeyLock>,
+    rx_closed: bool,
 }
 
 /// Structurally split kTLS write half. Holding the rekey gate until a write
@@ -633,11 +841,12 @@ pub(crate) fn into_ktls_stream<S: AsRawFd>(
     rx_seq: u64,
     tx_secret: Vec<u8>,
     tx_seq: u64,
+    peer_closed: bool,
 ) -> io::Result<KtlsStream<S>> {
     let kind = SuiteKind::from_suite(suite)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "kTLS: unsupported cipher suite"))?;
     let fd = inner.as_raw_fd();
-    let rekey = upgrade_server(fd, kind, rx_secret, rx_seq, tx_secret, tx_seq)?;
+    let rekey = upgrade_server(fd, kind, rx_secret, rx_seq, tx_secret, tx_seq, peer_closed)?;
     Ok(KtlsStream { inner, rekey })
 }
 
@@ -647,6 +856,9 @@ impl<S: AsyncReadRent + AsRawFd> AsyncReadRent for KtlsStream<S> {
         buf: T,
     ) -> impl std::future::Future<Output = BufResult<usize, T>> {
         async move {
+            if self.rekey.rx_closed {
+                return (Ok(0), buf);
+            }
             let mut buf = buf;
             loop {
                 let (res, b) = self.inner.read(buf).await;
@@ -657,7 +869,10 @@ impl<S: AsyncReadRent + AsRawFd> AsyncReadRent for KtlsStream<S> {
                         if e.raw_os_error() == Some(libc::EIO) {
                             match handle_rx_control(&mut self.rekey).await {
                                 Ok(RxControl::Continue) => continue,
-                                Ok(RxControl::Closed) => return (Ok(0), buf),
+                                Ok(RxControl::Closed) => {
+                                    self.rekey.rx_closed = true;
+                                    return (Ok(0), buf);
+                                }
                                 Err(e2) => return (Err(e2), buf),
                             }
                         }
@@ -678,6 +893,9 @@ impl<S: AsyncReadRent + AsRawFd> AsyncReadRent for KtlsStream<S> {
         // on a legitimate RFC 8446 §4.6.3 KeyUpdate (#43). Same ownership rebind as `read`
         // (readv also consumes the buffer by value).
         async move {
+            if self.rekey.rx_closed {
+                return (Ok(0), buf);
+            }
             let mut buf = buf;
             loop {
                 let (res, b) = self.inner.readv(buf).await;
@@ -688,7 +906,10 @@ impl<S: AsyncReadRent + AsRawFd> AsyncReadRent for KtlsStream<S> {
                         if e.raw_os_error() == Some(libc::EIO) {
                             match handle_rx_control(&mut self.rekey).await {
                                 Ok(RxControl::Continue) => continue,
-                                Ok(RxControl::Closed) => return (Ok(0), buf),
+                                Ok(RxControl::Closed) => {
+                                    self.rekey.rx_closed = true;
+                                    return (Ok(0), buf);
+                                }
                                 Err(e2) => return (Err(e2), buf),
                             }
                         }
@@ -763,6 +984,21 @@ impl<S: AsyncWriteRent> AsyncWriteRent for KtlsStream<S> {
         self.inner.flush()
     }
     fn shutdown(&mut self) -> impl std::future::Future<Output = io::Result<()>> {
+        async move {
+            if !self.rekey.close_notify_sent {
+                let fd = self.rekey.fd;
+                let wait = CloseNotifyWait::new(CLOSE_NOTIFY_TIMEOUT);
+                send_close_notify_with(
+                    || try_send_record(fd, CONTENT_ALERT, &CLOSE_NOTIFY_ALERT),
+                    || wait.wait(fd),
+                )
+                .await?;
+                self.rekey.close_notify_sent = true;
+            }
+            self.inner.shutdown().await
+        }
+    }
+    fn shutdown_transport(&mut self) -> impl std::future::Future<Output = io::Result<()>> {
         self.inner.shutdown()
     }
 }
@@ -779,11 +1015,13 @@ impl<S: Splitable> Splitable for KtlsStream<S> {
 
     fn into_split(self) -> (Self::OwnedRead, Self::OwnedWrite) {
         let (read, write) = self.inner.into_split();
+        let rx_closed = self.rekey.rx_closed;
         let rekey = Rc::new(LocalRekeyLock::new(self.rekey));
         (
             KtlsReadHalf {
                 inner: read,
                 rekey: Rc::clone(&rekey),
+                rx_closed,
             },
             KtlsWriteHalf {
                 inner: write,
@@ -799,6 +1037,9 @@ impl<R: AsyncReadRent> AsyncReadRent for KtlsReadHalf<R> {
         buf: T,
     ) -> impl std::future::Future<Output = BufResult<usize, T>> {
         async move {
+            if self.rx_closed {
+                return (Ok(0), buf);
+            }
             let mut buf = buf;
             loop {
                 let (result, returned) = self.inner.read(buf).await;
@@ -809,7 +1050,10 @@ impl<R: AsyncReadRent> AsyncReadRent for KtlsReadHalf<R> {
                         let mut rekey = self.rekey.lock().await;
                         match handle_rx_control(&mut rekey).await {
                             Ok(RxControl::Continue) => continue,
-                            Ok(RxControl::Closed) => return (Ok(0), buf),
+                            Ok(RxControl::Closed) => {
+                                self.rx_closed = true;
+                                return (Ok(0), buf);
+                            }
                             Err(control_error) => return (Err(control_error), buf),
                         }
                     }
@@ -824,6 +1068,9 @@ impl<R: AsyncReadRent> AsyncReadRent for KtlsReadHalf<R> {
         buf: T,
     ) -> impl std::future::Future<Output = BufResult<usize, T>> {
         async move {
+            if self.rx_closed {
+                return (Ok(0), buf);
+            }
             let mut buf = buf;
             loop {
                 let (result, returned) = self.inner.readv(buf).await;
@@ -834,7 +1081,10 @@ impl<R: AsyncReadRent> AsyncReadRent for KtlsReadHalf<R> {
                         let mut rekey = self.rekey.lock().await;
                         match handle_rx_control(&mut rekey).await {
                             Ok(RxControl::Continue) => continue,
-                            Ok(RxControl::Closed) => return (Ok(0), buf),
+                            Ok(RxControl::Closed) => {
+                                self.rx_closed = true;
+                                return (Ok(0), buf);
+                            }
                             Err(control_error) => return (Err(control_error), buf),
                         }
                     }
@@ -857,16 +1107,23 @@ impl<W: AsyncWriteRent> AsyncWriteRent for KtlsWriteHalf<W> {
                 drop(rekey);
                 return (Ok(0), buf);
             }
-            // SAFETY: `buf` owns `len` initialized bytes for this synchronous call.
-            let n = unsafe { libc::write(rekey.fd, buf.read_ptr() as *const libc::c_void, len) };
-            if n >= 0 {
-                drop(rekey);
-                return (Ok(n as usize), buf);
-            }
-            let error = io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
-                drop(rekey);
-                return (Err(error), buf);
+            loop {
+                // SAFETY: `buf` owns `len` initialized bytes for this synchronous call.
+                let n =
+                    unsafe { libc::write(rekey.fd, buf.read_ptr() as *const libc::c_void, len) };
+                if n >= 0 {
+                    drop(rekey);
+                    return (Ok(n as usize), buf);
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => break,
+                    _ => {
+                        drop(rekey);
+                        return (Err(error), buf);
+                    }
+                }
             }
             let result = self.inner.write(buf).await;
             drop(rekey);
@@ -886,16 +1143,22 @@ impl<W: AsyncWriteRent> AsyncWriteRent for KtlsWriteHalf<W> {
                 return (Ok(0), buf);
             }
             let count = iov_len.min(1024) as libc::c_int;
-            // SAFETY: `buf` owns `iov_len` valid `libc::iovec` descriptors for this call.
-            let n = unsafe { libc::writev(rekey.fd, buf.read_iovec_ptr(), count) };
-            if n >= 0 {
-                drop(rekey);
-                return (Ok(n as usize), buf);
-            }
-            let error = io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
-                drop(rekey);
-                return (Err(error), buf);
+            loop {
+                // SAFETY: `buf` owns `iov_len` valid `libc::iovec` descriptors for this call.
+                let n = unsafe { libc::writev(rekey.fd, buf.read_iovec_ptr(), count) };
+                if n >= 0 {
+                    drop(rekey);
+                    return (Ok(n as usize), buf);
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => break,
+                    _ => {
+                        drop(rekey);
+                        return (Err(error), buf);
+                    }
+                }
             }
             let result = self.inner.writev(buf).await;
             drop(rekey);
@@ -913,6 +1176,22 @@ impl<W: AsyncWriteRent> AsyncWriteRent for KtlsWriteHalf<W> {
     }
 
     fn shutdown(&mut self) -> impl std::future::Future<Output = io::Result<()>> {
+        async move {
+            let wait = CloseNotifyWait::new(CLOSE_NOTIFY_TIMEOUT);
+            send_close_notify_locked(
+                &self.rekey,
+                |fd| try_send_record(fd, CONTENT_ALERT, &CLOSE_NOTIFY_ALERT),
+                |fd| wait.wait(fd),
+            )
+            .await?;
+            let rekey = self.rekey.lock().await;
+            let result = self.inner.shutdown().await;
+            drop(rekey);
+            result
+        }
+    }
+
+    fn shutdown_transport(&mut self) -> impl std::future::Future<Output = io::Result<()>> {
         async move {
             let rekey = self.rekey.lock().await;
             let result = self.inner.shutdown().await;
@@ -974,5 +1253,106 @@ mod tests {
                 io::ErrorKind::BrokenPipe
             );
         });
+    }
+
+    #[test]
+    fn close_notify_retries_eagain_drops_rekey_lock_and_sends_once() {
+        let mut runtime = crate::uring::build_core_runtime().unwrap();
+        runtime.block_on(async {
+            let lock = Rc::new(LocalRekeyLock::new(RekeyState {
+                fd: -1,
+                kind: SuiteKind::Aes128Gcm,
+                rx_secret: vec![1u8; 32],
+                tx_secret: vec![2u8; 32],
+                key_updates: 0,
+                close_notify_sent: false,
+                rx_closed: false,
+            }));
+
+            let sends = std::cell::Cell::new(0u32);
+            let waits = std::cell::Cell::new(0u32);
+            let lock_in_wait = Rc::clone(&lock);
+            send_close_notify_locked(
+                &lock,
+                |_fd| {
+                    let n = sends.get() + 1;
+                    sends.set(n);
+                    if n <= 2 {
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "tx full"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_fd| {
+                    let waits = &waits;
+                    let lock_in_wait = Rc::clone(&lock_in_wait);
+                    async move {
+                        waits.set(waits.get() + 1);
+                        // Must succeed without deadlocking: `LocalRekeyLock` is released
+                        // while awaiting socket writability so `KtlsReadHalf` stays unblocked.
+                        let guard = lock_in_wait.lock().await;
+                        assert!(!guard.close_notify_sent);
+                        drop(guard);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(sends.get(), 3);
+            assert_eq!(waits.get(), 2);
+            assert!(lock.lock().await.close_notify_sent);
+
+            // Second shutdown must be a no-op (never emit a duplicate close_notify).
+            send_close_notify_locked(
+                &lock,
+                |_fd| panic!("close_notify must not be sent twice"),
+                |_fd| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn local_rekey_lock_allows_repoll_and_cancellation() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let lock = LocalRekeyLock::new(RekeyState {
+            fd: -1,
+            kind: SuiteKind::Aes128Gcm,
+            rx_secret: vec![1u8; 32],
+            tx_secret: vec![2u8; 32],
+            key_updates: 0,
+            close_notify_sent: false,
+            rx_closed: false,
+        });
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let guard = {
+            let mut f = std::pin::pin!(lock.lock());
+            match f.as_mut().poll(&mut cx) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("uncontended lock must be ready"),
+            }
+        };
+
+        // Re-polling the same queued waiter (as happens inside `select!`/`join!`) must
+        // update its waker cleanly without tripping the third-holder assertion, and dropping
+        // it must clear the waiter slot so a subsequent waiter can queue.
+        {
+            let mut waiter = std::pin::pin!(lock.lock());
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(lock.waiter.borrow().is_none());
+
+        let mut waiter2 = std::pin::pin!(lock.lock());
+        assert!(waiter2.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        assert!(waiter2.as_mut().poll(&mut cx).is_ready());
     }
 }

@@ -260,17 +260,8 @@ pub fn pin_burst_pages(min: usize, max: usize, pages_per_class: usize) -> Vec<Ve
     pins
 }
 
-/// Restore the previous burst page counts and full TCP and UDP receive prefault.
-pub(crate) fn full_transport_reserve() -> bool {
-    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FULL.get_or_init(|| {
-        std::env::var_os("HJ_TRANSPORT_RESERVE").as_deref() == Some(std::ffi::OsStr::new("full"))
-    })
-}
-
 /// Normal TLS carries the largest mix of short-lived buffers. Preserve its
-/// original pins. The plain HTTP and QUIC workers keep two pages per class
-/// unless the server is configured for the original full reserve.
+/// original pins. The plain HTTP and QUIC workers keep two pages per class.
 pub(crate) enum Transport {
     Plain,
     Tls,
@@ -278,12 +269,8 @@ pub(crate) enum Transport {
 }
 
 pub(crate) fn worker_burst_pins(transport: Transport) -> Vec<Vec<u8>> {
-    let full = full_transport_reserve();
     let (small, large) = match transport {
-        Transport::Tls if full => (4, 4),
         Transport::Tls => (4, 2),
-        Transport::Plain if full => (4, 4),
-        Transport::Quic if full => (8, 4),
         Transport::Plain | Transport::Quic => (2, 1),
     };
     let mut pins = pin_burst_pages(64, 10 * 1024, small);

@@ -29,13 +29,6 @@ pub(crate) static MOVED: AtomicU64 = AtomicU64::new(0);
 /// Sockets taken back from a worker that closed while this worker's own inbox was full.
 pub(crate) static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// `HJ_ACCEPT_SPREAD=0` leaves every connection on the worker that accepted it.
-fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("HJ_ACCEPT_SPREAD").is_none_or(|v| v != "0"));
-    *ON
-}
-
 #[derive(Clone)]
 struct Seat {
     load: Arc<Load>,
@@ -107,7 +100,7 @@ pub(super) struct Moved {
 
 /// The places of `workers` workers, or none when connections stay where they are accepted.
 pub(super) fn places(workers: usize, steered: bool) -> Vec<Option<Place>> {
-    if workers < 2 || steered || !enabled() {
+    if workers < 2 || steered {
         return (0..workers).map(|_| None).collect();
     }
     let seats: Arc<[Seat]> = (0..workers)
@@ -234,10 +227,13 @@ mod tests {
 
     async fn accepted() -> (monoio::net::TcpStream, SocketAddr, monoio::net::TcpStream) {
         let listener = monoio::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = monoio::net::TcpStream::connect(listener.local_addr().unwrap());
-        let (client, served) = monoio::join!(client, listener.accept());
-        let (stream, peer) = served.unwrap();
-        (stream, peer, client.unwrap())
+        // First, so that a client that cannot connect fails the test and does not leave it
+        // waiting in accept.
+        let client = monoio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        (stream, peer, client)
     }
 
     fn live(place: &Place) -> Vec<usize> {

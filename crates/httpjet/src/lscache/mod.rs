@@ -50,8 +50,6 @@ mod hit;
 pub(crate) mod publication;
 mod singleflight;
 
-pub(crate) use hit::PageHitSharedKey;
-
 pub use singleflight::{
     Enter, InflightLeader, InflightRegistry, RefreshRegistry, RefreshStart, identity_tag,
 };
@@ -1028,7 +1026,6 @@ pub(crate) fn record_response_memo_counters(
     count: u64,
 ) {
     store.record_hits(count);
-    store.shadow_hit(key_hash);
     record_hit_sightings(admission, key_hash, count);
     metrics.pagecache_lookup.record_result_n(2, 0, count);
     if let Some(counter) =
@@ -1038,32 +1035,14 @@ pub(crate) fn record_response_memo_counters(
     }
 }
 
-/// Consolidated response extension for page-cache hits. Combines the
-/// shared-header key, public-scope marker, and finalized-response memo
-/// metadata into a single `Response::extensions_mut()` slot so on-core
-/// page-cache hits pay at most one `Box<dyn Any>` insertion instead of three.
+/// Response extension of a page-cache hit: the entry it was built from and the
+/// finalized-response memo metadata, in one slot so an on-core hit pays at most
+/// one `Box<dyn Any>` insertion.
 #[derive(Clone)]
 pub(crate) struct PageHitMeta {
-    pub shared_key: Option<PageHitSharedKey>,
-    pub is_public_hit: bool,
+    /// Set on a status-200 GET once the lookup holds the entry's `Arc`.
+    pub entry: Option<std::sync::Weak<CachedResponse>>,
     pub public_memo: Option<PublicResponseMemo>,
-}
-
-impl PageHitMeta {
-    pub(crate) fn from_shared_key(key: PageHitSharedKey) -> Self {
-        Self {
-            shared_key: Some(key),
-            is_public_hit: false,
-            public_memo: None,
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn is_public_page_hit(resp: &Response) -> bool {
-    resp.extensions()
-        .get::<PageHitMeta>()
-        .is_some_and(|meta| meta.is_public_hit)
 }
 
 #[inline]
@@ -1085,42 +1064,12 @@ pub(crate) fn public_response_memo(resp: &Response) -> Option<&PublicResponseMem
     }
 }
 
+/// The entry a page-cache hit was built from, while it is still alive.
 #[inline]
-pub(crate) fn page_hit_shared_key(resp: &Response) -> Option<&PageHitSharedKey> {
-    if let Some(key) = resp
-        .extensions()
+pub(crate) fn page_hit_entry(resp: &Response) -> Option<Arc<CachedResponse>> {
+    resp.extensions()
         .get::<PageHitMeta>()
-        .and_then(|meta| meta.shared_key.as_ref())
-    {
-        return Some(key);
-    }
-    #[cfg(test)]
-    {
-        resp.extensions().get::<PageHitSharedKey>()
-    }
-    #[cfg(not(test))]
-    {
-        None
-    }
-}
-
-#[inline]
-pub(crate) fn take_page_hit_shared_key(resp: &mut Response) -> Option<PageHitSharedKey> {
-    if let Some(key) = resp
-        .extensions_mut()
-        .get_mut::<PageHitMeta>()
-        .and_then(|meta| meta.shared_key.take())
-    {
-        return Some(key);
-    }
-    #[cfg(test)]
-    {
-        resp.extensions_mut().remove::<PageHitSharedKey>()
-    }
-    #[cfg(not(test))]
-    {
-        None
-    }
+        .and_then(|meta| meta.entry.as_ref()?.upgrade())
 }
 
 /// Fresh public selection that may be retained by the finalized-response memo.
@@ -1601,7 +1550,7 @@ fn lookup(
             false,
         );
     } else if method == Method::GET
-        && hit::compact_zstd_enabled()
+        && hit::COMPACT_ZSTD
         && accept_encoding.accepts(Encoding::Zstd)
         && matches!(entry.scope, hj_pagecache::PageScope::Public)
         && entry.status == 200
@@ -1694,12 +1643,10 @@ fn lookup(
                     None
                 };
                 if let Some(meta) = resp.extensions_mut().get_mut::<PageHitMeta>() {
-                    meta.is_public_hit = true;
                     meta.public_memo = public_memo;
                 } else {
                     resp.extensions_mut().insert(PageHitMeta {
-                        shared_key: None,
-                        is_public_hit: true,
+                        entry: None,
                         public_memo,
                     });
                 }
@@ -1750,7 +1697,6 @@ fn record_fast_path_hit(
     mode: LookupMode,
     key_hash: u64,
 ) {
-    store.shadow_hit(key_hash);
     if mode == LookupMode::FastPath {
         store.record_hit();
         record_hit_sightings(&state.page_cache_admission, key_hash, 1);
@@ -1849,7 +1795,7 @@ fn build_hit_response_with_successor_retry(
         || stored_file_body(store, candidate, Some(&snapshot_failures)),
     ) {
         store.settle_body_read_failures(snapshot_failures, false);
-        return Some(pin_shared_key(response, entry));
+        return Some(pin_hit_entry(response, entry));
     }
 
     // Remove a genuinely broken current version, but never a replacement
@@ -1899,16 +1845,12 @@ fn build_hit_response_with_successor_retry(
         // snapshot is still current; another enrichment remains untouched.
         store.invalidate_entry_if_current(key, entry);
     }
-    response.map(|response| pin_shared_key(response, entry))
+    response.map(|response| pin_hit_entry(response, entry))
 }
 
-fn pin_shared_key(mut response: Response, entry: &Arc<CachedResponse>) -> Response {
-    if let Some(key) = response
-        .extensions_mut()
-        .get_mut::<PageHitMeta>()
-        .and_then(|meta| meta.shared_key.as_mut())
-    {
-        key.entry = Some(Arc::downgrade(entry));
+fn pin_hit_entry(mut response: Response, entry: &Arc<CachedResponse>) -> Response {
+    if let Some(meta) = response.extensions_mut().get_mut::<PageHitMeta>() {
+        meta.entry = Some(Arc::downgrade(entry));
     }
     response
 }
@@ -2055,7 +1997,6 @@ impl CodecJob {
                     accept_encoding,
                     capsule_shell,
                     at_rest_zstd,
-                    !matches!(entry.scope, hj_pagecache::PageScope::Public),
                 );
                 // The store only uses `derive_len` for an InMem body (a file-tier body
                 // keeps its tmpfs identity), so skip the verify decode everywhere else.
@@ -2141,15 +2082,7 @@ impl CodecJob {
                     return;
                 };
                 let input_len = bytes.len();
-                let cpu = store.shadow().map(|_| thread_ns());
                 let encoded = dict.encode(&bytes);
-                let encoding_ns = cpu.map(|n| thread_ns().saturating_sub(n));
-                if let Some(ns) = encoding_ns {
-                    // A single encode can cover multiple destinations. Count its CPU once.
-                    if let [target] = targets.as_slice() {
-                        store.shadow_encoding(target.key_hash, target.stored_at, ns);
-                    }
-                }
                 task_metrics
                     .input_bytes
                     .fetch_add(input_len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2313,7 +2246,7 @@ fn maybe_spawn_variant_fill(
             at_rest_zstd,
         },
     );
-    if admitted == RefreshStart::Started && hit::compact_zstd_enabled() {
+    if admitted == RefreshStart::Started && hit::COMPACT_ZSTD {
         ORDINARY_VARIANT_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -2409,6 +2342,26 @@ struct FinalizeTarget {
     stored_at: Instant,
 }
 
+/// Why a body can never clear the savings gate: an image or archive, or a tiny body such as
+/// a cached redirect's empty one. Both the store and the hit-path retry leave it as it is.
+fn finalize_skip(state: &ServerState, body_len: usize, content_type: &str) -> Option<DictSkip> {
+    if (body_len as u64) < hj_compress::DEFAULT_MIN_SIZE {
+        Some(DictSkip::TooSmall)
+    } else if !state.compress.is_compressible_type(content_type) {
+        Some(DictSkip::ContentType)
+    } else {
+        None
+    }
+}
+
+fn dict_metrics(state: &ServerState, vhost: &str) -> Arc<crate::state::DictRecompressMetrics> {
+    state
+        .page_cache_dict_metrics
+        .entry(vhost.to_owned())
+        .or_default()
+        .clone()
+}
+
 /// Dict-compress stored identity entries on the bounded background pool. Every target holds
 /// the SAME body (a capsule render is stored under its dedicated key and its public mirror),
 /// so the body is encoded once and swapped into each target that is still current. An
@@ -2421,7 +2374,6 @@ fn spawn_finalize(
     state: &Arc<ServerState>,
     targets: Vec<FinalizeTarget>,
     body: FinalizeBody,
-    content_type: &str,
     vhost: String,
     dict: Arc<hj_compress::PageDict>,
 ) {
@@ -2431,33 +2383,7 @@ fn spawn_finalize(
     let Some(store) = state.page_cache.clone() else {
         return;
     };
-    let metrics = state
-        .page_cache_dict_metrics
-        .entry(vhost.clone())
-        .or_insert_with(|| Arc::new(crate::state::DictRecompressMetrics::default()))
-        .clone();
-    // Bodies that can't clear the savings gate — an image or archive, or a tiny body such as
-    // a cached redirect's empty one — skip the encode (and the pool slot) outright, marked so
-    // the hit-path retry doesn't queue them again.
-    let body_len = match &body {
-        FinalizeBody::Ready(bytes) => bytes.len(),
-        FinalizeBody::Resident(entry) => entry.body.len(),
-    };
-    let ineligible = if (body_len as u64) < hj_compress::DEFAULT_MIN_SIZE {
-        Some(DictSkip::TooSmall)
-    } else if !state.compress.is_compressible_type(content_type) {
-        Some(DictSkip::ContentType)
-    } else {
-        None
-    };
-    if let Some(why) = ineligible {
-        let marked = targets
-            .iter()
-            .filter(|t| store.mark_dict_compression_attempted(&t.key, &t.identity, t.stored_at))
-            .count();
-        metrics.skip(why, marked as u64);
-        return;
-    }
+    let metrics = dict_metrics(state, &vhost);
     let registry = state.page_cache_dict_fill.clone();
     let warn_vhost = vhost;
     let task_metrics = metrics.clone();
@@ -2528,7 +2454,10 @@ fn maybe_spawn_finalize(
     key_hash: u64,
     entry: &Arc<CachedResponse>,
 ) {
-    if entry.dict_gen != 0 || entry.dict_compression_attempted() {
+    if entry.dict_gen != 0
+        || entry.dict_compression_attempted()
+        || finalize_skip(state, entry.body.len(), stored_content_type(&entry.headers)).is_some()
+    {
         return;
     }
     let vhost = ctx.vhost_name.to_ascii_lowercase();
@@ -2544,7 +2473,6 @@ fn maybe_spawn_finalize(
             stored_at: entry.stored_at,
         }],
         FinalizeBody::Resident(entry.clone()),
-        stored_content_type(&entry.headers),
         vhost,
         dict,
     );
@@ -2604,11 +2532,14 @@ fn spawn_store_finalize(
     let Some(dict) = store_dict(state, &vhost) else {
         return;
     };
+    if let Some(why) = finalize_skip(state, body.len(), content_type) {
+        dict_metrics(state, &vhost).skip(why, targets.len() as u64);
+        return;
+    }
     spawn_finalize(
         state,
         targets,
         FinalizeBody::Ready(body.clone()),
-        content_type,
         vhost,
         dict,
     );
@@ -5117,7 +5048,6 @@ async fn store_reply(
             .and_then(|l| l.observed_tag(key_hash))
             .filter(|_| {
                 second_sighting
-                    && early_fill_cutoff()
                     && state.extensions.is_empty()
                     && publication::anonymous(cc, &parts.headers)
             });
@@ -5126,7 +5056,6 @@ async fn store_reply(
         // the bytes already read cannot pass the current admission bar.
         let too_large = second_sighting
             && state.extensions.is_empty()
-            && early_fill_cutoff()
             && !leader.as_ref().is_some_and(|l| l.waiter_count() != 0)
             && parts
                 .extensions
@@ -5213,7 +5142,6 @@ async fn store_reply(
         let demand = state.page_cache_admission.estimate(key_hash);
         let admit_limit = admissible_len(demand, admit_base);
         let chunks = (second_sighting
-            && early_fill_cutoff()
             && !commit
                 .leader
                 .as_ref()
@@ -5241,11 +5169,7 @@ async fn store_reply(
             ));
             let possible =
                 usize::try_from(admit_limit.min(cfg.max_obj_bytes)).unwrap_or(usize::MAX);
-            if second_sighting
-                && min <= hj_core::BODY_BUF_CAP
-                && possible > hj_core::BODY_BUF_CAP
-                && reuse_large_fills()
-            {
+            if second_sighting && min <= hj_core::BODY_BUF_CAP && possible > hj_core::BODY_BUF_CAP {
                 // The recent average includes completed stores only.
                 // Rejected large objects can otherwise force a fresh
                 // realloc across the small-pool boundary on every read.
@@ -5334,8 +5258,6 @@ async fn store_reply(
     // several sightings to meet its size-weighted bar. The private tier and the dedicated
     // capsule entry store without that bar, so they still collect.
     let mut admitted_key: Option<StoreKey> = None;
-    let exact_body = matches!(&body,Body::File(f) if f.range.is_none() && f.cached.is_none())
-        && !parts.headers.contains_key(CONTENT_ENCODING);
     if let (Body::File(f), Some(len)) = (&body, known_len)
         && f.cached.is_none()
         && matches!(scope, PageScope::Public)
@@ -5687,45 +5609,24 @@ async fn store_reply(
                     body: bytes.clone(),
                     content_type: content_type.to_owned(),
                     esi_template,
-                    _leader: leader.take_if(|l| !l.buffered_only()),
+                    _leader: leader.take(),
                 }));
             } else {
-                if let Some(l) = leader.as_ref().filter(|l| !l.buffered_only()) {
+                if let Some(l) = leader.as_ref() {
                     let extra = l.waiter_count().min(4);
                     for _ in 0..extra {
                         state.page_cache_admission.record(entry.key_hash);
                     }
                 }
-                let queue = (state.publications.supports(bytes.len()) || store.shadow().is_some())
-                    && leader.is_some()
-                    && !esi_template
-                    && capsule_control.is_none()
-                    && state.extensions.is_empty()
-                    && parts
-                        .extensions
-                        .get::<hj_core::trailers::ForwardTrailers>()
-                        .is_none()
-                    && publication::anonymous(cc, &parts.headers);
                 // Nothing later in the request may look for the entry or wait on its flight:
                 // no template assembly, extension or second entry of the same render.
                 let after_reply = may_defer
-                    && !queue
-                    && status == 200
                     && store.has_disk()
                     && !esi_template
                     && !(capsule_control.is_some() && state.xf_capsule.dedicated_store)
                     && state.extensions.is_empty()
-                    && leader.as_ref().is_none_or(|l| !l.buffered_only())
                     && after_reply::available();
-                let handoff = if queue {
-                    Handoff::Queue(publication::Offer {
-                        leader,
-                        submitted: &mut submitted,
-                        vhost: &ctx.vhost_name,
-                        content_type,
-                        exact_body,
-                    })
-                } else if after_reply {
+                let handoff = if after_reply {
                     Handoff::AfterReply {
                         leader,
                         submitted: &mut submitted,
@@ -5739,7 +5640,7 @@ async fn store_reply(
                     state,
                     store,
                     entry,
-                    &bytes,
+                    FillIdentity::Full(&bytes),
                     build_headers,
                     if inline_at_rest {
                         AtRest::Inline(&parts)
@@ -5802,6 +5703,8 @@ async fn store_reply(
     Response::from_parts(parts, Body::Full(bytes))
 }
 
+const ERROR_PREFIX: usize = 8192;
+
 /// A XenForo soft-error page served as HTTP 200. XenForo renders its error reply through the
 /// `error` content template (`\XF\Mvc\Renderer\Html::renderErrors` → `public:error`), and the
 /// page container emits `data-template="<contentTemplate>"` in the opening `<html>` tag — so an
@@ -5825,9 +5728,8 @@ fn is_xf_error_body(status: u16, content_type: &str, body: &[u8]) -> bool {
     if !content_type.contains("text/html") {
         return false;
     }
-    const SCAN: usize = 8192;
     const MARKER: &[u8] = b"data-template=\"error\"";
-    let head = body.get(..SCAN).unwrap_or(body);
+    let head = body.get(..ERROR_PREFIX).unwrap_or(body);
     memchr::memmem::find(head, MARKER).is_some()
 }
 
@@ -5887,7 +5789,7 @@ impl InspectedCacheFill {
             state,
             store,
             fill.entry,
-            &fill.body,
+            FillIdentity::Full(&fill.body),
             || fill.headers,
             AtRest::Background,
             &mut None,
@@ -5922,8 +5824,6 @@ enum AtRest<'a> {
 enum Handoff<'a> {
     /// The caller, before it returns.
     Now,
-    /// The bounded background writers, as far as they accept it.
-    Queue(publication::Offer<'a>),
     /// The same thread, once the reply has been handed to the transport.
     AfterReply {
         leader: &'a mut Option<InflightLeader>,
@@ -5933,22 +5833,91 @@ enum Handoff<'a> {
     },
 }
 
-/// Read only around synchronous encoding on the same thread.
-fn thread_ns() -> u64 {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    (t.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(t.tv_nsec as u64)
+/// A segmented identity may be used only for an already completed, eligible
+/// compressed stream. The bytes stay owned by the pump through publication.
+#[derive(Clone, Copy)]
+enum FillIdentity<'a> {
+    Full(&'a Bytes),
+    Segments(&'a fill_chunks::Chunks, &'a [u8]),
 }
 
-/// Admit and store `entry` with `bytes` as its body. Only build headers after
+impl<'a> FillIdentity<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Full(data) => data.len(),
+            Self::Segments(chunks, tail) => chunks.len() + tail.len(),
+        }
+    }
+
+    fn full(self) -> Option<&'a Bytes> {
+        match self {
+            Self::Full(data) => Some(data),
+            Self::Segments(..) => None,
+        }
+    }
+
+    fn validator(self, status: u16) -> Option<HeaderValue> {
+        match self {
+            Self::Full(bytes) => synthesized_etag(status, bytes),
+            Self::Segments(chunks, tail) if (200..300).contains(&status) => {
+                let tag = hit::segmented_etag(chunks.slices().chain(std::iter::once(tail)));
+                HeaderValue::from_maybe_shared(Bytes::from(tag)).ok()
+            }
+            Self::Segments(..) => None,
+        }
+    }
+
+    fn refused(self, status: u16, content_type: &str) -> bool {
+        if self.len() == 0 && hit::body_required(status) {
+            return true;
+        }
+        match self {
+            Self::Full(bytes) => is_xf_error_body(status, content_type, bytes),
+            Self::Segments(chunks, tail) => {
+                let first = chunks.slices().next().unwrap_or(tail);
+                if first.len() >= ERROR_PREFIX || first.len() == self.len() {
+                    return is_xf_error_body(status, content_type, first);
+                }
+                // The marker can straddle any frame boundary in the prefix.
+                segmented_error_prefix(status, content_type, chunks, tail)
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn segmented_error_prefix(
+    status: u16,
+    content_type: &str,
+    chunks: &fill_chunks::Chunks,
+    tail: &[u8],
+) -> bool {
+    let mut prefix = [0; ERROR_PREFIX];
+    let mut out = prefix.as_mut_slice();
+    for piece in chunks.slices().chain(std::iter::once(tail)) {
+        let n = out.len().min(piece.len());
+        let (head, rest) = out.split_at_mut(n);
+        head.copy_from_slice(piece.split_at(n).0);
+        out = rest;
+        if out.is_empty() {
+            break;
+        }
+    }
+    is_xf_error_body(status, content_type, &prefix)
+}
+
+fn worth_storing(encoded: usize, identity: usize) -> bool {
+    encoded <= identity.saturating_sub(identity / 8)
+}
+
+/// Admit and store `entry` with the original identity length. Only build headers after
 /// admission. A fill handed off takes responsibility for its own finalization.
 #[allow(clippy::too_many_arguments)]
 fn store_admitted(
     state: &Arc<ServerState>,
     store: &hj_pagecache::PageStore,
     mut entry: PendingEntry,
-    bytes: &Bytes,
+    identity: FillIdentity<'_>,
     headers: impl FnOnce() -> Vec<(HeaderName, HeaderValue)>,
     at_rest: AtRest<'_>,
     pre_encoded: &mut Option<Bytes>,
@@ -5977,7 +5946,7 @@ fn store_admitted(
         }
         PageScope::Public => {
             state.page_cache_admission.estimate(entry.key_hash)
-                >= admission_threshold(entry.admit_base, bytes.len() as u64)
+                >= admission_threshold(entry.admit_base, identity.len() as u64)
         }
     };
     // A streamed body can take the entire remaining lifetime to arrive.
@@ -5985,11 +5954,6 @@ fn store_admitted(
         && entry
             .freshness_origin
             .is_none_or(|origin| origin.elapsed() < entry.ttl);
-    let mut decision = match &handoff {
-        Handoff::Queue(offer) if admitted => offer.demand(state, &entry),
-        _ => None,
-    };
-    let admitted = admitted && !decision.is_some_and(|d| d.refuse);
     state.telemetry.record_cache_admission(admitted);
     recorder.observe(Phase::Eligibility, sampled);
     if !admitted {
@@ -6015,30 +5979,26 @@ fn store_admitted(
     // the same codec and level independently of how the cache stores the body.
     let inline = matches!(&at_rest, AtRest::Inline(_));
     let encoding = sampled.filter(|_| inline).map(|_| Instant::now());
-    let cpu = (inline && decision.is_some_and(|d| d.opportunity)).then(thread_ns);
     let encoded = match at_rest {
         AtRest::Background => None,
-        AtRest::Inline(parts) => state.compress.encode_zstd_fill(parts, bytes),
+        AtRest::Inline(parts) => state.compress.encode_zstd_fill(parts, identity.full()?),
         AtRest::Streamed(encoded) => Some(encoded),
     };
     recorder.observe(Phase::Encoding, encoding);
-    if let (Some(start), Some(d)) = (cpu, decision.as_mut()) {
-        d.encoding_ns = thread_ns().saturating_sub(start);
-    }
     let (body, dict_gen) = match encoded {
-        Some(c) if c.len() <= bytes.len().saturating_sub(bytes.len() / 8) => {
+        Some(c) if worth_storing(c.len(), identity.len()) => {
             *pre_encoded = Some(c.clone());
             (PageBody::InMem(c), hj_compress::PLAIN_GENERATION)
         }
         Some(c)
             if inline
-                && bytes.len() as u64 >= state.compress.min_size()
+                && identity.len() as u64 >= state.compress.min_size()
                 && state.compress.stored_encodable(&headers) =>
         {
             *pre_encoded = Some(c);
-            (PageBody::InMem(bytes.clone()), 0)
+            (PageBody::InMem(identity.full()?.clone()), 0)
         }
-        _ => (PageBody::InMem(bytes.clone()), 0),
+        _ => (PageBody::InMem(identity.full()?.clone()), 0),
     };
     // (PC2-lazy) Store the entry IDENTITY-ONLY (no precompressed serve variant) — variant
     // precompression is deferred to the first cache HIT (`spawn_variant_fill`), so that CPU
@@ -6065,53 +6025,39 @@ fn store_admitted(
         swr: entry.swr,
         sie: entry.sie,
     };
-    let (response, fallback_generation) = match handoff {
-        Handoff::Queue(offer)
-            if recorder.supports(response.body.len())
-                && store.has_disk()
-                && offer.eligible(&entry) =>
-        {
-            let response = offer.submit(state, &entry, response, !inline, sampled, decision)?;
-            (response, Some(state.generation))
-        }
-        Handoff::AfterReply {
-            leader,
-            submitted,
-            vhost,
-            content_type,
-        } => {
-            let Some(hold) = recorder.hold() else {
-                return commit_entry(state, store, entry, response, None, sampled, decision);
-            };
-            let render = store.begin_render(entry.render_epoch);
-            let leader = leader.take();
-            let finalize =
-                (!inline).then(|| (vhost.to_owned(), content_type.to_owned(), bytes.clone()));
-            let state = state.clone();
-            *submitted = true;
-            after_reply::defer(move || {
-                if let Some(store) = state.page_cache.as_ref()
-                    && let Some(target) =
-                        commit_entry(&state, store, entry, response, None, sampled, decision)
-                    && let Some((vhost, content_type, body)) = finalize
-                {
-                    spawn_store_finalize(&state, &vhost, vec![target], &body, &content_type);
-                }
-                drop((leader, render, hold));
-            });
-            return None;
-        }
-        Handoff::Queue(_) | Handoff::Now => (response, None),
-    };
-    commit_entry(
-        state,
-        store,
-        entry,
-        response,
-        fallback_generation,
-        sampled,
-        decision,
-    )
+    if let Handoff::AfterReply {
+        leader,
+        submitted,
+        vhost,
+        content_type,
+    } = handoff
+        && let Some(hold) = recorder.hold()
+    {
+        let render = store.begin_render(entry.render_epoch);
+        let leader = leader.take();
+        let finalize = if inline {
+            None
+        } else {
+            Some((
+                vhost.to_owned(),
+                content_type.to_owned(),
+                identity.full()?.clone(),
+            ))
+        };
+        let state = state.clone();
+        *submitted = true;
+        after_reply::defer(move || {
+            if let Some(store) = state.page_cache.as_ref()
+                && let Some(target) = commit_entry(&state, store, entry, response, sampled)
+                && let Some((vhost, content_type, body)) = finalize
+            {
+                spawn_store_finalize(&state, &vhost, vec![target], &body, &content_type);
+            }
+            drop((leader, render, hold));
+        });
+        return None;
+    }
+    commit_entry(state, store, entry, response, sampled)
 }
 
 /// Write and publish an admitted entry, then withdraw it if its session ended or its vary
@@ -6121,9 +6067,7 @@ fn commit_entry(
     store: &hj_pagecache::PageStore,
     entry: PendingEntry,
     response: CachedResponse,
-    fallback_generation: Option<u64>,
     sampled: Option<Instant>,
-    decision: Option<hj_pagecache::shadow::Decision>,
 ) -> Option<FinalizeTarget> {
     use publication::Phase;
     let recorder = &state.publications;
@@ -6133,17 +6077,12 @@ fn commit_entry(
         PageScope::Public => None,
     };
     let mut timing = sampled.map(|_| hj_pagecache::store::StoreTiming::default());
-    let stored = store.store_with_options_ref(
+    let stored = store.store_observed(
         entry.key_hash,
         &entry.key,
         response,
         entry.render_epoch,
-        hj_pagecache::store::StoreOptions {
-            ticket: None,
-            fallback_generation,
-            timing: timing.as_mut(),
-            decision,
-        },
+        timing.as_mut(),
     );
     if let Some(t) = timing {
         recorder.disk(t);
@@ -6215,7 +6154,7 @@ struct FillCommit {
 
 impl FillCommit {
     /// `encoded` is the zstd stream the fill sent, when it made the egress encode itself.
-    fn store(self, bytes: Bytes, encoded: Option<Bytes>, copied: usize) {
+    fn store(self, identity: FillIdentity<'_>, encoded: Option<Bytes>, copied: usize) {
         let FillCommit {
             state,
             entry,
@@ -6226,12 +6165,10 @@ impl FillCommit {
             _render,
         } = self;
         if let Some(store) = state.page_cache.as_ref() {
-            if (bytes.is_empty() && hit::body_required(entry.status))
-                || is_xf_error_body(entry.status, &content_type, &bytes)
-            {
+            if identity.refused(entry.status, &content_type) {
                 tracing::warn!(
                     status = entry.status,
-                    empty = bytes.is_empty(),
+                    empty = identity.len() == 0,
                     "page-cache: refusing to store empty/error streamed body"
                 );
                 note_fill_end(FillEnd::RefusedBody, copied);
@@ -6245,11 +6182,11 @@ impl FillCommit {
                     &state,
                     store,
                     entry,
-                    &bytes,
+                    identity,
                     || {
                         let mut headers = headers;
                         if !headers.iter().any(|(name, _)| name == ETAG)
-                            && let Some(value) = synthesized_etag(status, &bytes)
+                            && let Some(value) = identity.validator(status)
                         {
                             headers.push((ETAG, value));
                         }
@@ -6261,17 +6198,17 @@ impl FillCommit {
                 );
                 if let Some(target) = stored {
                     fill_chunks::STORED
-                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_add(identity.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     state
                         .metrics
                         .pagecache_stream_fill_stores
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if background {
+                    if background && let Some(bytes) = identity.full() {
                         spawn_store_finalize(
                             &state,
                             &vhost_name,
                             vec![target],
-                            &bytes,
+                            bytes,
                             &content_type,
                         );
                     }
@@ -6303,11 +6240,6 @@ const FILL_HINT_MAX: usize = 4 * 1024 * 1024;
 /// prod allocator's immediate purge, ~1,000 per fill for a 2 MB page).
 static FILL_BIG_BUFS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 const FILL_BIG_BUFS_KEEP: usize = 2;
-
-fn reuse_large_fills() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("HJ_FILL_GROWTH").is_none_or(|v| v != "0"))
-}
 
 /// Take only an existing cleared spare. Prefer the smallest buffer covering
 /// the target, or the largest partial fit. Never block on another fill, take
@@ -6518,10 +6450,6 @@ struct FillCopy {
     recheck: Option<AdmitRecheck>,
 }
 
-fn early_fill_cutoff() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HJ_FILL_ADMIT_ABANDON").is_none_or(|v| v != "0"))
-}
 impl FillCopy {
     fn len(&self) -> usize {
         self.buf.len() + self.chunks.as_ref().map_or(0, |c| c.len())
@@ -6545,9 +6473,8 @@ impl FillCopy {
     }
 
     /// False once the body is larger than the URL's sightings can admit at commit.
-    /// Kill switch: env `HJ_FILL_ADMIT_ABANDON=0` (read once) copies to the end as before.
     fn admissible(&mut self, len: u64) -> bool {
-        if len < self.admit_limit || !early_fill_cutoff() {
+        if len < self.admit_limit {
             return true;
         }
         if let Some(r) = self.recheck.take() {
@@ -6775,6 +6702,20 @@ struct FillPump {
     queue: Arc<FillQueue>,
 }
 
+fn publish_segments() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("HJ_PUBLISH_SEGMENTS").is_some_and(|value| value == "1")
+    });
+    *ON
+}
+
+fn compact_wire(mut wire: Vec<u8>) -> Bytes {
+    if wire.capacity() > wire.len().saturating_mul(2) {
+        wire.shrink_to_fit();
+    }
+    Bytes::from(wire)
+}
+
 impl FillPump {
     fn abandon(&mut self, why: FillEnd) {
         if let Some(commit) = self.commit.take()
@@ -6853,6 +6794,26 @@ impl FillPump {
                 let retained = chunks.retained();
                 let copied = chunks.copied() + tail.len();
                 fill_chunks::RETAINED.fetch_add(retained as u64, Relaxed);
+                if publish_segments()
+                    && lease.is_some()
+                    && encoded
+                        .as_ref()
+                        .is_some_and(|wire| worth_storing(wire.len(), len))
+                {
+                    // The wire frame already wins the regular store decision.
+                    // Preserve the admission, purge and validator paths while
+                    // avoiding the temporary second identity allocation.
+                    drop(copy);
+                    fill_chunks::UNJOINED.fetch_add(len as u64, Relaxed);
+                    fill_chunks::COPIED.fetch_add(copied as u64, Relaxed);
+                    commit.store(
+                        FillIdentity::Segments(&chunks, &tail),
+                        encoded.map(compact_wire),
+                        copied,
+                    );
+                    drop((chunks, tail, lease));
+                    return;
+                }
                 let Some(joined) = lease
                     .as_mut()
                     .and_then(|l| chunks.finish(tail, encoded_charge, l))
@@ -6870,13 +6831,8 @@ impl FillPump {
             (bytes, copied, lease)
         };
         commit.store(
-            bytes,
-            encoded.map(|mut v| {
-                if v.capacity() > v.len().saturating_mul(2) {
-                    v.shrink_to_fit();
-                }
-                Bytes::from(v)
-            }),
+            FillIdentity::Full(&bytes),
+            encoded.map(compact_wire),
             copied,
         );
         drop(lease);
@@ -7215,37 +7171,14 @@ const COLLECT_DEFAULT_CAPACITY: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 fn read_resident_fill(file: &hj_core::FileBody, buf: &mut Vec<u8>) -> bool {
     const LIMIT: u64 = 64 * 1024;
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let Some(fd) = file.file.as_ref() else {
         return false;
     };
-    if file.range.is_some()
-        || !(1..=LIMIT).contains(&file.len)
-        || !*ENABLED
-            .get_or_init(|| std::env::var_os("HJ_FILE_FILL_NOWAIT").is_none_or(|v| v != "0"))
-    {
+    if file.range.is_some() || !(1..=LIMIT).contains(&file.len) {
         return false;
     }
     let len = file.len as usize;
-    buf.clear();
-    if buf.capacity() < len {
-        *buf = Vec::with_capacity(len);
-    }
-    use std::os::fd::AsRawFd;
-    let iov = libc::iovec {
-        iov_base: buf.spare_capacity_mut().as_mut_ptr().cast(),
-        iov_len: len,
-    };
-    // SAFETY: `fd` is a valid open file descriptor and `buf` has at least `len`
-    // bytes of writable spare capacity; `set_len(len)` runs only when the kernel
-    // confirms all `len` bytes were written.
-    let n = unsafe { libc::preadv2(fd.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
-    if n == len as isize {
-        unsafe { buf.set_len(len) };
-        true
-    } else {
-        false
-    }
+    hj_core::read_resident(fd, buf, 0, len).is_ok_and(|read| read == Some(len))
 }
 
 async fn blocking_file_fill(

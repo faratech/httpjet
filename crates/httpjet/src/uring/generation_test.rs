@@ -472,7 +472,7 @@ async fn planned_tcp_acquisition_owns_both_endpoints_and_rolls_back_together() {
     drop(coordinator);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
 
 async fn verify_certificate_owner_replacement(state: Arc<ServerState>) {
@@ -950,7 +950,7 @@ async fn http_candidate_replacement(
     drop(closed);
     coordinator.finish_shutdown();
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1016,7 +1016,7 @@ async fn bridge_uses_request_snapshot_across_application_publication() {
     assert_eq!(body.as_ref(), b"after publication");
     drop(bridge);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1042,7 +1042,8 @@ async fn quic_owner_survives_trust_publication_and_requires_matching_policy() {
         "http".into(),
         pipeline_admission(holder.clone()),
     );
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // A test that binds its port again has an address of its own, so no other test takes the port.
+    let socket = std::net::UdpSocket::bind("127.0.0.3:0").unwrap();
     let address = socket.local_addr().unwrap();
     let mut initial_tls = (*FixtureTls::new(false).server).clone();
     initial_tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -1130,7 +1131,7 @@ async fn quic_owner_survives_trust_publication_and_requires_matching_policy() {
     let rebound = std::net::UdpSocket::bind(address).unwrap();
     drop(rebound);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
 
 #[tokio::test]
@@ -1309,5 +1310,5 @@ async fn live_quic_reload_pins_established_and_updates_fresh_connections() {
 
     drop(group);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }

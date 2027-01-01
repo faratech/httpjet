@@ -127,10 +127,9 @@ async fn empty_get_has_no_body() {
 }
 
 /// (Tier 2) h2:// and h2s:// targets parse with the right scheme, transport,
-/// and http2 flag, and their pool keys never collide with the h1 target on the
-/// same host:port.
+/// and http2 flag.
 #[test]
-fn h2_targets_parse_and_pool_separately_from_h1() {
+fn h2_targets_parse_with_their_protocol() {
     use hj_proxy::ProxyTarget;
 
     let h2 = ProxyTarget::parse_url("h2://10.0.0.9:9000/api").unwrap();
@@ -151,11 +150,6 @@ fn h2_targets_parse_and_pool_separately_from_h1() {
 
     let h1 = ProxyTarget::parse_url("http://10.0.0.9:9000/api").unwrap();
     assert!(!h1.http2);
-    assert_ne!(
-        h2.pool_key(),
-        h1.pool_key(),
-        "h1 and h2 upstreams on the same host:port must not share a pool entry"
-    );
 
     // The unix: form stays h1 (h2 marker unsupported there).
     assert!(ProxyTarget::parse_url("unix:/tmp/x.sock|/p").unwrap().http2 == false);

@@ -520,21 +520,13 @@ async fn a_files_scoped_realm_is_enforced_ahead_of_a_cache_hit() {
     );
     std::fs::write(root.join("secret.txt"), b"secret").unwrap();
     let store = Arc::new(hj_pagecache::PageStore::new(Default::default()));
-    let state = build_state_inner(
-        root,
-        vec![],
-        vec![],
-        true,
-        Some(store.clone()),
-        None,
-        |_| {},
-    );
+    let state = build_state_inner(root, vec![], vec![], true, Some(store), None, |_| {});
     // An authorised reader primes whatever the cache will take.
     for _ in 0..4 {
         assert_eq!(status(&state, "/secret.txt", Some(ADMIN)).await, 200);
     }
     assert!(
-        store.entry_count() > 0,
+        state.static_cache.entry_count() > 0,
         "the file was cached, so a hit is possible"
     );
     for _ in 0..3 {
@@ -674,4 +666,141 @@ async fn unlisted_user_is_hashed_and_charged_like_a_failure() {
         "a client over its failure budget is refused before any hash"
     );
     std::fs::remove_dir_all(root).ok();
+}
+
+/// Answers to requests for `/x.txt` that are all sent at the same moment, one for each
+/// client address.
+async fn statuses_at_once(
+    state: &Arc<ServerState>,
+    clients: impl Iterator<Item = IpAddr>,
+    credentials: &str,
+) -> Vec<u16> {
+    let answers: Vec<_> = clients
+        .map(|client| {
+            tokio::spawn(handle(
+                state.clone(),
+                LISTENER,
+                client,
+                SocketAddr::from(([127, 0, 0, 1], 80)),
+                40000,
+                false,
+                false,
+                false,
+                None,
+                Proto::Http1,
+                None,
+                request("/x.txt", Some(credentials)),
+            ))
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for answer in answers {
+        statuses.push(answer.await.unwrap().status().as_u16());
+    }
+    statuses
+}
+
+fn bcrypt_fixture(tag: &str, cost: u32) -> PathBuf {
+    let root = fixture(
+        tag,
+        "AuthType Basic\nAuthUserFile users\nRequire valid-user\n",
+    );
+    let hash = bcrypt::hash("password", cost).unwrap();
+    std::fs::write(root.join("users"), format!("Admin:{hash}\n")).unwrap();
+    std::fs::write(root.join("x.txt"), b"x").unwrap();
+    root
+}
+
+/// A browser sends the login with every script, style and picture of a page, over one
+/// connection at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_with_many_parts_gets_all_of_them() {
+    let root = bcrypt_fixture("auth_many_parts", 6);
+    let state = build_state_htaccess(root.clone());
+    let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let statuses = statuses_at_once(&state, std::iter::repeat_n(client, 100), ADMIN).await;
+    assert_eq!(statuses, [200; 100]);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visitors_who_log_in_at_the_same_moment_all_get_in() {
+    let root = bcrypt_fixture("auth_many_visitors", 7);
+    let state = build_state_htaccess(root.clone());
+    let clients = (1..=40).map(|n| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)));
+    let statuses = statuses_at_once(&state, clients, ADMIN).await;
+    assert_eq!(statuses, [200; 40]);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A login that was checked a moment ago ends with the password, with the user and with the
+/// user's place in the realm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_password_or_user_list_counts_at_once() {
+    let root = bcrypt_fixture("auth_changed_password", 4);
+    let state = build_state_htaccess(root.clone());
+    for _ in 0..2 {
+        assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 200);
+    }
+    let users = std::fs::read(root.join("users")).unwrap();
+    let other = bcrypt::hash("other", 4).unwrap();
+    std::fs::write(root.join("users"), format!("Admin:{other}\n")).unwrap();
+    assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 401);
+    std::fs::write(root.join("users"), &users).unwrap();
+    assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 200);
+    std::fs::write(root.join("users"), format!("Visitor:{other}\n")).unwrap();
+    assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 401);
+    std::fs::write(root.join("users"), &users).unwrap();
+    assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 200);
+    let rules = "AuthType Basic\nAuthUserFile users\nRequire user Visitor\n";
+    std::fs::write(root.join(".htaccess"), rules).unwrap();
+    let mut next = build_state_htaccess(root.clone());
+    Arc::get_mut(&mut next).unwrap().login_checks = state.login_checks.clone();
+    let state = next;
+    assert_eq!(status(&state, "/x.txt", Some(ADMIN)).await, 401);
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Without a free descriptor nobody can say whether a password is right. That is a server
+/// error for both kinds of protected folder, also for a login that was good a moment ago,
+/// and it is over as soon as files can be opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_file_without_a_free_descriptor_is_a_server_error() {
+    if crate::uring::tests::ran_in_child(
+        "pipeline::e2e::scoped_auth_tests::a_password_file_without_a_free_descriptor_is_a_server_error",
+    ) {
+        return;
+    }
+    let root = temp_root("auth_no_descriptors");
+    for dir in ["realm", "rule"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("x.txt"), b"x").unwrap();
+    }
+    let hash = bcrypt::hash("password", 4).unwrap();
+    let users = root.join("users");
+    std::fs::write(&users, format!("Admin:{hash}\n")).unwrap();
+    let rules = "AuthType Basic\nAuthUserFile users\nRequire valid-user\n";
+    std::fs::write(root.join("realm/.htaccess"), rules).unwrap();
+    let state = build_state_inner(root.clone(), vec![], vec![], true, None, None, |server| {
+        let vhost = server.vhosts.get_mut(VHOST).unwrap().config.as_mut();
+        let vhost = Arc::make_mut(vhost.unwrap());
+        vhost.basic_auth = vec![hj_config::BasicAuthConfig {
+            path_prefix: "/rule/".into(),
+            exclude_prefixes: Vec::new(),
+            realm: "rule".into(),
+            users: Vec::new(),
+            htpasswd_file: Some(users),
+        }];
+    });
+    for known in [false, true] {
+        for path in ["/realm/x.txt", "/rule/x.txt"] {
+            assert_eq!(status(&state, path, None).await, 401, "{path}");
+            let held = crate::uring::tests::leave_descriptors(0);
+            let without = status(&state, path, Some(ADMIN)).await;
+            drop(held);
+            assert_eq!(without, 503, "{path}, known: {known}");
+            assert_eq!(status(&state, path, Some(ADMIN)).await, 200, "{path}");
+        }
+    }
+    remove_root(root);
 }

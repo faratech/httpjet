@@ -20,13 +20,15 @@ server source; `proxy_protocol_parse` has reviewed seeds carrying the v2 signatu
 
 Four targets assert behaviour rather than only the absence of a crash:
 
-- `h2_frames` drives the whole HTTP/2 server (`hj_h2::server::serve`) over an in-memory
-  pipe with a paused clock. What the server writes back must be whole frames, on client
-  streams only, with nothing sent on a stream it already ended.
+- `h2_frames` drives the whole HTTP/2 connection loop the server runs in production
+  (`hj_h2::server::serve_local`, on monoio) over an in-memory pipe, and needs a kernel with
+  io_uring. The connection must end once the client has closed its side. What the server
+  writes back must be whole frames, on client streams only, with nothing sent on a stream it
+  already ended.
 - `lsapi_packet_stream` runs the production LSAPI packet reader through a seam compiled
   only with `--cfg fuzzing` (`hj_lsapi::handler::fuzz_read_packets`). The packets must
-  not depend on how the bytes were split across reads and must equal what `LsapiCodec`
-  decodes.
+  not depend on how the bytes were split across reads and must equal what a second
+  decoder, kept in the target, finds in the same bytes.
 - `fastcgi_records` checks that records parsed from the whole input equal records parsed
   byte by byte, and that a parsed STDOUT record survives an encode/parse round trip.
 - `pagecache_container` takes a whole page-cache container file and runs the boot scan's

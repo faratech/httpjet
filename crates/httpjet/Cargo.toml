@@ -21,10 +21,9 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 # Default-OFF so plain `cargo build`/CI stays lean; the PGO/prod build opts in
 # with `--features profiling`. Zero runtime cost until the endpoint is hit.
 profiling = ["dep:pprof"]
-experimental-h2-scheduling = ["hj-h2/experimental-h2-scheduling"]
 # Wrap the global allocator to COUNT allocation calls (h2 alloc-reduction campaign
 # measurement harness). Read/reset via the loopback /__alloc-count route. Default-OFF
-# (one Relaxed atomic per alloc); measurement builds only, never PGO/prod.
+# with optional allocation lifetime samples. Measurement builds only, never PGO/prod.
 allocount = []
 # Kernel-TLS egress on the monoio TLS path (STAGED, build-gated and runtime-policy-gated).
 # The prod/PGO binary is built WITHOUT this, so its extra dep tree (ktls-sys/nix) and the
@@ -49,7 +48,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 sha2 = { workspace = true }
 hmac = { workspace = true }
 base64 = "0.23"
-bcrypt = "0.19"
 subtle = "2.6"
 serde = { workspace = true }
 serde_json = "1"
@@ -121,8 +119,8 @@ zstd = { workspace = true }
 hj-pagecache = { workspace = true }
 hj-log = { workspace = true }
 hj-tls = { workspace = true }
-# The native HTTP/2 stack, with its monoio `serve_local` path (the io_uring h2 transport).
-hj-h2 = { workspace = true, features = ["monoio"] }
+# The native HTTP/2 stack (the io_uring h2 transport).
+hj-h2 = { workspace = true }
 # (#313) Hash-first probe for the rewrite-outcome cache.
 rustc-hash = { workspace = true }
 async-trait = { workspace = true }
@@ -150,6 +148,7 @@ tracing-subscriber = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
+bcrypt = "0.19"
 hyper = { workspace = true, features = ["server"] }
 # Ephemeral certificates for isolated TLS/QUIC tests; reuse the AWS-LC provider.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }

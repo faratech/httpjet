@@ -21,6 +21,7 @@ mod buffered_work;
 mod config_root;
 mod config_transaction;
 mod doctor;
+mod env_names;
 mod extensions;
 mod listener_plan;
 mod lscache;
@@ -187,57 +188,57 @@ struct LsphpReloadArgs {
 }
 
 fn h3_udp_settings(
-    engine: Option<uring::h3::H3EngineMode>,
     gso: Option<uring::h3::GsoSegments>,
     batch: Option<uring::h3::SendBatch>,
 ) -> (uring::h3::GsoSegments, uring::h3::SendBatch) {
-    use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
+    use uring::h3::{GsoSegments, SendBatch};
 
-    let defaults = match (engine, std::env::consts::ARCH) {
-        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "x86_64") => {
-            (GsoSegments::FortyEight, SendBatch::Sixteen)
-        }
-        (None | Some(H3EngineMode::Auto | H3EngineMode::Accelerated), "aarch64") => {
-            (GsoSegments::ThirtyTwo, SendBatch::Four)
-        }
+    let defaults = match std::env::consts::ARCH {
+        "x86_64" => (GsoSegments::FortyEight, SendBatch::Sixteen),
+        "aarch64" => (GsoSegments::ThirtyTwo, SendBatch::Four),
         _ => (GsoSegments::Ten, SendBatch::One),
     };
     (gso.unwrap_or(defaults.0), batch.unwrap_or(defaults.1))
 }
 
 #[test]
-fn h3_udp_settings_keep_legacy_and_independent_operator_overrides() {
-    use uring::h3::{GsoSegments as G, H3EngineMode as Mode, SendBatch as B};
+fn h3_udp_settings_follow_the_architecture_and_each_flag_on_its_own() {
+    use uring::h3::{GsoSegments as G, SendBatch as B};
 
     let defaults = match std::env::consts::ARCH {
         "x86_64" => (G::FortyEight, B::Sixteen),
         "aarch64" => (G::ThirtyTwo, B::Four),
         _ => (G::Ten, B::One),
     };
-    assert_eq!(h3_udp_settings(None, None, None), defaults);
+    assert_eq!(h3_udp_settings(None, None), defaults);
+    assert_eq!(h3_udp_settings(Some(G::Ten), None), (G::Ten, defaults.1));
+    assert_eq!(h3_udp_settings(None, Some(B::One)), (defaults.0, B::One));
     assert_eq!(
-        h3_udp_settings(Some(Mode::Legacy), None, None),
-        (G::Ten, B::One)
+        h3_udp_settings(None, Some(B::Eight)),
+        (defaults.0, B::Eight)
     );
-    for mode in [Mode::Auto, Mode::Accelerated] {
-        assert_eq!(h3_udp_settings(Some(mode), None, None), defaults);
-        assert_eq!(
-            h3_udp_settings(Some(mode), Some(G::Ten), None),
-            (G::Ten, defaults.1)
-        );
-        assert_eq!(
-            h3_udp_settings(Some(mode), None, Some(B::One)),
-            (defaults.0, B::One)
-        );
-        assert_eq!(
-            h3_udp_settings(Some(mode), None, Some(B::Eight)),
-            (defaults.0, B::Eight)
-        );
-        assert_eq!(
-            h3_udp_settings(Some(mode), Some(G::Twenty), Some(B::One)),
-            (G::Twenty, B::One)
-        );
-    }
+    assert_eq!(
+        h3_udp_settings(Some(G::Twenty), Some(B::One)),
+        (G::Twenty, B::One)
+    );
+
+    // The help names the same numbers.
+    use clap::{CommandFactory, ValueEnum};
+    let mut cli = Cli::command();
+    let serve = cli.find_subcommand_mut("serve").unwrap();
+    let help = |flag: &str| {
+        let arg = serve.get_arguments().find(|a| a.get_long() == Some(flag));
+        arg.unwrap().get_help().unwrap().to_string()
+    };
+    let name = |value: clap::builder::PossibleValue| value.get_name().to_owned();
+    let gso = name(defaults.0.to_possible_value().unwrap());
+    let batch = name(defaults.1.to_possible_value().unwrap());
+    let arch = match std::env::consts::ARCH {
+        arch @ ("x86_64" | "aarch64") => arch,
+        _ => "others",
+    };
+    assert!(help("h3-gso-segments").contains(&format!("{gso} on {arch}")));
+    assert!(help("h3-send-batch").contains(&format!("{batch} on {arch}")));
 }
 
 #[derive(Parser, Debug)]
@@ -287,16 +288,14 @@ struct ServeArgs {
     /// one-byte indexes instead of literals. Default 4096 (the RFC default); at most 65536.
     #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(0..=65536))]
     h2_header_table_size: u32,
-    /// HTTP/3 request engine (default: auto). Auto and accelerated use the
-    /// shared on-core cache path with bridge fallback. Legacy always bridges.
-    #[arg(long, value_enum)]
-    h3_engine: Option<uring::h3::H3EngineMode>,
-    /// HTTP/3 GSO segment cap. Explicit accelerated and auto modes default to
-    /// 48 on x86_64 and 20 on aarch64. All other configurations default to 10.
+    /// Has no effect: HTTP/3 always uses the shared on-core path with bridge fallback.
+    /// Accepted so that existing unit files keep working.
+    #[arg(long, value_parser = ["auto", "accelerated", "legacy"])]
+    h3_engine: Option<String>,
+    /// HTTP/3 GSO segment cap (default: 48 on x86_64, 32 on aarch64, 10 on others).
     #[arg(long, value_enum)]
     h3_gso_segments: Option<uring::h3::GsoSegments>,
-    /// UDP messages per send syscall. Explicit accelerated and auto modes
-    /// default to 16 on x86_64 and 4 on aarch64. All other configurations use 1.
+    /// UDP messages per send syscall (default: 16 on x86_64, 4 on aarch64, 1 on others).
     #[arg(long, value_enum)]
     h3_send_batch: Option<uring::h3::SendBatch>,
     /// Request an ACK from supporting HTTP/3 peers after more than N
@@ -354,14 +353,9 @@ struct ServeArgs {
     /// required.
     #[arg(long)]
     tls_kx_classical: bool,
-    /// (#330) io_uring ring setup for the per-core transport runtimes.
-    /// `coop` (default) = COOP_TASKRUN + SUBMIT_ALL. With the default response memo
-    /// it measured +28% RPS / -27% CPU per cookieless H2 cache hit on x86
-    /// (2026-11-07); alone it was neutral on aarch64. `legacy` = flagless rings;
-    /// `defer` (+SINGLE_ISSUER + DEFER_TASKRUN) measured ~-2% on the GCE guest.
-    /// Ring size always stays default — ring memory is memlock-charged and bigger
-    /// rings under the prod unit's LimitMEMLOCK bankrupt late runtimes (2026-08-27
-    /// crash-loop). Unsupported flags fall back to plain rings per-thread with a warning.
+    /// Accepted for compatibility: every ring is set up as `coop` (COOP_TASKRUN +
+    /// SUBMIT_ALL), and `legacy` and `defer` have no effect. A kernel that rejects
+    /// those flags gets plain rings, with a warning.
     #[arg(long, default_value = "coop", value_parser = ["legacy", "coop", "defer"])]
     uring_ring: String,
     /// (#334) Disable multishot accept: submit one accept SQE per connection
@@ -370,15 +364,13 @@ struct ServeArgs {
     no_multishot_accept: bool,
     /// (#349) Disable the finished-response memo on the on-core static fast
     /// path (default ON; per-thread, 1 s TTL, byte-identity-gated — see
-    /// `pipeline::fast_memo`). Env `HJ_FAST_MEMO=0` is equivalent.
+    /// `pipeline::fast_memo`).
     #[arg(long)]
     no_fast_memo: bool,
     /// Bridge a cookieless request early when the page cache cannot answer the path
     /// and the static branch would decline. `scripts` checks configured script
     /// suffixes. `on` also checks route-shaped paths. `off` disables early bridging.
-    /// `shadow` counts predictions without bridging. By default x86_64 and
-    /// AArch64 check script suffixes on all protocols.
-    /// Env `HJ_FAST_EARLY_BRIDGE` is equivalent.
+    /// By default x86_64 and AArch64 check script suffixes on all protocols.
     #[arg(long)]
     fast_early_bridge: Option<String>,
     /// (Tier 1.1) Per-client-IP request throttle: max requests per client IP per
@@ -524,12 +516,10 @@ struct ServeArgs {
     #[arg(long, default_value_t = 50)]
     php_slow_threshold_ms: u64,
     /// (ops2/resilience) Total request processing deadline in milliseconds. When
-    /// exceeded, the handler closes the connection (504); in OWNED/spawn mode the
-    /// monitor also kills+restarts the worker (Tier-2). Under --lsphp-external (prod)
-    /// there is no monitor in this process, so only the Tier-1 504 applies — a wedged
-    /// worker is NOT auto-reclaimed here. 0 = no deadline (matches the LiteSpeed XML
+    /// exceeded, the handler closes the connection (504). The worker is not killed: it
+    /// notices on its next write. 0 = no deadline (matches the LiteSpeed XML
     /// `maxProcessTime` 0-means-unlimited convention). Absent ⇒ the XML value if
-    /// present, else no deadline. Must be conservative: too low kills slow renders.
+    /// present, else no deadline. Must be conservative: too low cuts off slow renders.
     #[arg(long)]
     php_max_process_time_ms: Option<u64>,
     /// (obs) Echo the per-request correlation id (also in the access/error/php-slow
@@ -626,8 +616,9 @@ struct PageCacheArgs {
     /// RAM budget (bytes) for the in-process index: entry metadata + precompressed
     /// variants + any in-RAM body. With --page-cache-store-path, persisted (tmpfs)
     /// bodies do NOT count here — they are bounded by --page-cache-disk-mem instead —
-    /// so this should be sized for metadata, not body bytes. Without a file tier it
-    /// is the whole body budget, as before. Default 128 MiB.
+    /// so this should be sized for metadata, not body bytes. Without a file tier page
+    /// bodies count here too, and static files are cached in RAM apart from pages, in
+    /// at most as much again. Default 128 MiB.
     #[arg(long = "page-cache-mem", default_value_t = 128 * 1024 * 1024)]
     mem: u64,
     /// tmpfs file-tier footprint budget (bytes) for --page-cache-store-path: the disk
@@ -658,7 +649,8 @@ struct PageCacheArgs {
     integrity_required: bool,
     /// Byte cap of the in-RAM hot tier in front of the file store (zero-syscall
     /// zero-copy serves for the hottest bodies). Only meaningful with
-    /// --page-cache-store-path. Default 192 MiB.
+    /// --page-cache-store-path. Default 192 MiB. Static files are cached in RAM
+    /// apart from pages, in at most as much again.
     #[arg(long = "page-cache-hot-mem", default_value_t = 192 * 1024 * 1024)]
     hot_mem: u64,
     /// (dedup) Path to a shared zstd dictionary used to store cached bodies far smaller. CMS pages
@@ -1282,9 +1274,6 @@ fn parse_opt_in_status(spec: &str) -> Result<Vec<u16>, String> {
 /// `.pc` files it finds anywhere under its root.
 const DEFAULT_PAGE_CACHE_STORE_PATH: &str = "/dev/shm/jetcache";
 const PAGE_CACHE_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
-/// Level of the dictionary-less page-cache codec. Its bodies arrive already encoded for
-/// egress (`--page-cache-egress-at-rest-vhosts`), so it only ever decodes.
-const PLAIN_AT_REST_LEVEL: i32 = 3;
 pub(crate) const RUNTIME_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// The runtime the request pipeline and its blocking work run on. Built before any serving
@@ -1444,10 +1433,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     let mut cfg = hj_config::load(root)?;
     apply_php_bin(&mut cfg, args.php_bin.as_deref());
 
-    let (gso_segments, send_batch) =
-        h3_udp_settings(args.h3_engine, args.h3_gso_segments, args.h3_send_batch);
-    let h3_engine = args.h3_engine.unwrap_or_default();
-    uring::h3::configure_engine_mode(h3_engine);
+    let (gso_segments, send_batch) = h3_udp_settings(args.h3_gso_segments, args.h3_send_batch);
     uring::h3::configure_gso_segments(gso_segments);
     uring::h3::configure_ack_frequency(args.h3_ack_eliciting_threshold, args.h3_max_ack_delay_us);
     uring::h3::configure_congestion_controller(args.h3_cc);
@@ -1463,7 +1449,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
     uring::h3::configure_send_batch(send_batch);
     tracing::info!(segments = ?gso_segments, batch = ?send_batch, "HTTP/3 GSO segment limit selected");
 
-    tracing::info!(engine = ?h3_engine, "HTTP/3 request engine selected");
+    if args.h3_engine.as_deref() == Some("legacy") {
+        tracing::warn!("--h3-engine legacy has no effect; HTTP/3 requests use the on-core path");
+    }
 
     uring::configure_trusted_proxy_idle(
         args.trusted_proxy_idle_secs,
@@ -1488,18 +1476,17 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         tracing::info!("--no-multishot-accept: single-shot accept SQE per connection");
     }
 
-    let early_bridge_override = std::env::var("HJ_FAST_EARLY_BRIDGE").ok();
-    let early_bridge_mode = match early_bridge_override
-        .as_deref()
-        .or(args.fast_early_bridge.as_deref())
-    {
+    let early_bridge_mode = match args.fast_early_bridge.as_deref() {
         Some(mode) => pipeline::early_bridge::Mode::parse(mode).ok_or_else(|| {
-            anyhow::anyhow!(
-                "--fast-early-bridge: expected off, shadow, scripts or on, got {mode:?}"
-            )
+            anyhow::anyhow!("--fast-early-bridge: expected off, scripts or on, got {mode:?}")
         })?,
         None => pipeline::early_bridge::Mode::default_for(std::env::consts::ARCH),
     };
+    if let Some(mode) = &args.fast_early_bridge
+        && mode.trim().eq_ignore_ascii_case("shadow")
+    {
+        tracing::warn!("--fast-early-bridge shadow has no effect; the early bridge is off");
+    }
     pipeline::early_bridge::DEFAULT_MODE.store(
         early_bridge_mode as u8,
         std::sync::atomic::Ordering::Relaxed,
@@ -1508,23 +1495,15 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         tracing::info!(mode = ?early_bridge_mode, "fast early bridge enabled (--fast-early-bridge)");
     }
 
-    if std::env::var_os("HJ_MEMO_ADMISSION").is_some_and(|v| v == "0") {
-        pipeline::fast_memo::PRESSURE_ADMISSION.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-    if args.no_fast_memo || std::env::var("HJ_FAST_MEMO").is_ok_and(|v| v == "0") {
+    if args.no_fast_memo {
         pipeline::fast_memo::ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!("fast_memo disabled (--no-fast-memo / HJ_FAST_MEMO=0)");
+        tracing::info!("fast_memo disabled (--no-fast-memo)");
     }
 
-    let ring_mode = match args.uring_ring.as_str() {
-        "legacy" => uring::RING_LEGACY,
-        "defer" => uring::RING_DEFER,
-        _ => uring::RING_COOP,
-    };
-    uring::RING_MODE.store(ring_mode, std::sync::atomic::Ordering::Relaxed);
-    if ring_mode != uring::RING_COOP {
-        tracing::info!(mode = %args.uring_ring, "--uring-ring: non-default ring setup selected");
+    if args.uring_ring != "coop" {
+        tracing::warn!(mode = %args.uring_ring, "--uring-ring has no effect; every ring is set up as coop");
     }
+    env_names::warn_about_unread();
 
     // Local-test override: relax the mandatory client-cert check so TLS can be
     // tested locally without a Cloudflare-issued client cert.
@@ -1777,18 +1756,6 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     Some(ms) => Some(Duration::from_millis(ms)),
                     None => php.max_process_time,
                 };
-                // The Tier-2 kill (monitor-driven worker SIGKILL + restart) only exists in
-                // OWNED/spawn mode: external mode has no monitor in this process, so a wedged
-                // worker producing no output is never reclaimed here. Warn so the operator knows
-                // the flag gives Tier-1 (504) only under --lsphp-external (#138).
-                if max_process_time.is_some() && lsphp_external.is_some() {
-                    tracing::warn!(
-                        "--php-max-process-time-ms with --lsphp-external enforces only the Tier-1 \
-                         504 deadline in this process; the Tier-2 hung-worker kill/restart lives in \
-                         the separate `httpjet lsphp` pool and does not fire for wedged workers"
-                    );
-                }
-
                 let registry = if lsphp_external.is_some() {
                     let registry = hj_lsapi::LsapiRegistry::new_external(
                         sup_cfg,
@@ -1850,6 +1817,9 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
         if let Some(bad) = opt_in_303_prefixes.iter().find(|p| !p.starts_with('/')) {
             anyhow::bail!("--page-cache-303-prefixes: {bad:?} must start with '/'");
         }
+        // The dictionary-less codec of `--page-cache-egress-at-rest-vhosts` encodes the pages that
+        // no client has had encoded for egress yet, so it uses the level egress would.
+        let plain_level = server.tuning.zstd_level as i32;
         let page_cache_dicts: Arc<hj_compress::PageDictRegistry> = if args.page_cache.enabled {
             let fallback = if !args.page_cache.dict.trim().is_empty() {
                 load_page_dict(
@@ -1878,10 +1848,10 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
             }
             Arc::new(
                 hj_compress::PageDictRegistry::new(by_vhost, fallback)
-                    .with_plain(PLAIN_AT_REST_LEVEL),
+                    .with_plain(plain_level),
             )
         } else {
-            Arc::new(hj_compress::PageDictRegistry::empty().with_plain(PLAIN_AT_REST_LEVEL))
+            Arc::new(hj_compress::PageDictRegistry::empty().with_plain(plain_level))
         };
 
         // (shared-paths) Parsed unconditionally so a malformed spec aborts startup even
@@ -1911,7 +1881,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     tracing::warn!(error = %e, "jetcache integrity key unavailable; persisted containers run WITHOUT integrity tags");
                 }
             }
-            let static_caps = hj_cache::CacheCaps::from_tuning(&server.tuning);
+            let static_caps = hj_cache::StaticCaps::from_tuning(&server.tuning);
             let store_cfg = hj_pagecache::StoreConfig {
                 response_memo: !args.page_cache.no_response_memo,
                 max_mem_bytes: args.page_cache.mem,
@@ -1920,7 +1890,8 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                 hot_mem_bytes: args.page_cache.hot_mem,
                 expected_dict_gens: page_cache_dicts.all_generations(),
                 max_obj_bytes: PAGE_CACHE_MAX_OBJECT_BYTES,
-                max_static_obj_bytes: static_caps.max_mmap_file,
+                max_static_obj_bytes: static_caps.max_object,
+                shard_mem_bytes: 0,
                 default_public_ttl: std::time::Duration::from_secs(cc.default_ttl_secs as u64),
                 default_private_ttl: std::time::Duration::from_secs(
                     cc.default_private_ttl_secs as u64,
@@ -2364,6 +2335,7 @@ fn serve(root: &std::path::Path, args: ServeArgs) -> anyhow::Result<()> {
                     .page_cache
                     .mem
                     .saturating_add(args.page_cache.hot_mem)
+                    .saturating_add(state.static_cache.config().max_mem_bytes)
                     / (1024 * 1024)
                     + 512;
                 args.mimalloc_trim_threshold_mib.max(floor_mib)
@@ -3891,11 +3863,6 @@ fn lint_native_middleware(cfg: &hj_config::ServerConfig) -> Vec<NativeMiddleware
         let Some(vh) = decl.config.as_ref() else {
             continue;
         };
-        let is_bcrypt = |hash: &str| {
-            ["$2a$", "$2b$", "$2y$"]
-                .iter()
-                .any(|scheme| hash.starts_with(scheme))
-        };
         for ba in &vh.basic_auth {
             if let Some(ref p) = ba.htpasswd_file {
                 match std::fs::File::open(p).and_then(hj_rewrite::auth::read_htpasswd) {
@@ -3909,7 +3876,10 @@ fn lint_native_middleware(cfg: &hj_config::ServerConfig) -> Vec<NativeMiddleware
                         ),
                     }),
                     Ok(entries) => {
-                        let refused = entries.iter().filter(|e| !is_bcrypt(&e.hash)).count();
+                        let refused = entries
+                            .iter()
+                            .filter(|e| !hj_rewrite::auth::is_bcrypt(&e.hash))
+                            .count();
                         if refused > 0 {
                             out.push(NativeMiddlewareFinding {
                                 severity: "warning",
@@ -3926,12 +3896,12 @@ fn lint_native_middleware(cfg: &hj_config::ServerConfig) -> Vec<NativeMiddleware
                 }
             }
             for (user, hash) in &ba.users {
-                if !is_bcrypt(hash) {
+                if !hj_rewrite::auth::is_bcrypt(hash) {
                     out.push(NativeMiddlewareFinding {
                         severity: "warning",
                         code: "basic_auth_non_bcrypt_hash",
                         message: format!(
-                            "vhost {name}: basic_auth ({}) user '{user}' does not look like a bcrypt hash ($2a$/$2b$/$2y$); login will fail",
+                            "vhost {name}: basic_auth ({}) user '{user}' does not look like a bcrypt hash ($2a$/$2b$/$2x$/$2y$); login will fail",
                             ba.path_prefix
                         ),
                     });
@@ -4335,6 +4305,12 @@ fn lint_unsupported_features(cfg: &hj_config::ServerConfig, root: &std::path::Pa
                             name,
                             &htaccess.display().to_string(),
                             subst,
+                        ));
+                    }
+                    if let Some(lineno) = ht.rewrite_in_section {
+                        warnings.push(format!(
+                            "vhost {name}: {}:{lineno} a RewriteRule inside <Files>, <FilesMatch> or <If> runs for every URL of the folder, not only for what the section matches; put the condition in a RewriteCond",
+                            htaccess.display()
                         ));
                     }
                     for lineno in ht.auth_warnings() {
@@ -5072,7 +5048,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_and_response_memo_default_on_and_stay_selectable() {
+    fn every_ring_value_still_parses_and_the_response_memo_stays_selectable() {
         let serve = |args: &[&str]| {
             let cli =
                 Cli::try_parse_from(["httpjet", "serve"].into_iter().chain(args.iter().copied()))
@@ -5085,9 +5061,11 @@ mod tests {
         let default = serve(&[]);
         assert_eq!(default.uring_ring, "coop");
         assert!(!default.page_cache.no_response_memo);
-        let legacy = serve(&["--uring-ring", "legacy"]);
-        assert_eq!(legacy.uring_ring, "legacy");
-        assert!(!legacy.page_cache.no_response_memo);
+        for mode in ["coop", "legacy", "defer"] {
+            let args = serve(&["--uring-ring", mode]);
+            assert_eq!(args.uring_ring, mode);
+            assert!(!args.page_cache.no_response_memo);
+        }
         assert!(
             serve(&["--no-page-cache-response-memo"])
                 .page_cache
@@ -5096,36 +5074,16 @@ mod tests {
     }
 
     #[test]
-    fn h3_cli_defaults_to_auto_without_udp_tuning_and_accepts_legacy() {
-        use uring::h3::{GsoSegments, H3EngineMode, SendBatch};
-
-        let auto_defaults = match std::env::consts::ARCH {
-            "x86_64" => (GsoSegments::FortyEight, SendBatch::Sixteen),
-            "aarch64" => (GsoSegments::ThirtyTwo, SendBatch::Four),
-            _ => (GsoSegments::Ten, SendBatch::One),
-        };
-        for (flags, expected_mode, expected_udp) in [
-            (None, None, auto_defaults),
-            (
-                Some("--h3-engine=legacy"),
-                Some(H3EngineMode::Legacy),
-                (GsoSegments::Ten, SendBatch::One),
-            ),
-        ] {
-            let cli = Cli::try_parse_from(["httpjet", "serve"].into_iter().chain(flags)).unwrap();
+    fn every_old_h3_engine_value_still_parses() {
+        for value in ["auto", "accelerated", "legacy"] {
+            let flag = format!("--h3-engine={value}");
+            let cli = Cli::try_parse_from(["httpjet", "serve", &flag]).unwrap();
             let Some(Command::Serve(args)) = cli.command else {
                 panic!("expected serve command");
             };
-            assert_eq!(args.h3_engine, expected_mode);
-            assert_eq!(
-                args.h3_engine.unwrap_or_default(),
-                expected_mode.unwrap_or(H3EngineMode::Auto),
-            );
-            assert_eq!(
-                h3_udp_settings(args.h3_engine, args.h3_gso_segments, args.h3_send_batch),
-                expected_udp,
-            );
+            assert_eq!(args.h3_engine.as_deref(), Some(value));
         }
+        assert!(Cli::try_parse_from(["httpjet", "serve", "--h3-engine=other"]).is_err());
     }
 
     #[test]
@@ -5853,41 +5811,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `check` names a `[P]` rule (docroot `.htaccess` or inline) whose upstream host
-    /// comes from a substitution; a literal upstream is not flagged.
-    #[test]
-    fn substituted_proxy_authorities_are_linted() {
-        let dir = std::env::temp_dir().join(format!("hj-p-authority-lint-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// What `check` says about a vhost with these rules.
+    fn rule_lint(htaccess: &str, inline: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("hj-rule-lint-{}", hj_core::reqid::next()));
         let doc_root = dir.join("docroot");
         std::fs::create_dir_all(&doc_root).unwrap();
         std::fs::create_dir_all(dir.join("conf")).unwrap();
         let vhost_xml = dir.join("conf/vhost.xml");
         std::fs::write(&vhost_xml, b"<vhost></vhost>").unwrap();
+        std::fs::write(doc_root.join(".htaccess"), htaccess).unwrap();
+        let mut vhost = hj_config::VHostConfig::default();
+        vhost.doc_root = doc_root.clone();
+        vhost.rewrite.auto_load_htaccess = true;
+        vhost.rewrite.enable = !inline.is_empty();
+        vhost.rewrite.rules = inline.to_string();
+        let mut cfg = hj_config::ServerConfig {
+            server_root: dir.clone(),
+            ..Default::default()
+        };
+        cfg.vhosts.insert(
+            "t.example".into(),
+            hj_config::VHostDecl {
+                name: "t.example".into(),
+                vh_root: dir.clone(),
+                config_file: vhost_xml.clone(),
+                allow_symbol_link: None,
+                restrained: false,
+                enable_script: true,
+                config: Some(Arc::new(vhost)),
+            },
+        );
+        let warnings = lint_unsupported_features(&cfg, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        warnings
+    }
+
+    /// `check` names a `[P]` rule (docroot `.htaccess` or inline) whose upstream host
+    /// comes from a substitution; a literal upstream is not flagged.
+    #[test]
+    fn substituted_proxy_authorities_are_linted() {
         let lint = |htaccess: &str, inline: &str| {
-            std::fs::write(doc_root.join(".htaccess"), htaccess).unwrap();
-            let mut vhost = hj_config::VHostConfig::default();
-            vhost.doc_root = doc_root.clone();
-            vhost.rewrite.auto_load_htaccess = true;
-            vhost.rewrite.enable = !inline.is_empty();
-            vhost.rewrite.rules = inline.to_string();
-            let mut cfg = hj_config::ServerConfig {
-                server_root: dir.clone(),
-                ..Default::default()
-            };
-            cfg.vhosts.insert(
-                "t.example".into(),
-                hj_config::VHostDecl {
-                    name: "t.example".into(),
-                    vh_root: dir.clone(),
-                    config_file: vhost_xml.clone(),
-                    allow_symbol_link: None,
-                    restrained: false,
-                    enable_script: true,
-                    config: Some(Arc::new(vhost)),
-                },
-            );
-            lint_unsupported_features(&cfg, &dir)
+            rule_lint(htaccess, inline)
                 .into_iter()
                 .any(|w| w.contains("[P] target") && w.contains("from a substitution"))
         };
@@ -5903,42 +5867,14 @@ mod tests {
             "RewriteEngine On\nRewriteRule ^p/(.*)$ http://127.0.0.1:8002/$1 [P]\n",
             "RewriteEngine On\nRewriteRule ^/m(.*)$ http://localhost:2812/$1 [P]\n"
         ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression (#603): `check` names a docroot chain whose User-Agent reads the page
     /// cache cannot fold into its key.
     #[test]
     fn unclassifiable_user_agent_reads_are_linted() {
-        let dir = std::env::temp_dir().join(format!("hj-ua-lint-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let doc_root = dir.join("docroot");
-        std::fs::create_dir_all(&doc_root).unwrap();
-        std::fs::create_dir_all(dir.join("conf")).unwrap();
-        let vhost_xml = dir.join("conf/vhost.xml");
-        std::fs::write(&vhost_xml, b"<vhost></vhost>").unwrap();
         let lint = |htaccess: &str| {
-            std::fs::write(doc_root.join(".htaccess"), htaccess).unwrap();
-            let mut vhost = hj_config::VHostConfig::default();
-            vhost.doc_root = doc_root.clone();
-            vhost.rewrite.auto_load_htaccess = true;
-            let mut cfg = hj_config::ServerConfig {
-                server_root: dir.clone(),
-                ..Default::default()
-            };
-            cfg.vhosts.insert(
-                "t.example".into(),
-                hj_config::VHostDecl {
-                    name: "t.example".into(),
-                    vh_root: dir.clone(),
-                    config_file: vhost_xml.clone(),
-                    allow_symbol_link: None,
-                    restrained: false,
-                    enable_script: true,
-                    config: Some(Arc::new(vhost)),
-                },
-            );
-            lint_unsupported_features(&cfg, &dir)
+            rule_lint(htaccess, "")
                 .into_iter()
                 .any(|w| w.contains("reads User-Agent"))
         };
@@ -5968,7 +5904,38 @@ mod tests {
             ),
             "also when the ruleset is not path-cacheable (no cache_key_vars)"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Such a rule is not limited to what the section matches (see the parser), so `check`
+    /// names its line.
+    #[test]
+    fn a_rewrite_rule_inside_a_section_is_linted() {
+        let warned = |htaccess: &str| {
+            let warnings = rule_lint(htaccess, "");
+            let found = warnings.iter().find(|w| w.contains("RewriteRule inside"));
+            found.map(|w| w.split(".htaccess:").nth(1).unwrap()[..1].to_owned())
+        };
+        let rule = "RewriteRule .* - [F]";
+        for (htaccess, line) in [
+            (
+                format!("<FilesMatch x>\nOptions -Indexes\n{rule}\n{rule}\n</FilesMatch>\n"),
+                Some("3"),
+            ),
+            (
+                format!("<Files x>\n<IfModule mod_rewrite.c>\n{rule}\n</IfModule>\n</Files>\n"),
+                Some("3"),
+            ),
+            (
+                format!("<If \"%{{REQUEST_URI}} =~ /x/\">\n{rule}\n</If>\n"),
+                Some("2"),
+            ),
+            (
+                format!("<IfModule mod_rewrite.c>\n{rule}\n</IfModule>\n<Files x>\n</Files>\n"),
+                None,
+            ),
+        ] {
+            assert_eq!(warned(&htaccess).as_deref(), line, "{htaccess}");
+        }
     }
 
     #[test]

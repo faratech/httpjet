@@ -6,23 +6,9 @@
 //! all declines retain the original request snapshot through the bridge.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::uring::bridge::{Bridge, BridgeCtx, BridgeResp};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-#[repr(u8)]
-pub(crate) enum H3EngineMode {
-    Legacy = 0,
-    Accelerated = 1,
-    #[default]
-    Auto = 2,
-}
-
-static ENGINE_MODE: AtomicU8 = AtomicU8::new(H3EngineMode::Auto as u8);
-/// `HJ_H3_ONCORE_PHP=0` sends every PHP request through the pipeline.
-static ONCORE_PHP: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("HJ_H3_ONCORE_PHP").is_none_or(|v| v != "0"));
 
 #[repr(align(64))]
 struct PaddedCounter(AtomicU64);
@@ -33,12 +19,6 @@ static ON_CORE_RESPONSES: [PaddedCounter; ENGINE_COUNTER_SHARDS] =
 static BRIDGED_REQUESTS: [PaddedCounter; ENGINE_COUNTER_SHARDS] =
     [const { PaddedCounter(AtomicU64::new(0)) }; ENGINE_COUNTER_SHARDS];
 static TELEMETRY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-
-/// Startup configuration is snapshotted by each listener generation. Existing
-/// connections keep the engine admitted with their listener and trust policy.
-pub(crate) fn configure_engine_mode(mode: H3EngineMode) {
-    ENGINE_MODE.store(mode as u8, Ordering::Relaxed);
-}
 
 pub(crate) struct H3EngineCounts {
     pub on_core_responses: u64,
@@ -80,29 +60,16 @@ fn record_bridged_request() {
 
 #[derive(Clone)]
 pub(crate) struct H3RequestEngine {
-    mode: H3EngineMode,
     listener_name: Arc<str>,
 }
 
 impl H3RequestEngine {
-    pub(super) fn allows_inline(&self) -> bool {
-        self.mode != H3EngineMode::Legacy
-    }
-
     pub(super) fn listener_name_arc(&self) -> Arc<str> {
         Arc::clone(&self.listener_name)
     }
 
-    pub(crate) fn configured(listener_name: Arc<str>) -> Self {
-        let mode = match ENGINE_MODE.load(Ordering::Relaxed) {
-            1 => H3EngineMode::Accelerated,
-            2 => H3EngineMode::Auto,
-            _ => H3EngineMode::Legacy,
-        };
-        Self {
-            mode,
-            listener_name,
-        }
+    pub(crate) fn new(listener_name: Arc<str>) -> Self {
+        Self { listener_name }
     }
 
     #[cfg(test)]
@@ -112,10 +79,11 @@ impl H3RequestEngine {
         request: hj_core::Request,
         context: BridgeCtx,
     ) -> Option<BridgeResp> {
-        self.dispatch_with_raw_qpack(bridge, request, context, None, Default::default())
+        self.dispatch_with_raw_qpack(bridge, request, context, None, Default::default(), None)
             .await
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) async fn dispatch_with_raw_qpack(
         &self,
         bridge: &Bridge,
@@ -123,6 +91,9 @@ impl H3RequestEngine {
         mut context: BridgeCtx,
         raw_qpack: Option<&[u8]>,
         stream_load: hj_h2::server::StreamLoad,
+        refuse_memo: Option<
+            &dyn Fn(&Arc<http::HeaderMap>, &bytes::Bytes) -> Option<http::StatusCode>,
+        >,
     ) -> Option<BridgeResp> {
         let trace = context
             .request_generation
@@ -130,118 +101,109 @@ impl H3RequestEngine {
             .and_then(|s| s.0.telemetry.start_path(hj_core::Proto::Http3));
         hj_core::timing::Trace::scope(trace.clone(), async move {
             let mut _open = None;
-            if self.mode != H3EngineMode::Legacy {
-                // The existing H3 bridge owns tracing roots. Preserve those roots
-                // until an on-core H3 tracing boundary is qualified independently.
-                #[cfg(feature = "otel")]
-                let telemetry_active = crate::otel::enabled();
-                #[cfg(not(feature = "otel"))]
-                let telemetry_active = false;
-                if telemetry_active {
-                    TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                } else if let Some(snapshot) = context.request_generation.as_ref() {
-                    if *ONCORE_PHP
-                        || !crate::pipeline::h3_should_early_bridge_script(
-                            &snapshot.0,
-                            &self.listener_name,
-                            &request,
-                        )
-                    {
-                        let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
-                            let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
-                                &snapshot.0,
-                                &self.listener_name,
-                                context.peer.ip(),
-                                context.is_tls,
-                                context.client_auth_requested,
-                                context.peer_unix,
-                                context.tls.as_ref(),
-                                request.method(),
-                                request.uri(),
-                                request.headers(),
-                                raw_qpack,
+            // The existing H3 bridge owns tracing roots. Preserve those roots
+            // until an on-core H3 tracing boundary is qualified independently.
+            #[cfg(feature = "otel")]
+            let telemetry_active = crate::otel::enabled();
+            #[cfg(not(feature = "otel"))]
+            let telemetry_active = false;
+            if telemetry_active {
+                TELEMETRY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(snapshot) = context.request_generation.as_ref() {
+                let skip_memo_probe = if http_body::Body::is_end_stream(request.body()) {
+                    let (memo_hit, probed_miss) = crate::pipeline::probe_borrowed_h3_memo(
+                        &snapshot.0,
+                        &self.listener_name,
+                        context.peer.ip(),
+                        context.is_tls,
+                        context.client_auth_requested,
+                        context.peer_unix,
+                        context.tls.as_ref(),
+                        request.method(),
+                        request.uri(),
+                        request.headers(),
+                        raw_qpack,
+                        refuse_memo,
+                    );
+                    if let Some((status, shared_headers, body)) = memo_hit {
+                        record_on_core_response();
+                        let refused = status != http::StatusCode::OK;
+                        let completion = trace.as_ref().map(|t| {
+                            t.ready(
+                                if refused {
+                                    None
+                                } else {
+                                    Some(body.len() as u64)
+                                },
+                                false,
+                                !refused,
                             );
-                            if let Some((shared_headers, body)) = memo_hit {
-                                record_on_core_response();
-                                let completion = trace.as_ref().map(|t| {
-                                    t.ready(Some(body.len() as u64), false, true);
-                                    t.completion()
-                                });
-                                return Some(BridgeResp {
-                                    suppress_h2_hints: false,
-                                    completion,
-                                    status: http::StatusCode::OK,
-                                    headers: http::HeaderMap::new(),
-                                    shared_headers: Some(shared_headers),
-                                    body: crate::uring::bridge::BridgeBody::Full(body),
-                                    bw_rate: None,
-                                });
+                            t.completion()
+                        });
+                        if refused {
+                            if let Some(done) = completion {
+                                done.finish(hj_core::ResponseEnd::Cancelled);
                             }
-                            probed_miss
-                        } else {
-                            false
-                        };
-                        if *ONCORE_PHP {
-                            let mut prefix = None;
-                            match super::super::CoreHandler::fast_local_for_listener(
-                                &self.listener_name,
-                                &snapshot.0,
-                                &context,
-                                &mut request,
-                                skip_memo_probe,
-                                stream_load,
-                                &mut prefix,
-                            )
-                            .await
-                            {
-                                Some(super::super::FastLocal::Response(mut response)) => {
-                                    record_on_core_response();
-                                    if let Some(t) = &trace {
-                                        t.probed();
-                                        t.attach(&mut response);
-                                    }
-                                    return bridge
-                                        .forward_fast_response(response, context.response_budget)
-                                        .await;
-                                }
-                                Some(super::super::FastLocal::Executed(resume, open)) => {
-                                    _open = Some(open);
-                                    context.prepared_prefix = prefix;
-                                    context.lsapi_resume = Some(resume);
-                                }
-                                None => {
-                                    context.prepared_prefix = prefix;
-                                }
-                            }
-                        } else
-                        // Only synchronous work runs here then: static files, page-cache and
-                        // fast-memo hits. Scripts go to the bridged Tokio pool.
-                        if let Some(mut response) =
-                            super::super::CoreHandler::fast_for_listener(
-                                &self.listener_name,
-                                &snapshot.0,
-                                &context,
-                                &request,
-                                skip_memo_probe,
-                            )
-                            .await
-                        {
-                            record_on_core_response();
-                            if let Some(t) = &trace {
-                                t.probed();
-                                t.attach(&mut response);
-                            }
-                            return bridge
-                                .forward_fast_response(response, context.response_budget)
-                                .await;
+                            return Some(BridgeResp {
+                                suppress_h2_hints: false,
+                                completion: None,
+                                status,
+                                headers: http::HeaderMap::new(),
+                                shared_headers: None,
+                                body: crate::uring::bridge::BridgeBody::Full(bytes::Bytes::new()),
+                                bw_rate: None,
+                            });
                         }
+                        return Some(BridgeResp {
+                            suppress_h2_hints: false,
+                            completion,
+                            status: http::StatusCode::OK,
+                            headers: http::HeaderMap::new(),
+                            shared_headers: Some(shared_headers),
+                            body: crate::uring::bridge::BridgeBody::Full(body),
+                            bw_rate: None,
+                        });
+                    }
+                    probed_miss
+                } else {
+                    false
+                };
+                let mut prefix = None;
+                match super::super::CoreHandler::fast_local_for_listener(
+                    &self.listener_name,
+                    &snapshot.0,
+                    &context,
+                    &mut request,
+                    skip_memo_probe,
+                    stream_load,
+                    &mut prefix,
+                )
+                .await
+                {
+                    Some(super::super::FastLocal::Response(mut response)) => {
+                        record_on_core_response();
+                        if let Some(t) = &trace {
+                            t.probed();
+                            t.attach(&mut response);
+                        }
+                        return bridge
+                            .forward_fast_response(response, context.response_budget)
+                            .await;
+                    }
+                    Some(super::super::FastLocal::Executed(resume, open)) => {
+                        _open = Some(open);
+                        context.prepared_prefix = prefix;
+                        context.lsapi_resume = Some(resume);
+                    }
+                    None => {
+                        context.prepared_prefix = prefix;
                     }
                 }
-                // A fast-path decline leaves the driver's inline poll before acquiring
-                // bridge admission or waking Tokio. The same pinned request resumes in
-                // its Monoio task with its generation, trust context and guards intact.
-                super::scheduling::defer_bridge_from_inline().await;
             }
+            // A fast-path decline leaves the driver's inline poll before acquiring
+            // bridge admission or waking Tokio. The same pinned request resumes in
+            // its Monoio task with its generation, trust context and guards intact.
+            super::scheduling::defer_bridge_from_inline().await;
             record_bridged_request();
             if let Some(t) = trace {
                 t.probed();
@@ -309,11 +271,8 @@ mod tests {
             .unwrap()
     }
 
-    fn engine(mode: H3EngineMode) -> H3RequestEngine {
-        H3RequestEngine {
-            mode,
-            listener_name: Arc::from("http"),
-        }
+    fn engine() -> H3RequestEngine {
+        H3RequestEngine::new(Arc::from("http"))
     }
 
     #[tokio::test]
@@ -325,7 +284,7 @@ mod tests {
             copy.fetch_add(1, Ordering::Relaxed);
             async { http::Response::new(hj_core::Body::Empty) }
         });
-        let response = engine(H3EngineMode::Accelerated)
+        let response = engine()
             .dispatch(&bridge, request(), fixture.context())
             .await
             .unwrap();
@@ -339,7 +298,7 @@ mod tests {
 
         // Second request hits the synchronous borrowed H3 memo fast path directly,
         // returning shared_headers with Date already stamped and zero bridge hops.
-        let warm = engine(H3EngineMode::Accelerated)
+        let warm = engine()
             .dispatch(&bridge, request(), fixture.context())
             .await
             .unwrap();
@@ -381,7 +340,7 @@ mod tests {
             http::header::RANGE,
             http::HeaderValue::from_static("bytes=1-3"),
         );
-        let response = engine(H3EngineMode::Auto)
+        let response = engine()
             .dispatch(&bridge, req, fixture.context())
             .await
             .unwrap();
@@ -393,7 +352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_mode_and_missing_snapshot_preserve_bridge_contract() {
+    async fn a_missing_snapshot_goes_through_the_bridge() {
         let fixture = Fixture::new(b"asset");
         let bridged = Arc::new(AtomicUsize::new(0));
         let copy = bridged.clone();
@@ -406,19 +365,14 @@ mod tests {
                     .unwrap()
             }
         });
-        let response = engine(H3EngineMode::Legacy)
-            .dispatch(&bridge, request(), fixture.context())
-            .await
-            .unwrap();
-        assert_eq!(response.status, http::StatusCode::ACCEPTED);
         let mut context = fixture.context();
         context.request_generation = None;
-        let response = engine(H3EngineMode::Accelerated)
+        let response = engine()
             .dispatch(&bridge, request(), context)
             .await
             .unwrap();
         assert_eq!(response.status, http::StatusCode::ACCEPTED);
-        assert_eq!(bridged.load(Ordering::Relaxed), 2);
+        assert_eq!(bridged.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -449,7 +403,10 @@ mod tests {
         let BridgeBody::Stream { mut rx, .. } = response.body else {
             panic!("event stream must not be buffered to completion");
         };
-        assert_eq!(rx.recv().await.unwrap().unwrap(), b"live event\n"[..]);
+        assert_eq!(
+            rx.recv().await.unwrap().data().unwrap(),
+            b"live event\n"[..]
+        );
         assert!(rx.recv().await.is_none());
         response
             .completion
@@ -467,24 +424,26 @@ mod tests {
         });
         let raw_qpack = b"\x00\x00\xd1\xd7\x50\x0a\x63\x61\x6e\x6f\x6e\x2e\x74\x65\x73\x74\x51\x0a\x2f\x61\x73\x73\x65\x74\x2e\x74\x78\x74";
         // 1. Cold serve populates fast_memo.
-        let _ = engine(H3EngineMode::Accelerated)
+        let _ = engine()
             .dispatch_with_raw_qpack(
                 &bridge,
                 request(),
                 fixture.context(),
                 Some(raw_qpack),
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
         // 2. Warm memo hit populates H3_RAW_MEMO_HINTS for `raw_qpack`.
-        let _ = engine(H3EngineMode::Accelerated)
+        let _ = engine()
             .dispatch_with_raw_qpack(
                 &bridge,
                 request(),
                 fixture.context(),
                 Some(raw_qpack),
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -503,14 +462,14 @@ mod tests {
             &mut |headers, body, _date_override| {
                 assert!(headers.contains_key(http::header::DATE));
                 seen = Some(body.clone());
-                true
+                200
             },
         );
         assert!(hit, "exact raw QPACK bytes must hit H3_RAW_MEMO_HINTS");
         assert_eq!(seen.as_deref(), Some(&b"raw qpack fast path"[..]));
 
-        // 4. Guard checks: different bytes, different listener, different client-cert,
-        // or declined visitor must never hit.
+        // 4. Guard checks: different bytes, a different listener or a client certificate
+        // must never hit.
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
             "http",
@@ -519,7 +478,7 @@ mod tests {
             false,
             b"\x00\x00\xd1\xd7\xc1",
             now,
-            &mut |_, _, _| true,
+            &mut |_, _, _| 200,
         ));
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
@@ -529,7 +488,7 @@ mod tests {
             false,
             raw_qpack,
             now,
-            &mut |_, _, _| true,
+            &mut |_, _, _| 200,
         ));
         assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
             &fixture.state,
@@ -539,40 +498,7 @@ mod tests {
             true,
             raw_qpack,
             now,
-            &mut |_, _, _| true,
+            &mut |_, _, _| 200,
         ));
-        assert!(!crate::pipeline::probe_borrowed_h3_raw_memo(
-            &fixture.state,
-            "http",
-            peer_ip,
-            false,
-            false,
-            raw_qpack,
-            now,
-            &mut |_, _, _| false,
-        ));
-    }
-
-    #[test]
-    fn h3_early_bridge_script_skips_uncached_php_and_keeps_static_on_core() {
-        let fixture = Fixture::new(b"static-body");
-        fixture
-            .state
-            .early_bridge
-            .set_mode(crate::pipeline::early_bridge::Mode::Scripts);
-        let php_req = http::Request::builder()
-            .version(http::Version::HTTP_3)
-            .uri("/bench.php?n=50")
-            .header(http::header::HOST, "canon.test")
-            .body(hj_core::empty_incoming())
-            .unwrap();
-        assert!(
-            crate::pipeline::h3_should_early_bridge_script(&fixture.state, "http", &php_req),
-            "uncached H3 .php request must early-bridge before on-core rewrite"
-        );
-        assert!(
-            !crate::pipeline::h3_should_early_bridge_script(&fixture.state, "http", &request()),
-            "static asset request must stay on the on-core H3 fast path"
-        );
     }
 }

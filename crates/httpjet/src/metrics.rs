@@ -292,6 +292,12 @@ async fn serve_metrics_with_limit(
             if target.split('?').next() == Some("/__alloc-count") {
                 // `?reset` mutates state — loopback peers only (defense-in-depth; read is harmless).
                 if peer_loopback && target == "/__alloc-count?reset" {
+                    #[cfg(feature = "allocount")]
+                    if std::env::var_os("HJ_PROFILE_ALLOCATIONS").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                    {
+                        crate::allocount::ownership::start();
+                    }
                     crate::allocount::ALLOC_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 let body = format!(
@@ -491,12 +497,6 @@ fn render_into(state: &ServerState, mut body: &mut String) {
         state.metrics.fast_memo_hits.load(Ordering::Relaxed),
         state.metrics.fast_memo_stores.load(Ordering::Relaxed),
         state.metrics.fast_memo_ineligible.load(Ordering::Relaxed),
-        state.metrics.prefix_memo_hits.load(Ordering::Relaxed),
-        state.metrics.prefix_memo_stores.load(Ordering::Relaxed),
-        state
-            .metrics
-            .prefix_memo_shadow_diff
-            .load(Ordering::Relaxed),
         state.metrics.fast_cookie_none.load(Ordering::Relaxed),
         state
             .metrics
@@ -518,7 +518,7 @@ fn render_into(state: &ServerState, mut body: &mut String) {
 
     append_body_budget_metrics(body, &state.body_budget);
     append_buffered_work_metrics(body, &state.buffered_work);
-    append_static_variant_metrics(body, &state.metrics);
+    append_static_cache_metrics(body, state);
     append_fast_bridge_metrics(body, &state.metrics.fast_bridge);
     append_ack_first_metrics(body);
     let _ = writeln!(
@@ -544,9 +544,8 @@ fn render_into(state: &ServerState, mut body: &mut String) {
          httpjet_tls_affinity_relaxations_total {releases}\n"
     ));
     append_pagecache_lookup_metrics(&mut body, &state.metrics.pagecache_lookup);
-    append_early_bridge_metrics(
+    append_request_path_metrics(
         &mut body,
-        &state.early_bridge,
         state
             .page_cache
             .as_ref()
@@ -637,11 +636,6 @@ httpjet_basic_auth_total{{result=\"deny\"}} {}\n",
     // Per-request telemetry (counters + latency histograms) self-renders.
     state.telemetry.render_into(&mut body);
     state.publications.render(&mut body);
-    crate::pipeline::early_route::render(&mut body);
-    crate::uring::bridge::turns::render(&mut body);
-    if let Some(shadow) = state.page_cache.as_ref().and_then(|store| store.shadow()) {
-        shadow.render(&mut body);
-    }
     append_lsapi_pool_metrics(
         &mut body,
         state
@@ -954,7 +948,14 @@ fn append_connection_metrics(out: &mut String, metrics: &crate::state::Metrics) 
          httpjet_h2_send_blocked_total{{kind=\"stream\"}} {}\n\
          # HELP httpjet_tls_cert_reload_retained_total Domains that kept their previous certificate because a reload could not load the new one.\n\
          # TYPE httpjet_tls_cert_reload_retained_total counter\n\
-         httpjet_tls_cert_reload_retained_total {}\n",
+         httpjet_tls_cert_reload_retained_total {}\n\
+         # HELP httpjet_tls_client_chain_checks_total Client certificate chains presented on an mTLS listener within its verifyDepth, by answer: memo (verified at most 60 s before) or full (checked against the CA, including refused ones).\n\
+         # TYPE httpjet_tls_client_chain_checks_total counter\n\
+         httpjet_tls_client_chain_checks_total{{answer=\"memo\"}} {}\n\
+         httpjet_tls_client_chain_checks_total{{answer=\"full\"}} {}\n\
+         # HELP httpjet_tls_client_certs_parsed_total Client certificates parsed for the SSL_CLIENT_* variables because no recent connection had the same certificate, protocol and cipher.\n\
+         # TYPE httpjet_tls_client_certs_parsed_total counter\n\
+         httpjet_tls_client_certs_parsed_total {}\n",
         crate::uring::trusted_proxy_idle_secs(),
         metrics.tls_handshakes_hello_retry.load(Ordering::Relaxed),
         hj_h2::server::send_stall_resets(),
@@ -962,6 +963,9 @@ fn append_connection_metrics(out: &mut String, metrics: &crate::state::Metrics) 
         send_blocked_conn,
         send_blocked_stream,
         hj_tls::CERT_RELOAD_RETAINED.load(Ordering::Relaxed),
+        hj_tls::CLIENT_CHAIN_MEMO_HITS.load(Ordering::Relaxed),
+        hj_tls::CLIENT_CHAIN_MEMO_MISSES.load(Ordering::Relaxed),
+        hj_tls::TLS_PARAMS_MEMO_MISSES.load(Ordering::Relaxed),
     ));
     out.push_str(
         "# HELP httpjet_h2_peer_settings_total HTTP/2 connections by the effective value of a peer SETTINGS parameter after its first SETTINGS frame (omitted = RFC default). bucket = inclusive power-of-two upper bound (<=N) or overflow (>N); non-cumulative.\n\
@@ -1126,8 +1130,14 @@ fn append_rewrite_metrics(out: &mut String, state: &ServerState) {
     metric(
         "httpjet_rewrite_outcome_misses_total",
         "counter",
-        "Rewrite-outcome cache misses (cacheable chain, evaluated and stored).",
+        "Rewrite-outcome cache misses on cacheable chains.",
         state.metrics.rewrite_outcome_misses.load(Ordering::Relaxed),
+    );
+    metric(
+        "httpjet_rewrite_outcome_deferred_total",
+        "counter",
+        "Evaluated rewrite keys deferred until another sighting in this generation.",
+        state.rewrite_outcomes.deferred(),
     );
     metric(
         "httpjet_rewrite_outcome_uncacheable_total",
@@ -1484,8 +1494,14 @@ fn append_proxy_peer_metrics(out: &mut String, peers: &[hj_proxy::PeerSnapshot])
     }
 }
 
-fn append_static_variant_metrics(out: &mut String, metrics: &crate::state::Metrics) {
+fn append_static_cache_metrics(out: &mut String, state: &ServerState) {
     use std::fmt::Write;
+    let _ = writeln!(
+        out,
+        "# HELP httpjet_static_cache_memory_bytes RAM held by cached static files and their encodings.\n# TYPE httpjet_static_cache_memory_bytes gauge\nhttpjet_static_cache_memory_bytes {}",
+        state.static_cache.stats().memory_bytes
+    );
+    let metrics = &state.metrics;
     for (name, value) in [
         ("hits", metrics.static_variant_hits.load(Ordering::Relaxed)),
         (
@@ -1615,12 +1631,11 @@ fn render_cache_entries(state: &ServerState) -> String {
     }
     let s = pc.stats();
     out.push_str(&format!(
-        "\nram: entries={} mem_bytes={} hot_bytes={} meta={} raw_meta={} decoded={} tag_keys={} tag_memberships={} tag_index_bytes={} tag_purge_tombstones={} tag_purge_floor_ms={}   disk: bytes={} / max={} ({:.0}%) evictions={} swept_expired={} missing_files={} orphan_reclaimed={} orphan_deferred={}\n",
+        "\nram: entries={} mem_bytes={} hot_bytes={} meta={} decoded={} tag_keys={} tag_memberships={} tag_index_bytes={} tag_purge_tombstones={} tag_purge_floor_ms={}   disk: bytes={} / max={} ({:.0}%) evictions={} swept_expired={} missing_files={} orphan_reclaimed={} orphan_deferred={}\n",
         s.entries,
         s.memory_bytes,
         s.hot_bytes,
-        s.meta_compressed_bytes,
-        s.meta_raw_bytes,
+        s.meta_bytes,
         s.decoded_entries,
         s.tag_keys,
         s.tag_memberships,
@@ -1694,7 +1709,14 @@ fn render_cache_entries(state: &ServerState) -> String {
 /// is a sibling route rather than folded into the Prometheus `render` (which has a
 /// strict `version=0.0.4` line format).
 fn render_mimalloc_stats() -> String {
+    #[cfg(feature = "allocount")]
+    let ownership = crate::allocount::ownership::snapshot();
     let mut out = String::with_capacity(8192);
+    #[cfg(feature = "allocount")]
+    if let Some(ownership) = ownership {
+        use std::fmt::Write;
+        let _ = writeln!(out, "allocation_profile {ownership}");
+    }
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
         for line in s.lines() {
             if line.starts_with("VmRSS:")
@@ -1791,34 +1813,12 @@ fn append_pagecache_lookup_metrics(out: &mut String, counters: &crate::lscache::
     }
 }
 
-fn append_early_bridge_metrics(
-    out: &mut String,
-    eb: &crate::pipeline::early_bridge::EarlyBridge,
-    fill_ratio: Option<f64>,
-) {
+fn append_request_path_metrics(out: &mut String, fill_ratio: Option<f64>) {
     use std::fmt::Write as _;
-    out.push_str(
-        "# HELP httpjet_fast_early_predicted_total Cookieless requests --fast-early-bridge judged unservable on-core, by reason.\n# TYPE httpjet_fast_early_predicted_total counter\n",
-    );
-    for (reason, n) in eb.predicted_snapshot() {
-        let _ = writeln!(
-            out,
-            "httpjet_fast_early_predicted_total{{reason=\"{reason}\"}} {n}"
-        );
-    }
-    out.push_str(
-        "# HELP httpjet_fast_early_forfeit_total Predicted requests the on-core path served anyway (shadow mode), by branch.\n# TYPE httpjet_fast_early_forfeit_total counter\n",
-    );
-    for (branch, n) in eb.forfeit_snapshot() {
-        let _ = writeln!(
-            out,
-            "httpjet_fast_early_forfeit_total{{branch=\"{branch}\"}} {n}"
-        );
-    }
     crate::script_memo::render(out);
     crate::lscache::render_fill_ends(out);
     crate::pipeline::render_handbacks(out);
-    render_thread_classes(out);
+    render_thread_classes(out, std::time::Duration::from_secs(10));
     if let Some(r) = fill_ratio {
         let _ = writeln!(
             out,
@@ -1857,9 +1857,6 @@ fn render_metrics(
     fast_memo_hits: u64,
     fast_memo_stores: u64,
     fast_memo_ineligible: u64,
-    prefix_memo_hits: u64,
-    prefix_memo_stores: u64,
-    prefix_memo_shadow_diff: u64,
     fast_cookie_none: u64,
     fast_cookie_member_session: u64,
     fast_cookie_benign_only: u64,
@@ -1877,9 +1874,6 @@ fn render_metrics(
         fast_memo_hits,
         fast_memo_stores,
         fast_memo_ineligible,
-        prefix_memo_hits,
-        prefix_memo_stores,
-        prefix_memo_shadow_diff,
         fast_cookie_none,
         fast_cookie_member_session,
         fast_cookie_benign_only,
@@ -1900,9 +1894,6 @@ fn render_metrics_into(
     fast_memo_hits: u64,
     fast_memo_stores: u64,
     fast_memo_ineligible: u64,
-    prefix_memo_hits: u64,
-    prefix_memo_stores: u64,
-    prefix_memo_shadow_diff: u64,
     fast_cookie_none: u64,
     fast_cookie_member_session: u64,
     fast_cookie_benign_only: u64,
@@ -1974,24 +1965,6 @@ fn render_metrics_into(
         "counter",
         "Memo-eligible static requests whose .htaccess chain refused the store (see `httpjet check`).",
         fast_memo_ineligible.to_string(),
-    );
-    metric(
-        "httpjet_prefix_memo_hits_total",
-        "counter",
-        "Per-thread routed-prefix memo hits for cookied page-cache requests.",
-        prefix_memo_hits.to_string(),
-    );
-    metric(
-        "httpjet_prefix_memo_stores_total",
-        "counter",
-        "Per-thread routed-prefix memo stores for cookied page-cache requests.",
-        prefix_memo_stores.to_string(),
-    );
-    metric(
-        "httpjet_prefix_memo_shadow_diff_total",
-        "counter",
-        "Shadow-mode parity mismatches detected by HJ_PREFIX_MEMO=shadow.",
-        prefix_memo_shadow_diff.to_string(),
     );
     metric(
         "httpjet_fast_cookie_none_total",
@@ -2154,16 +2127,10 @@ fn render_metrics_into(
             );
         }
         metric(
-            "httpjet_pagecache_meta_compressed_bytes",
+            "httpjet_pagecache_meta_bytes",
             "gauge",
-            "Resident page-cache metadata bytes after zstd compression.",
-            s.meta_compressed_bytes.to_string(),
-        );
-        metric(
-            "httpjet_pagecache_meta_raw_bytes",
-            "gauge",
-            "Resident page-cache metadata bytes before zstd compression.",
-            s.meta_raw_bytes.to_string(),
+            "Resident serialized page-cache metadata bytes.",
+            s.meta_bytes.to_string(),
         );
         metric(
             "httpjet_pagecache_decoded_entries",
@@ -2362,11 +2329,17 @@ fn render_metrics_into(
             "Directory scans requested while removing older file versions.",
             purge.leaf_scans.to_string(),
         );
+        metric(
+            "httpjet_pagecache_purge_all_teardown_seconds_total",
+            "counter",
+            "Time purge-alls spent removing pages after the commit gate was released.",
+            (s.purge_all_teardown_us as f64 / 1e6).to_string(),
+        );
         append_exclusive_hold_metrics(out, &s.exclusive_holds);
         let name = "httpjet_pagecache_tag_purge_seconds_total";
         let _ = writeln!(
             out,
-            "# HELP {name} Disjoint tag purge phases inside the commit gate.\n# TYPE {name} counter"
+            "# HELP {name} Disjoint tag purge phases after the commit gate is released.\n# TYPE {name} counter"
         );
         for (phase, elapsed) in [
             ("teardown", purge.teardown),
@@ -2424,6 +2397,36 @@ mod tests {
         assert!(out.contains("httpjet_body_buffer_capacity_bytes 8\n"));
         assert!(out.contains("httpjet_body_buffer_rejected_total 1\n"));
         budget.release(5);
+    }
+
+    /// The per-class series only summed the live threads: the time of an exited thread left
+    /// its class and was missing from the total.
+    #[test]
+    fn thread_cpu_keeps_the_time_of_exited_threads() {
+        let scrape = || {
+            let mut out = String::new();
+            render_thread_classes(&mut out, std::time::Duration::ZERO);
+            let value = |line: &str| line.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap();
+            let samples = || out.lines().filter(|l| !l.starts_with('#'));
+            let tls: f64 = samples()
+                .filter(|l| l.contains("uring_tls"))
+                .map(value)
+                .sum();
+            (tls, samples().map(value).sum::<f64>())
+        };
+        let (stop, thread) = crate::telemetry::tests::busy_thread("hj-uring-tls-9", 20);
+        let (running, _) = scrape();
+        assert!(running >= 0.2, "{running}");
+        drop(stop);
+        thread.join().unwrap();
+        let process =
+            crate::telemetry::parse_proc_stat(&std::fs::read_to_string("/proc/self/stat").unwrap())
+                .unwrap();
+        let (exited, total) = scrape();
+        assert!(exited >= running, "{exited} after {running}");
+        // SAFETY: sysconf only reads a system constant.
+        let process = process.ticks as f64 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        assert!(total >= process - 0.001, "{total} of {process} s");
     }
 
     #[test]
@@ -2521,9 +2524,6 @@ mod tests {
             0,
             0,
             0,
-            0,
-            0,
-            0,
             7,
             2,
             1,
@@ -2564,6 +2564,7 @@ mod tests {
                 unlink: std::time::Duration::from_millis(8),
                 sweep: std::time::Duration::from_millis(9),
             },
+            purge_all_teardown_us: 2_500_000,
             exclusive_holds: [
                 hj_pagecache::ExclusiveHolds {
                     count: 2,
@@ -2593,9 +2594,6 @@ mod tests {
             0,
             0,
             0,
-            0,
-            0,
-            0,
             Some(stats),
         );
         assert!(body.contains("httpjet_pagecache_hits_total 30\n"));
@@ -2603,6 +2601,7 @@ mod tests {
         assert!(body.contains("httpjet_pagecache_commit_calls_total 6\n"));
         assert!(body.contains("httpjet_pagecache_commit_microseconds_total 192\n"));
         assert!(body.contains("httpjet_pagecache_exclusive_holds_total{by=\"purge\"} 2\n"));
+        assert!(body.contains("httpjet_pagecache_purge_all_teardown_seconds_total 2.5\n"));
         assert!(body.contains("httpjet_pagecache_tag_purge_entries_total 9\n"));
         assert!(body.contains("httpjet_pagecache_tag_purge_file_keys_total 7\n"));
         assert!(body.contains("httpjet_pagecache_tag_purge_leaf_scans_total 3\n"));
@@ -2690,9 +2689,6 @@ mod tests {
             0,
             0,
             PurgeCounters::default(),
-            0,
-            0,
-            0,
             0,
             0,
             0,
@@ -3101,86 +3097,24 @@ mod request_policy_tests {
     }
 }
 
-/// CPU time and context switches of the live threads, by class (serving cores, tokio workers,
-/// the rest), read from `/proc/self/task` at most every 10 s. Threads that have exited (blocking-pool
-/// threads, detached sweepers) are not counted, so these can go down; rate them only between
-/// scrapes of one process.
-fn render_thread_classes(out: &mut String) {
-    // Reading three /proc files per thread costs ~550 syscalls; a scraper polling in a loop
-    // (benchmark harnesses do) would pay that every time. The block is reused for 10 s.
-    static CACHED: std::sync::Mutex<Option<(std::time::Instant, String)>> =
-        std::sync::Mutex::new(None);
-    let mut cached = CACHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, block)) = cached.as_ref()
-        && at.elapsed() < std::time::Duration::from_secs(10)
-    {
-        out.push_str(block);
-        return;
-    }
-    let mut block = String::new();
-    read_thread_classes(&mut block);
-    out.push_str(&block);
-    *cached = Some((std::time::Instant::now(), block));
-}
-
-fn read_thread_classes(out: &mut String) {
-    const CLASSES: [&str; 3] = ["core", "tokio", "other"];
-    let mut cpu_ticks = [0u64; 3];
-    let mut voluntary = [0u64; 3];
-    let mut involuntary = [0u64; 3];
-    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
-        return;
-    };
-    for task in dir.flatten() {
-        let path = task.path();
-        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
-            continue;
-        };
-        let class = if comm.starts_with("hj-uring") {
-            0
-        } else if comm.starts_with("tokio") {
-            1
-        } else {
-            2
-        };
-        if let Ok(stat) = std::fs::read_to_string(path.join("stat"))
-            && let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r)
-        {
-            let f: Vec<&str> = rest.split_ascii_whitespace().collect();
-            // Fields after the command: state is index 0, utime 11, stime 12.
-            if let (Some(u), Some(s)) = (f.get(11), f.get(12)) {
-                cpu_ticks[class] += u.parse::<u64>().unwrap_or(0) + s.parse::<u64>().unwrap_or(0);
-            }
-        }
-        if let Ok(status) = std::fs::read_to_string(path.join("status")) {
-            for line in status.lines() {
-                if let Some(v) = line.strip_prefix("voluntary_ctxt_switches:") {
-                    voluntary[class] += v.trim().parse::<u64>().unwrap_or(0);
-                } else if let Some(v) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-                    involuntary[class] += v.trim().parse::<u64>().unwrap_or(0);
-                }
-            }
-        }
-    }
+/// CPU time by thread class. The classes add up to the process's CPU time and keep the time
+/// of threads that have exited, so each of them only grows.
+fn render_thread_classes(out: &mut String, max_age: std::time::Duration) {
+    use std::fmt::Write as _;
+    let cpu = crate::telemetry::sample_cpu(max_age);
     // SAFETY: sysconf only reads a system constant.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-    use std::fmt::Write as _;
-    out.push_str("# HELP httpjet_thread_cpu_seconds Cumulative CPU of the live threads, by class.\n# TYPE httpjet_thread_cpu_seconds gauge\n");
-    for (i, c) in CLASSES.iter().enumerate() {
+    out.push_str("# HELP httpjet_thread_cpu_seconds CPU time by thread class: tokio workers and blocking pool, TLS serving cores, other serving cores, the rest (with the last ticks of exited threads).\n# TYPE httpjet_thread_cpu_seconds counter\n");
+    for (class, ticks) in [
+        ("tokio", cpu.ticks_tokio),
+        ("uring_tls", cpu.ticks_uring_tls),
+        ("uring", cpu.ticks_uring),
+        ("other", cpu.ticks_other),
+    ] {
         let _ = writeln!(
             out,
-            "httpjet_thread_cpu_seconds{{class=\"{c}\"}} {:.2}",
-            cpu_ticks[i] as f64 / hz
-        );
-    }
-    out.push_str("# HELP httpjet_thread_context_switches Cumulative context switches of the live threads, by class and kind.\n# TYPE httpjet_thread_context_switches gauge\n");
-    for (i, c) in CLASSES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "httpjet_thread_context_switches{{class=\"{c}\",kind=\"voluntary\"}} {}\nhttpjet_thread_context_switches{{class=\"{c}\",kind=\"involuntary\"}} {}",
-            voluntary[i], involuntary[i]
+            "httpjet_thread_cpu_seconds{{class=\"{class}\"}} {:.2}",
+            ticks as f64 / hz
         );
     }
 }

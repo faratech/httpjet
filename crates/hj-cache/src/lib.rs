@@ -7,8 +7,7 @@
 //!
 //! * [`sharded`] — the shared, strongly-consistent sharded byte-weighted LRU
 //!   primitive that `hj-pagecache`'s page store indexes with.
-//! * [`CacheCaps`] — tuning-derived capacity caps (`from_tuning`), still used by
-//!   the binary to size the page-cache `StoreConfig`.
+//! * [`StaticCaps`] — the capacity of the static-file store, from `<tuning>`.
 
 use hj_config::model::Tuning;
 
@@ -17,97 +16,36 @@ use hj_config::model::Tuning;
 /// builds on (`hj_cache::sharded::ShardedCache`).
 pub mod sharded;
 
-/// Default in-memory tier cap when none can be derived: 256 MiB.
-///
-/// Kept modest even though [`Tuning`] may ask for far more; `from_tuning`
-/// honours the configured value but clamps it.
-const DEFAULT_IN_MEM_CAP: u64 = 256 * 1024 * 1024;
+// LiteSpeed sizes two tiers, files held in memory and mapped files. A 0 in `<tuning>` takes
+// the default here. Its totals (4 GiB in memory by default) are too large for a small host,
+// so each has an upper limit.
+const DEFAULT_IN_MEM_TOTAL: u64 = 256 * 1024 * 1024;
+const DEFAULT_IN_MEM_FILE: u64 = 1024 * 1024;
+const DEFAULT_MMAP_TOTAL: u64 = 512 * 1024 * 1024;
+const DEFAULT_MMAP_FILE: u64 = 16 * 1024 * 1024;
+const MAX_IN_MEM_TOTAL: u64 = 1024 * 1024 * 1024;
+const MAX_MMAP_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Default per-file ceiling for the in-memory tier: 1 MiB.
-const DEFAULT_MAX_IN_MEM_FILE: u64 = 1024 * 1024;
-
-/// Default mmap tier cap: 512 MiB of mapped address space.
-const DEFAULT_MMAP_CAP: u64 = 512 * 1024 * 1024;
-
-/// Default per-file ceiling for the mmap tier: 16 MiB.
-const DEFAULT_MAX_MMAP_FILE: u64 = 16 * 1024 * 1024;
-
-/// Hard upper clamp on the in-mem tier, regardless of config: 1 GiB.
-const ABS_MAX_IN_MEM_CAP: u64 = 1024 * 1024 * 1024;
-
-/// Hard upper clamp on the mmap tier, regardless of config: 2 GiB.
-const ABS_MAX_MMAP_CAP: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Tunable, soft-capped capacities derived from the server `<tuning>` block.
-#[derive(Debug, Clone, Copy)]
-pub struct CacheCaps {
-    /// Largest single file (bytes) eligible for the in-memory tier.
-    pub max_in_mem_file: u64,
-    /// Total in-memory tier budget (bytes) before LRU eviction kicks in.
-    pub total_in_mem: u64,
-    /// Largest single file (bytes) eligible for the mmap tier.
-    pub max_mmap_file: u64,
-    /// Total mapped-region budget (bytes) before LRU eviction kicks in.
-    pub total_mmap: u64,
+/// Capacity of the static-file store, which takes the place of both LiteSpeed tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticCaps {
+    /// Largest file it holds, in bytes.
+    pub max_object: u64,
+    /// Total budget in bytes.
+    pub total: u64,
 }
 
-impl Default for CacheCaps {
-    fn default() -> Self {
-        CacheCaps {
-            max_in_mem_file: DEFAULT_MAX_IN_MEM_FILE,
-            total_in_mem: DEFAULT_IN_MEM_CAP,
-            max_mmap_file: DEFAULT_MAX_MMAP_FILE,
-            total_mmap: DEFAULT_MMAP_CAP,
-        }
-    }
-}
-
-/// Clamp a configured in-mem cap to the modest absolute ceiling.
-fn clamp_in_mem_cap(requested: u64) -> u64 {
-    requested.clamp(1, ABS_MAX_IN_MEM_CAP)
-}
-
-/// Clamp a configured mmap cap to the absolute ceiling.
-fn clamp_mmap_cap(requested: u64) -> u64 {
-    requested.clamp(1, ABS_MAX_MMAP_CAP)
-}
-
-impl CacheCaps {
-    /// Derive caps from server [`Tuning`], clamping the totals so we never
-    /// promise more than this box can spare even if the config asks for it.
-    ///
-    /// LiteSpeed's defaults (e.g. 4 GiB `total_in_mem_cache_size`) are far too
-    /// large for a small box, so the totals are clamped while the per-file
-    /// ceilings are honoured directly.
+impl StaticCaps {
     pub fn from_tuning(t: &Tuning) -> Self {
-        let max_in_mem_file = if t.max_cached_file_size == 0 {
-            DEFAULT_MAX_IN_MEM_FILE
-        } else {
-            t.max_cached_file_size
-        };
-        let max_mmap_file = if t.max_mmap_file_size == 0 {
-            DEFAULT_MAX_MMAP_FILE
-        } else {
-            t.max_mmap_file_size
-        };
-        let total_in_mem = if t.total_in_mem_cache_size == 0 {
-            DEFAULT_IN_MEM_CAP
-        } else {
-            clamp_in_mem_cap(t.total_in_mem_cache_size)
-        };
-        let total_mmap = if t.total_mmap_cache_size == 0 {
-            DEFAULT_MMAP_CAP
-        } else {
-            clamp_mmap_cap(t.total_mmap_cache_size)
-        };
-        CacheCaps {
-            // A per-file ceiling above its tier total is nonsensical; clamp it.
-            max_in_mem_file: max_in_mem_file.min(total_in_mem),
-            total_in_mem,
-            // The mmap tier should accept everything the in-mem tier rejects, up
-            // to its own per-file ceiling, but never more than the tier total.
-            max_mmap_file: max_mmap_file.max(max_in_mem_file).min(total_mmap),
-            total_mmap,
+        let or_default = |value, default| if value == 0 { default } else { value };
+        let in_mem_file = or_default(t.max_cached_file_size, DEFAULT_IN_MEM_FILE);
+        let mmap_file = or_default(t.max_mmap_file_size, DEFAULT_MMAP_FILE);
+        let in_mem = or_default(t.total_in_mem_cache_size, DEFAULT_IN_MEM_TOTAL);
+        let mmap = or_default(t.total_mmap_cache_size, DEFAULT_MMAP_TOTAL).min(MAX_MMAP_TOTAL);
+        StaticCaps {
+            // What either tier takes, but never more than the mapped tier holds.
+            max_object: mmap_file.max(in_mem_file).min(mmap),
+            total: in_mem.min(MAX_IN_MEM_TOTAL) + mmap,
         }
     }
 }
@@ -166,15 +104,31 @@ mod caps_tests {
     use super::*;
 
     #[test]
-    fn caps_from_tuning_are_clamped() {
-        let t = Tuning::default(); // total_in_mem_cache_size = 4 GiB
-        let caps = CacheCaps::from_tuning(&t);
-        assert!(
-            caps.total_in_mem <= ABS_MAX_IN_MEM_CAP,
-            "in-mem cap must be clamped, got {}",
-            caps.total_in_mem
+    fn static_caps_follow_the_tuning_and_its_limits() {
+        const MIB: u64 = 1024 * 1024;
+        let caps = |in_mem_file, in_mem, mmap_file, mmap| {
+            let caps = StaticCaps::from_tuning(&Tuning {
+                max_cached_file_size: in_mem_file,
+                total_in_mem_cache_size: in_mem,
+                max_mmap_file_size: mmap_file,
+                total_mmap_cache_size: mmap,
+                ..Tuning::default()
+            });
+            (caps.max_object, caps.total)
+        };
+        let default = StaticCaps::from_tuning(&Tuning::default());
+        assert_eq!((default.max_object, default.total), (4 * MIB, 3072 * MIB));
+        assert_eq!(caps(0, 0, 0, 0), (16 * MIB, 768 * MIB));
+        // The production configuration.
+        assert_eq!(
+            caps(4 * MIB, 4096 * MIB, MIB / 4, 2048 * MIB),
+            (4 * MIB, 3072 * MIB)
         );
-        assert!(caps.total_mmap <= ABS_MAX_MMAP_CAP);
-        assert!(caps.max_in_mem_file <= caps.total_in_mem);
+        // Below the limits, and a file size above the mapped total.
+        assert_eq!(
+            caps(MIB, 100 * MIB, 2 * MIB, 50 * MIB),
+            (2 * MIB, 150 * MIB)
+        );
+        assert_eq!(caps(MIB, 1, 64 * MIB, 8 * MIB), (8 * MIB, 8 * MIB + 1));
     }
 }

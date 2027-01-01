@@ -3,9 +3,8 @@
 //! Its primary role is the clean-room LiteSpeed **LSCache** equivalent: caching
 //! full HTTP responses, typically rendered PHP/LSAPI or proxy output, so a
 //! cacheable guest pageview is served from memory/tmpfs instead of re-running
-//! the application. The same sharded store also holds stat-validated static
-//! file bodies, sharing the tmpfs backing store and byte budgets with page
-//! entries.
+//! the application. A store of the same type, with its own RAM budget and no
+//! file tier, holds stat-validated static file bodies.
 //!
 //! Cacheability is **opt-in by the application**, exactly as LSCache: the
 //! backend signals it via the `X-LiteSpeed-Cache-Control` response header
@@ -18,7 +17,7 @@
 //! nothing about the httpjet pipeline. The pipeline glue lives in the binary
 //! crate (`crates/httpjet/src/lscache.rs`).
 //!
-//! Private entries, vary dimensions, stale windows, tag purge, static bodies,
+//! Private entries, vary dimensions, stale windows, tag purge
 //! and the optional tmpfs file tier all use the same store. The HTTPJet pipeline
 //! handles ESI assembly after reading a template from the store.
 
@@ -27,9 +26,8 @@ pub mod classify;
 pub mod diskstore;
 mod index_hash;
 pub mod key;
-mod metablob;
 pub mod proto;
-pub mod shadow;
+mod shared_lines;
 pub mod shared_paths;
 pub mod store;
 pub mod urlvary;

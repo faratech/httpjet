@@ -433,8 +433,8 @@ pub struct PhpConfig {
     pub mem_soft_limit: Option<u64>,
     pub mem_hard_limit: Option<u64>,
     pub detached_mode: bool,
-    /// LiteSpeed `maxProcessTime` — wall-clock cap on a single request before
-    /// the worker is killed. `None` = no cap (today's behavior).
+    /// LiteSpeed `maxProcessTime` — wall-clock cap on a single request, which then gets
+    /// a 504. The worker is not killed. `None` = no cap.
     pub max_process_time: Option<Duration>,
     /// RLIMIT_CPU seconds applied to the worker. `None` = inherit both, which
     /// the parser always yields: the server `<CGIRLimit>` (see

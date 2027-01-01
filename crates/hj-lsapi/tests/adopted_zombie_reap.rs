@@ -1,6 +1,6 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hj_core::config::PhpConfig;
 use hj_lsapi::{LsphpSupervisor, SupervisorConfig};
@@ -158,7 +158,9 @@ fn spawn_detached_in_worker_session(script: &str) -> u32 {
 }
 
 fn wait_for_zombie(pid: u32) {
-    for _ in 0..200 {
+    // Long enough for a busy machine to start `curl`.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         if proc_state(pid) == Some(b'Z') {
             return;
         }

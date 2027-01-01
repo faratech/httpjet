@@ -1150,3 +1150,50 @@ async fn directory_index_disabled_never_selects_a_script_index() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A static handler takes a suffix back from PHP. A reload that drops it, or adds a
+/// denied context, applies to the new generation only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_suffix_or_context_leaves_the_old_generation_unchanged() {
+    let root = temp_root("reload-suffixes");
+    std::fs::write(root.join("index.html"), b"visible").unwrap();
+    let initial = build_state_inner(root.clone(), vec![], vec![], false, None, None, |server| {
+        server.php_config = Some(hj_core::config::PhpConfig {
+            suffixes: vec!["HTML".into(), "php".into()],
+            ..Default::default()
+        });
+        let vhost = server.vhosts.get_mut(VHOST).unwrap();
+        Arc::make_mut(vhost.config.as_mut().unwrap()).script_handlers = vec![ScriptHandler {
+            suffix: "htML".into(),
+            kind: ContextKind::Static,
+            handler: String::new(),
+            path_prefix: String::new(),
+        }];
+    });
+    let mut next = (*initial.server).clone();
+    let vhost = next.vhosts.get_mut(VHOST).unwrap();
+    let cfg = Arc::make_mut(vhost.config.as_mut().unwrap());
+    cfg.script_handlers.clear();
+    let mut deny = plain_context(ContextKind::Static, "/private");
+    deny.allow_browse = false;
+    cfg.contexts.push(deny);
+    let reloaded = ServerState::reload(&initial, Arc::new(next)).unwrap();
+    assert!(Arc::ptr_eq(&initial.trust_epoch, &reloaded.trust_epoch));
+    assert_eq!(reloaded.generation, initial.generation + 1);
+    for (state, path, status) in [
+        (&reloaded, "/index.html", 503),
+        (&reloaded, "/private", 403),
+        (&initial, "/private", 404),
+    ] {
+        let resp = run(state, get(CANON_HOST, path, None)).await;
+        assert_eq!(resp.status(), status, "{path}");
+    }
+    assert!(fast_serve_get(&reloaded, "/index.html").await.is_none());
+    let full = run(&initial, get(CANON_HOST, "/index.html", None)).await;
+    let fast = fast_serve_get(&initial, "/index.html").await.unwrap();
+    for resp in [full, fast] {
+        assert_eq!(resp.status(), 200);
+        assert_eq!(body_bytes(resp.into_body()), "visible");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

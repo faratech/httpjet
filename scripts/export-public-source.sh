@@ -65,9 +65,6 @@ else
     echo "warning: rg is unavailable; run a credential scanner before publishing" >&2
 fi
 
-"$destination/crates/hj-pagecache/scripts/generate-synthetic-meta-dict.py" \
-    --check
-
 "$destination/scripts/check-dependency-licenses.py" \
     >/dev/null
 

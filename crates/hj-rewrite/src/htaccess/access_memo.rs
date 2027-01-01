@@ -246,49 +246,6 @@ impl AccessMatchMemo {
         })
     }
 
-    /// The ascending indices of the matching rules for this request, computing them
-    /// with `scan` on a miss. `None` (key too long, rule count beyond `u16`) means
-    /// "not memoizable": the caller scans directly.
-    #[cfg(test)]
-    pub(crate) fn matched(
-        &self,
-        rel_path: &str,
-        request_path: &str,
-        method: &str,
-        rule_count: usize,
-        scan: impl FnOnce() -> Vec<usize>,
-    ) -> Option<Arc<[u16]>> {
-        if rule_count > usize::from(u16::MAX)
-            || rel_path.len() + request_path.len() + method.len() > MAX_KEY_BYTES
-        {
-            return None;
-        }
-        KEY.with(|k| {
-            let mut key = k.borrow_mut();
-            key.clear();
-            // Each field fits the 1024-byte limit checked above. Fixed-size
-            // length prefixes distinguish arbitrary paths without formatting.
-            key.extend_from_slice(&(method.len() as u16).to_le_bytes());
-            key.extend_from_slice(&(rel_path.len() as u16).to_le_bytes());
-            key.extend_from_slice(method.as_bytes());
-            key.extend_from_slice(rel_path.as_bytes());
-            key.extend_from_slice(request_path.as_bytes());
-            let mut h = FxBuildHasher.build_hasher();
-            h.write(key.as_slice());
-            let shard = self.shards.get((h.finish() as usize) % SHARDS)?;
-            if let Some(hit) = shard.read().ok()?.get(key.as_slice()) {
-                return Some(hit.clone());
-            }
-            let indices: Arc<[u16]> = scan()
-                .into_iter()
-                .map(|i| u16::try_from(i).unwrap_or(u16::MAX))
-                .collect();
-            let mut map = shard.write().ok()?;
-            map.insert(key.as_slice().into(), indices.clone());
-            Some(indices)
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.shards
@@ -301,6 +258,23 @@ impl AccessMatchMemo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::directives::header_tests::chain_header_ops;
+
+    /// The visited indices, or `None` when the key is not memoizable.
+    fn matched(
+        memo: &AccessMatchMemo,
+        rel_path: &str,
+        request_path: &str,
+        method: &str,
+        rule_count: usize,
+        scan: impl FnOnce() -> Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        let mut visited = Vec::new();
+        memo.visit_matched(rel_path, request_path, method, rule_count, scan, |i| {
+            visited.push(i)
+        })
+        .then_some(visited)
+    }
 
     #[test]
     fn key_boundaries_preserve_arbitrary_request_fields() {
@@ -315,25 +289,18 @@ mod tests {
         ];
         for round in 0..2 {
             for (i, (rel, path, method)) in inputs.iter().enumerate() {
-                let got = memo
-                    .matched(rel, path, method, inputs.len(), || {
-                        assert_eq!(round, 0);
-                        vec![i]
-                    })
-                    .unwrap();
-                assert_eq!(&*got, &[i as u16]);
+                let got = matched(&memo, rel, path, method, inputs.len(), || {
+                    assert_eq!(round, 0);
+                    vec![i]
+                })
+                .unwrap();
+                assert_eq!(got, [i]);
             }
         }
         assert_eq!(memo.len(), inputs.len());
         let exact_limit = "x".repeat(MAX_KEY_BYTES - 3);
-        assert!(
-            memo.matched(&exact_limit, "", "GET", 1, || vec![0])
-                .is_some()
-        );
-        assert!(
-            memo.matched(&exact_limit, "x", "GET", 1, || panic!("too long"))
-                .is_none()
-        );
+        assert!(matched(&memo, &exact_limit, "", "GET", 1, || vec![0]).is_some());
+        assert!(matched(&memo, &exact_limit, "x", "GET", 1, || panic!("too long")).is_none());
     }
 
     #[test]
@@ -341,13 +308,12 @@ mod tests {
         let memo = AccessMatchMemo::default();
         let mut scans = 0;
         for _ in 0..3 {
-            let got = memo
-                .matched("/a", "/a/", "GET", 4, || {
-                    scans += 1;
-                    vec![0, 2]
-                })
-                .unwrap();
-            assert_eq!(&*got, &[0, 2]);
+            let got = matched(&memo, "/a", "/a/", "GET", 4, || {
+                scans += 1;
+                vec![0, 2]
+            })
+            .unwrap();
+            assert_eq!(got, [0, 2]);
         }
         assert_eq!(scans, 1);
         // Every key component discriminates.
@@ -356,8 +322,8 @@ mod tests {
             ("/a", "/a/", "POST"),
             ("/b", "/a/", "GET"),
         ] {
-            let got = memo.matched(rel, req, m, 4, || vec![3]).unwrap();
-            assert_eq!(&*got, &[3], "{rel} {req} {m}");
+            let got = matched(&memo, rel, req, m, 4, || vec![3]).unwrap();
+            assert_eq!(got, [3], "{rel} {req} {m}");
         }
         assert_eq!(memo.len(), 4);
     }
@@ -366,10 +332,10 @@ mod tests {
     fn length_prefixes_keep_split_points_apart() {
         let memo = AccessMatchMemo::default();
         assert_eq!(
-            &*memo.matched("/ab", "c", "GET", 1, || vec![0]).unwrap(),
-            &[0]
+            matched(&memo, "/ab", "c", "GET", 1, || vec![0]).unwrap(),
+            [0]
         );
-        let other = memo.matched("/a", "bc", "GET", 1, Vec::new).unwrap();
+        let other = matched(&memo, "/a", "bc", "GET", 1, Vec::new).unwrap();
         assert!(other.is_empty(), "same concatenation, different split");
     }
 
@@ -455,8 +421,7 @@ mod tests {
             assert!(h.header_memo_useful, "{text:?}");
             for _ in 0..2 {
                 for (url, ops) in [("/a", 1), ("/b", on_b), ("/c", on_b)] {
-                    let got =
-                        crate::chain_response_headers([&h], "/index.php", None, url, 200, &[]);
+                    let got = chain_header_ops([&h], "/index.php", None, url, 200, &[]);
                     assert_eq!(got.len(), ops, "{text:?} {url}");
                 }
             }
@@ -470,24 +435,14 @@ mod tests {
             "<FilesMatch \"\\.php$\">\nHeader set X-Last 3\n</FilesMatch>\n",
         );
         let h = crate::Htaccess::parse(mixed).unwrap();
-        let on_a = crate::chain_response_headers([&h], "/index.php", None, "/a", 200, &[]);
-        let names_a: Vec<&str> = on_a
-            .iter()
-            .map(|op| match op {
-                crate::HeaderOp::Set { name, .. } => name.as_str(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(names_a, vec!["X-First", "X-Mid", "X-Last"]);
-        let on_b = crate::chain_response_headers([&h], "/index.php", None, "/b", 200, &[]);
-        let names_b: Vec<&str> = on_b
-            .iter()
-            .map(|op| match op {
-                crate::HeaderOp::Set { name, .. } => name.as_str(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(names_b, vec!["X-First", "X-Last"]);
+        let on_a = chain_header_ops([&h], "/index.php", None, "/a", 200, &[]);
+        assert!(on_a.iter().all(|op| op.kind == crate::HeaderOpKind::Set));
+        let names_a: Vec<&str> = on_a.iter().map(|op| op.name.as_str()).collect();
+        assert_eq!(names_a, vec!["x-first", "x-mid", "x-last"]);
+        let on_b = chain_header_ops([&h], "/index.php", None, "/b", 200, &[]);
+        assert!(on_b.iter().all(|op| op.kind == crate::HeaderOpKind::Set));
+        let names_b: Vec<&str> = on_b.iter().map(|op| op.name.as_str()).collect();
+        assert_eq!(names_b, vec!["x-first", "x-last"]);
         assert_eq!(h.header_memo[1].len(), 1);
     }
 
@@ -508,11 +463,11 @@ mod tests {
         let memo = AccessMatchMemo::default();
         for i in 0..(SHARDS * SHARD_CAP * 3) {
             let p = format!("/p{i}");
-            memo.matched(&p, &p, "GET", 1, Vec::new).unwrap();
+            matched(&memo, &p, &p, "GET", 1, Vec::new).unwrap();
         }
         assert!(memo.len() <= SHARDS * SHARD_CAP);
         let long = "x".repeat(MAX_KEY_BYTES);
-        assert!(memo.matched(&long, "/", "GET", 1, Vec::new).is_none());
-        assert!(memo.matched("/", "/", "GET", 70_000, Vec::new).is_none());
+        assert!(matched(&memo, &long, "/", "GET", 1, Vec::new).is_none());
+        assert!(matched(&memo, "/", "/", "GET", 70_000, Vec::new).is_none());
     }
 }

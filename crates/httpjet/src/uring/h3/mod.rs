@@ -10,7 +10,7 @@
 mod request_engine;
 mod scheduling;
 use request_engine::H3RequestEngine;
-pub(crate) use request_engine::{H3EngineMode, configure_engine_mode, engine_counts};
+pub(crate) use request_engine::engine_counts;
 pub(crate) use scheduling::counts as scheduling_counts;
 use scheduling::{InlineBudget, dispatch_work};
 
@@ -452,8 +452,8 @@ use quinn_udp::{UdpSockRef, UdpSocketState};
 
 mod datagram;
 mod qpack_dyn;
+use datagram::IoUringDatagram;
 pub(crate) use datagram::{GsoSegments, SendBatch, configure_gso_segments, configure_send_batch};
-use datagram::{IoUringDatagram, SendOutcome};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -959,7 +959,7 @@ impl H3RuntimeConfig {
     }
 
     pub(crate) fn with_request_engine(mut self, listener_name: Arc<str>) -> Self {
-        self.request_engine = Some(H3RequestEngine::configured(listener_name));
+        self.request_engine = Some(H3RequestEngine::new(listener_name));
         self
     }
 
@@ -1019,6 +1019,9 @@ impl H3RuntimeConfig {
     }
 }
 
+/// A body up to this size is copied behind its HEADERS frame and sent as one buffer.
+const H3_COALESCE_BODY_MAX: usize = 4096;
+
 /// A single H3 connection may retain one maximum-sized cacheable response plus
 /// framing, but cannot pin an arbitrary multiple of those responses while its
 /// peer withholds QUIC flow-control credit. The process-wide side reuses the
@@ -1046,6 +1049,13 @@ impl H3EgressBudget {
 
     fn reserve(&self, bytes: usize) -> Option<H3EgressLease> {
         self.reserve_with_shared(bytes, 0)
+    }
+
+    /// Whether [`Self::reserve_with_shared`] would succeed now.
+    fn has_room(&self, owned: usize, shared: usize) -> bool {
+        self.connection
+            .has_room(owned.saturating_add(shared) as u64)
+            && self.global.has_room(owned as u64)
     }
 
     /// Reserve `owned` bytes that this response alone keeps in memory plus `shared`
@@ -1169,10 +1179,7 @@ impl quinn_proto::ConnectionIdGenerator for WorkerCidGenerator {
 /// while Long Header (Initial/Handshake) packets steer by kernel `RXHASH % workers`.
 /// Best-effort: returns `false` on kernels or sandboxes that disallow it.
 fn attach_quic_dcid_reuseport_cbpf(sock: &std::net::UdpSocket, workers: usize) -> bool {
-    if workers <= 1
-        || workers > 255
-        || std::env::var_os("HJ_H3_DCID_BPF").as_deref() == Some(std::ffi::OsStr::new("0"))
-    {
+    if workers <= 1 || workers > 255 {
         return false;
     }
     use std::os::fd::AsRawFd;
@@ -2225,8 +2232,8 @@ impl PendingPart {
         }
     }
 
-    /// Write until the part is complete (`Ok(true)`) or the stream reports
-    /// `Err(Blocked)`. MUST NOT stop after a partial write while another
+    /// Write until the part is complete (`Ok(true)`), `sent` reaches `cap` (`Ok(false)`)
+    /// or the stream reports `Err(Blocked)`. Below the cap it MUST NOT stop after a partial write while another
     /// `write()` call would still be accepted: quinn-proto registers the
     /// CONNECTION-flow-control waker (`Streams::connection_blocked`, the only
     /// source of a `StreamEvent::Writable` after MAX_DATA arrives) exclusively
@@ -2236,17 +2243,8 @@ impl PendingPart {
     /// stalled forever — any body larger than the client's initial MAX_DATA
     /// (aioquic/Chrome default 1 MiB) hung mid-transfer (found by
     /// h3_transfer_check.sh: stall at exactly 1 MiB of stream bytes).
-    /// `Ok(false)` remains only as a defensive can't-spin exit for a
-    /// zero-progress `Ok(0)`, which quinn-proto never produces for non-empty
-    /// input.
-    fn write(
-        &mut self,
-        stream: &mut quinn_proto::SendStream<'_>,
-        sent: &mut u64,
-    ) -> Result<bool, WriteError> {
-        self.write_capped(stream, sent, None)
-    }
-
+    /// A zero-progress `Ok(0)`, which quinn-proto never produces for non-empty
+    /// input, also ends the loop.
     fn write_capped(
         &mut self,
         stream: &mut quinn_proto::SendStream<'_>,
@@ -2569,28 +2567,7 @@ fn qpack_write_value(out: &mut Vec<u8>, name: &str, value: &[u8]) {
         out.extend_from_slice(value);
         return;
     }
-    if name == "date" && !value.is_empty() && value.len() <= 64 {
-        thread_local! {
-            static QPACK_DATE: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
-                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-        }
-        let hit = QPACK_DATE.with(|cell| {
-            let Ok(mut slot) = cell.try_borrow_mut() else {
-                return false;
-            };
-            if slot.1.is_empty() || slot.0.as_slice() != value {
-                slot.0.clear();
-                slot.0.extend_from_slice(value);
-                slot.1.clear();
-                qpack_write_str(&mut slot.1, 0x00, 7, value);
-            }
-            out.extend_from_slice(&slot.1);
-            true
-        });
-        if hit {
-            return;
-        }
-    } else if value.len() >= LONG_MIN
+    if value.len() >= LONG_MIN
         && value.len() <= LONG_MAX
         && !matches!(name, "set-cookie" | "authorization" | "cookie")
     {
@@ -3061,16 +3038,7 @@ fn append_request_bytes(
         return Err(RequestFrameError::Limit);
     }
     let req = st.inflight_requests.entry(id).or_default();
-    let decoded_before = req.frames.head_footprint;
     req.frames.consume(bytes, &mut req.buf, limits)?;
-    // The head decodes at most once, at the first DATA frame header.
-    let charge = bytes.len() + (req.frames.head_footprint - decoded_before);
-    let Some(total) = total.checked_add(charge - bytes.len()) else {
-        return Err(RequestFrameError::Limit);
-    };
-    if total > limits.max_connection_bytes {
-        return Err(RequestFrameError::Limit);
-    }
     // (security #263) Reserve against the server-wide budget before accounting, so
     // pre-dispatch accumulation is bounded by the same cap as H1/H2/LSAPI. The
     // owned reservation follows the body through dispatch and every drop path.
@@ -3078,17 +3046,16 @@ fn append_request_bytes(
         let lease = req
             .lease
             .get_or_insert_with(|| hj_core::budget::BodyBufferLease::new(Arc::clone(budget)));
-        if !lease.reserve(charge as u64) {
+        if !lease.reserve(bytes.len() as u64) {
             return Err(RequestFrameError::Limit);
         }
     }
-    req.frames.charged += charge;
-    req.frames.wire_bytes += bytes.len();
+    req.frames.charged += bytes.len();
     st.total_req_bytes.set(total);
-    if req.frames.wire_bytes > limits.max_request_wire_bytes {
+    if req.frames.charged > limits.max_request_wire_bytes {
         Err(RequestFrameError::Limit)
     } else {
-        Ok(req.frames.wire_bytes)
+        Ok(req.frames.charged)
     }
 }
 
@@ -3490,7 +3457,7 @@ fn service_conn(
                     // always TLS 1.3 (RFC 9001); quinn-proto exposes the client cert chain but
                     // not the negotiated cipher, so report the QUIC-mandatory AEAD — same as
                     // the tokio H3 path — and parse the client leaf for SSL_CLIENT_* CGI vars.
-                    st.tls = Some(hj_tls::tls_params_from_static_parts(
+                    st.tls = Some(hj_tls::tls_params_from_parts(
                         "TLSv1.3",
                         "TLS_AES_128_GCM_SHA256",
                         leaf.as_ref(),
@@ -3623,7 +3590,6 @@ fn service_conn(
     let mtls_inline_ok = !(st.client_auth.required()
         && !has_client_cert
         && !hj_core::is_trusted_internal_peer(peer_ip));
-    let peer_max_fields = st.peer_max_field_section_size.get();
     while let Some(id) = conn.streams().accept(Dir::Bi) {
         if let Err(error) = admit_request_stream(st, &mut accepted_this_drive) {
             st.rejected = true;
@@ -3643,7 +3609,6 @@ fn service_conn(
                 .get_or_insert_with(|| {
                     st.request_engine
                         .as_ref()
-                        .filter(|e| e.allows_inline())
                         .map(H3RequestEngine::listener_name_arc)
                 })
                 .as_deref();
@@ -3700,57 +3665,16 @@ fn service_conn(
                         &c1,
                         snap_ref.config.limits.max_header_bytes,
                     ) {
-                        let mut served_inline = false;
-                        let started = hj_core::timing::probe_start();
-                        crate::pipeline::probe_borrowed_h3_raw_memo(
+                        if serve_from_raw_memo(
+                            conn,
+                            st,
+                            id,
                             &req_gen.0,
                             listener_name,
                             peer_ip,
-                            st.client_auth.requested(),
-                            has_client_cert,
                             raw_field,
                             now,
-                            &mut |shared_headers, body, date_override| {
-                                if let Some(max_fields) = peer_max_fields
-                                    && cached_h3_shared_field_section_size(shared_headers)
-                                        > max_fields
-                                {
-                                    return false;
-                                }
-                                if write_h3_memo_hit_direct(
-                                    conn,
-                                    st,
-                                    id,
-                                    shared_headers,
-                                    body,
-                                    date_override,
-                                ) {
-                                    if let Some(done) = req_gen.0.telemetry.borrowed_path(
-                                        hj_core::Proto::Http3,
-                                        started,
-                                        body.len(),
-                                    ) {
-                                        if let Some(entry) = st.pending.get_mut(&id) {
-                                            if let Some(t) = done.trace() {
-                                                t.credit(true);
-                                            }
-                                            entry.completion = Some(done);
-                                        } else if st.response_fins.contains_key(&id) {
-                                            done.mark_written();
-                                            done.finish(hj_core::ResponseEnd::Complete);
-                                        } else {
-                                            done.finish(hj_core::ResponseEnd::Cancelled);
-                                        }
-                                    }
-                                    served_inline = true;
-                                    true
-                                } else {
-                                    false
-                                }
-                            },
-                        );
-                        if served_inline {
-                            request_engine::record_on_core_response();
+                        ) {
                             continue;
                         }
                         raw_memo_probed = true;
@@ -3971,7 +3895,7 @@ fn certificate_chain_present(certificates: &[rustls::pki_types::CertificateDer<'
 }
 
 /// Datagrams per cooperative flush (Quinn's driver takes 48). GSO grouping
-/// is selected at startup (default10, experimental20). Draining the
+/// is selected at startup. Draining the
 /// WHOLE congestion window in one synchronous burst (our old behavior, GSO
 /// 64, loop-until-None) starves incoming ACK processing, so quinn-proto's loss detection
 /// misfires → spurious loss → cwnd collapse (measured ~48% "loss" on large transfers). Sending
@@ -3997,10 +3921,6 @@ fn whole_messages(turn: usize, segments: usize) -> usize {
         turn
     }
 }
-
-/// `HJ_H3_WHOLE_GSO=0` always sends the full turn.
-static WHOLE_GSO: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("HJ_H3_WHOLE_GSO").is_none_or(|v| v != "0"));
 
 pub(crate) static MIXED_YIELDS: std::sync::LazyLock<crate::state::PaddedAtomic> =
     std::sync::LazyLock::new(crate::state::PaddedAtomic::default);
@@ -4039,14 +3959,14 @@ enum FlushMode {
     Standalone,
     Coalesce,
     FirstResponse,
-    Competing(usize),
+    Competing,
 }
 
 impl FlushMode {
     #[inline]
-    fn with_contention(self, competing: bool, limit: usize) -> Self {
-        if competing && limit != 0 && limit < MAX_TX_DATAGRAMS && self != Self::Standalone {
-            Self::Competing(limit)
+    fn with_contention(self, competing: bool) -> Self {
+        if competing && self != Self::Standalone {
+            Self::Competing
         } else {
             self
         }
@@ -4054,8 +3974,8 @@ impl FlushMode {
 
     #[inline]
     fn turn_limit(self) -> usize {
-        if let Self::Competing(n) = self {
-            n
+        if self == Self::Competing {
+            SHARED_TX_DATAGRAMS
         } else {
             MAX_TX_DATAGRAMS
         }
@@ -4066,7 +3986,7 @@ impl FlushMode {
         SEND_WAITS
             .turn
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if matches!(self, Self::Competing(_)) {
+        if self == Self::Competing {
             MIXED_YIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -4096,8 +4016,8 @@ impl FlushMode {
     // Let a lone receiver start decrypting while we prepare the rest of
     // the first flight. Keep the full budget on subsequent pump rounds.
     fn first_batch(self, udp: &IoUringDatagram) -> usize {
-        if let Self::Competing(n) = self {
-            return n;
+        if self == Self::Competing {
+            return SHARED_TX_DATAGRAMS;
         }
         if self == Self::FirstResponse
             && !udp.has_pending_sends()
@@ -4117,55 +4037,7 @@ async fn flush_conn(
     now: Instant,
     tbuf: &mut Vec<u8>,
 ) -> bool {
-    flush_conn_with_mode(udp, conns, hd, now, tbuf, FlushMode::Standalone).await
-}
-
-async fn flush_conn_with_mode(
-    udp: &IoUringDatagram,
-    conns: &mut FxConnMap<quinn_proto::Connection>,
-    hd: ConnectionHandle,
-    now: Instant,
-    tbuf: &mut Vec<u8>,
-    mode: FlushMode,
-) -> bool {
-    if udp.batch_enabled() {
-        return flush_conn_batched(udp, conns, hd, now, tbuf, mode);
-    }
-    let Some(conn) = conns.get_mut(&hd) else {
-        tbuf.clear();
-        return false;
-    };
-    let mut datagrams = 0usize;
-    loop {
-        tbuf.clear();
-        // Count individual datagrams, not send syscalls. A larger GSO batch
-        // never extends the existing cooperative budget, including after an
-        // earlier short batch. Quinn still enforces cwnd/pacing per datagram.
-        let seg_cap = udp.transmit_segment_cap(mode.turn_limit() - datagrams);
-        let Some(t) = conn.poll_transmit(now, seg_cap, tbuf) else {
-            note_send_wait(conn, now);
-            return false;
-        };
-        datagrams += t.segment_size.map_or(1, |s| t.size.div_ceil(s));
-        // quinn-proto and quinn-udp each define EcnCodepoint; map by codepoint bits.
-        let ecn = t
-            .ecn
-            .and_then(|e| quinn_udp::EcnCodepoint::from_bits(e as u8));
-        let transmit = UdpTransmit {
-            destination: t.destination,
-            ecn,
-            contents: &tbuf[..t.size],
-            segment_size: t.segment_size,
-            src_ip: t.src_ip,
-        };
-        if udp.send(&transmit).await == SendOutcome::Unavailable {
-            return false;
-        }
-        if datagrams >= mode.turn_limit() {
-            mode.note_budget_exhaustion();
-            return true; // more may remain — yield so ACKs are processed before sending more
-        }
-    }
+    flush_conn_batched(udp, conns, hd, now, tbuf, FlushMode::Standalone)
 }
 
 /// Gather one connection's existing cooperative budget into owned buffers.
@@ -4190,8 +4062,7 @@ fn flush_conn_batched(
     let mut turn = mode.turn_limit();
     let mut batch_end = mode.first_batch(udp).min(turn);
     // A first response goes out in two even messages already.
-    if *WHOLE_GSO
-        && batch_end == turn
+    if batch_end == turn
         && let Some(conn) = conn.as_deref()
     {
         let by_size = MAX_DATAGRAM / usize::from(conn.current_mtu()).max(1);
@@ -4476,11 +4347,10 @@ impl ResponseFin {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Direct-write helper for complete single-response completions (`Full` / `Buffered`):
-/// writes parts straight into `conn.send_stream(stream)` without allocating a `VecDeque`
-mod memo_wire;
-use memo_wire::*;
+mod response;
+use response::*;
+mod wire_cache;
+use wire_cache::*;
 
 fn credit(completion: &Option<hj_core::ResponseCompletion>, waiting: bool) {
     if let Some(trace) = completion
@@ -4489,102 +4359,6 @@ fn credit(completion: &Option<hj_core::ResponseCompletion>, waiting: bool) {
     {
         trace.credit(waiting);
     }
-}
-
-/// or inserting/removing an entry in `st.pending` when the entire response fits in the
-/// initial QUIC stream window (the common case for HTML/JSON/CSS/JS/cached pages).
-/// Falls back to `st.pending.insert(...)` only if QUIC blocks mid-response.
-fn write_direct_or_queue(
-    conn: &mut quinn_proto::Connection,
-    st: &mut H3State,
-    stream: StreamId,
-    mut first: PendingPart,
-    mut second: Option<PendingPart>,
-    completion: Option<hj_core::ResponseCompletion>,
-) -> bool {
-    let mut ss = conn.send_stream(stream);
-    let mut sent = 0u64;
-    match first.write(&mut ss, &mut sent) {
-        Ok(true) => {
-            first.acknowledge();
-        }
-        Ok(false) | Err(WriteError::Blocked) => {
-            count_sent(&completion, sent);
-            credit(&completion, true);
-            let mut parts =
-                std::collections::VecDeque::with_capacity(if second.is_some() { 2 } else { 1 });
-            parts.push_back(first);
-            if let Some(p2) = second {
-                parts.push_back(p2);
-            }
-            st.pending.insert(
-                stream,
-                PendingSend {
-                    completion,
-                    parts,
-                    fin: true,
-                    headers_on_wire: sent > 0,
-                    stall: advance_send_stall(None, sent, true, Instant::now()),
-                },
-            );
-            return true;
-        }
-        Err(WriteError::Stopped(_)) => {
-            count_sent(&completion, sent);
-            return sent > 0;
-        }
-        Err(_) => {
-            count_sent(&completion, sent);
-            cancel_dispatched_request(st, stream);
-            return sent > 0;
-        }
-    }
-    if let Some(mut p2) = second.take() {
-        match p2.write(&mut ss, &mut sent) {
-            Ok(true) => {
-                p2.acknowledge();
-            }
-            Ok(false) | Err(WriteError::Blocked) => {
-                count_sent(&completion, sent);
-                credit(&completion, true);
-                let mut parts = std::collections::VecDeque::with_capacity(1);
-                parts.push_back(p2);
-                st.pending.insert(
-                    stream,
-                    PendingSend {
-                        completion,
-                        parts,
-                        fin: true,
-                        headers_on_wire: sent > 0,
-                        stall: advance_send_stall(None, sent, true, Instant::now()),
-                    },
-                );
-                return true;
-            }
-            Err(WriteError::Stopped(_)) => {
-                count_sent(&completion, sent);
-                return sent > 0;
-            }
-            Err(_) => {
-                count_sent(&completion, sent);
-                cancel_dispatched_request(st, stream);
-                return sent > 0;
-            }
-        }
-    }
-    count_sent(&completion, sent);
-    let fin_accepted = ss.finish().is_ok();
-    if let Some(completion) = completion {
-        completion.finish(if fin_accepted {
-            hj_core::ResponseEnd::Complete
-        } else {
-            hj_core::ResponseEnd::Cancelled
-        });
-    }
-    if fin_accepted && stream.dir() == Dir::Bi && stream.initiator() == quinn_proto::Side::Client {
-        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), None));
-    }
-    true
 }
 
 /// Report bytes written for a response whose owner asked for the count.
@@ -4621,14 +4395,8 @@ fn write_completion(
         // a PendingSend if stream flow control blocks before FIN.
         CompletionKind::Full(resp, completion, lease) => {
             st.request_cancellations.remove(&stream);
-            write_direct_or_queue(
-                conn,
-                st,
-                stream,
-                PendingPart::contiguous(resp, lease),
-                None,
-                completion,
-            );
+            let chunks = [resp, Bytes::new(), Bytes::new()];
+            write_response(conn, st, stream, chunks, Charge::Held(lease), completion);
             return;
         }
         CompletionKind::Buffered {
@@ -4638,115 +4406,8 @@ fn write_completion(
             lease,
         } => {
             st.request_cancellations.remove(&stream);
-            if body.is_empty() {
-                write_direct_or_queue(
-                    conn,
-                    st,
-                    stream,
-                    PendingPart::contiguous(head, lease),
-                    None,
-                    completion,
-                );
-            } else {
-                // Attempt an immediate 3-chunk write (`HEADERS`, `DATA` frame header, `body`)
-                // before wrapping `lease` in `Arc::new` + 2× `Bytes::from_owner`. When the
-                // entire response fits in the stream window (the common case for `> 4 KiB`
-                // HTML/JSON/cached pages), `lease` drops inline with zero heap allocations.
-                let mut hdr = [0u8; 16];
-                let mut hdr_len = 0;
-                write_varint_fixed(&mut hdr, &mut hdr_len, 0x00);
-                write_varint_fixed(&mut hdr, &mut hdr_len, body.len() as u64);
-                let data_hdr = Bytes::copy_from_slice(&hdr[..hdr_len]);
-                let mut chunks = [head, data_hdr, body];
-                let mut ss = conn.send_stream(stream);
-                let mut sent = 0u64;
-                let mut done = false;
-                let mut stopped = false;
-                let mut err_cancel = false;
-                loop {
-                    match ss.write_chunks(&mut chunks) {
-                        Ok(written) => {
-                            sent += written.bytes as u64;
-                            if chunks[0].is_empty() && chunks[1].is_empty() && chunks[2].is_empty()
-                            {
-                                done = true;
-                                break;
-                            }
-                            if written.bytes == 0 {
-                                break;
-                            }
-                        }
-                        Err(WriteError::Blocked) => break,
-                        Err(WriteError::Stopped(_)) => {
-                            stopped = true;
-                            break;
-                        }
-                        Err(_) => {
-                            err_cancel = true;
-                            break;
-                        }
-                    }
-                }
-                if done {
-                    let fin_accepted = ss.finish().is_ok();
-                    count_sent(&completion, sent);
-                    if let Some(completion) = completion {
-                        completion.finish(if fin_accepted {
-                            hj_core::ResponseEnd::Complete
-                        } else {
-                            hj_core::ResponseEnd::Cancelled
-                        });
-                    }
-                    if fin_accepted
-                        && stream.dir() == Dir::Bi
-                        && stream.initiator() == quinn_proto::Side::Client
-                    {
-                        // quinn holds `body` until the peer acknowledges it: keep its
-                        // egress lease charged until then.
-                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), lease));
-                    }
-                } else if stopped {
-                    count_sent(&completion, sent);
-                } else if err_cancel {
-                    count_sent(&completion, sent);
-                    credit(&completion, true);
-                    cancel_dispatched_request(st, stream);
-                } else {
-                    count_sent(&completion, sent);
-                    let [head_rem, hdr_rem, body_rem] = chunks;
-                    let non_empty = usize::from(!head_rem.is_empty())
-                        + usize::from(!hdr_rem.is_empty())
-                        + usize::from(!body_rem.is_empty());
-                    let mut parts = std::collections::VecDeque::with_capacity(non_empty);
-                    let mut single_lease = lease;
-                    let shared_lease = if non_empty > 1 {
-                        single_lease.take().map(Arc::new)
-                    } else {
-                        None
-                    };
-                    for chunk in [head_rem, hdr_rem, body_rem] {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let data = if let Some(shared) = shared_lease.as_ref() {
-                            h3_bytes_with_lease(chunk, shared.clone())
-                        } else {
-                            leased_h3_bytes(chunk, single_lease.take())
-                        };
-                        parts.push_back(PendingPart::Contiguous { data, ack: None });
-                    }
-                    st.pending.insert(
-                        stream,
-                        PendingSend {
-                            completion,
-                            parts,
-                            fin: true,
-                            headers_on_wire: sent > 0,
-                            stall: advance_send_stall(None, sent, true, Instant::now()),
-                        },
-                    );
-                }
-            }
+            let chunks = [head, data_frame_header(&body), body];
+            write_response(conn, st, stream, chunks, Charge::Held(lease), completion);
             return;
         }
         CompletionKind::DynamicBuffered {
@@ -4760,9 +4421,7 @@ fn write_completion(
             // QPACK feedback identifies the full QUIC stream (RFC 9204 §4.4).
             // StreamId::index() drops the two low bits, so stream 4 would be filed as 1.
             let stream_id = u64::from(stream);
-            let mut used_qpack_dyn = false;
             let (head, has_data_hdr) = if st.qpack_dyn.is_enabled() {
-                used_qpack_dyn = true;
                 if status == http::StatusCode::OK
                     && let H3DynHeaders::Shared(ref shared) = headers
                 {
@@ -4783,7 +4442,7 @@ fn write_completion(
                 let h = if status == http::StatusCode::OK
                     && let H3DynHeaders::Shared(ref shared) = headers
                 {
-                    encode_cached_h3_shared_headers_bytes(shared)
+                    shared_frames(shared, Suffix::None, None)
                 } else {
                     Bytes::from(encode_h3_headers_frame(status, headers.as_ref()))
                 };
@@ -4805,144 +4464,25 @@ fn write_completion(
                 Some(budget) => match budget.reserve_with_shared(owned, shared) {
                     Some(lease) => Some(lease),
                     None => {
-                        if used_qpack_dyn {
-                            st.qpack_dyn.rollback_stream_ric(stream_id);
-                        }
+                        st.qpack_dyn.rollback_stream_ric(stream_id);
                         if let Some(c) = completion.take() {
                             c.finish(hj_core::ResponseEnd::Cancelled);
                         }
-                        write_direct_or_queue(
-                            conn,
-                            st,
-                            stream,
-                            PendingPart::contiguous(
-                                h3_error(http::StatusCode::SERVICE_UNAVAILABLE),
-                                None,
-                            ),
-                            None,
-                            None,
-                        );
+                        let error = h3_error(http::StatusCode::SERVICE_UNAVAILABLE).into();
+                        let chunks = [error, Bytes::new(), Bytes::new()];
+                        write_response(conn, st, stream, chunks, Charge::Held(None), None);
                         return;
                     }
                 },
                 None => None,
             };
-            if body.is_empty() {
-                if !write_direct_or_queue(
-                    conn,
-                    st,
-                    stream,
-                    PendingPart::contiguous(head, lease),
-                    None,
-                    completion,
-                ) && used_qpack_dyn
-                {
-                    st.qpack_dyn.rollback_stream_ric(stream_id);
-                }
+            let data_hdr = if has_data_hdr {
+                Bytes::new()
             } else {
-                let data_hdr = if has_data_hdr {
-                    Bytes::new()
-                } else {
-                    let mut hdr = [0u8; 16];
-                    let mut hdr_len = 0;
-                    write_varint_fixed(&mut hdr, &mut hdr_len, 0x00);
-                    write_varint_fixed(&mut hdr, &mut hdr_len, body.len() as u64);
-                    Bytes::copy_from_slice(&hdr[..hdr_len])
-                };
-                let mut chunks = [head, data_hdr, body];
-                let mut ss = conn.send_stream(stream);
-                let mut sent = 0u64;
-                let mut done = false;
-                let mut stopped = false;
-                let mut err_cancel = false;
-                loop {
-                    match ss.write_chunks(&mut chunks) {
-                        Ok(written) => {
-                            sent += written.bytes as u64;
-                            if chunks[0].is_empty() && chunks[1].is_empty() && chunks[2].is_empty()
-                            {
-                                done = true;
-                                break;
-                            }
-                            if written.bytes == 0 {
-                                break;
-                            }
-                        }
-                        Err(WriteError::Blocked) => break,
-                        Err(WriteError::Stopped(_)) => {
-                            stopped = true;
-                            break;
-                        }
-                        Err(_) => {
-                            err_cancel = true;
-                            break;
-                        }
-                    }
-                }
-                if done {
-                    let fin_accepted = ss.finish().is_ok();
-                    count_sent(&completion, sent);
-                    if let Some(completion) = completion {
-                        completion.finish(if fin_accepted {
-                            hj_core::ResponseEnd::Complete
-                        } else {
-                            hj_core::ResponseEnd::Cancelled
-                        });
-                    }
-                    if fin_accepted
-                        && stream.dir() == Dir::Bi
-                        && stream.initiator() == quinn_proto::Side::Client
-                    {
-                        st.insert_response_fin(stream, ResponseFin::new(fin_coarse_now(), lease));
-                    }
-                } else if stopped {
-                    if used_qpack_dyn && sent == 0 {
-                        st.qpack_dyn.rollback_stream_ric(stream_id);
-                    }
-                    count_sent(&completion, sent);
-                } else if err_cancel {
-                    if used_qpack_dyn && sent == 0 {
-                        st.qpack_dyn.rollback_stream_ric(stream_id);
-                    }
-                    count_sent(&completion, sent);
-                    cancel_dispatched_request(st, stream);
-                } else {
-                    count_sent(&completion, sent);
-                    credit(&completion, true);
-                    let [head_rem, hdr_rem, body_rem] = chunks;
-                    let non_empty = usize::from(!head_rem.is_empty())
-                        + usize::from(!hdr_rem.is_empty())
-                        + usize::from(!body_rem.is_empty());
-                    let mut parts = std::collections::VecDeque::with_capacity(non_empty);
-                    let mut single_lease = lease;
-                    let shared_lease = if non_empty > 1 {
-                        single_lease.take().map(Arc::new)
-                    } else {
-                        None
-                    };
-                    for chunk in [head_rem, hdr_rem, body_rem] {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let data = if let Some(shared) = shared_lease.as_ref() {
-                            h3_bytes_with_lease(chunk, shared.clone())
-                        } else {
-                            leased_h3_bytes(chunk, single_lease.take())
-                        };
-                        parts.push_back(PendingPart::Contiguous { data, ack: None });
-                    }
-                    st.pending.insert(
-                        stream,
-                        PendingSend {
-                            completion,
-                            parts,
-                            fin: true,
-                            headers_on_wire: sent > 0,
-                            stall: advance_send_stall(None, sent, true, Instant::now()),
-                        },
-                    );
-                }
-            }
+                data_frame_header(&body)
+            };
+            let chunks = [head, data_hdr, body];
+            write_response(conn, st, stream, chunks, Charge::Held(lease), completion);
             return;
         }
         // HEADERS of a streamed response: DATA chunks follow, so don't finish yet.
@@ -5373,7 +4913,7 @@ async fn drive_one_conn(
     if st.rejected {
         cancel_all_dispatched_requests(st);
         reclaim_buffered_requests(st);
-        return flush_conn_with_mode(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce).await;
+        return flush_conn_batched(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce);
     }
     let epoch = st.epoch;
     let client_auth = st.client_auth;
@@ -5385,24 +4925,7 @@ async fn drive_one_conn(
 
     // Bound one busy connection without penalizing an uncontended transfer.
     // Quinn still owns pacing, congestion credit and retransmission.
-    static MIXED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let limit = *MIXED.get_or_init(|| {
-        match std::env::var("HJ_H3_MIXED_DATAGRAMS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            Some(n @ (8 | 12 | 16 | 20 | 24 | 32)) => n,
-            _ => 0,
-        }
-    });
-    let flush_mode = if limit == 0 {
-        flush_mode.with_contention(other_connections, SHARED_TX_DATAGRAMS)
-    } else {
-        flush_mode.with_contention(
-            other_connections || conn.streams().remote_open_streams(Dir::Bi) > 1,
-            limit,
-        )
-    };
+    let flush_mode = flush_mode.with_contention(other_connections);
 
     // A live connection can receive traffic on other streams forever, so QUIC's
     // connection-wide idle timer cannot bound an unfinished request. Expire these
@@ -5429,7 +4952,7 @@ async fn drive_one_conn(
         }
         cancel_all_dispatched_requests(st);
         reclaim_buffered_requests(st);
-        return flush_conn_with_mode(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce).await;
+        return flush_conn_batched(udp, conns, hd, now, tx_scratch, FlushMode::Coalesce);
     }
     let mut inline_budget = InlineBudget::default();
     for id in finished {
@@ -5473,60 +4996,24 @@ async fn drive_one_conn(
             && let Some(listener_name) = st
                 .request_engine
                 .as_ref()
-                .filter(|e| e.allows_inline())
                 .map(H3RequestEngine::listener_name_arc)
             && !(client_auth.required()
                 && !has_client_cert
                 && !hj_core::is_trusted_internal_peer(peer.ip()))
             && let Some(ref snapshot) = request_snapshot.generation
-        {
-            let peer_max_fields = st.peer_max_field_section_size.get();
-            let mut served_inline = false;
-            let started = hj_core::timing::probe_start();
-            crate::pipeline::probe_borrowed_h3_raw_memo(
+            && serve_from_raw_memo(
+                conn,
+                st,
+                id,
                 &snapshot.0,
                 &listener_name,
                 peer.ip(),
-                client_auth.requested(),
-                has_client_cert,
                 raw_field,
                 now,
-                &mut |shared_headers, body, date_override| {
-                    if let Some(max_fields) = peer_max_fields
-                        && cached_h3_shared_field_section_size(shared_headers) > max_fields
-                    {
-                        return false;
-                    }
-                    if write_h3_memo_hit_direct(conn, st, id, shared_headers, body, date_override) {
-                        if let Some(done) = snapshot.0.telemetry.borrowed_path(
-                            hj_core::Proto::Http3,
-                            started,
-                            body.len(),
-                        ) {
-                            if let Some(entry) = st.pending.get_mut(&id) {
-                                if let Some(t) = done.trace() {
-                                    t.credit(true);
-                                }
-                                entry.completion = Some(done);
-                            } else if st.response_fins.contains_key(&id) {
-                                done.mark_written();
-                                done.finish(hj_core::ResponseEnd::Complete);
-                            } else {
-                                done.finish(hj_core::ResponseEnd::Cancelled);
-                            }
-                        }
-                        served_inline = true;
-                        true
-                    } else {
-                        false
-                    }
-                },
-            );
-            if served_inline {
-                request_engine::record_on_core_response();
-                release_request_charge(st, req_charge);
-                continue;
-            }
+            )
+        {
+            release_request_charge(st, req_charge);
+            continue;
         }
         // SERVER_ADDR is the interface the client reached, not a wildcard bind (the
         // TCP paths take it from getsockname; QUIC from the datagram's IP_PKTINFO).
@@ -5548,10 +5035,7 @@ async fn drive_one_conn(
         let request_generation = request_snapshot.generation;
         let request_engine = st.request_engine.clone();
         let handler = crate::pipeline::h3_pages::adaptive().then(|| st.enter_handler());
-        let inline = req_body.is_empty()
-            && request_engine
-                .as_ref()
-                .is_some_and(H3RequestEngine::allows_inline);
+        let inline = req_body.is_empty() && request_engine.is_some();
         // spawn() is synchronous (no await) — `st`'s borrow of `h3` is not held across an await.
         let work = async move {
             let _g = guard; // frees the in-flight slot on completion / drop / panic
@@ -5619,173 +5103,23 @@ async fn drive_one_conn(
                         .await
                         .map_err(|_| ())?;
                     }
-                    H3Body::Frames(frames) => {
-                        let H3FramesBody {
-                            head,
-                            head_lease,
-                            mut rx,
-                            max_fields,
-                        } = *frames;
-                        send(CompletionKind::Head(head, completion, head_lease))
-                            .await
-                            .map_err(|_| ())?;
-                        let chunk_ack = LocalChunkAck::new();
-                        let mut stopping = false;
-                        loop {
-                            let next = match &shutdown {
-                                Some(shutdown) => {
-                                    super::next_stream_chunk(&mut rx, shutdown, &mut stopping).await
-                                }
-                                None => Ok(rx.recv().await),
-                            };
-                            let envelope = match next {
-                                Ok(Some(Ok(envelope))) => envelope,
-                                Ok(None) => {
-                                    send(CompletionKind::Chunk {
-                                        data: Bytes::new(),
-                                        fin: true,
-                                        ack: None,
-                                        lease: None,
-                                    })
-                                    .await
-                                    .map_err(|_| ())?;
-                                    break;
-                                }
-                                _ => {
-                                    send(CompletionKind::Abort(H3_INTERNAL_ERROR))
-                                        .await
-                                        .map_err(|_| ())?;
-                                    break;
-                                }
-                            };
-                            let ack = chunk_ack.tx();
-                            let terminal = envelope.frame.is_trailers();
-                            let (data, trailers) = match envelope.frame.into_data() {
-                                Ok(data) => (data, false),
-                                Err(frame) => {
-                                    let fields = frame.into_trailers().map_err(|_| ())?;
-                                    if hj_core::trailers::validate_trailers(&fields, max_fields)
-                                        .is_err()
-                                    {
-                                        send(CompletionKind::Abort(H3_INTERNAL_ERROR))
-                                            .await
-                                            .map_err(|_| ())?;
-                                        break;
-                                    }
-                                    let encoded = Bytes::from(encode_h3_trailers_frame(&fields));
-                                    let data = match envelope.trailer_lease {
-                                        Some(lease) => {
-                                            crate::uring::bridge::leased_bytes(encoded, lease)
-                                        }
-                                        None => encoded,
-                                    };
-                                    (data, true)
-                                }
-                            };
-                            let lease = match egress_budget.as_ref() {
-                                Some(budget) => match budget.reserve(data.len().saturating_add(16))
-                                {
-                                    Some(lease) => Some(lease),
-                                    None => {
-                                        send(CompletionKind::Abort(H3_INTERNAL_ERROR))
-                                            .await
-                                            .map_err(|_| ())?;
-                                        break;
-                                    }
-                                },
-                                None => None,
-                            };
-                            let item = if trailers {
-                                CompletionKind::Trailers { data, ack, lease }
-                            } else {
-                                CompletionKind::Chunk {
-                                    data,
-                                    fin: false,
-                                    ack: Some(ack),
-                                    lease,
-                                }
-                            };
-                            send(item).await.map_err(|_| ())?;
-                            chunk_ack.wait().await?;
-                            if terminal {
-                                break;
-                            }
-                        }
-                    }
                     H3Body::Stream {
                         head,
                         head_lease,
-                        mut rx,
+                        rx,
+                        max_trailers,
                     } => {
-                        // The driver is the sole stream writer: send the HEADERS, then forward each
-                        // DATA chunk in order. Each chunk is acknowledged only after QUIC drains it.
                         send(CompletionKind::Head(head, completion, head_lease))
                             .await
                             .map_err(|_| ())?;
-                        let chunk_ack = LocalChunkAck::new();
-                        let mut stopping = false;
-                        loop {
-                            let next = match &shutdown {
-                                Some(shutdown) => {
-                                    super::next_stream_chunk(&mut rx, shutdown, &mut stopping).await
-                                }
-                                None => Ok(rx.recv().await),
-                            };
-                            let Ok(next) = next else {
-                                send(CompletionKind::Abort(H3_REQUEST_CANCELLED))
-                                    .await
-                                    .map_err(|_| ())?;
-                                break;
-                            };
-                            match next {
-                                Some(Ok(chunk)) => {
-                                    if chunk.is_empty() {
-                                        continue;
-                                    }
-                                    let ack_tx = chunk_ack.tx();
-                                    let lease = match egress_budget.as_ref() {
-                                        Some(budget) => {
-                                            let Some(lease) =
-                                                budget.reserve(chunk.len().saturating_add(16))
-                                            else {
-                                                send(CompletionKind::Abort(H3_INTERNAL_ERROR))
-                                                    .await
-                                                    .map_err(|_| ())?;
-                                                break;
-                                            };
-                                            Some(lease)
-                                        }
-                                        None => None,
-                                    };
-                                    send(CompletionKind::Chunk {
-                                        data: chunk,
-                                        fin: false,
-                                        ack: Some(ack_tx),
-                                        lease,
-                                    })
-                                    .await
-                                    .map_err(|_| ())?;
-                                    chunk_ack.wait().await?;
-                                }
-                                Some(Err(())) => {
-                                    send(CompletionKind::Abort(H3_INTERNAL_ERROR))
-                                        .await
-                                        .map_err(|_| ())?;
-                                    break;
-                                }
-                                None => {
-                                    send(CompletionKind::Chunk {
-                                        data: Bytes::new(),
-                                        fin: true,
-                                        ack: None,
-                                        lease: None,
-                                    })
-                                    .await
-                                    .map_err(|_| ())?;
-                                    break;
-                                }
-                            }
-                        }
+                        forward_h3_stream(
+                            rx,
+                            max_trailers,
+                            egress_budget.as_ref(),
+                            shutdown.as_ref(),
+                            send,
+                        )
+                        .await?;
                     }
                 }
                 Ok::<(), ()>(())
@@ -5815,7 +5149,72 @@ async fn drive_one_conn(
             other_work.insert(owner);
         }
     }
-    flush_conn_with_mode(udp, conns, hd, now, tx_scratch, flush_mode).await
+    flush_conn_batched(udp, conns, hd, now, tx_scratch, flush_mode)
+}
+
+/// Forward a streamed body to the driver, which is the stream's only writer: in order, and
+/// each item only after QUIC has drained the one before it.
+async fn forward_h3_stream(
+    mut rx: tokio::sync::mpsc::Receiver<StreamItem>,
+    max_trailers: usize,
+    egress_budget: Option<&H3EgressBudget>,
+    shutdown: Option<&CancellationToken>,
+    send: impl AsyncFn(CompletionKind) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let chunk_ack = LocalChunkAck::new();
+    let mut stopping = false;
+    let end = loop {
+        let next = match shutdown {
+            Some(shutdown) => super::next_stream_chunk(&mut rx, shutdown, &mut stopping).await,
+            None => Ok(rx.recv().await),
+        };
+        let (data, trailers) = match next {
+            Ok(Some(StreamItem::Data(data))) if data.is_empty() => continue,
+            Ok(Some(StreamItem::Data(data))) => (data, false),
+            Ok(Some(StreamItem::Trailers(trailers))) => {
+                let fields = &trailers.fields;
+                if hj_core::trailers::validate_trailers(fields, max_trailers).is_err() {
+                    break CompletionKind::Abort(H3_INTERNAL_ERROR);
+                }
+                let encoded = Bytes::from(encode_h3_trailers_frame(fields));
+                (
+                    crate::uring::bridge::leased_bytes(encoded, trailers.lease),
+                    true,
+                )
+            }
+            Ok(Some(StreamItem::Abort)) => break CompletionKind::Abort(H3_INTERNAL_ERROR),
+            Ok(None) => {
+                break CompletionKind::Chunk {
+                    data: Bytes::new(),
+                    fin: true,
+                    ack: None,
+                    lease: None,
+                };
+            }
+            // Idle on its backend through the shutdown grace (#1034).
+            Err(()) => break CompletionKind::Abort(H3_REQUEST_CANCELLED),
+        };
+        let Ok(lease) = reserve_h3_egress(egress_budget, data.len().saturating_add(16)) else {
+            break CompletionKind::Abort(H3_INTERNAL_ERROR);
+        };
+        let ack = chunk_ack.tx();
+        send(if trailers {
+            CompletionKind::Trailers { data, ack, lease }
+        } else {
+            CompletionKind::Chunk {
+                data,
+                fin: false,
+                ack: Some(ack),
+                lease,
+            }
+        })
+        .await?;
+        chunk_ack.wait().await?;
+        if trailers {
+            return Ok(());
+        }
+    };
+    send(end).await
 }
 
 /// recvmmsg slots: fixed, initialized storage the kernel writes into on every pass.
@@ -6329,23 +5728,17 @@ async fn pump<const ROUND_LIMIT: usize>(
     next.clear();
     // Batched ARM sends can also keep the endpoint busy across successive
     // rounds while request completions are waiting to run on the same core.
-    let bound_pump_time = (cfg!(target_arch = "x86_64")
-        || (cfg!(target_arch = "aarch64") && udp.batch_enabled()))
-        && runtime
-            .request_engine
-            .as_ref()
-            .is_some_and(H3RequestEngine::allows_inline);
+    let bound_pump_time = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        && runtime.request_engine.is_some();
     let pump_started = (bound_pump_time && !to_drive.is_empty()).then(Instant::now);
     let mut rounds = 0;
-    let batch_enabled = udp.batch_enabled();
     let req_cfg = runtime.request_config();
     while !to_drive.is_empty() && rounds < ROUND_LIMIT {
         rounds += 1;
         next.clear();
-        let round_now = batch_enabled.then(Instant::now);
-        if let Some(rn) = round_now {
-            set_fin_coarse_now(rn);
-        }
+        // Sends only enqueue and never wait for the socket, so one timestamp serves the round.
+        let now = Instant::now();
+        set_fin_coarse_now(now);
         let mut budget_exceeded = false;
         let mut driven_in_round = 0usize;
         let round_budget = to_drive.len();
@@ -6353,9 +5746,6 @@ async fn pump<const ROUND_LIMIT: usize>(
             && let Some(hd) = to_drive.pop_front()
         {
             touched.push(hd);
-            // Batched sends enqueue synchronously without awaiting UDP writability,
-            // so one timestamp per round suffices; scalar sends refresh per handle.
-            let now = round_now.unwrap_or_else(Instant::now);
             let more_to_send = drive_one_conn(
                 udp,
                 endpoint,
@@ -6392,7 +5782,7 @@ async fn pump<const ROUND_LIMIT: usize>(
         }
         // Flush any coalesced cross-connection sendmmsg tail once per pump round
         // before draining incoming ACKs.
-        if udp.batch_enabled() && udp.has_pending_sends() {
+        if udp.has_pending_sends() {
             udp.flush_pending();
         }
         // Process ACKs our sends elicited so cwnd/loss-detection stay current.
@@ -6675,7 +6065,7 @@ async fn endpoint_loop_concurrent(
     let udp = IoUringDatagram::new(udp, runtime.steering.clone())?;
     // Prefer direct `io_uring` `IORING_OP_RECVMSG_MULTI` + `ProvidedBufRing`
     // (eliminates `PollAdd` + `recvmmsg` round-trips per wake), falling back
-    // seamlessly to `PollAdd` + `recvmmsg` on older kernels or `HJ_H3_PBUF_RING=0`.
+    // seamlessly to `PollAdd` + `recvmmsg` on older kernels.
     let (pbuf_ring, mut recv_multi) = match udp.try_open_recvmsg_multi() {
         Some((ring, stream)) => (Some(ring), Some(stream)),
         None => (None, None),
@@ -6683,7 +6073,7 @@ async fn endpoint_loop_concurrent(
     // Retain poll/cancellation futures across losing select branches so busy
     // completions or timers never cancel and re-register UDP readiness or
     // re-subscribe to `CancellationToken` on every loop iteration.
-    let mut writable_wait = udp.batch_enabled().then(|| Box::pin(udp.writable()));
+    let mut writable_wait = Box::pin(udp.writable());
     let mut readable_wait = std::pin::pin!(udp.readable());
     let mut shutdown_wait = std::pin::pin!(shutdown.cancelled());
     // Lazily allocate the 2 MiB GRO recvmmsg fallback slab only if multishot
@@ -6788,16 +6178,9 @@ async fn endpoint_loop_concurrent(
             // This precedes continuously-ready completion/RX branches so a
             // blocked queue cannot starve its own readiness recovery. Pump still
             // drains RX and the outer loop checks absolute deadlines first.
-            result = async {
-                match writable_wait.as_mut() {
-                    Some(wait) => wait.as_mut().await,
-                    None => std::future::pending::<io::Result<()>>().await,
-                }
-            }, if udp.has_pending_sends() => {
+            result = &mut writable_wait, if udp.has_pending_sends() => {
                 result?;
-                if let Some(wait) = writable_wait.as_mut() {
-                    wait.as_mut().set(udp.writable());
-                }
+                writable_wait.set(udp.writable());
                 udp.flush_pending();
                 pump::<MAX_PUMP_ROUNDS>(&udp, pbuf_ring.as_ref(), &mut recv_multi, &mut recv_bufs, &mut recv_metas, &mut scratch, &mut tx_scratch, &mut endpoint, &mut conns, &mut h3, &mut deadlines, &mut epoch_ctr, &handshakes, &inflight, &bridge, local, &comp_tx, &comp_rx, &runtime, &policy, !draining, &mut pending_work).await;
             }
@@ -6984,7 +6367,7 @@ use super::qpack::qpack_decode;
 use super::qpack::qpack_decode_into;
 #[cfg(test)]
 use super::qpack::qpack_decode_limited;
-use crate::uring::bridge::{Bridge, BridgeCtx};
+use crate::uring::bridge::{Bridge, BridgeCtx, StreamItem};
 use hj_core::Proto;
 use tokio_util::sync::CancellationToken;
 
@@ -7026,7 +6409,6 @@ fn parse_h3_request(data: Vec<u8>) -> Result<ParsedH3Request, H3RequestParseErro
         })?;
     frames
         .finish(body, None)
-        .map(|(parsed, _)| parsed)
         .ok_or(H3RequestParseError::Malformed)
 }
 
@@ -7072,224 +6454,6 @@ fn encode_h3_headers_frame(status: http::StatusCode, headers: &http::HeaderMap) 
 }
 
 /// Encode an HTTP/3 HEADERS frame directly into its final wire buffer (plus `extra_cap`
-const QPACK_SHARED_SLOTS: usize = 64;
-
-struct CachedQpackHeaders {
-    ptr: usize,
-    guard: std::sync::Weak<http::HeaderMap>,
-    field_section_size: u64,
-    template: Box<[u8]>,
-    date_offset: Option<u16>,
-    original_date: [u8; 29],
-    applied_date: [u8; 29],
-    wire: Bytes,
-}
-
-thread_local! {
-    static QPACK_SHARED_HEADERS_CACHE: std::cell::RefCell<[Option<CachedQpackHeaders>; QPACK_SHARED_SLOTS]> =
-        const { std::cell::RefCell::new([const { None }; QPACK_SHARED_SLOTS]) };
-}
-
-fn populate_cached_h3_shared_headers(
-    shared: &Arc<http::HeaderMap>,
-    ptr: usize,
-    slot: usize,
-    extra_cap: usize,
-    date_override: Option<&[u8; 29]>,
-) -> (
-    u64,
-    Bytes,
-    Option<(Vec<u8>, Option<u16>, [u8; 29], [u8; 29])>,
-) {
-    let field_section_size = h3_field_section_size(http::StatusCode::OK, shared.as_ref());
-    let (mut raw, date_offset, original_date) =
-        encode_h3_headers_frame_with_date_offset(http::StatusCode::OK, shared.as_ref(), 0);
-    let mut applied_date = original_date;
-    if let Some(d) = date_override {
-        if let Some(off) = date_offset
-            && let Some(dst) = raw.get_mut(usize::from(off)..usize::from(off) + 29)
-        {
-            dst.copy_from_slice(d);
-            applied_date = *d;
-        } else if let Ok(value) = http::HeaderValue::from_bytes(d) {
-            // No in-place slot. Encode this hit separately so it can neither
-            // lose its Date nor change the next hit on the original map.
-            let mut patched = (**shared).clone();
-            patched.insert(http::header::DATE, value);
-            let size = h3_field_section_size(http::StatusCode::OK, &patched);
-            let (wire, off, date) =
-                encode_h3_headers_frame_with_date_offset(http::StatusCode::OK, &patched, 0);
-            let out = (extra_cap != usize::MAX).then(|| {
-                let mut buf = Vec::with_capacity(wire.len() + extra_cap);
-                buf.extend_from_slice(&wire);
-                (buf, off, date, date)
-            });
-            return (size, Bytes::from(wire), out);
-        }
-    }
-    let template: Box<[u8]> = raw.as_slice().into();
-    let wire = Bytes::from(raw);
-    let out = if extra_cap != usize::MAX {
-        let need = wire.len() + extra_cap;
-        let mut buf = hj_core::recycle::BODY_BUFS.take_buf(need, need);
-        buf.extend_from_slice(&wire);
-        Some((buf, date_offset, original_date, applied_date))
-    } else {
-        None
-    };
-    QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let mut table = cell.borrow_mut();
-        if let Some(dst) = table.get_mut(slot) {
-            *dst = Some(CachedQpackHeaders {
-                ptr,
-                guard: Arc::downgrade(shared),
-                field_section_size,
-                template,
-                date_offset,
-                original_date,
-                applied_date,
-                wire: wire.clone(),
-            });
-        }
-    });
-    (field_section_size, wire, out)
-}
-
-/// Return the cached RFC 9114 §4.2.2 field-section size for a shared status-200
-/// `HeaderMap`, populating `QPACK_SHARED_HEADERS_CACHE` on miss so the subsequent
-/// QPACK wire encode hits the same slot without re-traversing the `HeaderMap`.
-fn cached_h3_shared_field_section_size(shared: &Arc<http::HeaderMap>) -> u64 {
-    let ptr = Arc::as_ptr(shared) as usize;
-    let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
-    let cached = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let table = cell.borrow();
-        let entry = table.get(slot)?.as_ref()?;
-        if entry.ptr == ptr && entry.guard.strong_count() > 0 {
-            Some(entry.field_section_size)
-        } else {
-            None
-        }
-    });
-    if let Some(size) = cached {
-        return size;
-    }
-    populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX, None).0
-}
-
-/// Zero-copy cached status-200 QPACK HEADERS frame `Bytes` (atomic refcount clone only).
-/// When `date_override` advances on a 1-second tick, patches the 29-byte `date`
-/// inside `template` and re-freezes a fresh `Bytes` once per second (never mutating
-/// live `Bytes` shared with QUIC retransmit queues).
-fn with_cached_h3_shared_headers_bytes_with_date<R, F: FnOnce(&Bytes) -> R>(
-    shared: &Arc<http::HeaderMap>,
-    date_override: Option<&[u8; 29]>,
-    f: F,
-) -> R {
-    let ptr = Arc::as_ptr(shared) as usize;
-    let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
-    let res = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let mut table = cell.borrow_mut();
-        if let Some(entry) = table.get_mut(slot).and_then(Option::as_mut)
-            && entry.ptr == ptr
-            && entry.guard.strong_count() > 0
-        {
-            if let Some(off) = entry.date_offset {
-                let desired = date_override.unwrap_or(&entry.original_date);
-                if *desired != entry.applied_date {
-                    let start = usize::from(off);
-                    if let Some(dst) = entry.template.get_mut(start..start + 29) {
-                        dst.copy_from_slice(desired);
-                        entry.applied_date = *desired;
-                        entry.wire = Bytes::copy_from_slice(&entry.template);
-                    } else {
-                        return Err(f);
-                    }
-                }
-                return Ok(f(&entry.wire));
-            } else if date_override.is_none() {
-                return Ok(f(&entry.wire));
-            }
-        }
-        Err(f)
-    });
-    match res {
-        Ok(val) => val,
-        Err(f) => {
-            let wire =
-                populate_cached_h3_shared_headers(shared, ptr, slot, usize::MAX, date_override).1;
-            f(&wire)
-        }
-    }
-}
-
-fn with_cached_h3_shared_headers_bytes<R, F: FnOnce(&Bytes) -> R>(
-    shared: &Arc<http::HeaderMap>,
-    f: F,
-) -> R {
-    with_cached_h3_shared_headers_bytes_with_date(shared, None, f)
-}
-
-fn encode_cached_h3_shared_headers_bytes(shared: &Arc<http::HeaderMap>) -> Bytes {
-    with_cached_h3_shared_headers_bytes(shared, Bytes::clone)
-}
-
-/// Cache encoded status-200 QPACK HEADERS frame bytes per `Arc<HeaderMap>`
-/// identity on the current H3 core (keyed by pointer + `Weak` liveness guard,
-/// just like H2's `replay_shared_response`).
-fn encode_cached_h3_shared_headers_with_meta(
-    shared: &Arc<http::HeaderMap>,
-    extra_cap: usize,
-    date_override: Option<&[u8; 29]>,
-) -> (Vec<u8>, Option<u16>, [u8; 29], [u8; 29]) {
-    let ptr = Arc::as_ptr(shared) as usize;
-    let slot = (ptr >> 6) & (QPACK_SHARED_SLOTS - 1);
-    let cached = QPACK_SHARED_HEADERS_CACHE.with(|cell| {
-        let mut table = cell.borrow_mut();
-        let entry = table.get_mut(slot)?.as_mut()?;
-        if entry.ptr == ptr && entry.guard.strong_count() > 0 {
-            if let Some(off) = entry.date_offset {
-                let desired = date_override.unwrap_or(&entry.original_date);
-                if *desired != entry.applied_date {
-                    let start = usize::from(off);
-                    if let Some(dst) = entry.template.get_mut(start..start + 29) {
-                        dst.copy_from_slice(desired);
-                        entry.applied_date = *desired;
-                        entry.wire = Bytes::copy_from_slice(&entry.template);
-                    } else {
-                        return None;
-                    }
-                }
-            } else if date_override.is_some() {
-                return None;
-            }
-            let need = entry.wire.len() + extra_cap;
-            let mut out = hj_core::recycle::BODY_BUFS.take_buf(need, need);
-            out.extend_from_slice(&entry.wire);
-            Some((
-                out,
-                entry.date_offset,
-                entry.original_date,
-                entry.applied_date,
-            ))
-        } else {
-            None
-        }
-    });
-    if let Some(out) = cached {
-        return out;
-    }
-    populate_cached_h3_shared_headers(shared, ptr, slot, extra_cap, date_override)
-        .2
-        .unwrap_or_else(|| (Vec::new(), None, [0u8; 29], [0u8; 29]))
-}
-
-fn encode_cached_h3_shared_headers_with_extra(
-    shared: &Arc<http::HeaderMap>,
-    extra_cap: usize,
-) -> Vec<u8> {
-    encode_cached_h3_shared_headers_with_meta(shared, extra_cap, None).0
-}
-
 /// headroom for coalescing a small DATA frame) with zero intermediate scratch copy:
 /// reserves a 3-byte prefix `[0x01, len_hi, len_lo]` which covers the common
 /// `64..16384`-byte field-section length in place, shifts `< 64` bytes by 1 byte for
@@ -7388,9 +6552,13 @@ fn encode_h3_trailers_frame(headers: &http::HeaderMap) -> Vec<u8> {
 /// reassemble byte-identically to one big DATA frame, so the streaming path is wire-equal
 /// to the buffered path for the same body.
 fn encode_h3_data_frame(out: &mut Vec<u8>, chunk: &[u8]) {
-    write_varint(out, 0x00); // DATA
-    write_varint(out, chunk.len() as u64);
+    encode_h3_data_header(out, chunk.len());
     out.extend_from_slice(chunk);
+}
+
+fn encode_h3_data_header(out: &mut Vec<u8>, len: usize) {
+    write_varint(out, 0x00); // DATA
+    write_varint(out, len as u64);
 }
 
 /// Encode a complete HTTP/3 response: HEADERS frame + (optional) single DATA frame.
@@ -7457,12 +6625,6 @@ impl H3Outcome {
         }
     }
 }
-struct H3FramesBody {
-    head: Vec<u8>,
-    head_lease: Option<H3EgressLease>,
-    rx: tokio::sync::mpsc::Receiver<Result<crate::uring::bridge::StreamFrame, ()>>,
-    max_fields: usize,
-}
 enum H3Body {
     Full {
         data: Bytes,
@@ -7482,16 +6644,10 @@ enum H3Body {
     Stream {
         head: Vec<u8>,
         head_lease: Option<H3EgressLease>,
-        rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, ()>>,
+        rx: tokio::sync::mpsc::Receiver<StreamItem>,
+        /// The largest trailer section the peer takes.
+        max_trailers: usize,
     },
-    Frames(Box<H3FramesBody>),
-}
-
-struct H3RequestHeaders {
-    method: Vec<u8>,
-    path: Vec<u8>,
-    authority: Option<Vec<u8>>,
-    regular: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn h3_handshake_server_name(conn: &quinn_proto::Connection) -> Option<Arc<str>> {
@@ -7501,41 +6657,6 @@ fn h3_handshake_server_name(conn: &quinn_proto::Connection) -> Option<Arc<str>> 
         .ok()?
         .server_name
         .map(|name| Arc::from(name.as_str()))
-}
-
-fn split_h3_request_headers(headers: Vec<(Vec<u8>, Vec<u8>)>) -> Option<H3RequestHeaders> {
-    let (mut method, mut scheme, mut path, mut authority) = (None, None, None, None);
-    let mut regular = Vec::new();
-    let mut seen_regular = false;
-    for (name, value) in headers {
-        if name.first() == Some(&b':') {
-            if seen_regular {
-                return None;
-            }
-            let duplicate = match name.as_slice() {
-                b":method" => method.replace(value).is_some(),
-                b":scheme" => scheme.replace(value).is_some(),
-                b":path" => path.replace(value).is_some(),
-                b":authority" => authority.replace(value).is_some(),
-                _ => return None,
-            };
-            if duplicate {
-                return None;
-            }
-        } else {
-            seen_regular = true;
-            regular.push((name, value));
-        }
-    }
-    if scheme.as_deref() != Some(b"https") || method.as_deref() == Some(b"CONNECT") {
-        return None;
-    }
-    Some(H3RequestHeaders {
-        method: method?,
-        path: path?,
-        authority,
-        regular,
-    })
 }
 
 fn decode_h3_trailers(field: &[u8], max_field_section_size: usize) -> Option<http::HeaderMap> {
@@ -7562,10 +6683,12 @@ fn valid_h3_trailers(field: &[u8], max_field_section_size: usize) -> bool {
     decode_h3_trailers(field, max_field_section_size).is_some()
 }
 
-/// Single-pass zero-intermediate-Vec QPACK request head decoder and validator for the
-/// common bodiless-request path (`decoded_head.is_none()`). Enforces the exact same
-/// RFC 9114 rules as `split_h3_request_headers` + `resolve_content_length` +
-/// `build_h3_request_head`.
+/// Decode and validate a request field section in one pass (RFC 9114 §4.2, §4.3):
+/// pseudo-header order, duplicates and unknown names, `:scheme`, `:path` form,
+/// authority and Host, field-name case, connection-specific fields, and a
+/// content-length that matches `body_len`. Returns the request and the decoded
+/// field-section size. The raw `:path` is checked before `http::Uri` parses it,
+/// because `http::Uri` drops a fragment.
 fn decode_h3_request_direct(
     field: &[u8],
     max_header_bytes: usize,
@@ -7621,6 +6744,9 @@ fn decode_h3_request_direct(
                     let Ok(path_str) = std::str::from_utf8(value) else {
                         return false;
                     };
+                    // `//authority/...` and `/\...` are network-path references: http::Uri
+                    // would read an authority out of :path that differs from the routed
+                    // :authority (#587).
                     if value.contains(&b'#')
                         || !(value.starts_with(b"/") || value == b"*")
                         || value.starts_with(b"//")
@@ -7724,6 +6850,8 @@ fn decode_h3_request_direct(
         (None, Some(host)) => {
             headers.append(http::header::HOST, host);
         }
+        // RFC 9114 §4.3.1: an https request MUST carry :authority or Host
+        // (H1 answers the same shape with 400).
         (None, None) => return None,
     }
     if cookie_count > 1 {
@@ -7735,88 +6863,6 @@ fn decode_h3_request_direct(
     *req.uri_mut() = uri;
     *req.headers_mut() = headers;
     Some((req, decoded_size))
-}
-
-/// Validate the decoded H3 request head and construct the HTTP request builder.
-/// Keeping raw pseudo-header checks here avoids `http::Uri` silently discarding
-/// fragments, and gives tests a seam that consumes real QPACK-decoded fields.
-fn build_h3_request_head(head: H3RequestHeaders) -> Option<http::request::Builder> {
-    let H3RequestHeaders {
-        method,
-        path,
-        authority,
-        regular,
-    } = head;
-    let method = http::Method::from_bytes(&method).ok()?;
-    let path_str = std::str::from_utf8(&path).ok()?;
-    if path.contains(&b'#') || !(path.starts_with(b"/") || path.as_slice() == b"*") {
-        return None;
-    }
-    // Network-path reference (//authority/...): http::Uri would parse the
-    // authority out of :path, diverging from the routed :authority (#587).
-    if path.starts_with(b"//") || path.starts_with(b"/\\") {
-        return None;
-    }
-    if path.as_slice() == b"*" && method != http::Method::OPTIONS {
-        return None;
-    }
-
-    let authority_value = match authority.as_deref() {
-        Some(raw) => {
-            let text = std::str::from_utf8(raw).ok()?;
-            // H3 is HTTPS-only here. RFC 9113/9114 forbid empty HTTP(S)
-            // authorities and userinfo even though generic URI syntax permits both.
-            if !hj_core::valid_http_authority(text) {
-                return None;
-            }
-            Some(http::HeaderValue::from_bytes(raw).ok()?)
-        }
-        None => None,
-    };
-    let mut builder = http::Request::builder()
-        .version(http::Version::HTTP_3)
-        .method(method)
-        .uri(path_str);
-    let mut regular_host: Option<http::HeaderValue> = None;
-    for (raw_name, raw_value) in regular {
-        if raw_name.iter().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        let name = http::HeaderName::from_bytes(&raw_name).ok()?;
-        let value = http::HeaderValue::from_bytes(&raw_value).ok()?;
-        if hj_core::is_connection_specific_request_header(name.as_str()) {
-            return None;
-        }
-        if name == http::header::TE && !value.as_bytes().eq_ignore_ascii_case(b"trailers") {
-            return None;
-        }
-        if matches!(value.as_bytes().first(), Some(b' ' | b'\t'))
-            || matches!(value.as_bytes().last(), Some(b' ' | b'\t'))
-        {
-            return None;
-        }
-        if name == http::header::HOST {
-            let text = value.to_str().ok()?;
-            if !hj_core::valid_http_authority(text) {
-                return None;
-            }
-            if regular_host.replace(value).is_some() {
-                return None;
-            }
-        } else {
-            builder = builder.header(name, value);
-        }
-    }
-
-    match (authority_value, regular_host) {
-        (Some(authority), Some(host)) if authority.as_bytes() != host.as_bytes() => return None,
-        (Some(authority), _) => builder = builder.header(http::header::HOST, authority),
-        (None, Some(host)) => builder = builder.header(http::header::HOST, host),
-        // RFC 9114 §4.3.1: an https request MUST carry :authority or Host
-        // (H1 answers the same shape with 400).
-        (None, None) => return None,
-    }
-    Some(builder)
 }
 
 /// Validate one H3 request and dispatch it through the selected application
@@ -7846,7 +6892,7 @@ async fn handle_h3_request(
     } else {
         None
     };
-    let Some((parsed, decoded_head)) = req_frames.finish(req_body, body_lease) else {
+    let Some(parsed) = req_frames.finish(req_body, body_lease) else {
         return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
     };
     if parsed.body.len() > request_limits.max_body_bytes {
@@ -7862,46 +6908,13 @@ async fn handle_h3_request(
             .map_err(|n| match n {})
             .boxed()
     };
-    let had_decoded_head = decoded_head.is_some();
-    let (mut req, initial_field_size) = if let Some((headers, initial_field_size)) = decoded_head {
-        let head = match split_h3_request_headers(headers) {
-            Some(h) => h,
-            None => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
-        };
-        let declared_cl = {
-            let values = head
-                .regular
-                .iter()
-                .filter(|(n, _)| n.as_slice() == b"content-length")
-                .map(|(_, v)| v.as_slice());
-            match super::codec::resolve_content_length(values) {
-                Ok(cl) => cl,
-                Err(()) => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
-            }
-        };
-        if declared_cl.is_some_and(|cl| cl != body_len) {
-            return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
-        }
-        let builder = match build_h3_request_head(head) {
-            Some(head) => head,
-            None => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
-        };
-        let mut req = match builder.body(inbody) {
-            Ok(r) => r,
-            Err(_) => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
-        };
-        hj_core::coalesce_cookie_crumbs(req.headers_mut());
-        (req, initial_field_size)
-    } else {
-        match decode_h3_request_direct(
-            &parsed.field,
-            request_limits.max_header_bytes,
-            body_len,
-            inbody,
-        ) {
-            Some(pair) => pair,
-            None => return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST)),
-        }
+    let Some((mut req, initial_field_size)) = decode_h3_request_direct(
+        &parsed.field,
+        request_limits.max_header_bytes,
+        body_len,
+        inbody,
+    ) else {
+        return H3Outcome::full(h3_error(http::StatusCode::BAD_REQUEST));
     };
     if let Some(field) = parsed.trailers.as_deref() {
         let Some(fields) = decode_h3_trailers(
@@ -7941,7 +6954,6 @@ async fn handle_h3_request(
         tls,
         request_generation,
         prepared_prefix: None,
-        queued_at: None,
         trace: None,
         lsapi_resume: None,
         response_budget: egress_budget
@@ -7954,18 +6966,57 @@ async fn handle_h3_request(
     // A HEAD response must carry no DATA (RFC 9114): even if the pipeline streams a body,
     // emit headers only and don't open a streamed body.
     let is_head = req.method() == http::Method::HEAD;
-    let static_only_qpack = parsed.field.len() >= 2 && parsed.field[0] == 0 && parsed.field[1] == 0;
-    let raw_qpack =
-        (body_len == 0 && parsed.trailers.is_none() && (!had_decoded_head || static_only_qpack))
-            .then_some(parsed.field.as_slice());
+    let raw_qpack = (body_len == 0 && parsed.trailers.is_none()).then_some(parsed.field.as_slice());
+    // A memo hit is logged before it is sent, so what would refuse it is checked first.
+    let memo_refusal = std::cell::Cell::new(None);
+    let refuse_memo = |headers: &Arc<http::HeaderMap>, body: &bytes::Bytes| {
+        let refused = if max_field_section_size
+            .get()
+            .is_some_and(|limit| shared_field_section_size(headers) > limit)
+        {
+            Some(http::StatusCode::INTERNAL_SERVER_ERROR)
+        } else {
+            egress_budget.as_ref().and_then(|budget| {
+                let head = shared_head_len(headers);
+                let framed_body = if is_head || body.is_empty() {
+                    0
+                } else {
+                    body.len().saturating_add(16)
+                };
+                let copied = body.len() <= H3_COALESCE_BODY_MAX
+                    && headers.len() < qpack_dyn::MIN_DYNAMIC_HEADERS;
+                let (owned, shared) = if copied {
+                    (head.saturating_add(framed_body), 0)
+                } else {
+                    (head, framed_body)
+                };
+                // The reservation that fails is the one that counts the refusal.
+                (!budget.has_room(owned, shared)
+                    && budget.reserve_with_shared(owned, shared).is_none())
+                .then_some(http::StatusCode::SERVICE_UNAVAILABLE)
+            })
+        };
+        memo_refusal.set(refused);
+        refused
+    };
     let response = match request_engine {
         Some((engine, stream_load)) => {
             engine
-                .dispatch_with_raw_qpack(bridge, req, ctx, raw_qpack, stream_load)
+                .dispatch_with_raw_qpack(
+                    bridge,
+                    req,
+                    ctx,
+                    raw_qpack,
+                    stream_load,
+                    Some(&refuse_memo),
+                )
                 .await
         }
         None => bridge.dispatch(req, ctx).await,
     };
+    if let Some(status) = memo_refusal.get() {
+        return H3Outcome::full(h3_error(status));
+    }
     match response.map(crate::uring::bridge::no_upgrade_final) {
         Some(mut r) => {
             let mut completion = r.completion;
@@ -7974,12 +7025,11 @@ async fn handle_h3_request(
             let mut headers = r.headers;
             let streaming_unknown_len = match &r.body {
                 crate::uring::bridge::BridgeBody::Stream { len: Some(n), .. } => {
-                    // The bridge stripped the file's framing; restate its known length.
+                    // The bridge stripped the backend's framing; restate its known length.
                     headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(*n));
                     false
                 }
-                crate::uring::bridge::BridgeBody::Stream { len: None, .. }
-                | crate::uring::bridge::BridgeBody::Frames { .. } => true,
+                crate::uring::bridge::BridgeBody::Stream { len: None, .. } => true,
                 _ => false,
             };
             // Fast-memo hits carry pre-sanitized status-200 GET headers in `shared_headers`
@@ -8016,7 +7066,7 @@ async fn handle_h3_request(
             // minimal 500 head (status only, the smallest legal section).
             if max_field_section_size.get().is_some_and(|limit| {
                 let size = match shared_200 {
-                    Some(shared) => cached_h3_shared_field_section_size(shared),
+                    Some(shared) => shared_field_section_size(shared),
                     None => h3_field_section_size(status, headers_ref),
                 };
                 size > limit
@@ -8033,7 +7083,6 @@ async fn handle_h3_request(
                 // Small / HIT / sub-threshold dynamic bodies: buffered + sent whole — byte-identical
                 // to the previous path.
                 crate::uring::bridge::BridgeBody::Full(b) => {
-                    const H3_COALESCE_BODY_MAX: usize = 4096;
                     let body = buffered_h3_body(status, body_forbidden, b);
                     if headers_ref.len() >= qpack_dyn::MIN_DYNAMIC_HEADERS {
                         let dyn_headers = match shared_200 {
@@ -8054,7 +7103,7 @@ async fn handle_h3_request(
                         // and emit `H3Body::Full` — eliminates Arc<H3EgressLease>, a
                         // second `Bytes::from_owner`, and 2 extra quinn SendStream writes.
                         let mut data = if let Some(shared) = shared_200 {
-                            encode_cached_h3_shared_headers_with_extra(shared, body.len() + 4)
+                            shared_head_with_room(shared, body.len() + 4)
                         } else {
                             encode_h3_headers_frame_with_extra(status, headers_ref, body.len() + 4)
                         };
@@ -8080,7 +7129,7 @@ async fn handle_h3_request(
                         }
                     } else {
                         let head = if let Some(shared) = shared_200 {
-                            encode_cached_h3_shared_headers_bytes(shared)
+                            shared_frames(shared, Suffix::None, None)
                         } else {
                             Bytes::from(encode_h3_headers_frame(status, headers_ref))
                         };
@@ -8127,42 +7176,6 @@ async fn handle_h3_request(
                 crate::uring::bridge::BridgeBody::File(_) => {
                     H3Outcome::full(h3_error(http::StatusCode::INTERNAL_SERVER_ERROR))
                 }
-                crate::uring::bridge::BridgeBody::Frames { mut rx, .. } => {
-                    let head = encode_h3_headers_frame(status, headers_ref);
-                    let lease = match reserve_h3_egress(egress_budget.as_ref(), head.len()) {
-                        Ok(lease) => lease,
-                        Err(()) => {
-                            rx.close();
-                            return H3Outcome::full(h3_error(
-                                http::StatusCode::SERVICE_UNAVAILABLE,
-                            ));
-                        }
-                    };
-                    if body_forbidden {
-                        rx.close();
-                        H3Outcome {
-                            body: H3Body::Full {
-                                data: Bytes::from(head),
-                                lease,
-                            },
-                            completion,
-                        }
-                    } else {
-                        H3Outcome {
-                            body: H3Body::Frames(Box::new(H3FramesBody {
-                                head,
-                                head_lease: lease,
-                                rx,
-                                max_fields: max_field_section_size
-                                    .get()
-                                    .unwrap_or(64 * 1024)
-                                    .min(64 * 1024)
-                                    as usize,
-                            })),
-                            completion,
-                        }
-                    }
-                }
                 // Large / SSE / proxy bodies: stream the HEADERS now and forward DATA chunks as the
                 // backend produces them, instead of buffering the whole body first.
                 crate::uring::bridge::BridgeBody::Stream { mut rx, .. } => {
@@ -8194,6 +7207,11 @@ async fn handle_h3_request(
                                 head,
                                 head_lease,
                                 rx,
+                                max_trailers: max_field_section_size
+                                    .get()
+                                    .unwrap_or(64 * 1024)
+                                    .min(64 * 1024)
+                                    as usize,
                             },
                             completion,
                         }
@@ -8330,7 +7348,7 @@ fn per_core_h3_pipeline(
         crate::memtrim::pin_size_classes(super::WORKER_PIN_MIN_CLASS, super::WORKER_PIN_MAX_CLASS);
     let _pinned_h3_burst = crate::memtrim::worker_burst_pins(crate::memtrim::Transport::Quic);
     let initial_policy = policy_handle.load_full();
-    let mut rt = match super::build_h3_core_runtime() {
+    let mut rt = match super::build_core_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = ready.send(Err(format!("build monoio runtime: {error}")));

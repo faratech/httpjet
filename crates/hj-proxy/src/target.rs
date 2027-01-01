@@ -52,13 +52,6 @@ pub struct ProxyTarget {
     pub max_conns: Option<u32>,
     pub keep_alive: Option<Duration>,
     pub connect_timeout: Option<Duration>,
-    /// LiteSpeed `retryTimeout`: bounds the ONE transparent retry of a bodyless
-    /// idempotent request whose pooled connection died between checkout and send
-    /// (audit: parsed for years, consumed nowhere). `None`/zero → a 5 s cap.
-    pub retry_timeout: Option<Duration>,
-    /// (Tier 2) Per-context response timeout override (seconds). When set, replaces
-    /// the upstream's default response_timeout for requests routed through this target.
-    pub response_timeout_override: Option<Duration>,
     /// (Tier 2) Upstream mTLS: client certificate + key for TLS upstream connections.
     pub client_cert_file: Option<std::path::PathBuf>,
     pub client_key_file: Option<std::path::PathBuf>,
@@ -104,18 +97,6 @@ impl ProxyTarget {
     /// True if this is a WebSocket scheme (`ws`/`wss`).
     pub fn is_websocket(&self) -> bool {
         self.scheme.eq_ignore_ascii_case("ws") || self.scheme.eq_ignore_ascii_case("wss")
-    }
-
-    /// The key under which connections to this target are pooled.
-    pub fn pool_key(&self) -> String {
-        match (&self.name, &self.transport) {
-            (Some(n), TargetTransport::Tcp(hp)) => {
-                format!("ext:{n}:tcp:{}://{hp}", self.scheme)
-            }
-            (Some(n), TargetTransport::Uds(p)) => format!("ext:{n}:uds:{p}"),
-            (None, TargetTransport::Tcp(hp)) => format!("tcp:{}://{hp}", self.scheme),
-            (None, TargetTransport::Uds(p)) => format!("uds:{p}"),
-        }
     }
 
     /// Parse an ad-hoc proxy URL from a rewrite `[P]` rule.
@@ -206,8 +187,6 @@ impl ProxyTarget {
                 max_conns: None,
                 keep_alive: None,
                 connect_timeout: None,
-                retry_timeout: None,
-                response_timeout_override: None,
                 host_override: None,
             });
         }
@@ -256,8 +235,6 @@ impl ProxyTarget {
             max_conns: None,
             keep_alive: None,
             connect_timeout: None,
-            retry_timeout: None,
-            response_timeout_override: None,
             host_override: None,
         })
     }
@@ -305,8 +282,6 @@ impl ProxyTarget {
             max_conns: Some(ep.max_conns),
             keep_alive: Some(ep.pc_keep_alive_timeout),
             connect_timeout: Some(ep.init_timeout),
-            retry_timeout: Some(ep.retry_timeout),
-            response_timeout_override: None,
             host_override: None,
             client_cert_file: ep.client_cert_file.clone(),
             client_key_file: ep.client_key_file.clone(),
@@ -346,8 +321,6 @@ impl ProxyTarget {
             max_conns: None,
             keep_alive: None,
             connect_timeout: None,
-            retry_timeout: None,
-            response_timeout_override: None,
             host_override: None,
         }
     }
@@ -429,7 +402,6 @@ mod tests {
         t.pin_tcp_addr(addr);
         assert_eq!(t.transport, TargetTransport::Tcp("203.0.113.9:443".into()));
         assert_eq!(t.authority, "rebind.example:443");
-        assert_eq!(t.pool_key(), "tcp:https://203.0.113.9:443");
 
         let mut uds = ProxyTarget::parse_url("unix:/run/app.sock|/x").unwrap();
         uds.pin_tcp_addr(addr);
@@ -523,7 +495,7 @@ mod tests {
         let t = ProxyTarget::from_ext_processor(&ep);
         assert_eq!(t.authority, "127.0.0.1:8002");
         assert_eq!(t.name.as_deref(), Some("mcp-api"));
-        assert_eq!(t.pool_key(), "ext:mcp-api:tcp:http://127.0.0.1:8002");
+        assert_eq!(t.transport, TargetTransport::Tcp("127.0.0.1:8002".into()));
         // (Tier 1.2) The extra address becomes an ordered failover peer.
         assert_eq!(t.failover.len(), 1);
         assert_eq!(t.failover[0], TargetTransport::Tcp("127.0.0.1:8003".into()));
@@ -557,7 +529,6 @@ mod tests {
             ]) {
                 assert_eq!(peer.authority, authority);
                 assert_eq!(peer.transport, TargetTransport::Tcp(authority.into()));
-                assert!(peer.pool_key().ends_with(authority));
             }
             assert_eq!(
                 peers[4].transport,
@@ -589,15 +560,5 @@ mod tests {
             upstream_ca_file: None,
         });
         assert_eq!(explicit.name.as_deref(), Some("websocket:/chat"));
-    }
-
-    #[test]
-    fn pool_key_distinguishes_adhoc() {
-        let a = ProxyTarget::parse_url("http://127.0.0.1:8002/a").unwrap();
-        let b = ProxyTarget::parse_url("http://127.0.0.1:8003/b").unwrap();
-        assert_ne!(a.pool_key(), b.pool_key());
-        // Path does not affect the pool key.
-        let c = ProxyTarget::parse_url("http://127.0.0.1:8002/different").unwrap();
-        assert_eq!(a.pool_key(), c.pool_key());
     }
 }

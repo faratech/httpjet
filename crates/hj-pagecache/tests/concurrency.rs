@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -453,4 +453,80 @@ fn c5_concurrent_fill_vs_purge_vs_restore() {
     s.purge_tags(&["t"]);
     s.maintenance(Duration::ZERO);
     assert_invariant(&s, td.path(), 1);
+}
+
+/// C6: stores and lookups run through every purge. Once a purge has returned, no lookup
+/// serves a page it covered that was rendered before it, and what was rendered since is
+/// complete: body, tags, file accounting and path mark.
+#[test]
+fn c6_no_page_rendered_before_a_purge_is_served_after_it() {
+    const KEYS: usize = 24;
+    let td = tempfile::tempdir().unwrap();
+    let mut config = cfg(td.path(), 8 * 1024 * 1024, 8 * 1024 * 1024);
+    config.path_presence = true;
+    let s = PageStore::new(config);
+    s.load_from_disk(|_| {});
+    let stop = AtomicBool::new(false);
+    let stored = AtomicU64::new(0);
+    let mut stale = Vec::new();
+    thread::scope(|scope| {
+        for writer in 0..3 {
+            let (s, stop, stored) = (&s, &stop, &stored);
+            scope.spawn(move || {
+                let mut n = writer;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    let epoch = s.purge_epoch();
+                    let _rendering = s.begin_render(epoch);
+                    let tag = if n % 5 == 0 { "other" } else { "T" };
+                    let body = format!("{tag} {epoch}");
+                    let page = entry(n % KEYS, body.as_bytes(), &[tag], Duration::from_secs(600));
+                    if s.store_if_not_purged_since(key(n % KEYS), page, epoch) {
+                        stored.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for round in 0..300 {
+            let all = round % 8 == 7;
+            if all {
+                s.purge_all();
+            } else {
+                s.purge_tags(&["T"]);
+            }
+            // This thread is the only one that purges.
+            let purged = s.purge_epoch();
+            for i in 0..KEYS {
+                let Some(body) = s
+                    .lookup(&key(i), &identity(i), Instant::now())
+                    .and_then(|hit| s.body_bytes(&hit))
+                else {
+                    continue;
+                };
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                let (tag, epoch) = body.split_once(' ').unwrap();
+                if (all || tag == "T") && epoch.parse::<u64>().unwrap() < purged {
+                    stale.push(format!("round {round}: key {i} served {body}"));
+                }
+            }
+            // More stores than there are writers, so at least one began after the purge.
+            let enough = stored.load(Ordering::Relaxed) + 4;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while stored.load(Ordering::Relaxed) < enough && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert!(stale.is_empty(), "{stale:?}");
+    assert_invariant(&s, td.path(), KEYS);
+    assert!(s.stats().entries > 0);
+    for i in 0..KEYS {
+        if s.lookup(&key(i), &identity(i), Instant::now()).is_some() {
+            assert!(s.may_hold_path(1, &format!("/p{i}")), "{i}");
+        }
+    }
+    s.purge_tags(&["T", "other"]);
+    assert_eq!(s.stats().entries, 0);
+    assert!(all_pc_files(td.path()).is_empty());
 }

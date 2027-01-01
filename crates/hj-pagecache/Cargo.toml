@@ -15,7 +15,6 @@ http = { workspace = true }
 dashmap = { workspace = true }
 hashbrown = { workspace = true }
 tracing = { workspace = true }
-zstd = { workspace = true }
 # Same provider already used by the server TLS paths.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # The page-cache index is the shared `hj_cache::sharded::ShardedCache` byte-weighted LRU

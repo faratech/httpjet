@@ -49,14 +49,11 @@ pub(super) struct ParsedH3Request {
     pub(super) trailers: Option<Vec<u8>>,
 }
 
-/// A decoded request field section and its RFC 9114 §4.2.2 size.
-pub(super) type DecodedFieldSection = (Vec<(Vec<u8>, Vec<u8>)>, usize);
-
 /// The request head as the frame counter sees it. It is inspected without heap
 /// allocation when the first DATA frame header arrives (a body-less request is never
-/// decoded here), so a declared content-length bounds the body while it is received
-/// (#1049). Dispatch then runs `decode_h3_request_direct` once without duplicating
-/// `(Vec<u8>, Vec<u8>)` allocations.
+/// inspected here), so a declared content-length bounds the body while it is received
+/// (#1049). Dispatch decodes and validates the field section with
+/// `decode_h3_request_direct`.
 #[derive(Default)]
 pub(super) enum H3RequestHead {
     #[default]
@@ -109,13 +106,9 @@ pub(super) struct H3FrameCounter {
     pub(super) frame_type: u64,
     pub(super) header_bytes: usize,
     pub(super) body_bytes: usize,
-    /// Request-stream bytes received, framing included.
-    pub(super) wire_bytes: usize,
-    /// Bytes this stream holds against the connection's `total_req_bytes`: its wire
-    /// bytes and its decoded head.
+    /// Request-stream bytes received, framing included. The stream holds them against
+    /// the connection's `total_req_bytes`.
     pub(super) charged: usize,
-    /// [`decoded_head_footprint`] of `head` once decoded.
-    pub(super) head_footprint: usize,
     pub(super) no_progress_frames: u32,
     /// The first HEADERS frame's payload (the request field section).
     pub(super) field: Option<Vec<u8>>,
@@ -304,11 +297,8 @@ impl H3FrameCounter {
         Ok(())
     }
 
-    /// The request received through FIN: its field sections, `body` (carrying `lease`)
-    /// and the head decoded on the receive path, if any. `None` when the stream does not
-    /// hold exactly one request (dispatch answers 400).
     /// Borrow the raw QPACK field section when this stream is a complete,
-    /// well-formed, bodiless, trailerless request without a pre-decoded head.
+    /// well-formed, bodiless, trailerless request.
     /// Enforces the exact same frame-boundary and malformedness invariants as
     /// [`Self::finish`].
     pub(super) fn raw_bodiless_field(&self, body_empty: bool) -> Option<&[u8]> {
@@ -324,11 +314,14 @@ impl H3FrameCounter {
         self.field.as_deref()
     }
 
+    /// The request received through FIN: its field sections and `body` (carrying
+    /// `lease`). `None` when the stream does not hold exactly one request (dispatch
+    /// answers 400).
     pub(super) fn finish(
         self,
         body: Vec<u8>,
         lease: Option<hj_core::budget::BodyBufferLease>,
-    ) -> Option<(ParsedH3Request, Option<DecodedFieldSection>)> {
+    ) -> Option<ParsedH3Request> {
         let at_frame_boundary = matches!(self.phase, H3FramePhase::Type) && self.varint.len == 0;
         if self.malformed || !at_frame_boundary {
             return None;
@@ -338,23 +331,15 @@ impl H3FrameCounter {
             Bytes::new()
         } else {
             match lease {
-                // Dispatch consumes the decoded head before its first await; only the
-                // wire bytes stay reserved for the body's lifetime.
-                Some(mut lease) => {
-                    lease.release(self.head_footprint as u64);
-                    hj_core::upload::finish(lease, body)
-                }
+                Some(lease) => hj_core::upload::finish(lease, body),
                 None => Bytes::from(body),
             }
         };
-        Some((
-            ParsedH3Request {
-                field,
-                body,
-                trailers: self.trailers,
-            },
-            None,
-        ))
+        Some(ParsedH3Request {
+            field,
+            body,
+            trailers: self.trailers,
+        })
     }
 
     #[cfg(test)]
@@ -448,6 +433,12 @@ impl SettingsParser {
             self.seen_overflow.push(id);
         }
         true
+    }
+
+    /// How many identifiers are remembered, for the bound that `h3_control` checks.
+    #[cfg(fuzzing)]
+    pub(super) fn remembered_ids(&self) -> usize {
+        usize::from(self.seen_len) + self.seen_overflow.len()
     }
 
     pub(super) fn consume(&mut self, input: &[u8]) -> Result<(), H3ConnectionError> {

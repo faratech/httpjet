@@ -35,6 +35,8 @@
 
 use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rustc_hash::FxBuildHasher;
 use std::hash::Hash;
@@ -485,6 +487,10 @@ pub struct ShardedCache<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> {
     ram_budget_per_shard: u64,
     disk_budget_per_shard: u64,
     global_budget: PaddedMutex<GlobalBudget>,
+    /// See [`Self::with_shared_ram`].
+    shared_ram: Arc<AtomicU64>,
+    /// The shard [`Self::make_room`] looks at next.
+    hand: AtomicUsize,
 }
 
 struct GlobalBudget {
@@ -493,9 +499,16 @@ struct GlobalBudget {
     ram_max: u64,
     disk_max: u64,
     spare_per_shard: u64,
+    shared_ram: Arc<AtomicU64>,
 }
 
 impl GlobalBudget {
+    /// What the entries may take in all.
+    fn ram_limit(&self) -> u64 {
+        self.ram_max
+            .saturating_sub(self.shared_ram.load(Ordering::Relaxed))
+    }
+
     fn try_replace(&mut self, old_ram: u64, old_disk: u64, new_ram: u64, new_disk: u64) -> bool {
         let Some(next_ram) = self.ram_used.saturating_sub(old_ram).checked_add(new_ram) else {
             return false;
@@ -507,7 +520,7 @@ impl GlobalBudget {
         else {
             return false;
         };
-        if next_ram > self.ram_max || next_disk > self.disk_max {
+        if next_ram > self.ram_limit() || next_disk > self.disk_max {
             return false;
         }
         self.ram_used = next_ram;
@@ -531,7 +544,7 @@ impl GlobalBudget {
             .ram_used
             .saturating_sub(old_ram)
             .checked_add(new_ram)
-            .is_none_or(|next| next > self.ram_max);
+            .is_none_or(|next| next > self.ram_limit());
         let disk_over = self
             .disk_used
             .saturating_sub(old_disk)
@@ -566,6 +579,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
             .map(|_| PaddedRwLock::new(Shard::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let shared_ram = Arc::<AtomicU64>::default();
         ShardedCache {
             shards,
             on_evict,
@@ -577,7 +591,10 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 ram_max: config.max_ram_bytes,
                 disk_max: disk_total,
                 spare_per_shard: 0,
+                shared_ram: shared_ram.clone(),
             }),
+            shared_ram,
+            hand: AtomicUsize::new(0),
         }
     }
 
@@ -589,6 +606,32 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
     pub fn with_spare_disk(self, bytes_per_shard: u64) -> Self {
         self.global_budget.lock().spare_per_shard = bytes_per_shard.min(self.disk_budget_per_shard);
         self
+    }
+
+    /// Let one shard hold up to `bytes` of RAM, for values that are large against an even
+    /// split of the budget. The total stays under `max_ram_bytes`.
+    #[must_use]
+    pub fn with_ram_share(mut self, bytes: u64) -> Self {
+        self.ram_budget_per_shard = self.ram_budget_per_shard.max(bytes);
+        self
+    }
+
+    /// Count `used`, the bytes that values hold in common, once as RAM of this cache. The
+    /// total then leaves that much less for the entries. Its owner adds to it before the
+    /// insert that needs it, which evicts for both.
+    #[must_use]
+    pub fn with_shared_ram(mut self, used: Arc<AtomicU64>) -> Self {
+        self.global_budget.lock().shared_ram = used.clone();
+        self.shared_ram = used;
+        self
+    }
+
+    /// What one shard may hold. The shared bytes come off every share as they come off the
+    /// total: else some shards could take all of it and leave another without room for good.
+    fn ram_share(&self) -> u64 {
+        let shared = self.shared_ram.load(Ordering::Relaxed);
+        self.ram_budget_per_shard
+            .saturating_sub(shared.div_ceil(SHARDS as u64))
     }
 
     /// The configured eviction hook (so a wrapper can reach the captured context).
@@ -644,7 +687,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
             let mut acc = ShardAccess {
                 shard: &mut s,
                 on_evict: &self.on_evict,
-                ram_budget_per_shard: self.ram_budget_per_shard,
+                ram_budget_per_shard: self.ram_share(),
                 disk_budget_per_shard: self.disk_budget_per_shard,
                 global_budget: &self.global_budget,
                 evicted: false,
@@ -680,7 +723,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 let mut acc = ShardAccess {
                     shard: &mut s,
                     on_evict: &self.on_evict,
-                    ram_budget_per_shard: self.ram_budget_per_shard,
+                    ram_budget_per_shard: self.ram_share(),
                     disk_budget_per_shard: self.disk_budget_per_shard,
                     global_budget: &self.global_budget,
                     evicted: false,
@@ -754,6 +797,69 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         });
     }
 
+    /// Free `ram` bytes of the total by evicting the coldest entry of one shard after
+    /// another, for a value that may be larger than everything in its own shard. The entry
+    /// `keep` stays. Returns false, with nothing evicted, for more than the whole budget
+    /// holds beside it. The room is not reserved: a concurrent insert may take it. Call this
+    /// with no shard locked.
+    pub fn make_room(&self, ram: u64, keep: Option<&K>) -> bool {
+        let needed = ram.saturating_add(keep.map_or(0, |id| {
+            let s = self.shard_for(id).read();
+            let node = s.map.get(id).and_then(|&idx| s.node(idx));
+            node.map_or(0, |node| node.ram_weight)
+        }));
+        // The only entry of a shard is its hottest one too: take those last.
+        let mut take_lone = false;
+        let mut idle = 0;
+        loop {
+            {
+                let global = self.global_budget.lock();
+                let limit = global.ram_limit();
+                if needed > limit {
+                    return false;
+                }
+                if global.ram_used <= limit - ram {
+                    return true;
+                }
+            }
+            if idle == SHARDS {
+                if take_lone {
+                    return false;
+                }
+                take_lone = true;
+                idle = 0;
+            }
+            let next = self.hand.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            let Some(shard) = self.shards.get(next) else {
+                return false;
+            };
+            {
+                let mut s = shard.write();
+                let mut tail = s.ram_tail;
+                if let Some(node) = s.node(tail)
+                    && Some(&node.key) == keep
+                {
+                    tail = node.ram_prev;
+                }
+                if tail == NIL || (tail == s.ram_head && !take_lone) {
+                    idle += 1;
+                    continue;
+                }
+                let mut acc = ShardAccess {
+                    shard: &mut s,
+                    on_evict: &self.on_evict,
+                    ram_budget_per_shard: self.ram_share(),
+                    disk_budget_per_shard: self.disk_budget_per_shard,
+                    global_budget: &self.global_budget,
+                    evicted: false,
+                };
+                acc.teardown_idx(tail, EvictCause::Size, true);
+            }
+            self.on_evict.after_unlock();
+            idle = 0;
+        }
+    }
+
     /// Remove `id` if present, firing the [`OnEvict`] hook with [`EvictCause::Explicit`].
     pub fn remove(&self, id: &K) {
         self.with_shard(id, |acc| acc.teardown(id, EvictCause::Explicit));
@@ -776,7 +882,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 let mut acc = ShardAccess {
                     shard: &mut s,
                     on_evict: &self.on_evict,
-                    ram_budget_per_shard: self.ram_budget_per_shard,
+                    ram_budget_per_shard: self.ram_share(),
                     disk_budget_per_shard: self.disk_budget_per_shard,
                     global_budget: &self.global_budget,
                     evicted: false,
@@ -814,7 +920,10 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
 
     /// Aggregate counters (Σ over shards under each lock). O(shards); off the hot path.
     pub fn stats(&self) -> ShardCacheStats {
-        let mut st = ShardCacheStats::default();
+        let mut st = ShardCacheStats {
+            ram_bytes: self.shared_ram.load(Ordering::Relaxed),
+            ..Default::default()
+        };
         for sh in self.shards.iter() {
             let s = sh.read();
             st.entries += s.map.len() as u64;
@@ -835,9 +944,10 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
         self.ram_budget_per_shard
     }
 
-    /// Σ shard `ram_used`.
+    /// Σ shard `ram_used`, and the shared bytes once.
     pub fn ram_bytes(&self) -> u64 {
-        self.shards.iter().map(|s| s.read().ram_used).sum()
+        let own: u64 = self.shards.iter().map(|s| s.read().ram_used).sum();
+        own + self.shared_ram.load(Ordering::Relaxed)
     }
 
     /// Σ shard `disk_used`.
@@ -900,7 +1010,7 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardedCache<K, V, E> {
                 let mut acc = ShardAccess {
                     shard: &mut s,
                     on_evict: &self.on_evict,
-                    ram_budget_per_shard: self.ram_budget_per_shard,
+                    ram_budget_per_shard: self.ram_share(),
                     disk_budget_per_shard: self.disk_budget_per_shard,
                     global_budget: &self.global_budget,
                     evicted: false,
@@ -1090,7 +1200,12 @@ impl<K: ShardKey, V: CacheValue, E: OnEvict<K, V>> ShardAccess<'_, K, V, E> {
                     }
                     return true;
                 }
-                let impossible = new_ram > global.ram_max || new_disk > global.disk_max;
+                // What other shards hold stays. Without room beside it, evicting this
+                // shard's entries would lose them for nothing.
+                let others_ram = global.ram_used.saturating_sub(self.shard.ram_used);
+                let others_disk = global.disk_used.saturating_sub(self.shard.disk_used);
+                let impossible = others_ram.saturating_add(new_ram) > global.ram_limit()
+                    || others_disk.saturating_add(new_disk) > global.disk_max;
                 let (ram_over, disk_over) =
                     global.replacement_pressure(old_ram, old_disk, new_ram, new_disk);
                 (ram_over, disk_over, impossible)

@@ -83,7 +83,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 
@@ -157,7 +157,6 @@ pub(crate) struct LoggerStateInner {
     backlog: CachePadded<AtomicU64>,
     pub dropped: CachePadded<AtomicU64>,
     burst: AtomicU64,
-    compact_bursts: bool,
     /// The writer thread, once it runs: see [`Self::wake_writer`].
     pub(crate) writer: std::sync::OnceLock<std::thread::Thread>,
     pub chunk_tx: flume::Sender<Vec<u8>>,
@@ -184,7 +183,6 @@ impl LoggerStateInner {
             backlog: CachePadded(AtomicU64::new(0)),
             dropped: CachePadded(AtomicU64::new(0)),
             burst: AtomicU64::new(0),
-            compact_bursts: std::env::var_os("HJ_LOG_COMPACT_BURSTS").is_none_or(|v| v != "0"),
             writer: std::sync::OnceLock::new(),
             chunk_tx,
             chunk_rx,
@@ -258,14 +256,11 @@ impl LoggerStateInner {
         (ordinary + dense, bytes)
     }
 
-    /// Classification must depend only on the message and the immutable
-    /// writer setting, so the consumer can release the exact reservation.
+    /// Classification must depend only on the message, so the consumer can
+    /// release the exact reservation.
     #[inline]
-    fn line_charge(&self, lines: u64, bytes: u64) -> (u64, u64) {
-        if self.compact_bursts
-            && (128..=MAX_QUEUED_LINES).contains(&lines)
-            && (lines..=256 * lines).contains(&bytes)
-        {
+    fn line_charge(lines: u64, bytes: u64) -> (u64, u64) {
+        if (128..=MAX_QUEUED_LINES).contains(&lines) && (lines..=256 * lines).contains(&bytes) {
             (0, lines)
         } else {
             (lines, 0)
@@ -283,7 +278,7 @@ impl LoggerStateInner {
     /// Flume publishes the message. The counter needs only atomic arithmetic.
     #[inline]
     fn admit(&self, lines: u64, bytes: u64) -> bool {
-        let (single, batch) = self.line_charge(lines, bytes);
+        let (single, batch) = Self::line_charge(lines, bytes);
         let reservation = self
             .backlog
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -301,13 +296,7 @@ impl LoggerStateInner {
             });
         match reservation {
             Ok(previous) => {
-                let (count, size) = Self::totals(previous);
-                if (count < WAKE_LINES && count + lines >= WAKE_LINES)
-                    || (size < WAKE_BYTES && size + bytes >= WAKE_BYTES)
-                {
-                    self.wake_writer();
-                }
-                if batch != 0 && count + lines > MAX_QUEUED_LINES {
+                if batch != 0 && Self::totals(previous).0 + lines > MAX_QUEUED_LINES {
                     self.burst.fetch_add(lines, Ordering::Relaxed);
                 }
                 true
@@ -323,7 +312,7 @@ impl LoggerStateInner {
     /// fields separately so an invalid release cannot borrow across words.
     #[inline]
     fn release(&self, lines: u64, bytes: u64) {
-        let (single, batch) = self.line_charge(lines, bytes);
+        let (single, batch) = Self::line_charge(lines, bytes);
         let _ = self
             .backlog
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -343,6 +332,16 @@ impl LoggerStateInner {
     pub(crate) fn wake_writer(&self) {
         if let Some(writer) = self.writer.get() {
             writer.unpark();
+        }
+    }
+
+    /// Call after a charged message is in the channel, never before: a writer that wakes
+    /// and finds nothing sleeps until the end of its window.
+    #[inline]
+    fn wake_if_filling(&self) {
+        let (lines, bytes) = Self::totals(self.backlog.load(Ordering::Relaxed));
+        if lines >= WAKE_LINES || bytes >= WAKE_BYTES {
+            self.wake_writer();
         }
     }
 
@@ -388,8 +387,9 @@ fn send_or_warn(tx: &flume::Sender<Msg>, state: &LoggerState, msg: Msg, what: &s
     if !state.admit(1, bytes) {
         return; // shed: writer backlogged at a cap — drop rather than risk OOM
     }
-    if tx.send(msg).is_err() {
-        state.writer_gone(what);
+    match tx.send(msg) {
+        Ok(()) => state.wake_if_filling(),
+        Err(_) => state.writer_gone(what),
     }
 }
 
@@ -503,8 +503,9 @@ fn json_escape(v: &str) -> String {
     out
 }
 
-/// One access-log event. Construct on the request path and hand to
-/// [`AccessLogger::log`].
+/// One access-log event whose line is rendered later, because its byte count is not known
+/// yet. Construct on the request path and hand to [`AccessLogger::log`]. A response of known
+/// length is rendered at once from an [`AccessLine`].
 ///
 /// The [`ts`](AccessRecord::ts) field is injectable so callers (and tests) fully
 /// control the rendered timestamp; nothing reads the wall clock during
@@ -537,11 +538,11 @@ pub struct AccessRecord {
     /// The Basic-auth user the server VERIFIED (the `%u` field), if any — never a
     /// client-asserted value.
     pub remote_user: Option<String>,
-    /// Per-request correlation id, rendered as a trailing ` reqid=<id>` token so a
-    /// line is joinable with the error/php-slow logs. `None` (e.g. tests / records
+    /// Per-request correlation id, rendered as a trailing ` reqid=<16 hex digits>` token
+    /// so a line is joinable with the error/php-slow logs. `None` (e.g. tests / records
     /// built without a `ReqCtx`) renders no token, keeping the legacy CLF/combined
     /// layout byte-identical.
-    pub request_id: Option<String>,
+    pub request_id: Option<u64>,
     /// (Tier 2) The connection arrived over a unix domain socket: there is no
     /// client address, so the `%h` field renders as the literal `unix:` (nginx's
     /// exact behavior) instead of the fabricated loopback address.
@@ -563,14 +564,10 @@ impl AccessRecord {
     }
 
     fn render_into(&self, out: &mut Vec<u8>, format: LogFormat) {
-        let reqid_disp: Option<&dyn std::fmt::Display> = self
-            .request_id
-            .as_ref()
-            .map(|r| r as &dyn std::fmt::Display);
         render_line(
             out,
             format,
-            &LineFields {
+            &AccessLine {
                 client_ip: self.client_ip,
                 ts: self.ts,
                 method: &self.method,
@@ -583,153 +580,46 @@ impl AccessRecord {
                 user_agent: self.user_agent.as_deref(),
                 host: self.host.as_deref(),
                 remote_user: self.remote_user.as_deref(),
-                request_id: reqid_disp,
-                request_id_u64: None,
+                request_id: self.request_id,
                 peer_unix: self.peer_unix,
             },
         );
     }
 }
 
-/// (#349) Render one access line straight from BORROWED request data into a
-/// reusable buffer, byte-identical to [`AccessRecord::render`] plus the
-/// trailing newline. This is the serving-thread half of chunked logging: no
-/// per-line Strings, no per-line channel send.
-#[allow(clippy::too_many_arguments)]
-pub fn render_access_line_into(
-    out: &mut Vec<u8>,
-    format: LogFormat,
-    client_ip: std::net::IpAddr,
-    ts: SystemTime,
-    method: &str,
-    path: &str,
-    query: Option<&str>,
-    protocol: &str,
-    status: u16,
-    bytes: u64,
-    referer: Option<&[u8]>,
-    user_agent: Option<&[u8]>,
-    request_id: Option<&dyn std::fmt::Display>,
-    peer_unix: bool,
-) {
-    render_access_line_with_host_into(
-        out, format, client_ip, ts, method, path, query, protocol, status, bytes, referer,
-        user_agent, None, None, request_id, peer_unix,
-    );
+/// One access line in BORROWED request data. See [`AccessRecord`] for the fields.
+pub struct AccessLine<'a> {
+    pub client_ip: IpAddr,
+    pub ts: SystemTime,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub protocol: &'a str,
+    pub status: u16,
+    pub bytes: u64,
+    pub referer: Option<&'a [u8]>,
+    pub user_agent: Option<&'a [u8]>,
+    /// The `Host` header (`logHeaders` bit 4).
+    pub host: Option<&'a [u8]>,
+    /// The verified Basic-auth user (`%u`).
+    pub remote_user: Option<&'a str>,
+    pub request_id: Option<u64>,
+    pub peer_unix: bool,
 }
 
-/// [`render_access_line_into`] with the `Host` header (`logHeaders` bit 4) and the
-/// verified Basic-auth user (`%u`).
-#[allow(clippy::too_many_arguments)]
-pub fn render_access_line_with_host_into(
-    out: &mut Vec<u8>,
-    format: LogFormat,
-    client_ip: std::net::IpAddr,
-    ts: SystemTime,
-    method: &str,
-    path: &str,
-    query: Option<&str>,
-    protocol: &str,
-    status: u16,
-    bytes: u64,
-    referer: Option<&[u8]>,
-    user_agent: Option<&[u8]>,
-    host: Option<&[u8]>,
-    remote_user: Option<&str>,
-    request_id: Option<&dyn std::fmt::Display>,
-    peer_unix: bool,
-) {
-    render_line(
-        out,
-        format,
-        &LineFields {
-            client_ip,
-            ts,
-            method,
-            path,
-            query,
-            protocol,
-            status,
-            bytes,
-            referer,
-            user_agent,
-            host,
-            remote_user,
-            request_id,
-            request_id_u64: None,
-            peer_unix,
-        },
-    );
-    out.push(b'\n');
-}
-
-/// Fast path for [`render_access_line_with_host_into`] when the request ID is a raw
-/// 64-bit [`hj_core::ReqId`] integer: formats ` reqid=<16-hex>` directly into `out`
-/// without `dyn fmt::Display` vtable dispatch or `core::fmt` overhead.
-#[allow(clippy::too_many_arguments)]
-pub fn render_access_line_with_host_reqid_u64_into(
-    out: &mut Vec<u8>,
-    format: LogFormat,
-    client_ip: std::net::IpAddr,
-    ts: SystemTime,
-    method: &str,
-    path: &str,
-    query: Option<&str>,
-    protocol: &str,
-    status: u16,
-    bytes: u64,
-    referer: Option<&[u8]>,
-    user_agent: Option<&[u8]>,
-    host: Option<&[u8]>,
-    remote_user: Option<&str>,
-    request_id_u64: u64,
-    peer_unix: bool,
-) {
-    render_line(
-        out,
-        format,
-        &LineFields {
-            client_ip,
-            ts,
-            method,
-            path,
-            query,
-            protocol,
-            status,
-            bytes,
-            referer,
-            user_agent,
-            host,
-            remote_user,
-            request_id: None,
-            request_id_u64: Some(request_id_u64),
-            peer_unix,
-        },
-    );
-    out.push(b'\n');
-}
-
-struct LineFields<'a> {
-    client_ip: IpAddr,
-    ts: SystemTime,
-    method: &'a str,
-    path: &'a str,
-    query: Option<&'a str>,
-    protocol: &'a str,
-    status: u16,
-    bytes: u64,
-    referer: Option<&'a [u8]>,
-    user_agent: Option<&'a [u8]>,
-    host: Option<&'a [u8]>,
-    remote_user: Option<&'a str>,
-    request_id: Option<&'a dyn std::fmt::Display>,
-    request_id_u64: Option<u64>,
-    peer_unix: bool,
+impl AccessLine<'_> {
+    /// (#349) Append this line to a reusable buffer, byte-identical to
+    /// [`AccessRecord::render`] plus the trailing newline. This is the serving-thread half
+    /// of chunked logging: no per-line Strings, no per-line channel send.
+    pub fn render_into(&self, out: &mut Vec<u8>, format: LogFormat) {
+        render_line(out, format, self);
+        out.push(b'\n');
+    }
 }
 
 /// The one line renderer behind [`AccessRecord::render`] and the borrowed chunk
 /// path, so the two can never drift. No trailing newline.
-fn render_line(out: &mut Vec<u8>, format: LogFormat, f: &LineFields<'_>) {
+fn render_line(out: &mut Vec<u8>, format: LogFormat, f: &AccessLine<'_>) {
     use std::io::Write;
     if format == LogFormat::Json {
         fn push_json_str(out: &mut Vec<u8>, s: &str) {
@@ -802,22 +692,11 @@ fn render_line(out: &mut Vec<u8>, format: LogFormat, f: &LineFields<'_>) {
         out.extend_from_slice(b",\"user_agent\":");
         push_json_bytes_opt(out, f.user_agent);
         out.extend_from_slice(b",\"reqid\":");
-        if let Some(id_u64) = f.request_id_u64 {
+        if let Some(id) = f.request_id {
             out.push(b'"');
             let mut hex = [0u8; 16];
-            format_hex_u64(id_u64, &mut hex);
+            format_hex_u64(id, &mut hex);
             out.extend_from_slice(&hex);
-            out.push(b'"');
-        } else if let Some(id) = f.request_id {
-            struct JsonEsc<'a>(&'a mut Vec<u8>);
-            impl std::fmt::Write for JsonEsc<'_> {
-                fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    push_json_str(self.0, s);
-                    Ok(())
-                }
-            }
-            out.push(b'"');
-            let _ = std::fmt::write(&mut JsonEsc(out), format_args!("{id}"));
             out.push(b'"');
         } else {
             out.extend_from_slice(b"null");
@@ -887,23 +766,13 @@ fn render_line(out: &mut Vec<u8>, format: LogFormat, f: &LineFields<'_>) {
             out.push(b'"');
         }
     }
-    if let Some(id_u64) = f.request_id_u64 {
+    // Trailing token in every text format so the line is joinable with the
+    // error/php-slow logs; absent ⇒ nothing appended (legacy layout).
+    if let Some(id) = f.request_id {
         let mut buf = [0u8; 23];
         buf[..7].copy_from_slice(b" reqid=");
-        format_hex_u64(id_u64, &mut buf[7..]);
+        format_hex_u64(id, &mut buf[7..]);
         out.extend_from_slice(&buf);
-    } else if let Some(id) = f.request_id {
-        // Trailing token in every text format so the line is joinable with the
-        // error/php-slow logs; absent ⇒ nothing appended (legacy layout).
-        struct Esc<'a>(&'a mut Vec<u8>);
-        impl std::fmt::Write for Esc<'_> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0.extend_from_slice(escape(s).as_bytes());
-                Ok(())
-            }
-        }
-        out.extend_from_slice(b" reqid=");
-        let _ = std::fmt::write(&mut Esc(out), format_args!("{id}"));
     }
 }
 
@@ -1121,7 +990,6 @@ impl Msg {
                     + owned(&record.user_agent)
                     + owned(&record.host)
                     + text(&record.remote_user)
-                    + text(&record.request_id)
                     + text(extra)
             }
             Msg::Reopen | Msg::Shutdown => 0,
@@ -1187,7 +1055,7 @@ impl AccessLogger {
             keep_days,
             compress_archive,
             syslog,
-            false,
+            None,
         )
     }
 
@@ -1208,7 +1076,7 @@ impl AccessLogger {
             keep_days,
             compress_archive,
             syslog,
-            true,
+            Some(writer::ACCESS_COALESCE),
         )
     }
 
@@ -1219,7 +1087,7 @@ impl AccessLogger {
         keep_days: u64,
         compress_archive: bool,
         syslog: Option<SyslogTap>,
-        coalesce: bool,
+        window: Option<Duration>,
     ) -> Self {
         let cfg = RollConfig {
             path: path.as_ref().to_path_buf(),
@@ -1229,7 +1097,7 @@ impl AccessLogger {
         };
         let (tx, rx) = flume::unbounded();
         let state = spawn_writer_thread(
-            move |state| writer::run_access(cfg, rx, state, syslog, coalesce),
+            move |state| writer::run_access(cfg, rx, state, syslog, window),
             "access-log",
         );
         AccessLogger { tx, format, state }
@@ -1295,16 +1163,19 @@ impl AccessLogger {
     /// Queue a chunk already admitted via [`AccessLogger::try_admit_chunk`].
     /// `chunk.capacity()` MUST equal the `chunk_cap` passed to `try_admit_chunk`.
     pub fn log_admitted_chunk(&self, chunk: Vec<u8>, lines: u32) {
-        if let Err(flume::SendError(Msg::Chunk(returned, _))) =
-            self.tx.send(Msg::Chunk(chunk, lines))
-        {
-            self.state.writer_gone("access-log");
-            self.state.recycle_chunk_buf(returned);
+        match self.tx.send(Msg::Chunk(chunk, lines)) {
+            Ok(()) => self.state.wake_if_filling(),
+            Err(flume::SendError(unsent)) => {
+                self.state.writer_gone("access-log");
+                if let Msg::Chunk(returned, _) = unsent {
+                    self.state.recycle_chunk_buf(returned);
+                }
+            }
         }
     }
 
     /// (#349) Queue a block of pre-rendered newline-terminated lines (built
-    /// with [`render_access_line_into`]) as ONE message. Sheds the whole
+    /// with [`AccessLine::render_into`]) as ONE message. Sheds the whole
     /// chunk, line-accurately, when the writer queue is at its bound.
     pub fn log_chunk(&self, chunk: Vec<u8>, lines: u32) {
         if lines == 0 || chunk.is_empty() {
@@ -1529,28 +1400,30 @@ mod json_render_tests {
     #[test]
     fn json_line_is_valid_shape_and_escapes_quotes() {
         let mut out = Vec::new();
-        render_access_line_into(
-            &mut out,
-            LogFormat::Json,
-            "203.0.113.9".parse().unwrap(),
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-            "GET",
-            "/a?b=\"x\"",
-            Some("c=d"),
-            "HTTP/2",
-            200,
-            12,
-            None,
-            Some(b"Mozilla \"quoted\""),
-            Some(&1u64),
-            false,
-        );
+        AccessLine {
+            client_ip: "203.0.113.9".parse().unwrap(),
+            ts: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            method: "GET",
+            path: "/a?b=\"x\"",
+            query: Some("c=d"),
+            protocol: "HTTP/2",
+            status: 200,
+            bytes: 12,
+            referer: None,
+            user_agent: Some(b"Mozilla \"quoted\""),
+            host: None,
+            remote_user: None,
+            request_id: Some(0xab),
+            peer_unix: false,
+        }
+        .render_into(&mut out, LogFormat::Json);
         let line = String::from_utf8(out).unwrap();
         assert!(line.starts_with("{\"ts\":\""));
         assert!(line.contains("\"method\":\"GET\""));
         assert!(line.contains("\"status\":200"));
         assert!(line.contains("\"bytes\":12"));
         assert!(line.contains("\"referer\":null"));
+        assert!(line.contains("\"reqid\":\"00000000000000ab\""));
         let bslash = char::from(92);
         let expected_uri = [
             bslash.to_string(),
@@ -1626,7 +1499,7 @@ mod tests {
     #[test]
     fn request_id_appended_when_present() {
         let mut r = sample();
-        r.request_id = Some("00000000deadbeef".into());
+        r.request_id = Some(0xdead_beef);
         // Trailing token in both formats; absent in the None case (the exact tests above).
         assert!(
             r.render(LogFormat::Common)
@@ -1732,69 +1605,59 @@ mod tests {
         const BATCHES: usize = 544;
         let dir = std::env::temp_dir().join(format!("hj-log-pause-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        for compact in [false, true] {
-            let (tx, rx) = flume::unbounded();
-            let state = Arc::new(LoggerStateInner {
-                compact_bursts: compact,
-                ..LoggerStateInner::new()
-            });
-            let logger = AccessLogger {
-                tx,
-                format: LogFormat::Common,
-                state: state.clone(),
-            };
-            // Hold the receiver until all 278,528 numbered records have
-            // arrived. Exercise both normal entry points and FIFO shutdown.
-            for i in 0..BATCHES {
-                let mut buf = Vec::with_capacity(72 * 1024);
-                for j in 0..COUNT {
-                    let start = buf.len();
-                    buf.extend_from_slice((i * COUNT + j).to_string().as_bytes());
-                    buf.resize(start + WIDTH - 1, b' ');
-                    buf.push(b'\n');
-                }
-                if i % 2 == 0 {
-                    logger.log_chunk(buf, COUNT as u32);
-                } else if logger.try_admit_chunk(COUNT as u32, buf.capacity()) {
-                    logger.log_admitted_chunk(buf, COUNT as u32);
-                }
+        let (tx, rx) = flume::unbounded();
+        let state = Arc::new(LoggerStateInner::new());
+        let logger = AccessLogger {
+            tx,
+            format: LogFormat::Common,
+            state: state.clone(),
+        };
+        // Hold the receiver until all 278,528 numbered records have
+        // arrived. Exercise both normal entry points and FIFO shutdown.
+        for i in 0..BATCHES {
+            let mut buf = Vec::with_capacity(72 * 1024);
+            for j in 0..COUNT {
+                let start = buf.len();
+                buf.extend_from_slice((i * COUNT + j).to_string().as_bytes());
+                buf.resize(start + WIDTH - 1, b' ');
+                buf.push(b'\n');
             }
-            let total = BATCHES * COUNT;
-            let expected = if compact {
-                total
-            } else {
-                MAX_QUEUED_LINES as usize
-            };
-            assert_eq!(state.usage().0, expected as u64);
-            assert_eq!(logger.dropped_lines(), (total - expected) as u64);
-            assert_eq!(logger.burst_lines(), expected as u64 - MAX_QUEUED_LINES);
-            logger.tx.send(Msg::Shutdown).unwrap();
-            let path = dir.join(format!("{compact}.log"));
-            let cfg = RollConfig {
-                path: path.clone(),
-                rolling_size: 0,
-                keep_days: 0,
-                compress_archive: false,
-            };
-            writer::run_access(cfg, rx, state.clone(), None, true);
-            assert_eq!(logger.dropped_lines(), (total - expected) as u64);
-            assert_eq!(state.usage(), (0, 0));
-            let mut file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
-            let mut line = [0; WIDTH];
-            for i in 0..expected {
-                file.read_exact(&mut line).unwrap();
-                assert_eq!(line[WIDTH - 1], b'\n');
-                assert_eq!(
-                    std::str::from_utf8(&line)
-                        .unwrap()
-                        .trim_end()
-                        .parse::<usize>()
-                        .unwrap(),
-                    i
-                );
+            if i % 2 == 0 {
+                logger.log_chunk(buf, COUNT as u32);
+            } else if logger.try_admit_chunk(COUNT as u32, buf.capacity()) {
+                logger.log_admitted_chunk(buf, COUNT as u32);
             }
-            assert_eq!(file.read(&mut line).unwrap(), 0);
         }
+        let total = BATCHES * COUNT;
+        assert_eq!(state.usage().0, total as u64);
+        assert_eq!(logger.dropped_lines(), 0);
+        assert_eq!(logger.burst_lines(), total as u64 - MAX_QUEUED_LINES);
+        logger.tx.send(Msg::Shutdown).unwrap();
+        let path = dir.join("access.log");
+        let cfg = RollConfig {
+            path: path.clone(),
+            rolling_size: 0,
+            keep_days: 0,
+            compress_archive: false,
+        };
+        writer::run_access(cfg, rx, state.clone(), None, Some(writer::ACCESS_COALESCE));
+        assert_eq!(logger.dropped_lines(), 0);
+        assert_eq!(state.usage(), (0, 0));
+        let mut file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut line = [0; WIDTH];
+        for i in 0..total {
+            file.read_exact(&mut line).unwrap();
+            assert_eq!(line[WIDTH - 1], b'\n');
+            assert_eq!(
+                std::str::from_utf8(&line)
+                    .unwrap()
+                    .trim_end()
+                    .parse::<usize>()
+                    .unwrap(),
+                i
+            );
+        }
+        assert_eq!(file.read(&mut line).unwrap(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1820,7 +1683,7 @@ mod tests {
             keep_days: 0,
             compress_archive: false,
         };
-        writer::run_access(cfg, rx, state.clone(), None, true);
+        writer::run_access(cfg, rx, state.clone(), None, Some(writer::ACCESS_COALESCE));
         assert_eq!(logger.dropped_lines(), 3);
         logger.log_admitted_chunk(b"inflight".to_vec(), 1);
         assert_eq!(logger.dropped_lines(), 3);
@@ -1833,10 +1696,7 @@ mod tests {
 
     #[test]
     fn compact_bursts_leave_room_for_the_last_partial_batch() {
-        let state = LoggerStateInner {
-            compact_bursts: true,
-            ..LoggerStateInner::new()
-        };
+        let state = LoggerStateInner::new();
         // A static-file burst can outrun a paused writer for a full
         // 262,144 requests. The ticker can flush underfull chunks at
         // any point, and individual non-memo records must still fit.
@@ -1864,10 +1724,7 @@ mod tests {
 
     #[test]
     fn compact_bursts_and_ordinary_records_share_one_hard_byte_limit() {
-        let state = LoggerStateInner {
-            compact_bursts: true,
-            ..LoggerStateInner::new()
-        };
+        let state = LoggerStateInner::new();
         for _ in 0..BURST_LINES / 512 {
             assert!(state.admit(512, 65536));
         }
@@ -1903,10 +1760,7 @@ mod tests {
             (64, 4096, MAX_QUEUED_LINES),
             (1, 32768, 2048),
         ] {
-            let state = LoggerStateInner {
-                compact_bursts: true,
-                ..LoggerStateInner::new()
-            };
+            let state = LoggerStateInner::new();
             let start = std::sync::Barrier::new(8);
             let accepted = std::thread::scope(|s| {
                 let workers: Vec<_> = (0..8)
@@ -1931,10 +1785,7 @@ mod tests {
 
     #[test]
     fn compact_allowance_obeys_byte_density_and_disconnection() {
-        let state = LoggerStateInner {
-            compact_bursts: true,
-            ..LoggerStateInner::new()
-        };
+        let state = LoggerStateInner::new();
         assert!(state.admit(MAX_QUEUED_LINES, BURST_BYTES - 32768));
         assert!(!state.admit(1, 1));
         assert!(!state.admit(127, 127));
@@ -2244,17 +2095,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A line that arrives while the writer waits out its window must not wake it; a reopen, a
-    /// shutdown and a filling queue must.
+    /// A line that arrives while the writer waits out its window must not wake it; a filling
+    /// queue, a reopen and a shutdown must. The window here is a minute, so a wake-up that
+    /// gets lost cannot pass for a late one.
     #[test]
     fn only_what_cannot_wait_ends_the_writers_nap() {
-        let switches = |tid: i32| {
-            std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
-                .unwrap()
-                .lines()
-                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
-                .and_then(|n| n.trim().parse::<u64>().ok())
-                .unwrap()
+        let soon = |what: &str, done: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         };
         let dir = std::env::temp_dir().join(format!("hj-log-nap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2278,68 +2129,54 @@ mod tests {
             let _lifetime = lifetime;
             // SAFETY: gettid has no preconditions.
             tid_tx.send(unsafe { libc::gettid() }).unwrap();
-            writer::run_access(cfg, rx, state, None, true);
+            writer::run_access(cfg, rx, state, None, Some(Duration::from_secs(60)));
         });
-        let tid = tid_rx.recv().unwrap();
-        let queued = |limit: u64| {
-            let started = std::time::Instant::now();
-            while logger.state.usage().0 >= limit {
-                assert!(
-                    started.elapsed() < Duration::from_millis(150),
-                    "still asleep"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        let stat = format!("/proc/self/task/{}/stat", tid_rx.recv().unwrap());
+        let queued = || logger.state.usage().0;
+        let napping = || {
+            soon("the writer did not take its lines and sleep", &|| {
+                queued() == 0 && std::fs::read_to_string(&stat).unwrap().contains(") S ")
+            });
         };
 
         logger.log_chunk(b"first\n".to_vec(), 1);
-        std::thread::sleep(Duration::from_millis(20));
-        let window = std::time::Instant::now();
-        let before = switches(tid);
+        napping();
         for _ in 0..20 {
             logger.log_chunk(b"line\n".to_vec(), 1);
-            std::thread::sleep(Duration::from_millis(5));
         }
-        let woken = switches(tid) - before;
-        if window.elapsed() < Duration::from_millis(200) {
-            assert_eq!(woken, 0, "lines woke the writer");
-        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(queued(), 20, "a line woke the writer");
 
-        std::thread::sleep(Duration::from_millis(300));
-        logger.log_chunk(b"next window\n".to_vec(), 1);
-        std::thread::sleep(Duration::from_millis(20));
         logger.log_chunk(vec![b'\n'; WAKE_LINES as usize], WAKE_LINES as u32);
-        queued(1);
+        napping();
 
-        std::thread::sleep(Duration::from_millis(300));
+        // A chunk is charged before it is handed over: nothing may wake the writer in between.
+        let chunk = vec![b'\n'; WAKE_LINES as usize];
+        assert!(logger.try_admit_chunk(WAKE_LINES as u32, chunk.capacity()));
+        std::thread::sleep(Duration::from_millis(50));
+        logger.log_admitted_chunk(chunk, WAKE_LINES as u32);
+        napping();
+
         logger.log_chunk(b"before the reopen\n".to_vec(), 1);
-        std::thread::sleep(Duration::from_millis(20));
         let rolled = dir.join("rolled.log");
         std::fs::rename(&live, &rolled).unwrap();
-        let started = std::time::Instant::now();
         logger.reopen();
-        while !live.exists() {
-            assert!(
-                started.elapsed() < Duration::from_millis(150),
-                "late reopen"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        soon("late reopen", &|| live.exists());
         let text = std::fs::read_to_string(&rolled).unwrap();
         assert!(text.starts_with("first\n") && text.ends_with("before the reopen\n"));
         assert_eq!(text.matches("line\n").count(), 20);
 
         logger.log_chunk(b"last\n".to_vec(), 1);
-        std::thread::sleep(Duration::from_millis(20));
-        let started = std::time::Instant::now();
+        napping();
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
-        runtime.block_on(logger.shutdown());
-        assert!(
-            started.elapsed() < Duration::from_millis(150),
-            "late shutdown"
-        );
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), logger.shutdown())
+                .await
+                .expect("late shutdown")
+        });
         writer.join().unwrap();
         assert_eq!(std::fs::read_to_string(&live).unwrap(), "last\n");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2387,7 +2224,7 @@ mod tests {
                     Some("a=1&b=%22x"),
                     Some("https://ref.example/\"q"),
                     Some("UA/1.0 (X11; \u{7f}) caf\u{e9}"),
-                    Some("00ffab12cd34ef56"),
+                    Some(0x00ff_ab12_cd34_ef56),
                 ),
             ] {
                 let uri = match query {
@@ -2406,31 +2243,29 @@ mod tests {
                     user_agent: ua.map(|v: &str| v.as_bytes().to_vec()),
                     host: reqid.map(|_| b"forum.example".to_vec()),
                     remote_user: reqid.map(|_| "alice".to_string()),
-                    request_id: reqid.map(str::to_string),
+                    request_id: reqid,
                     peer_unix: false,
                 };
                 let mut expected = record.render(format).into_bytes();
                 expected.push(b'\n');
                 let mut got = Vec::new();
-                let id_disp = reqid.map(|r| r.to_string());
-                render_access_line_with_host_into(
-                    &mut got,
-                    format,
-                    record.client_ip,
+                AccessLine {
+                    client_ip: record.client_ip,
                     ts,
-                    "GET",
-                    "/p/th%20x",
+                    method: "GET",
+                    path: "/p/th%20x",
                     query,
-                    "HTTP/2",
-                    200,
-                    1234,
-                    referer.map(str::as_bytes),
-                    ua.map(str::as_bytes),
-                    reqid.map(|_| &b"forum.example"[..]),
-                    reqid.map(|_| "alice"),
-                    id_disp.as_ref().map(|s| s as &dyn std::fmt::Display),
-                    false,
-                );
+                    protocol: "HTTP/2",
+                    status: 200,
+                    bytes: 1234,
+                    referer: referer.map(str::as_bytes),
+                    user_agent: ua.map(str::as_bytes),
+                    host: reqid.map(|_| &b"forum.example"[..]),
+                    remote_user: reqid.map(|_| "alice"),
+                    request_id: reqid,
+                    peer_unix: false,
+                }
+                .render_into(&mut got, format);
                 assert_eq!(
                     String::from_utf8_lossy(&got),
                     String::from_utf8_lossy(&expected),
@@ -2457,22 +2292,23 @@ mod tests {
         let mut expected = record.render(LogFormat::Json).into_bytes();
         expected.push(b'\n');
         let mut got = Vec::new();
-        render_access_line_into(
-            &mut got,
-            LogFormat::Json,
-            record.client_ip,
+        AccessLine {
+            client_ip: record.client_ip,
             ts,
-            "GET",
-            "/uds",
-            None,
-            "HTTP/1.1",
-            200,
-            5,
-            None,
-            None,
-            None,
-            true,
-        );
+            method: "GET",
+            path: "/uds",
+            query: None,
+            protocol: "HTTP/1.1",
+            status: 200,
+            bytes: 5,
+            referer: None,
+            user_agent: None,
+            host: None,
+            remote_user: None,
+            request_id: None,
+            peer_unix: true,
+        }
+        .render_into(&mut got, LogFormat::Json);
         assert_eq!(
             String::from_utf8_lossy(&got),
             String::from_utf8_lossy(&expected)
@@ -2494,13 +2330,13 @@ mod tests {
             user_agent: Some("UA".into()),
             host: Some("forum.example".into()),
             remote_user: None,
-            request_id: Some("ab".into()),
+            request_id: Some(0xab),
             peer_unix: false,
         };
         assert!(
             record
                 .render(LogFormat::CombinedHost)
-                .ends_with("\"-\" \"UA\" \"forum.example\" reqid=ab")
+                .ends_with("\"-\" \"UA\" \"forum.example\" reqid=00000000000000ab")
         );
         assert!(!record.render(LogFormat::Combined).contains("forum.example"));
     }
@@ -2622,24 +2458,23 @@ mod tests {
             "{json}"
         );
         let mut borrowed = Vec::new();
-        render_access_line_with_host_into(
-            &mut borrowed,
-            LogFormat::CombinedHost,
-            r.client_ip,
-            r.ts,
-            "GET",
-            "/index.html",
-            Some("x=1"),
-            "HTTP/1.1",
-            200,
-            2326,
-            r.referer.as_deref(),
-            r.user_agent.as_deref(),
-            r.host.as_deref(),
-            None,
-            None,
-            false,
-        );
+        AccessLine {
+            client_ip: r.client_ip,
+            ts: r.ts,
+            method: "GET",
+            path: "/index.html",
+            query: Some("x=1"),
+            protocol: "HTTP/1.1",
+            status: 200,
+            bytes: 2326,
+            referer: r.referer.as_deref(),
+            user_agent: r.user_agent.as_deref(),
+            host: r.host.as_deref(),
+            remote_user: None,
+            request_id: None,
+            peer_unix: false,
+        }
+        .render_into(&mut borrowed, LogFormat::CombinedHost);
         assert_eq!(String::from_utf8(borrowed).unwrap(), format!("{line}\n"));
     }
 
@@ -2654,26 +2489,6 @@ mod tests {
         assert!(
             r.render(LogFormat::Json)
                 .contains("\"remote_user\":\"bob \\\"x\\\" caf\u{e9}\"")
-        );
-    }
-
-    #[test]
-    fn text_request_id_is_escaped() {
-        let mut r = sample();
-        r.request_id = Some("abc\r\nforged".into());
-        let line = r.render(LogFormat::Combined);
-        assert!(!line.contains('\r') && !line.contains('\n'), "{line}");
-        assert!(line.contains(r"reqid=abc\r\nforged"), "{line}");
-    }
-
-    #[test]
-    fn json_request_id_is_escaped() {
-        let mut r = sample();
-        r.request_id = Some("id\"\\line\nnext".into());
-        let json = r.render(LogFormat::Json);
-        assert!(
-            json.contains(r#""reqid":"id\"\\line\nnext""#),
-            "request_id must be JSON-escaped, got: {json}"
         );
     }
 

@@ -6,21 +6,13 @@ use crate::pipeline::{H1MemoHint, flush_h1_memo_hint};
 use http::{HeaderMap, Method, Uri};
 use rustc_hash::{FxHashMap, FxHasher};
 use std::hash::Hasher;
-use std::sync::OnceLock;
 
 const HEAD_BYTES: usize = 384;
 const TEXT_BYTES: usize = 8192;
 const WINDOW: u8 = 128;
+/// Paths one connection keeps beside the ordinary keep-alive slots.
+const PATHS: usize = 32;
 static GET: Method = Method::GET;
-
-fn limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| match std::env::var("HJ_H1_SHARED_GETS").as_deref() {
-        Ok("0") => 0,
-        Ok("16") => 16,
-        _ => 32,
-    })
-}
 
 struct Path {
     uri: Uri,
@@ -62,13 +54,6 @@ impl Related {
     }
 
     pub(super) fn remember(&mut self, wire: &[u8], uri: &Uri, headers: &HeaderMap) {
-        let count = limit();
-        if count != 0 {
-            self.observe(wire, uri, headers, count);
-        }
-    }
-
-    fn observe(&mut self, wire: &[u8], uri: &Uri, headers: &HeaderMap, count: usize) {
         if wire.len() > HEAD_BYTES
             || !wire.starts_with(b"GET /")
             || uri.authority().is_some()
@@ -127,7 +112,7 @@ impl Related {
             return;
         }
         let charge = wire.len() + uri.path().len() + 8 * std::mem::size_of::<usize>();
-        if g.entries.len() >= count || charge > g.left || g.index.contains_key(wire) {
+        if g.entries.len() >= PATHS || charge > g.left || g.index.contains_key(wire) {
             return;
         }
         g.index.insert(wire.into(), g.entries.len() as u8);
@@ -153,7 +138,7 @@ mod tests {
             headers.append(name, http::HeaderValue::from_static("value"));
         }
         wire.push_str("\r\n");
-        set.observe(wire.as_bytes(), &path.parse::<Uri>().unwrap(), &headers, 32);
+        set.remember(wire.as_bytes(), &path.parse::<Uri>().unwrap(), &headers);
         wire.into_bytes()
     }
 

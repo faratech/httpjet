@@ -1290,6 +1290,12 @@ impl Connection {
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
+                    // The timer was set for what is in flight on the failed path.
+                    self.set_loss_detection_timer(now);
+                    // What was sent on the failed path no longer counts as in flight, so nothing
+                    // would notice that it is lost: ask the peer with a probe on this one.
+                    let probes = &mut self.spaces[SpaceId::Data].loss_probes;
+                    *probes = (*probes).max(1);
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::PushNewCid => {
@@ -3215,6 +3221,8 @@ impl Connection {
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
         );
+        // The timer was set for what is in flight on the previous path.
+        self.set_loss_detection_timer(now);
     }
 
     /// Handle a change in the local address, i.e. an active migration

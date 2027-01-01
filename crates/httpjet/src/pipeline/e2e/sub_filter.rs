@@ -864,3 +864,56 @@ async fn sub_filter_head_above_static_cap_matches_get_encoding() {
     assert_eq!((ce, vary, ranges), (gce, gvary, granges));
     std::fs::remove_dir_all(root).ok();
 }
+
+/// The filter and the bandwidth cap come from the requested path, the headers and
+/// the body limit from the rewrite target, on the pipeline and the fast path alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_keeps_the_source_filter_and_the_destination_limits() {
+    let root = temp_root("rewrite-context-scope");
+    std::fs::write(root.join("target.html"), b"initial").unwrap();
+    std::fs::write(
+        root.join(".htaccess"),
+        "RewriteEngine On\nRewriteRule ^alias$ target.html [L]\n\
+         RewriteRule ^blocked$ denied.html [L]\n",
+    )
+    .unwrap();
+    let mut source = sub_filter_context("/alias", &[("initial", "source")], false);
+    source.bandwidth_limit = 250;
+    let mut target = sub_filter_context("/target.html", &[("initial", "destination")], false);
+    target
+        .extra_headers
+        .push(("X-Route".into(), "target".into()));
+    target.max_body_override = Some(4);
+    target.bandwidth_limit = 10;
+    let mut denied = plain_context(ContextKind::Static, "/denied.html");
+    denied.allow_browse = false;
+    let contexts = vec![source, target, denied];
+    let state = build_state_inner(root.clone(), contexts, vec![], true, None, None, |_| {});
+    let full = run(&state, get(CANON_HOST, "/alias", None)).await;
+    let fast = fast_serve_get(&state, "/alias")
+        .await
+        .expect("warm static rewrite");
+    for resp in [full, fast] {
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-route"], "target");
+        assert_eq!(resp.extensions().get::<PerConnBandwidth>().unwrap().0, 250);
+        assert_eq!(body_bytes(resp.into_body()), "source");
+    }
+    let upload = get_with_body("/alias", b"12345");
+    assert_eq!(run(&state, upload).await.status(), 413);
+    let blocked = get(CANON_HOST, "/blocked", None);
+    assert_eq!(run(&state, blocked).await.status(), 403);
+    assert!(fast_serve_get(&state, "/blocked").await.is_none());
+    let mut ctx = ctx_for_transform();
+    ctx.vhost = state
+        .router
+        .resolve(LISTENER, Some(CANON_HOST))
+        .unwrap()
+        .config;
+    assert!(oncore_lsapi::post_body_capped(
+        &ctx,
+        "/alias",
+        "/target.html"
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -12,6 +13,67 @@ use http_body_util::BodyExt;
 use crate::{
     Body, BoxError, HandlerError, Proxy, ProxyTarget, ReqCtx, Request, Response, StreamBody,
 };
+
+/// How far the clock of a backend that keeps the deadline too may be ahead of ours.
+const DEADLINE_MARGIN: Duration = Duration::from_millis(5);
+
+/// Whether a call that ends now has missed its deadline.
+fn is_over(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| deadline <= Instant::now() + DEADLINE_MARGIN)
+}
+
+/// Whether the call was cancelled. That is how grpc-go, and our upload, end one at its deadline.
+fn is_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<h2::Error>())
+        .any(|error| error.reason() == Some(h2::Reason::CANCEL))
+}
+
+/// The error of a call that got no response head.
+pub(super) fn request_error(
+    error: &(dyn std::error::Error + 'static),
+    deadline: Option<Instant>,
+) -> HandlerError {
+    if is_cancelled(error) && is_over(deadline) {
+        HandlerError::GatewayTimeout
+    } else {
+        crate::ProxyError::Request(error.to_string()).into()
+    }
+}
+
+/// The status of a call that missed its deadline. An HTTP error would reach the client as
+/// UNAVAILABLE, and a reset as INTERNAL or CANCELLED.
+fn deadline_exceeded() -> http::HeaderMap {
+    let mut status = http::HeaderMap::new();
+    status.insert("grpc-status", http::HeaderValue::from_static("4"));
+    status.insert(
+        "grpc-message",
+        http::HeaderValue::from_static("Deadline Exceeded"),
+    );
+    status
+}
+
+/// Keep caches and transformations away from a gRPC response.
+fn mark(mut response: Response) -> Response {
+    response
+        .extensions_mut()
+        .insert(hj_core::grpc::GrpcResponse);
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store, no-transform"),
+    );
+    response
+}
+
+fn deadline_exceeded_response() -> Response {
+    let mut response = Response::new(Body::Empty);
+    *response.headers_mut() = deadline_exceeded();
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/grpc"),
+    );
+    mark(response)
+}
 
 struct RpcLifetime {
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -79,7 +141,7 @@ impl RpcBody {
     fn new(
         inner: StreamBody,
         lifetime: Arc<RpcLifetime>,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
         require_status: bool,
     ) -> Self {
         Self {
@@ -97,6 +159,21 @@ impl RpcBody {
         self.call.take();
         self.lifetime.take();
         self.inner = crate::empty_stream_body();
+    }
+
+    /// End the call at its deadline: a response with the status, an upload with a reset.
+    fn miss_deadline(&mut self) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.finish();
+        Poll::Ready(Some(if self.require_status {
+            Ok(Frame::trailers(deadline_exceeded()))
+        } else {
+            Err(h2::Error::from(h2::Reason::CANCEL).into())
+        }))
+    }
+
+    fn is_over(&self) -> bool {
+        let deadline = self.deadline.as_ref().map(|sleep| sleep.deadline());
+        is_over(deadline.map(tokio::time::Instant::into_std))
     }
 }
 
@@ -129,8 +206,7 @@ impl HttpBody for RpcBody {
             .as_mut()
             .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
         {
-            self.finish();
-            return Poll::Ready(Some(Err("gRPC deadline exceeded".into())));
+            return self.miss_deadline();
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
@@ -149,6 +225,9 @@ impl HttpBody for RpcBody {
             }
             Poll::Ready(None) => {
                 let missing_status = self.require_status;
+                if missing_status && self.is_over() {
+                    return self.miss_deadline();
+                }
                 self.finish();
                 if missing_status {
                     Poll::Ready(Some(Err(
@@ -159,6 +238,9 @@ impl HttpBody for RpcBody {
                 }
             }
             Poll::Ready(Some(Err(error))) => {
+                if self.require_status && is_cancelled(&*error) && self.is_over() {
+                    return self.miss_deadline();
+                }
                 self.finish();
                 Poll::Ready(Some(Err(error)))
             }
@@ -201,11 +283,9 @@ impl Proxy {
                 .extensions()
                 .get::<hj_core::grpc::Deadline>()
                 .map(|deadline| deadline.0)
-                .or_else(|| {
-                    timeout.and_then(|duration| std::time::Instant::now().checked_add(duration))
-                });
-            if deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()) {
-                return Err(HandlerError::GatewayTimeout);
+                .or_else(|| timeout.and_then(|duration| Instant::now().checked_add(duration)));
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return Ok(deadline_exceeded_response());
             }
             let forward_head = async {
                 let (upstream, reservation) = self.pool.select(
@@ -218,7 +298,7 @@ impl Proxy {
                     Some((ctx.client_ip, req.headers())),
                 )?;
                 let head_timeout = timeout_override
-                    .map(std::time::Duration::from_secs)
+                    .map(Duration::from_secs)
                     .unwrap_or_else(|| upstream.response_timeout());
                 let permit = upstream
                     .acquire()
@@ -254,7 +334,7 @@ impl Proxy {
                     );
                     let response = tokio::select! {
                         biased;
-                        response = connection.send_request(outbound) => response.map_err(|error| crate::ProxyError::Request(error.to_string()))?,
+                        response = connection.send_request(outbound) => response.map_err(|error| request_error(&error, deadline))?,
                         _ = async { let _ = eof.await; tokio::time::sleep(head_timeout).await; } => return Err(HandlerError::GatewayTimeout),
                         _ = progress.stalled_for(crate::BODY_INACTIVITY_TIMEOUT.max(head_timeout)) => return Err(HandlerError::GatewayTimeout),
                     };
@@ -272,11 +352,17 @@ impl Proxy {
                 }
                 Ok::<_, HandlerError>((response, lifetime, call))
             };
-            let (mut response, lifetime, call) = match deadline {
+            let forwarded = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline.into(), forward_head)
                     .await
-                    .map_err(|_| HandlerError::GatewayTimeout)??,
-                None => forward_head.await?,
+                    .unwrap_or(Err(HandlerError::GatewayTimeout)),
+                None => forward_head.await,
+            };
+            let (mut response, lifetime, call) = match forwarded {
+                Err(HandlerError::GatewayTimeout) if is_over(deadline) => {
+                    return Ok(deadline_exceeded_response());
+                }
+                forwarded => forwarded?,
             };
             let grpc_response = response.status() == http::StatusCode::OK;
             if grpc_response && !hj_core::grpc::is_grpc(response.headers()) {
@@ -294,26 +380,20 @@ impl Proxy {
                 ));
             }
             if grpc_response && !trailers_only && matches!(response.body(), Body::Empty) {
+                if is_over(deadline) {
+                    return Ok(deadline_exceeded_response());
+                }
                 return Err(HandlerError::BadGateway(
                     "gRPC response ended without status trailers".into(),
                 ));
             }
-            response
-                .extensions_mut()
-                .insert(hj_core::grpc::GrpcResponse);
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                "no-store, no-transform"
-                    .parse()
-                    .map_err(|_| HandlerError::BadRequest)?,
-            );
             if let Body::Stream(body) = std::mem::replace(response.body_mut(), Body::Empty) {
                 let mut body =
                     RpcBody::new(body, lifetime, deadline, grpc_response && !trailers_only);
                 body.call = Some(call);
                 *response.body_mut() = Body::Stream(body.boxed());
             }
-            Ok(response)
+            Ok(mark(response))
         })
     }
 }
@@ -342,11 +422,11 @@ fn shared_response(resp: http::Response<StreamBody>) -> Response {
 
 pub(super) fn set_upstream_deadline(
     outbound: &mut http::Request<StreamBody>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<(), HandlerError> {
     if let Some(deadline) = deadline {
         let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
+            .checked_duration_since(Instant::now())
             .ok_or(HandlerError::GatewayTimeout)?;
         outbound.headers_mut().insert(
             "grpc-timeout",

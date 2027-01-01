@@ -268,8 +268,8 @@ pub struct ServerState {
     /// Per-route per-IP request throttles keyed by vhost name (empty when unused).
     pub route_throttles:
         HashMap<String, Vec<(hj_core::config::RouteRateLimit, Arc<hj_acl::ClientThrottle>)>>,
-    /// Per-client Basic-auth attempt accounting; carried across reloads.
-    pub auth_limiter: Arc<crate::pipeline::AuthLimiter>,
+    /// Checks of Basic logins: budgets, workers and known logins. Carried across reloads.
+    pub login_checks: Arc<crate::pipeline::LoginChecks>,
     /// (Tier 2) Resolved GeoIP/ASN rules (empty/inert unless <geoipDBFile> plus
     /// label lists are configured). Judged against the RESOLVED client IP.
     pub geo: Arc<hj_acl::GeoRules>,
@@ -292,8 +292,7 @@ pub struct ServerState {
     /// (#248) Per-vhost rolling ERROR writers for vhosts declaring their own
     /// `<logging><log useServer=0>` file. Receives mirrored 5xx/handler errors.
     pub vhost_error_logs: HashMap<String, Arc<AccessLogger>>,
-    /// Static-file body cache. Shares the page-cache store when `--page-cache` is enabled;
-    /// otherwise this is a static-only RAM store with the static tuning caps.
+    /// Static-file body cache: a RAM-only store of its own, see [`static_store_config`].
     pub static_cache: Arc<hj_pagecache::PageStore>,
     /// TTL-coalesced `-f`/`-d` cache for the rewrite front-controller tests.
     pub stat_cache: Arc<StatCache>,
@@ -586,12 +585,6 @@ pub struct Metrics {
     pub fast_memo_hits: Arc<ShardedAtomic>,
     /// (#349) Finished-response memo stores (first full-pipeline serve per key/TTL).
     pub fast_memo_stores: Arc<AtomicU64>,
-    /// Per-thread routed-prefix memo hits for cookied page-cache requests.
-    pub prefix_memo_hits: Arc<ShardedAtomic>,
-    /// Per-thread routed-prefix memo stores for cookied page-cache requests.
-    pub prefix_memo_stores: Arc<AtomicU64>,
-    /// Shadow-mode parity diffs detected by `HJ_PREFIX_MEMO=shadow`.
-    pub prefix_memo_shadow_diff: Arc<AtomicU64>,
     /// (#349) Memo-eligible static requests whose `.htaccess` chain refused the store
     /// (a `MemoClass` blocker) — "why is this vhost not memoizing" in one number.
     pub fast_memo_ineligible: Arc<AtomicU64>,
@@ -1301,15 +1294,39 @@ fn build_vhost_expires(
     (out, enabled_out)
 }
 
-fn static_store_config(server: &ServerConfig) -> hj_pagecache::StoreConfig {
-    let caps = hj_cache::CacheCaps::from_tuning(&server.tuning);
+/// RAM the static store may use beside a page cache whose own allowance is smaller. Small
+/// hot tiers exist to send page bodies to tmpfs, and static files have no such tier.
+const STATIC_MEM_FLOOR: u64 = 8 * 1024 * 1024;
+
+/// Limits of the static-file store: the static tuning caps. With a page cache it comes on
+/// top of that cache's RAM, so it also stays within the page cache's own RAM allowance for
+/// bodies, and takes its per-file limit.
+fn static_store_config(
+    server: &ServerConfig,
+    page_cache: Option<&hj_pagecache::PageStore>,
+) -> hj_pagecache::StoreConfig {
+    let caps = hj_cache::StaticCaps::from_tuning(&server.tuning);
+    let mut max_mem_bytes = caps.total;
+    let mut max_file = caps.max_object;
+    if let Some(pages) = page_cache {
+        let limits = pages.config();
+        let allowance = if pages.has_disk() {
+            limits.hot_mem_bytes
+        } else {
+            limits.max_mem_bytes
+        };
+        max_mem_bytes = max_mem_bytes.min(allowance.max(STATIC_MEM_FLOOR));
+        max_file = limits.max_static_obj_bytes;
+    }
     hj_pagecache::StoreConfig {
-        max_mem_bytes: caps.total_in_mem.saturating_add(caps.total_mmap).max(1),
+        max_mem_bytes: max_mem_bytes.max(1),
         max_disk_bytes: 0,
         store_path: None,
         hot_mem_bytes: 0,
-        max_obj_bytes: caps.max_mmap_file,
-        max_static_obj_bytes: caps.max_mmap_file,
+        max_obj_bytes: max_file,
+        max_static_obj_bytes: max_file,
+        // An even split can be less than one large file, so only the total counts.
+        shard_mem_bytes: max_mem_bytes,
         ..hj_pagecache::StoreConfig::default()
     }
 }
@@ -1390,9 +1407,10 @@ impl ServerState {
         // then drain in-flight connections before teardown).
         let shutdown = CancellationToken::new();
         let cd = build_config_derived(&server, cf_send_zstd)?;
-        let static_cache = page_cache.clone().unwrap_or_else(|| {
-            Arc::new(hj_pagecache::PageStore::new(static_store_config(&server)))
-        });
+        let static_cache = Arc::new(hj_pagecache::PageStore::new(static_store_config(
+            &server,
+            page_cache.as_deref(),
+        )));
 
         // Spawn the access logger (we are inside the tokio runtime here).
         let mut log_writers = LogWriters::default();
@@ -1532,7 +1550,7 @@ impl ServerState {
             acl: cd.acl,
             client_throttle: Arc::new(cd.client_throttle),
             route_throttles: cd.route_throttles,
-            auth_limiter: Arc::default(),
+            login_checks: Arc::default(),
             geo,
             compress: cd.compress,
             buffered_work: Arc::default(),
@@ -1705,7 +1723,7 @@ impl ServerState {
             vhost_proxy_targets: cd.vhost_proxy_targets,
             php_suffixes: cd.php_suffixes,
             acl: cd.acl,
-            auth_limiter: old.auth_limiter.clone(),
+            login_checks: old.login_checks.clone(),
             client_throttle: if old.client_throttle.same_limits(&cd.client_throttle) {
                 old.client_throttle.clone()
             } else {
@@ -1822,6 +1840,7 @@ fn merge_route_throttles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::e2e::remove_root;
     use hj_core::config::{Context, ContextKind, ExtAddress, VHostConfig, VHostDecl};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -1850,6 +1869,39 @@ mod tests {
         assert_eq!(active.load(), 0);
         active.enter();
         assert_eq!(active.load(), 1);
+    }
+
+    #[test]
+    fn static_files_take_their_limits_from_tuning_and_the_page_cache() {
+        let server = ServerConfig::default();
+        let caps = hj_cache::StaticCaps::from_tuning(&server.tuning);
+        let alone = static_store_config(&server, None);
+        assert_eq!(alone.max_mem_bytes, caps.total);
+        assert_eq!(alone.max_static_obj_bytes, caps.max_object);
+
+        let root = temp_root("static-limits");
+        let tier = Some(root.clone());
+        for (store_path, hot_mem_bytes, max_static_obj_bytes, allowance) in [
+            (tier.clone(), 16 << 20, 1 << 20, 16 << 20),
+            (tier, 1, 1 << 20, STATIC_MEM_FLOOR),
+            (None, 16 << 20, 1 << 20, 32 << 20),
+            (None, 16 << 20, 0, 32 << 20),
+        ] {
+            let pages = hj_pagecache::PageStore::new(hj_pagecache::StoreConfig {
+                store_path,
+                max_mem_bytes: 32 << 20,
+                hot_mem_bytes,
+                max_disk_bytes: 64 << 20,
+                max_static_obj_bytes,
+                ..Default::default()
+            });
+            let limits = static_store_config(&server, Some(&pages));
+            assert_eq!(limits.max_mem_bytes, allowance);
+            assert_eq!(limits.max_static_obj_bytes, max_static_obj_bytes);
+            assert_eq!(limits.shard_mem_bytes, limits.max_mem_bytes);
+            assert!(limits.store_path.is_none());
+        }
+        remove_root(&root);
     }
 
     /// #807/#808 prod-safety: the live LiteSpeed config (when present on this
@@ -2049,7 +2101,7 @@ mod tests {
         });
         let state = state(Arc::new(server));
         assert!(state.vhost_error_logger("site").is_some());
-        let _ = std::fs::remove_dir_all(&root);
+        remove_root(&root);
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -2361,7 +2413,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2415,7 +2467,7 @@ mod tests {
             .await;
         assert_eq!(rejected.0, 409);
         assert!(rejected.1.contains("restart_required"));
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2601,7 +2653,7 @@ mod tests {
         assert_eq!(coordinator.revision(), last);
         initial.shutdown.cancel();
         coordinator.finish_shutdown();
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -2667,7 +2719,7 @@ mod tests {
         drop(held);
         assert_eq!(control.execute(request()).await.0, 200);
         assert_eq!(holder.load().generation, 2);
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     /// Regression (#933): a reload keeps the per-IP throttle (windows and counters)
@@ -2695,7 +2747,7 @@ mod tests {
         let third = ServerState::reload(&next, Arc::new(changed)).unwrap();
         assert_eq!(third.client_throttle.allowed_total(), 2);
         assert_eq!(third.client_throttle.rejected_total(), 2);
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -2738,7 +2790,7 @@ mod tests {
                 .router
                 .proxy_sender_allowed("edge", "2001:db8::1".parse().unwrap())
         );
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -2761,7 +2813,7 @@ mod tests {
         invalid.security.geo_allow.push("US".into());
         assert!(ServerState::reload(&old, Arc::new(invalid)).is_err());
         assert_eq!(old.ua_classify.len(), 1);
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -2802,7 +2854,7 @@ mod tests {
             &ServingView::new(holder).pin_connection().load_full(),
             &replacement
         ));
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -2874,7 +2926,7 @@ mod tests {
         assert!(
             matches!(ServerState::reload(&exhausted, cfg), Err(error) if error == "generation exhausted")
         );
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -3101,7 +3153,7 @@ mod tests {
         coordinator.finish_shutdown();
         coordinator.finish_shutdown(); // idempotent, with no remaining owners
         drop(coordinator);
-        std::fs::remove_dir_all(root).unwrap();
+        remove_root(&root);
     }
 
     #[tokio::test]
@@ -3227,7 +3279,7 @@ mod tests {
             ..fcgi("env")
         };
         assert!(validate_serving_config(&config(&root, vec![unsafe_env], Vec::new())).is_err());
-        let _ = std::fs::remove_dir_all(root);
+        remove_root(&root);
     }
 
     /// Regression (#886): a per-vhost <logging> change is detected so SIGHUP can warn
@@ -3280,6 +3332,6 @@ mod tests {
             vhost_log_spec_changes(&base, &with(log, true)),
             vec!["b".to_string()]
         );
-        let _ = std::fs::remove_dir_all(root);
+        remove_root(&root);
     }
 }

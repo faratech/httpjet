@@ -218,6 +218,103 @@ fn optional_ram_update_rejects_pressure_without_evicting_or_altering_the_origina
 }
 
 #[test]
+fn a_value_that_cannot_fit_beside_the_other_shards_evicts_nothing() {
+    let (cache, hook) = cache(1000, 1000);
+    for shard in 0..8 {
+        cache.insert(TestKey(shard), Arc::new(TestValue::disk(100, 100)));
+    }
+    for refused in [TestValue::ram(301), TestValue::disk(1, 301)] {
+        cache.insert(TestKey(SHARDS as u64), Arc::new(refused));
+        assert_eq!(cache.entry_count(), 8);
+    }
+    assert_eq!(hook.after_unlock.load(Ordering::Relaxed), 0);
+    cache.insert(TestKey(SHARDS as u64), Arc::new(TestValue::disk(300, 300)));
+    assert!(cache.get(&TestKey(SHARDS as u64)).is_some());
+    assert_accounting(&cache);
+}
+
+#[test]
+fn room_is_made_from_the_coldest_entry_of_every_shard() {
+    let hot = |shard| TestKey(shard);
+    let cold = |shard| TestKey(shard + SHARDS as u64);
+    let (cache, hook) = cache(SHARDS as u64 * 20, 0);
+    for shard in 0..SHARDS as u64 {
+        cache.insert(cold(shard), Arc::new(TestValue::ram(10)));
+        cache.insert(hot(shard), Arc::new(TestValue::ram(10)));
+    }
+    assert!(!cache.make_room(SHARDS as u64 * 20 + 1, None));
+    assert_eq!(cache.entry_count(), 2 * SHARDS as u64);
+    assert_eq!(hook.after_unlock.load(Ordering::Relaxed), 0);
+
+    assert!(cache.make_room(SHARDS as u64 * 10, None));
+    for shard in 0..SHARDS as u64 {
+        assert!(cache.get(&cold(shard)).is_none());
+        assert!(cache.get(&hot(shard)).is_some());
+    }
+    assert_eq!(hook.after_unlock.load(Ordering::Relaxed), SHARDS as u64);
+    assert_accounting(&cache);
+
+    // Only the last entry of each shard is left to give.
+    assert!(cache.make_room(SHARDS as u64 * 20, None));
+    assert_eq!(cache.entry_count(), 0);
+    assert_accounting(&cache);
+}
+
+#[test]
+fn room_beside_an_entry_never_costs_that_entry() {
+    let keep = TestKey(0);
+    let (cache, hook) = cache(1000, 0);
+    let cache = cache.with_ram_share(1000);
+    // Once the only entry of its shard, once the coldest of two.
+    for others in [1..=5, SHARDS as u64..=SHARDS as u64 + 4] {
+        cache.insert(keep, Arc::new(TestValue::ram(500)));
+        for other in others {
+            cache.insert(TestKey(other), Arc::new(TestValue::ram(100)));
+        }
+        let before = hook.after_unlock.load(Ordering::Relaxed);
+        assert!(!cache.make_room(501, Some(&keep)));
+        assert_eq!(hook.after_unlock.load(Ordering::Relaxed), before);
+        assert!(cache.make_room(500, Some(&keep)));
+        assert_eq!(cache.get(&keep).unwrap().ram, 500);
+        assert_eq!(cache.entry_count(), 1);
+    }
+    assert_accounting(&cache);
+}
+
+#[test]
+fn shared_bytes_count_against_the_total() {
+    let shared = Arc::new(AtomicU64::new(0));
+    let (cache, _) = cache(1000, 0);
+    // No shard stops at its own share here: only the total can.
+    let cache = cache.with_ram_share(1000).with_shared_ram(shared.clone());
+    for n in 0..20 {
+        cache.insert(TestKey(n << 8), Arc::new(TestValue::ram(100)));
+    }
+    assert_eq!(cache.entry_count(), 10);
+    shared.store(300, Ordering::Relaxed);
+    cache.insert(TestKey(0), Arc::new(TestValue::ram(100)));
+    assert!(cache.get(&TestKey(0)).is_some());
+    assert_eq!(cache.ram_bytes(), 1000);
+    shared.store(500, Ordering::Relaxed);
+    assert!(!cache.make_room(501, None));
+    assert!(cache.make_room(200, None));
+    assert_eq!(cache.ram_bytes(), 800);
+}
+
+#[test]
+fn shared_bytes_leave_every_shard_its_room() {
+    let shards = SHARDS as u64;
+    let (cache, _) = cache(shards * 100, 0);
+    let cache = cache.with_shared_ram(Arc::new(AtomicU64::new(shards * 3)));
+    for n in (0..shards * 20).filter(|n| n % shards != 5) {
+        cache.insert(TestKey(n), Arc::new(TestValue::ram(10)));
+    }
+    cache.insert(TestKey(5), Arc::new(TestValue::ram(10)));
+    assert!(cache.get(&TestKey(5)).is_some());
+    assert!(cache.ram_bytes() <= shards * 100);
+}
+
+#[test]
 fn mutate_reservation_failure_reports_false_and_evicts_the_mutated_value() {
     let (c, hook) = cache(100, 0);
     let key = TestKey(7);

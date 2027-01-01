@@ -17,7 +17,7 @@ upgrade each pair together so the deduplicated graph cannot silently split again
 |---|---:|---|---|
 | `dashmap` | 7.0.0-rc2 | `366ce7e7872866a06de66eb95002fa6cf2c117a7` | Hashbrown 0.15 to 0.17.2; preserve `inline-more`; calculate optional `typesize` accounting directly from Hashbrown 0.17 allocations; use the lock_api 0.5 stateless guards and parking_lot_core 0.10 on Rust 1.95. |
 | `monoio` | 0.2.4 | `f7827ddd54e0a6c7e9d1805109df041fd101994b` | Flume 0.11 to 0.12.0 and Nix 0.26 to 0.32.0; declare the Nix `process` and `sched` features used by CPU affinity; remove a Rust 1.96-invalid `must_use` attribute from a trait implementation; suppress upstream internal dead-code warnings in feature-subset builds.; MULTISHOT op support (#334): a `MultiShot` slab lifecycle that bounds pending owned accept completions to 4,096 per stream (plus one terminal error without a descriptor) and immediately closes excess descriptors, preserving terminal completion and cancellation, and queues per-CQE results while `IORING_CQE_F_MORE` is set (detached streams close owned fds instead of leaking them; the terminal CQE frees the slot; drop cancels the armed SQE via AsyncCancel), a `MultiOp<T>` handle with `poll_next_completion`, an `AcceptMulti` op (no per-connection sockaddr — callers use getpeername), and `TcpListener::accept_multi()` returning an `AcceptMultiStream`; io_uring driver only, the legacy driver reports `Unsupported`; set `SOCK_CLOEXEC` atomically on regular and multishot io_uring accepts so accepted client sockets cannot leak through a concurrent process spawn; port the driver to io-uring 0.7 (generic `Builder<S, C>` defaults, 2026-09 dependency refresh) with the multishot lifecycle re-applied unchanged; make Unix `SharedFd::try_unwrap` move its valid driver state out of a `ManuallyDrop` instead of constructing an invalid uninitialized enum, and apply the same ownership-transfer pattern to `UnixListener::into_raw_fd`; disable the TCP-oriented default `SO_REUSEPORT` option in `UnixListener::bind`, since Linux rejects it for AF_UNIX; lift Socket2 0.5 to 0.6 (TCP_NODELAY accessors renamed `tcp_nodelay`/`set_tcp_nodelay`) and the legacy driver's Mio 0.8 to 1.x, and replace the unmaintained fxhash with rustc-hash 2 for the runtime's FxHashMap caches (2026-10 dependency refresh); expose `TcpStream::set_tcp_user_timeout` (Linux, via the existing Socket2 `all` dependency) so httpjet can bound unacknowledged sends, including zero-window probing (2026-10-13 audit). |
-| `monoio-rustls` | 0.4.0 | `30c43d9bcdc3a3f2ecbd193be0f262e2a9b1d922` | Lift thiserror 1 to 2 (2026-10 dependency refresh); implement owning-buffer `writev` instead of the upstream first-iovec-only stub so native HTTP/2 vectored flushes remain correct and efficient; include the upstream dual-license texts omitted from the crates.io package.; allocate the ciphertext write buffer uninitialized (#349) — the Buffer's read/write invariants never expose an unwritten byte, and the 64 KiB-per-accept (512 KiB burst-growth) zero fill was pure handshake-path cost; represent that storage as `Box<[MaybeUninit<u8>]>` and expose only its initialized prefix, preserving the no-zero-fill optimization without creating an invalid initialized slice; hold no write buffer while idle (#494): a flushed 64 KiB buffer returns to a per-thread pool (cap 32) and the next write takes a warm one, a burst-grown buffer is freed, and a buffer an io_uring write owns (`None`) is never released; send every queued record in one socket write (#971): the write buffer implements `write_vectored`, copying further records only whole and only into space it already holds, and the pooled buffer is sized for a full 64 KiB rustls batch (four records plus framing); drop the upstream `connect` example and its dev-dependencies so `cargo test -p monoio-rustls` can run the fork's tests from the workspace; drop the unused `bytes` dependency (rustc `unused_crate_dependencies`); a write future dropped mid-flight (a read that flushed alerts, cancelled by a shutdown select) leaves no buffer, and every later write/flush/do_io returns `BrokenPipe` instead of panicking on `expect` (#1050).; `writev` converts up to 64 iovecs to plaintext slices on the stack (was 8), so a native HTTP/2 flush batch builds no descriptor `Vec`, and an empty iovec becomes an empty slice instead of a slice over a possibly null base. |
+| `monoio-rustls` | 0.4.0 | `30c43d9bcdc3a3f2ecbd193be0f262e2a9b1d922` | Lift thiserror 1 to 2 (2026-10 dependency refresh); implement owning-buffer `writev` instead of the upstream first-iovec-only stub so native HTTP/2 vectored flushes remain correct and efficient; include the upstream dual-license texts omitted from the crates.io package.; write only owned ciphertext: every flush takes the queued records out of rustls (one record, or a batch of up to 32) and sends them in one `write` or `writev` (#971), so there is no ciphertext write buffer and no copy, and an idle connection holds nothing (#494); drop the client side (`TlsConnector`, the stream type generic over client and server), `unsafe_io` and the `monoio-io-wrapper` dependency, which httpjet does not use; drop the upstream `connect` example and its dev-dependencies so `cargo test -p monoio-rustls` can run the fork's tests from the workspace; drop the unused `bytes` dependency (rustc `unused_crate_dependencies`); a write that failed, or whose future was dropped mid-flight (a read that flushed alerts, cancelled by a shutdown select), may have left part of a record on the wire, so every later write returns `BrokenPipe` without touching the socket, and nothing panics (#1050); `writev` converts up to 64 iovecs to plaintext slices on the stack (was 8), so a native HTTP/2 flush batch builds no descriptor `Vec`, and an empty iovec becomes an empty slice instead of a slice over a possibly null base. |
 | `openssl` | 0.10.83 | `bf869697a7b704856c3c4b15dd6c1bafbac77fd4` | Implement `foreign-types` 0.5 using the existing wrapper names and pointer layout; use upstream `openssl-sys` 0.9.119; the crate source carries no upstream private-key fixtures (see the notes below to run its tests). |
 | `pprof` | 0.15.0 | `c2d6e7b9aa0abf405fcd435d949e6502771fbce0` | Nix 0.26 to 0.32.0; retain one process-lifetime `OwnedFd` validation pipe initialized before sampling, eliminating the upstream atomic close/reopen race while keeping signal-time checks allocation-free; probe candidate addresses through the raw write(2) pointer without first constructing an unvalidated Rust slice; prefer the frame-pointer backend when both alternative unwinder features are present so Cargo's all-features validation is well-defined; make elided output lifetimes explicit for Rust 1.97 lint cleanliness; drop the unused `cfg-if` and `prost-derive` dependencies (rustc `unused_crate_dependencies`; the generated protobuf types derive through `prost`). |
 | `quinn-proto` | 0.11.19 | `8192ed399a26a6e8f0aba43d10ec8badaa5b905e` | Replace per-space `sent_packets: BTreeMap<u64, SentPacket>` with O(1) `SentPacketQueue` (`VecDeque<Option<SentPacket>>` handling `PacketNumberFilter` gaps) and add `free_send: Vec<Box<Send>>` stream pooling (`Send::reinit` + `SendBuffer::clear`) mirroring upstream `free_recv`. Expose the contiguous acknowledged offset from the send buffer so the HTTP/3 response deadline can distinguish a slow stream from a stalled one. |
@@ -30,13 +30,15 @@ In `quinn-proto`, a send acknowledgement that starts at the outstanding prefix c
 
 `quinn-proto` also builds packets with less per-packet work. `poll_transmit` sets the loss detection timer once per transmit instead of after every packet (`settle_loss_timer`, before `total_sent` grows). `populate_packet` and `write_stream_frames` fill the caller's `SentFrames` instead of returning it: the returned copy was read back in wider loads than it had been written with, which waits until the packet's payload copy has left the store buffer. The per-packet `send` span is built only when trace logging is on.
 
-`quinn-proto`'s pacer lets a connection with nothing in flight send a burst to a near peer: 64 KiB, halved for every 16 ms of round trip (`HJ_QUIC_BURST_RTT_LOG`, default 14; 0 keeps upstream's bursts), within the congestion window. It paces at two windows per round trip instead of 1.25 while the window is below half the slow start threshold (`Controller::in_early_slow_start`, cubic and new_reno). `Connection::send_wait` says what unsent data waits for, and `Connection::finishes_within` whether it fits into a number of datagrams.
+`quinn-proto`'s pacer lets a connection with nothing in flight send a burst to a near peer: 64 KiB, halved for every 16 ms of round trip (`BURST_RTT_LOG`), within the congestion window. It paces at two windows per round trip instead of 1.25 while the window is below half the slow start threshold (`Controller::in_early_slow_start`, cubic and new_reno). `Connection::send_wait` says what unsent data waits for, and `Connection::finishes_within` whether it fits into a number of datagrams.
 
 In early slow start the window also grows while the application has nothing more to send, as long as it is less than twice what is in flight (`Connection::window_in_use`, as `tcp_is_cwnd_limited` does for TCP). Upstream stops its growth as soon as one transmit finds nothing to send. With the bursts above that held the window at the size of one burst, and several files at once then waited for it: 8.5% less throughput on 64 KiB files at 10 ms round trip than without the bursts, and 9% more with this rule.
 
 `quinn-proto` opens a stream with the `Recv` that was freed last (`get_or_insert_recv`), up to 64 per connection. Upstream gives a freed one to the stream its peer may open last, so a connection allocates one for each of the streams it allows and then goes round all of them. A closed connection leaves its two stream tables, already sized, and up to eight stream halves of each kind to the next one on its thread (`Spare` in `streams/state.rs`, 16 per thread); everything in them is reset. A `Recv` keeps its buffer list only up to 32 entries.
 
 `quinn-proto` reads a run of PADDING as one frame (`Iter::try_next` in `frame.rs`). Upstream goes through the frame loop once per byte, about a thousand times for each padded packet of a new connection.
+
+`quinn-proto` sets the loss detection timer again when a connection changes its path: in `migrate`, and when path validation fails and the old path comes back. Upstream (0.11.19 and the base below) leaves it as the other path had set it, so it can run out where nothing is in flight. That trips a debug assertion, and a release build counts a probe timeout that was none. After a failed validation it also sends one probe on the old path. What was sent on the failed path no longer counts as in flight, so nothing would notice its loss, and upstream says nothing until the peer does or the idle timeout ends the connection.
 
 ## Current upstream bases
 
@@ -136,10 +138,8 @@ the packet number space to `read_hs_in_space`, which replaced `read_hs` in 0.23.
 
 The Rustls queue transfer and the Monoio Rustls writer are one change. Replay
 them together whenever either upstream base changes. The I/O adapter owns each
-detached batch until the write completes. A canceled or failed write closes the
-stream. Smaller batches use the existing buffered path. On AArch64, select
-owned batches after a large application write so the ordinary split flush keeps
-its buffered path.
+detached batch until the write completes. After a canceled or failed write the
+adapter sends nothing more on that connection.
 
 ## Repeat a refresh
 
@@ -181,7 +181,7 @@ retry tests still run on the default path. Padding tests cover both a
 split flight and one large enough to fit the entire handshake. These are
 test-only link settings.
 
-## quinn-udp 0.6.3 (experimental H3 send batching)
+## quinn-udp 0.6.3 (H3 send batching)
 
 Pinned with `try_send_batch` for Linux/Android. Preserves scalar ancillary and
 GSO fallback behavior, and reports only accepted prefixes. See
@@ -196,8 +196,15 @@ wait, the foreign-waker queue is drained once more. Upstream drains it only befo
 task woken from another thread (the bridge reply, a streamed chunk) was found on the next park,
 which entered the kernel with an empty submission queue before the task could run: one wasted
 `io_uring_enter` per cross-thread wake. The park still enters the kernel every time (the cooperative
-task-run invariant is unchanged). Kill switch: env `HJ_MONOIO_WAKE_DRAIN=0`. Carry this hunk
-through every monoio refresh.
+task-run invariant is unchanged). Carry this hunk through every monoio refresh.
+
+## monoio: no epoll driver in the default build
+
+httpjet only ever builds `IoUringDriver`. `legacy` is therefore not a default feature of the fork,
+so neither the epoll driver nor monoio's use of `mio` is compiled. The fork's library tests run
+without it. Almost every file in its `tests/` runs each case on both drivers
+(`monoio::test_all`) and needs `--features legacy`. `src/driver/legacy/iocp/`, which no module
+declaration named, is deleted; `src/driver/iocp/` is the one Windows uses.
 
 ## monoio (uring driver): poll for a moment before sleeping
 
@@ -269,10 +276,10 @@ H1/H2 plaintext slices synchronously into pooled owned TLS record buffers before
 borrowed pointers to `io_uring`) and drain buffered decrypted `rustls` plaintext in one turn.
 Carry these hunks through refreshes.
 
-### rustls + monoio-rustls: larger per-worker TLS record and idle write-buffer pools (2026-12-08)
+### rustls + monoio-rustls: larger per-worker TLS record and batch pools (2026-12-08)
 
 `rustls/src/msgs/message/outbound.rs` (`BUCKET_LIMIT` 128 → 512) and `monoio-rustls/src/stream.rs`
-(`IDLE_BUFFER_POOL_CAP` 64 → 128): under `MIMALLOC_PURGE_DELAY=0`, multiplexed HTTP/2 connections
+(`RECORD_BATCH_POOL_CAP`, 128 empty record batches): under `MIMALLOC_PURGE_DELAY=0`, multiplexed HTTP/2 connections
 simultaneously hold 128–384 16 KiB TLS record buffers per worker; capping the thread-local pool at
 128 returned overflow buffers to mimalloc, triggering immediate `MADV_DONTNEED` + kernel
 `clear_highpages` page-zeroing faults (~12.7% CPU on 40 KiB H2 page-cache bursts). Raising the
@@ -292,11 +299,10 @@ single receives with it. Carry this hunk through refreshes.
 bytes and the same partial results, without the file layer in between (1-2% more small H1 replies on a
 full core). It therefore takes sockets only.
 
-### rustls + monoio-rustls: deframer pool, consumed/dropped record recycling, and handshake owned-ciphertext writes (2026-12-28)
+### rustls: deframer pool and consumed/dropped record recycling (2026-12-28)
 
 - `rustls/src/msgs/deframer/buffers.rs` (`deframer_pool`): bounded 64-slot per-thread pool for `16 KiB..=32 KiB` `DeframerVecBuffer` backing `Vec<u8>`s (100% safe Rust, recycled on `Drop` and reused lazily on `take_for_read` / `prepare_read`).
-- `rustls/src/vecbuf.rs` (`ChunkVecBuffer::consume` + `Drop`): returns consumed and dropped `!retain_reusable` TLS record `Vec<u8>` chunks to `recycle_tls_record_vec` so handshake and cancelled-connection ciphertext buffers stay warm instead of hitting `MADV_DONTNEED`.
-- `monoio-rustls/src/server.rs` (`TlsAcceptor::with_owned_ciphertext_writes`): opt-in builder method (enabled by httpjet's TLS listeners) that enables owned ciphertext `writev` flushes before `stream.handshake(true)` so handshake flights recycle record slabs directly instead of allocating a 64 KiB `WriteBuffer` per handshake while keeping `TlsAcceptor::from` backward-compatible for non-vectored transports. Carry these hunks through refreshes.
+- `rustls/src/vecbuf.rs` (`ChunkVecBuffer::consume` + `Drop`): returns consumed and dropped `!retain_reusable` TLS record `Vec<u8>` chunks to `recycle_tls_record_vec` so handshake and cancelled-connection ciphertext buffers stay warm instead of hitting `MADV_DONTNEED`. Carry these hunks through refreshes.
 
 ### rustls: separate pre-initialized small scatter bucket in `record_pool` (2026-12-28)
 
@@ -313,3 +319,44 @@ full core). It therefore takes sockets only.
 ### quinn-proto: lazy `StreamsState` remote stream materialization (2026-12-28)
 
 `quinn-proto/src/connection/streams/{state.rs,mod.rs,recv.rs}`: adds `materialized_remote: [u64; 2]` watermark and `ensure_remote_materialized(id)` so new QUIC connections do not eagerly insert `max_remote_bi + max_remote_uni` (`528`) `(StreamId, None)` map entries at handshake or on `MAX_STREAMS` renewal. Bidirectional streams materialize both halves together on first frame/API access, preserving all `stream_freed` and flow-control invariants. Carry these hunks through refreshes.
+
+### monoio: sleep until the earliest timer is due (2027-01-01)
+
+`monoio/src/time/driver/wheel/{level.rs,mod.rs}`: each wheel slot remembers the earliest deadline filed in
+it, and `next_expiration_time`, which only decides how long the thread parks, returns that instead of the
+start of the slot. Upstream wakes at the slot start too, finds no timer due and files the entries again
+one level down: a 2 s timer cost an idle thread about 2.5 wake-ups instead of one. Cascading itself
+still goes by slot starts, and the top level still wakes at them because it also holds timers beyond its
+range. The write-only `InnerState::next_wake` and its `poll_at` are gone. The wheel tests do not run
+with the workspace (`crates/hj-h2/tests/idle_wakeups.rs` does): copy the crate out, drop its
+`dev-dependencies`, add an empty `[workspace]` table and run `cargo test --lib time::`. Carry these hunks
+through every monoio refresh.
+
+### monoio: a timer two years ahead does not hide nearer ones (2027-01-01)
+
+`monoio/src/time/driver/wheel/level.rs` `next_occupied_slot`: the search starts after the slot the
+clock is in and looks at that slot last. On the top level it can only hold timers a whole turn
+(about 2.2 years) or more ahead. Upstream starts at that slot, so such a timer was returned first,
+with a time two years away, and timers on the top level, including short ones that cross a 12.4-day
+slot edge, were missed: they fired late, and one cancelled after its slot had passed stayed in the
+list of that slot, as a pointer to freed memory. Timers beyond the wheel still wake the thread once
+per turn and are filed again. Covered by `a_timer_a_whole_turn_ahead_does_not_hide_a_nearer_one` and
+`the_wheel_never_oversleeps_a_timer` in `wheel/mod.rs`. Carry this hunk through every monoio
+refresh.
+
+### monoio: half-closed `O_NONBLOCK` socket writes wait on `EPOLLOUT` without `EPOLLRDHUP` (2027-01-01)
+
+`monoio/src/driver/uring/buf_ring.rs`, `driver/op/{poll.rs,send.rs,write.rs}`, and
+`net/{tcp,unix}/stream.rs`: Linux `io_uring` unconditionally adds `EPOLLRDHUP`
+(`IO_POLL_UNMASK`) to poll masks. On a TCP or Unix stream socket whose peer has half-closed
+(`shutdown(SHUT_WR)`), `EPOLLRDHUP` stays set, so a blocked `IORING_OP_SENDMSG` (`writev_fixed`)
+or `IORING_OP_WRITEV` (`TcpStream::writev` / `UnixStream::writev`) on an `O_NONBLOCK` socket
+wakes immediately on `EPOLLRDHUP`, falls back to `io-wq`, hits `O_NONBLOCK`, and completes with
+`-EAGAIN`; likewise `IORING_OP_POLL_ADD(POLLOUT)` completes immediately with only `POLLRDHUP`.
+On that cold `WouldBlock` / `POLLRDHUP`-only path, monoio now waits for genuine
+`EPOLLOUT | EPOLLERR | EPOLLHUP` (excluding `EPOLLRDHUP`) via a temporary `OwnedFd` epoll
+descriptor polled with `IORING_OP_POLL_ADD(POLLIN)` (with `IORING_OP_TIMEOUT` fallback under
+`EMFILE`/`ENFILE`/`ENOMEM`) and retries via nonblocking `sendmsg`/`send`. Normal non-half-closed
+writes pay zero extra syscalls; stalled half-closed peers park with zero `io-wq` threads and zero
+spinning, cancel cleanly on drop/timeout, and wake immediately on peer `RST`. Carry these hunks
+through every monoio refresh.

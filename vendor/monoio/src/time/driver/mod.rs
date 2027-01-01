@@ -15,7 +15,7 @@ mod wheel;
 
 pub(super) mod sleep;
 
-use std::{cell::RefCell, fmt, io, num::NonZeroU64, ptr::NonNull, rc::Rc};
+use std::{cell::RefCell, fmt, io, ptr::NonNull, rc::Rc};
 
 use crate::{
     driver::Driver,
@@ -143,9 +143,6 @@ struct InnerState {
     /// The last published timer `elapsed` value.
     elapsed: u64,
 
-    /// The earliest time at which we promise to wake up without unparking
-    next_wake: Option<NonZeroU64>,
-
     /// Timer wheel
     wheel: wheel::Wheel,
 }
@@ -173,11 +170,8 @@ where
     }
 
     fn park_internal(&self, limit: Option<Duration>) -> io::Result<()> {
-        let mut inner_state = self.handle.get().state.borrow_mut();
-
+        let inner_state = self.handle.get().state.borrow();
         let next_wake = inner_state.wheel.next_expiration_time();
-        inner_state.next_wake =
-            next_wake.map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
         drop(inner_state);
 
         match next_wake {
@@ -240,10 +234,6 @@ impl Handle {
             }
         }
         state.elapsed = state.wheel.elapsed();
-        state.next_wake = state
-            .wheel
-            .poll_at()
-            .map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
     }
 
     /// Removes a registered timer from the driver.
@@ -354,7 +344,6 @@ impl Inner {
             state: RefCell::new(InnerState {
                 time_source,
                 elapsed: 0,
-                next_wake: None,
                 wheel: wheel::Wheel::new(),
             }),
         }
@@ -364,5 +353,57 @@ impl Inner {
 impl fmt::Debug for Inner {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("Inner").finish()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::time::driver::entry::TimerEntry;
+
+    /// A driver that only sleeps, and counts how often.
+    struct Sleeper(Cell<usize>);
+
+    impl Driver for Sleeper {
+        fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
+        fn submit(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn park(&self) -> io::Result<()> {
+            panic!("no timer is registered");
+        }
+
+        fn park_timeout(&self, duration: Duration) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            std::thread::sleep(duration);
+            Ok(())
+        }
+
+        #[cfg(feature = "sync")]
+        type Unpark = crate::driver::UnparkHandle;
+
+        #[cfg(feature = "sync")]
+        fn unpark(&self) -> Self::Unpark {
+            unreachable!("this driver runs on one thread");
+        }
+    }
+
+    #[test]
+    fn the_thread_parks_once_for_a_timer_above_level_zero() {
+        let driver = TimeDriver::new(Sleeper(Cell::new(0)), Clock::new());
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut timer = std::pin::pin!(TimerEntry::new(&driver.handle, deadline));
+        timer.as_mut().reset(deadline);
+        while !timer.is_elapsed() {
+            driver.park().unwrap();
+        }
+        assert!(Instant::now() >= deadline);
+        assert_eq!(driver.park.0.get(), 1);
     }
 }

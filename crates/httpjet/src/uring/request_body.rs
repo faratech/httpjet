@@ -116,23 +116,7 @@ pub(super) fn needs_bridged_decompression(
     req.extensions()
         .get::<hj_core::body::StreamingRequest>()
         .is_none()
-        && req.extensions().get::<DecodeTried>().is_none()
         && enabled_content_coding(req.headers(), policy).is_some()
-}
-
-/// Marks an H1 request whose body [`finish_body`] already tried to decode. A body it
-/// leaves encoded (malformed, or over the codec cap) keeps its Content-Encoding, and
-/// the bridge would otherwise run the same full decode again to the same verdict.
-#[derive(Clone, Copy)]
-pub(super) struct DecodeTried;
-
-/// Whether [`finish_body`] will try to decode `data`.
-pub(super) fn finish_body_decodes(
-    headers: &HeaderMap,
-    data: &[u8],
-    policy: RequestDecompression,
-) -> bool {
-    !data.is_empty() && enabled_content_coding(headers, policy).is_some()
 }
 
 /// Decoded output may always grow to this size, whatever the compression ratio,
@@ -158,41 +142,9 @@ static DECODE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
         Arc::new(tokio::sync::Semaphore::new((cores / 2).max(1)))
     });
 
-pub(super) async fn finish_body(
-    headers: &mut HeaderMap,
-    data: Vec<u8>,
-    lease: Option<BodyBufferLease>,
-    budget: &Arc<BodyBufferBudget>,
-    max_body: usize,
-    policy: RequestDecompression,
-) -> Result<Bytes, StatusCode> {
-    let encoded = match lease {
-        Some(lease) => hj_core::upload::finish(lease, data),
-        None if data.is_empty() => Bytes::new(),
-        None => {
-            let mut lease = BodyBufferLease::new(budget.clone());
-            if !lease.reserve(data.len() as u64) {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            hj_core::upload::finish(lease, data)
-        }
-    };
-    // Bodyless requests dominate GET traffic. Avoid even probing the header
-    // map for Content-Encoding when there is nothing a decoder could consume.
-    if encoded.is_empty() {
-        return Ok(encoded);
-    }
-    let Some(coding) = enabled_content_coding(headers, policy) else {
-        return Ok(encoded);
-    };
-    // Boxed so the decode/offload state never enlarges the connection future
-    // that every unencoded request runs through.
-    Box::pin(decode_body(headers, coding, encoded, budget, max_body)).await
-}
-
 /// Apply request-content decoding to a fully buffered bridged request.
 ///
-/// H2 and H3 already pass a single lease-backed `Full<Bytes>` body. Collecting
+/// Every protocol passes a single lease-backed `Full<Bytes>` body. Collecting
 /// that frame does not duplicate its allocation, and the encoded lease remains
 /// live while [`decode_body`] reserves and builds the decoded representation.
 pub(super) async fn finish_bridged_request(
@@ -203,9 +155,7 @@ pub(super) async fn finish_bridged_request(
 ) -> Result<hj_core::Request, StatusCode> {
     // The overwhelmingly common request has no supported Content-Encoding.
     // Preserve its body and parts verbatim instead of collecting, unboxing and
-    // rebuilding the request merely to return the same bytes. This also makes
-    // H1's second bridge-side pass free after finish_body() removed a coding
-    // decoded on the monoio intake path.
+    // rebuilding the request merely to return the same bytes.
     let Some(coding) = enabled_content_coding(req.headers(), policy) else {
         return Ok(req);
     };
@@ -459,22 +409,6 @@ fn decode_reader(
 mod tests {
     use super::*;
 
-    /// An H1 body finish_body already tried (and left encoded) is not decoded again
-    /// on the bridge.
-    #[test]
-    fn a_tried_h1_body_is_not_decoded_again() {
-        let policy = RequestDecompression::default();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        assert!(finish_body_decodes(&headers, b"x", policy));
-        assert!(!finish_body_decodes(&headers, b"", policy));
-        let mut req = http::Request::new(hj_core::empty_incoming());
-        *req.headers_mut() = headers;
-        assert!(needs_bridged_decompression(&req, policy));
-        req.extensions_mut().insert(DecodeTried);
-        assert!(!needs_bridged_decompression(&req, policy));
-    }
-
     fn encode(coding: ContentCoding, input: &[u8]) -> Vec<u8> {
         let encoding = match coding {
             ContentCoding::Gzip => hj_compress::Encoding::Gzip,
@@ -491,25 +425,42 @@ mod tests {
         max: usize,
         policy: RequestDecompression,
     ) -> (Result<Bytes, StatusCode>, HeaderMap) {
-        let mut headers = HeaderMap::new();
         let value = match coding {
             ContentCoding::Gzip => "gzip",
             ContentCoding::Brotli => "br",
             ContentCoding::Zstd => "zstd",
         };
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(value));
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(data.len()));
+        finish(value, data, budget, max, policy)
+    }
+
+    /// Send `data` through [`finish_bridged_request`] as a buffered upload.
+    fn finish(
+        coding: &str,
+        data: Vec<u8>,
+        budget: &Arc<BodyBufferBudget>,
+        max: usize,
+        policy: RequestDecompression,
+    ) -> (Result<Bytes, StatusCode>, HeaderMap) {
         let mut lease = BodyBufferLease::new(budget.clone());
         assert!(lease.reserve(data.len() as u64));
-        let result = block_on(finish_body(
-            &mut headers,
-            data,
-            Some(lease),
-            budget,
-            max,
-            policy,
-        ));
-        (result, headers)
+        let req = http::Request::builder()
+            .header(header::CONTENT_ENCODING, coding)
+            .header(header::CONTENT_LENGTH, data.len())
+            .body(
+                http_body_util::Full::new(hj_core::upload::finish(lease, data))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        block_on(async {
+            match finish_bridged_request(req, budget, max, policy).await {
+                Ok(req) => {
+                    let (parts, body) = req.into_parts();
+                    (Ok(body.collect().await.unwrap().to_bytes()), parts.headers)
+                }
+                Err(status) => (Err(status), HeaderMap::new()),
+            }
+        })
     }
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -575,7 +526,7 @@ mod tests {
     fn simultaneous_encoded_and_decoded_bytes_must_fit() {
         let data = encode(ContentCoding::Gzip, &vec![0; 8192]);
         let budget = Arc::new(BodyBufferBudget::new(8192));
-        let (result, headers) = run(
+        let (result, _) = run(
             ContentCoding::Gzip,
             data,
             &budget,
@@ -583,7 +534,6 @@ mod tests {
             RequestDecompression::default(),
         );
         assert_eq!(result.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
         assert_eq!(budget.in_flight(), 0);
         assert_eq!(budget.rejected(), 1);
     }
@@ -691,9 +641,8 @@ mod tests {
         for coding in [ContentCoding::Brotli, ContentCoding::Zstd] {
             let data = encode(coding, &vec![0; 8192]);
             let budget = Arc::new(BodyBufferBudget::new(17 * 1024 * 1024));
-            let (result, headers) = run(coding, data, &budget, 16_384, policy);
+            let (result, _) = run(coding, data, &budget, 16_384, policy);
             assert_eq!(result.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(headers.contains_key(header::CONTENT_ENCODING));
             assert_eq!(budget.in_flight(), 0);
             assert_eq!(budget.rejected(), 1);
         }
@@ -789,25 +738,17 @@ mod tests {
         let data = encode(ContentCoding::Gzip, b"hello");
         let budget = Arc::new(BodyBufferBudget::new(100_000));
         for value in ["gzip, br", "gzip, gzip"] {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from_str(value).unwrap(),
-            );
-            let mut lease = BodyBufferLease::new(budget.clone());
-            assert!(lease.reserve(data.len() as u64));
-            let body = block_on(finish_body(
-                &mut headers,
+            let (body, headers) = finish(
+                value,
                 data.clone(),
-                Some(lease),
                 &budget,
                 100_000,
                 RequestDecompression {
                     brotli: true,
                     zstd: true,
                 },
-            ))
-            .unwrap();
+            );
+            let body = body.unwrap();
             assert_eq!(body.as_ref(), data);
             assert_eq!(headers[header::CONTENT_ENCODING], value);
         }

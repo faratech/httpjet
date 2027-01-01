@@ -186,94 +186,30 @@ impl Htaccess {
 // 2. HEADERS  (requirements #2, #7)
 // ===========================================================================
 
-/// A response-header mutation to apply, with `%{VAR}e` already interpolated.
-///
-/// ## Merge semantics (apply in order against the outgoing header set)
-/// * [`HeaderOp::Set`] — replace: remove every existing `name`, then set it to
-///   `value` (a single line).
-/// * [`HeaderOp::Add`] — append a **new** line: keep existing `name` lines and
-///   add another `name: value` (used for multi-valued headers like `Set-Cookie`,
-///   `Vary`).
-/// * [`HeaderOp::Append`] — concatenate: if `name` already exists, append
-///   `, value` to the existing (last) value; otherwise behave like `Set`.
-/// * [`HeaderOp::Unset`] — remove every existing `name` (`value` is empty).
-/// * [`HeaderOp::Edit`] — for completeness; carries the value verbatim. (Apache
-///   `Header edit name regex repl` is rare in the live configs; the pipeline may
-///   treat it as a no-op or implement the substitution.)
-///
-/// * [`HeaderOp::Merge`] — like `Append`, but a no-op when `value` already is one
-///   of the existing comma-separated values (Apache `Header merge`).
-///
-/// `echo`/`note` forms are dropped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeaderOp {
-    Set {
-        name: String,
-        value: String,
-    },
-    SetIfEmpty {
-        name: String,
-        value: String,
-    },
-    Add {
-        name: String,
-        value: String,
-    },
-    Append {
-        name: String,
-        value: String,
-    },
-    Merge {
-        name: String,
-        value: String,
-    },
-    Unset {
-        name: String,
-    },
-    Edit {
-        name: String,
-        value: String,
-    },
-    RegexEdit {
-        name: String,
-        value: String,
-        edit: crate::HeaderEdit,
-        all: bool,
-    },
-}
-
-impl HeaderOp {
-    /// The header name this op targets (always present).
-    pub fn name(&self) -> &str {
-        match self {
-            HeaderOp::Set { name, .. }
-            | HeaderOp::SetIfEmpty { name, .. }
-            | HeaderOp::Add { name, .. }
-            | HeaderOp::Append { name, .. }
-            | HeaderOp::Merge { name, .. }
-            | HeaderOp::Unset { name }
-            | HeaderOp::Edit { name, .. }
-            | HeaderOp::RegexEdit { name, .. } => name,
-        }
-    }
-}
-
-/// The action of a [`PreparedHeaderOp`], with [`HeaderOp`]'s merge semantics.
+/// What a [`PreparedHeaderOp`] does to the outgoing header set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderOpKind {
+    /// Remove every existing line of the field, then set it to the value.
     Set,
+    /// Set the field only when the response does not have it.
     SetIfEmpty,
+    /// Replace the first match of the pattern in each value.
     Edit,
+    /// Replace every match of the pattern in each value.
     EditAll,
+    /// Keep the existing lines and add another one (`Set-Cookie`, `Vary`).
     Add,
+    /// Concatenate `, value` to the existing value, or behave like `Set`.
     Append,
+    /// `Append`, unless the value already is in the comma-separated list.
     Merge,
+    /// Remove every existing line of the field; the value is empty.
     Unset,
 }
 
-/// A [`HeaderOp`] borrowing the field name and, for a value without `%{VAR}`, the
-/// field value built once at parse time. An op whose name is not a valid field
-/// name is never produced (applying it cannot change a response).
+/// A response-header mutation borrowing the field name and, for a value without
+/// `%{VAR}`, the field value built once at parse time. An op whose name is not a valid
+/// field name is never produced (applying it cannot change a response).
 #[derive(Debug, Clone)]
 pub struct PreparedHeaderOp<'a> {
     pub kind: HeaderOpKind,
@@ -314,60 +250,15 @@ impl HeaderAction {
     }
 }
 
-/// One staged op: merge phase, kind, the directive, its interpolated value.
-type StagedHeader<'a> = (
-    u8,
+/// One matching op: kind, the directive, its interpolated value.
+type MatchedHeader<'a> = (
     Option<HeaderOpKind>,
     &'a crate::htaccess::HeaderDirective,
     Cow<'a, str>,
 );
 
 impl Htaccess {
-    /// Compute the ordered list of response-header mutations that apply to a
-    /// response for `rel_path` with final `status`, resolving `%{VAR}e`
-    /// references against `env`.
-    ///
-    /// * `rel_path` — request path relative to docroot, leading `/`.
-    /// * `status`   — the response status code chosen so far. `onsuccess`
-    ///   (non-`always`) header ops only fire for 2xx/3xx; `always` ops always
-    ///   fire.
-    /// * `env`      — the request env (e.g. from [`Htaccess::eval_set_env`] and
-    ///   any `[E=...]` rewrite sets); used for both the `env=[!]NAME` guard and
-    ///   `%{NAME}e` value interpolation.
-    ///
-    /// Only headers whose enclosing `<Files*>` / `<DirectoryMatch>` (and any
-    /// `<If "%{REQUEST_URI} ...">`) scope matches `rel_path` are emitted; an
-    /// unscoped (directory-wide) `Header` always applies. The returned ops carry
-    /// fully-interpolated values in Apache merge order (see
-    /// [`chain_response_headers`]), so the caller can fold them left-to-right
-    /// over the header map.
-    pub fn response_headers(
-        &self,
-        rel_path: &str,
-        status: u16,
-        env: &[(String, String)],
-    ) -> Vec<HeaderOp> {
-        self.response_headers_for_request(rel_path, rel_path, status, env)
-    }
-
-    pub fn response_headers_for_request(
-        &self,
-        rel_path: &str,
-        request_path: &str,
-        status: u16,
-        env: &[(String, String)],
-    ) -> Vec<HeaderOp> {
-        chain_response_headers(
-            std::iter::once(self),
-            rel_path,
-            None,
-            request_path,
-            status,
-            env,
-        )
-    }
-
-    /// Visit this file's matching ops in source order without requiring a staging buffer.
+    /// Visit this file's matching ops in source order.
     #[allow(clippy::too_many_arguments)]
     fn visit_response_headers<'a>(
         &'a self,
@@ -378,7 +269,7 @@ impl Htaccess {
         request_headers: Option<&http::HeaderMap>,
         env: &[(String, String)],
         phase_filter: Option<u8>,
-        mut sink: impl FnMut(StagedHeader<'a>),
+        mut sink: impl FnMut(MatchedHeader<'a>),
     ) {
         let ext = ext_lower(basename);
         let success = (200..400).contains(&status);
@@ -423,7 +314,7 @@ impl Htaccess {
                 _ if h.interpolated => Cow::Owned(interpolate_env(&h.value, env)),
                 _ => Cow::Borrowed(h.value.as_str()),
             };
-            sink((h.merge_phase, kind, h, value));
+            sink((kind, h, value));
         };
         // `header_index` narrows the scan to directives whose scope could match
         // (superset filter); candidates arrive in ascending source order, and the memo
@@ -496,127 +387,6 @@ impl Htaccess {
             }
         }
     }
-
-    /// Stage this file's matching ops in source order.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_response_headers<'a>(
-        &'a self,
-        rel_path: &str,
-        basename: &str,
-        request_path: &str,
-        status: u16,
-        request_headers: Option<&http::HeaderMap>,
-        env: &[(String, String)],
-        out: &mut Vec<StagedHeader<'a>>,
-    ) {
-        self.visit_response_headers(
-            rel_path,
-            basename,
-            request_path,
-            status,
-            request_headers,
-            env,
-            None,
-            |staged| out.push(staged),
-        );
-    }
-}
-
-/// Stage a chain's matching ops in Apache merge order (see [`chain_response_headers`]).
-fn stage_chain_headers<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
-    rel_path: &str,
-    target_basename: Option<&str>,
-    request_path: &str,
-    status: u16,
-    env: &[(String, String)],
-    request_headers: Option<&http::HeaderMap>,
-) -> Vec<StagedHeader<'a>> {
-    let basename = target_basename.unwrap_or_else(|| basename(rel_path));
-    let mut staged = Vec::new();
-    for ht in chain {
-        if ht.has_resp_op {
-            // Sized once for a typical security/CORS header set instead of regrowing
-            // 4 -> 8 -> 16 on every response; a chain without header ops allocates nothing.
-            if staged.capacity() == 0 {
-                staged.reserve(16);
-            }
-            ht.stage_response_headers(
-                rel_path,
-                basename,
-                request_path,
-                status,
-                request_headers,
-                env,
-                &mut staged,
-            );
-        }
-    }
-    let mut needs_sort = false;
-    let mut prev_phase = 0u8;
-    for (phase, ..) in &staged {
-        if *phase < prev_phase {
-            needs_sort = true;
-            break;
-        }
-        prev_phase = *phase;
-    }
-    if needs_sort {
-        staged.sort_by_key(|(phase, ..)| *phase);
-    }
-    staged
-}
-
-/// The ordered `Header` mutations a `.htaccess` chain (document root → deepest)
-/// applies to a response, folded left-to-right by the caller.
-///
-/// Apache merges per-directory configuration as directory-level directives of
-/// every chain file first, then `<Files*>` sections, then `<If>` sections, so a
-/// `<Files>` op outranks a later top-level op (and a deeper file's top-level
-/// op) for the same header. Chain and source order are kept within a phase.
-///
-/// `<Files*>` sections match `target_basename` — the file the request maps to
-/// (the `DirectoryIndex` file served, or the script before `PATH_INFO`) — or,
-/// when `None`, the basename of `rel_path`. Other scopes see `rel_path`;
-/// `expr=` guards see `request_path`.
-pub fn chain_response_headers<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
-    rel_path: &str,
-    target_basename: Option<&str>,
-    request_path: &str,
-    status: u16,
-    env: &[(String, String)],
-) -> Vec<HeaderOp> {
-    stage_chain_headers(
-        chain,
-        rel_path,
-        target_basename,
-        request_path,
-        status,
-        env,
-        None,
-    )
-    .into_iter()
-    .filter_map(|(_, kind, h, value)| {
-        let kind = kind?;
-        let name = h.name.clone();
-        let value = value.into_owned();
-        Some(match kind {
-            HeaderOpKind::Set => HeaderOp::Set { name, value },
-            HeaderOpKind::SetIfEmpty => HeaderOp::SetIfEmpty { name, value },
-            HeaderOpKind::Add => HeaderOp::Add { name, value },
-            HeaderOpKind::Append => HeaderOp::Append { name, value },
-            HeaderOpKind::Merge => HeaderOp::Merge { name, value },
-            HeaderOpKind::Unset => HeaderOp::Unset { name },
-            HeaderOpKind::Edit | HeaderOpKind::EditAll => HeaderOp::RegexEdit {
-                name,
-                value,
-                edit: h.edit.as_ref()?.clone(),
-                all: kind == HeaderOpKind::EditAll,
-            },
-        })
-    })
-    .collect()
 }
 
 /// Apply late request operations atomically after access and authentication checks.
@@ -749,30 +519,22 @@ pub enum PreparedResponseOp<'a> {
     },
 }
 
-pub fn for_each_response_header<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
-    rel_path: &str,
-    target_basename: Option<&str>,
-    request_path: &str,
-    status: u16,
-    env: &[(String, String)],
-    visit: impl FnMut(PreparedResponseOp<'a>),
-) {
-    for_each_response_header_with_request(
-        chain,
-        rel_path,
-        target_basename,
-        request_path,
-        status,
-        env,
-        None,
-        visit,
-    );
-}
-
+/// Visit the `Header` operations a `.htaccess` chain (document root → deepest) applies
+/// to a response, in the order to fold them over the header map.
+///
+/// Apache merges per-directory configuration as directory-level directives of
+/// every chain file first, then `<Files*>` sections, then `<If>` sections, so a
+/// `<Files>` op outranks a later top-level op (and a deeper file's top-level
+/// op) for the same header. Chain and source order are kept within a phase.
+///
+/// `<Files*>` sections match `target_basename` — the file the request maps to
+/// (the `DirectoryIndex` file served, or the script before `PATH_INFO`) — or,
+/// when `None`, the basename of `rel_path`. Other scopes see `rel_path`;
+/// `expr=` guards see `request_path`. Ops without `always` need a 2xx/3xx `status`;
+/// `env` serves the `env=[!]NAME` guards and `%{NAME}e` references.
 #[allow(clippy::too_many_arguments)]
 pub fn for_each_response_header_with_request<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
+    chain: impl IntoIterator<Item = &'a Htaccess, IntoIter: Clone>,
     rel_path: &str,
     target_basename: Option<&str>,
     request_path: &str,
@@ -781,7 +543,7 @@ pub fn for_each_response_header_with_request<'a>(
     request_headers: Option<&http::HeaderMap>,
     mut visit: impl FnMut(PreparedResponseOp<'a>),
 ) {
-    let mut dispatch = |(_, kind, h, value): StagedHeader<'a>| match h.action {
+    let mut dispatch = |(kind, h, value): MatchedHeader<'a>| match h.action {
         HeaderAction::Echo => {
             if let Some(pattern) = h.edit.as_ref() {
                 visit(PreparedResponseOp::Echo(pattern));
@@ -809,45 +571,13 @@ pub fn for_each_response_header_with_request<'a>(
         }
     };
 
-    // Fast path: collect active files into a tiny stack buffer; when Apache merge
-    // order is already guaranteed by source/chain order (all directory-wide phase 0,
-    // or a single file with monotonic phases), stream directly with zero Vec alloc.
-    let mut stack: [Option<&'a Htaccess>; 8] = [None; 8];
-    let mut stack_len = 0usize;
-    let mut overflow: Option<Vec<&'a Htaccess>> = None;
-    let mut chain_monotonic = true;
-    let mut prev_max_phase = 0u8;
-    for ht in chain {
-        if !ht.has_resp_op {
-            continue;
-        }
-        if !ht.resp_headers_monotonic || ht.min_resp_header_phase < prev_max_phase {
-            chain_monotonic = false;
-        }
-        if ht.max_resp_header_phase > prev_max_phase {
-            prev_max_phase = ht.max_resp_header_phase;
-        }
-        if let Some(vec) = overflow.as_mut() {
-            vec.push(ht);
-        } else if stack_len < stack.len() {
-            stack[stack_len] = Some(ht);
-            stack_len += 1;
-        } else {
-            let mut vec = Vec::with_capacity(stack.len() + 4);
-            for item in stack.into_iter().flatten() {
-                vec.push(item);
-            }
-            vec.push(ht);
-            overflow = Some(vec);
-        }
-    }
-    if stack_len == 0 && overflow.is_none() {
-        return;
-    }
+    let files = chain.into_iter().filter(|ht| ht.has_resp_op);
     let basename = target_basename.unwrap_or_else(|| basename(rel_path));
-    if chain_monotonic {
-        if let Some(vec) = overflow {
-            for ht in vec {
+    let mut pass = |phase: Option<u8>| {
+        for ht in files.clone() {
+            if phase
+                .is_none_or(|p| (ht.min_resp_header_phase..=ht.max_resp_header_phase).contains(&p))
+            {
                 ht.visit_response_headers(
                     rel_path,
                     basename,
@@ -855,63 +585,25 @@ pub fn for_each_response_header_with_request<'a>(
                     status,
                     request_headers,
                     env,
-                    None,
-                    &mut dispatch,
-                );
-            }
-        } else {
-            for ht in stack.iter().take(stack_len).flatten() {
-                ht.visit_response_headers(
-                    rel_path,
-                    basename,
-                    request_path,
-                    status,
-                    request_headers,
-                    env,
-                    None,
+                    phase,
                     &mut dispatch,
                 );
             }
         }
-        return;
-    }
-
-    // Non-monotonic chain (e.g. a file with `<Files>` before top-level, or a
-    // multi-file chain spanning phases): stream across Apache's 3 merge phases
-    // (`0` = directory-wide, `1` = `<Files*>`, `2` = `<If>`) directly without
-    // allocating a staging `Vec` or running `sort_by_key`.
-    for phase in 0..=2u8 {
-        if let Some(ref vec) = overflow {
-            for ht in vec {
-                if ht.min_resp_header_phase <= phase && phase <= ht.max_resp_header_phase {
-                    ht.visit_response_headers(
-                        rel_path,
-                        basename,
-                        request_path,
-                        status,
-                        request_headers,
-                        env,
-                        Some(phase),
-                        &mut dispatch,
-                    );
-                }
-            }
-        } else {
-            for ht in stack.iter().take(stack_len).flatten() {
-                if ht.min_resp_header_phase <= phase && phase <= ht.max_resp_header_phase {
-                    ht.visit_response_headers(
-                        rel_path,
-                        basename,
-                        request_path,
-                        status,
-                        request_headers,
-                        env,
-                        Some(phase),
-                        &mut dispatch,
-                    );
-                }
-            }
-        }
+    };
+    // Each file is sorted by phase at parse time, so chain order is merge order unless a
+    // file starts in an earlier phase than a previous file reached.
+    let mut reached = 0;
+    let in_order = files.clone().all(|ht| {
+        let in_order = ht.min_resp_header_phase >= reached;
+        reached = reached.max(ht.max_resp_header_phase);
+        in_order
+    });
+    if in_order {
+        pass(None);
+    } else {
+        // 0 = directory-wide, 1 = `<Files*>`, 2 = `<If>`.
+        (0..=2).for_each(|phase| pass(Some(phase)));
     }
 }
 
@@ -935,66 +627,6 @@ impl Htaccess {
                 .any(|g| matches!(g, crate::htaccess::HeaderGuard::Status { .. }))
         })
     }
-}
-
-/// Visitor form of [`chain_prepared_headers`] that invokes `visit` for each valid
-/// prepared header op without allocating a second `Vec<PreparedHeaderOp>`.
-pub fn for_each_prepared_header<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
-    rel_path: &str,
-    target_basename: Option<&str>,
-    request_path: &str,
-    status: u16,
-    env: &[(String, String)],
-    mut visit: impl FnMut(PreparedHeaderOp<'a>),
-) {
-    for_each_response_header(
-        chain,
-        rel_path,
-        target_basename,
-        request_path,
-        status,
-        env,
-        |op| {
-            if let PreparedResponseOp::Mutation(op) = op {
-                visit(op);
-            }
-        },
-    );
-}
-
-/// [`chain_response_headers`] as [`PreparedHeaderOp`]s: the same ops in the same
-/// order, minus those whose name is not a valid field name, borrowing the names
-/// and static values the chain built at parse time.
-pub fn chain_prepared_headers<'a>(
-    chain: impl IntoIterator<Item = &'a Htaccess>,
-    rel_path: &str,
-    target_basename: Option<&str>,
-    request_path: &str,
-    status: u16,
-    env: &[(String, String)],
-) -> Vec<PreparedHeaderOp<'a>> {
-    let staged = stage_chain_headers(
-        chain,
-        rel_path,
-        target_basename,
-        request_path,
-        status,
-        env,
-        None,
-    );
-    let mut prepared = Vec::with_capacity(staged.len());
-    prepared.extend(staged.into_iter().filter_map(|(_, kind, h, value)| {
-        Some(PreparedHeaderOp {
-            kind: kind?,
-            name: h.field_name.as_ref()?,
-            value,
-            field_value: h.static_value.as_ref(),
-            edit: h.edit.as_ref(),
-            template: h.template.as_deref(),
-        })
-    }));
-    prepared
 }
 
 /// Request-plumbing names the pipeline keeps in the env (the negotiated
@@ -1462,31 +1094,6 @@ impl Htaccess {
         &self,
         attrs: &ReqAttrs<'_>,
     ) -> Result<Vec<(String, String)>, &'static str> {
-        self.eval_set_env_inner(attrs, false)
-    }
-
-    /// Like [`Self::eval_set_env`], skipping `SetEnvIf` directives whose
-    /// attribute is `Cookie`. Valid only when [`Self::cookie_env_is_pure_suffix`]
-    /// holds and the caller overlays [`Self::cookie_env`] afterwards.
-    pub fn eval_set_env_non_cookie(
-        &self,
-        attrs: &ReqAttrs<'_>,
-    ) -> Result<Vec<(String, String)>, &'static str> {
-        self.eval_set_env_inner(attrs, true)
-    }
-
-    /// True iff `Cookie` `SetEnvIf` directives in this file are unscoped and
-    /// independent of later non-`Cookie` `SetEnvIf` directives.
-    #[inline]
-    pub fn cookie_env_is_pure_suffix(&self) -> bool {
-        self.cookie_env_pure_suffix
-    }
-
-    fn eval_set_env_inner(
-        &self,
-        attrs: &ReqAttrs<'_>,
-        skip_cookie: bool,
-    ) -> Result<Vec<(String, String)>, &'static str> {
         let mut out = Vec::new();
         let scope_path = if attrs.scope_path.is_empty() {
             attrs.request_uri
@@ -1503,10 +1110,6 @@ impl Htaccess {
         // The previous directive's match result, for a `reuse_prev` directive.
         let mut prev: Option<bool> = None;
         for s in &self.set_env_if {
-            if skip_cookie && s.attribute.eq_ignore_ascii_case("cookie") {
-                prev = None;
-                continue;
-            }
             if !s.scopes.is_empty() && !scopes_match(&s.scopes, scope_path, if_path, scope_basename)
             {
                 prev = None;
@@ -1737,10 +1340,13 @@ fn ext_lower(basename: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[cfg(test)]
+pub(crate) mod header_tests;
+#[cfg(test)]
 mod set_env_tests;
 
 #[cfg(test)]
 mod directive_tests {
+    use super::header_tests::{Case, assert_merge_order, chain_header_ops, header_op, header_ops};
     use super::*;
     use crate::Htaccess;
     use crate::error::RewriteError;
@@ -2090,39 +1696,34 @@ mod directive_tests {
             "ORIGIN_ALLOWED".to_string(),
             "https://forum.example".to_string(),
         )];
-        let ops = h.response_headers("/api/x.php", 200, &env);
+        let ops = header_ops(&h, "/api/x.php", 200, &env);
         assert_eq!(ops.len(), 1);
         assert_eq!(
             ops[0],
-            HeaderOp::Set {
-                name: "Access-Control-Allow-Origin".to_string(),
-                value: "https://forum.example".to_string(),
-            }
+            header_op(
+                HeaderOpKind::Set,
+                "access-control-allow-origin",
+                "https://forum.example"
+            )
         );
     }
 
     #[test]
     fn header_unknown_env_var_interpolates_empty() {
         let h = Htaccess::parse("Header set X-Test \"v=%{MISSING}e\"").unwrap();
-        let ops = h.response_headers("/x", 200, &[]);
-        assert_eq!(
-            ops[0],
-            HeaderOp::Set {
-                name: "X-Test".into(),
-                value: "v=".into()
-            }
-        );
+        let ops = header_ops(&h, "/x", 200, &[]);
+        assert_eq!(ops[0], header_op(HeaderOpKind::Set, "x-test", "v="));
     }
 
     #[test]
     fn header_onsuccess_skipped_on_error_status() {
         // Without `always`, the op only fires for 2xx/3xx.
         let h = Htaccess::parse("Header set X-Cache HIT").unwrap();
-        assert!(h.response_headers("/x", 200, &[]).len() == 1);
-        assert!(h.response_headers("/x", 500, &[]).is_empty());
+        assert!(header_ops(&h, "/x", 200, &[]).len() == 1);
+        assert!(header_ops(&h, "/x", 500, &[]).is_empty());
         // `always` fires even on 500.
         let ha = Htaccess::parse("Header always set X-Always 1").unwrap();
-        assert_eq!(ha.response_headers("/x", 500, &[]).len(), 1);
+        assert_eq!(header_ops(&ha, "/x", 500, &[]).len(), 1);
     }
 
     #[test]
@@ -2134,14 +1735,14 @@ mod directive_tests {
         .unwrap();
         // NEWS_API_CC present -> first applies; SOMEFLAG absent -> second applies.
         let env = vec![("NEWS_API_CC".to_string(), "1".to_string())];
-        let ops = h.response_headers("/api/x.php", 200, &env);
-        assert!(ops.iter().any(|o| o.name() == "Cache-Control"));
-        assert!(ops.iter().any(|o| o.name() == "X-Off"));
+        let ops = header_ops(&h, "/api/x.php", 200, &env);
+        assert!(ops.iter().any(|o| o.name == "cache-control"));
+        assert!(ops.iter().any(|o| o.name == "x-off"));
         // With SOMEFLAG present, the negated guard fails.
         let env2 = vec![("SOMEFLAG".to_string(), "1".to_string())];
-        let ops2 = h.response_headers("/api/x.php", 200, &env2);
-        assert!(!ops2.iter().any(|o| o.name() == "X-Off"));
-        assert!(!ops2.iter().any(|o| o.name() == "Cache-Control"));
+        let ops2 = header_ops(&h, "/api/x.php", 200, &env2);
+        assert!(!ops2.iter().any(|o| o.name == "x-off"));
+        assert!(!ops2.iter().any(|o| o.name == "cache-control"));
     }
 
     #[test]
@@ -2152,12 +1753,12 @@ mod directive_tests {
              Header set X-Global 1",
         )
         .unwrap();
-        let php = h.response_headers("/index.php", 200, &[]);
-        assert!(php.iter().any(|o| o.name() == "X-PHP"));
-        assert!(php.iter().any(|o| o.name() == "X-Global"));
-        let css = h.response_headers("/style.css", 200, &[]);
-        assert!(!css.iter().any(|o| o.name() == "X-PHP"));
-        assert!(css.iter().any(|o| o.name() == "X-Global"));
+        let php = header_ops(&h, "/index.php", 200, &[]);
+        assert!(php.iter().any(|o| o.name == "x-php"));
+        assert!(php.iter().any(|o| o.name == "x-global"));
+        let css = header_ops(&h, "/style.css", 200, &[]);
+        assert!(!css.iter().any(|o| o.name == "x-php"));
+        assert!(css.iter().any(|o| o.name == "x-global"));
     }
 
     #[test]
@@ -2167,11 +1768,11 @@ mod directive_tests {
             Htaccess::parse("<If \"%{REQUEST_URI} =~ m#^/api/#\">\n  Header set X-Api 1\n</If>")
                 .unwrap();
         assert!(
-            h.response_headers("/api/x.php", 200, &[])
+            header_ops(&h, "/api/x.php", 200, &[])
                 .iter()
-                .any(|o| o.name() == "X-Api")
+                .any(|o| o.name == "x-api")
         );
-        assert!(h.response_headers("/other/x.php", 200, &[]).is_empty());
+        assert!(header_ops(&h, "/other/x.php", 200, &[]).is_empty());
     }
 
     #[test]
@@ -2181,16 +1782,16 @@ mod directive_tests {
         )
         .unwrap();
         assert!(
-            h.response_headers("/api/x", 200, &[])
+            header_ops(&h, "/api/x", 200, &[])
                 .iter()
-                .any(|o| o.name() == "X-Route")
+                .any(|o| o.name == "x-route")
         );
         assert!(
-            h.response_headers("/feed/x", 200, &[])
+            header_ops(&h, "/feed/x", 200, &[])
                 .iter()
-                .any(|o| o.name() == "X-Route")
+                .any(|o| o.name == "x-route")
         );
-        assert!(h.response_headers("/other/x", 200, &[]).is_empty());
+        assert!(header_ops(&h, "/other/x", 200, &[]).is_empty());
     }
 
     #[test]
@@ -2206,28 +1807,25 @@ mod directive_tests {
         .unwrap();
         // under /api/ AND a .php basename -> applies.
         assert!(
-            h.response_headers("/api/x.php", 200, &[])
+            header_ops(&h, "/api/x.php", 200, &[])
                 .iter()
-                .any(|o| o.name() == "X-Api")
+                .any(|o| o.name == "x-api")
         );
         // .php basename but NOT under /api/ -> the outer `<If>` fails -> no header.
-        assert!(h.response_headers("/other/x.php", 200, &[]).is_empty());
+        assert!(header_ops(&h, "/other/x.php", 200, &[]).is_empty());
         // under /api/ but not a .php basename -> the inner `<FilesMatch>` fails.
-        assert!(h.response_headers("/api/style.css", 200, &[]).is_empty());
+        assert!(header_ops(&h, "/api/style.css", 200, &[]).is_empty());
     }
 
     #[test]
     fn header_expr_request_uri_guard_uses_request_path() {
         let h = Htaccess::parse("Header set X-Home 1 \"expr=%{REQUEST_URI} =~ m#^/$#\"").unwrap();
         assert!(
-            h.response_headers_for_request("/index.php", "/", 200, &[])
+            chain_header_ops([&h], "/index.php", None, "/", 200, &[])
                 .iter()
-                .any(|o| o.name() == "X-Home")
+                .any(|o| o.name == "x-home")
         );
-        assert!(
-            h.response_headers_for_request("/index.php", "/threads/123", 200, &[])
-                .is_empty()
-        );
+        assert!(chain_header_ops([&h], "/index.php", None, "/threads/123", 200, &[]).is_empty());
     }
 
     #[test]
@@ -2246,14 +1844,9 @@ mod directive_tests {
     #[test]
     fn header_unset_and_append_actions() {
         let h = Htaccess::parse("Header unset Server\nHeader append Vary Accept-Encoding").unwrap();
-        let ops = h.response_headers("/x", 200, &[]);
-        assert!(ops.contains(&HeaderOp::Unset {
-            name: "Server".into()
-        }));
-        assert!(ops.contains(&HeaderOp::Append {
-            name: "Vary".into(),
-            value: "Accept-Encoding".into(),
-        }));
+        let ops = header_ops(&h, "/x", 200, &[]);
+        assert!(ops.contains(&header_op(HeaderOpKind::Unset, "server", "")));
+        assert!(ops.contains(&header_op(HeaderOpKind::Append, "vary", "Accept-Encoding")));
     }
 
     // --- ErrorDocument ---
@@ -2398,13 +1991,14 @@ mod directive_tests {
             ..Default::default()
         };
         let env = h.eval_set_env(&attrs).unwrap();
-        let ops = h.response_headers("/api/x.php", 200, &env);
+        let ops = header_ops(&h, "/api/x.php", 200, &env);
         assert_eq!(
             ops[0],
-            HeaderOp::Set {
-                name: "Access-Control-Allow-Origin".to_string(),
-                value: "https://forum.example".to_string(),
-            }
+            header_op(
+                HeaderOpKind::Set,
+                "access-control-allow-origin",
+                "https://forum.example"
+            )
         );
         // No allowed origin -> SetEnvIf sets nothing -> env guard fails -> no header.
         let bad = vec![("Origin".to_string(), "https://evil.com".to_string())];
@@ -2414,7 +2008,7 @@ mod directive_tests {
             ..Default::default()
         };
         let env_bad = h.eval_set_env(&attrs_bad).unwrap();
-        assert!(h.response_headers("/api/x.php", 200, &env_bad).is_empty());
+        assert!(header_ops(&h, "/api/x.php", 200, &env_bad).is_empty());
     }
 
     /// #907: `<Files*>` header scope matches the file the request maps to.
@@ -2426,17 +2020,17 @@ mod directive_tests {
         )
         .unwrap();
         let names = |rel: &str, target: Option<&str>| -> Vec<String> {
-            chain_response_headers([&h], rel, target, rel, 200, &[])
+            chain_header_ops([&h], rel, target, rel, 200, &[])
                 .iter()
-                .map(|o| o.name().to_string())
+                .map(|o| o.name.clone())
                 .collect()
         };
         assert!(names("/", None).is_empty());
-        assert_eq!(names("/", Some("index.html")), vec!["X-Html"]);
-        assert_eq!(names("/docs", Some("index.html")), vec!["X-Html"]);
+        assert_eq!(names("/", Some("index.html")), vec!["x-html"]);
+        assert_eq!(names("/docs", Some("index.html")), vec!["x-html"]);
         // PATH_INFO: the script basename, not the trailing segment.
         assert!(names("/index.php/x", None).is_empty());
-        assert_eq!(names("/index.php/x", Some("index.php")), vec!["X-Index"]);
+        assert_eq!(names("/index.php/x", Some("index.php")), vec!["x-index"]);
     }
 
     /// #907: a `<Files>`-scoped SetEnvIf matches `scope_basename` when given.
@@ -2530,35 +2124,29 @@ mod directive_tests {
              Header add X-Seq two",
         )
         .unwrap();
-        let ops = h.response_headers("/a.txt", 200, &[]);
+        let ops = header_ops(&h, "/a.txt", 200, &[]);
         let order: Vec<String> = ops
             .iter()
-            .filter(|o| o.name() == "X-Order")
-            .map(|o| match o {
-                HeaderOp::Set { value, .. } => value.clone(),
-                other => panic!("{other:?}"),
+            .filter(|o| o.name == "x-order")
+            .map(|o| {
+                assert_eq!(o.kind, HeaderOpKind::Set);
+                o.value.clone()
             })
             .collect();
         assert_eq!(order, vec!["dir", "files", "if"]);
-        let seq: Vec<&HeaderOp> = ops.iter().filter(|o| o.name() == "X-Seq").collect();
+        let seq: Vec<_> = ops.iter().filter(|o| o.name == "x-seq").collect();
         assert_eq!(
             seq,
             vec![
-                &HeaderOp::Add {
-                    name: "X-Seq".into(),
-                    value: "one".into()
-                },
-                &HeaderOp::Add {
-                    name: "X-Seq".into(),
-                    value: "two".into()
-                },
+                &header_op(HeaderOpKind::Add, "x-seq", "one"),
+                &header_op(HeaderOpKind::Add, "x-seq", "two"),
             ]
         );
         // Across the chain: a parent's `<Files>` op outranks a child's top level.
         let parent =
             Htaccess::parse("<Files a.txt>\n  Header set X-Order parent-files\n</Files>").unwrap();
         let child = Htaccess::parse("Header set X-Order child-dir").unwrap();
-        let ops = chain_response_headers(
+        let ops = chain_header_ops(
             [&parent, &child],
             "/sub/a.txt",
             None,
@@ -2568,10 +2156,7 @@ mod directive_tests {
         );
         assert_eq!(
             ops.last(),
-            Some(&HeaderOp::Set {
-                name: "X-Order".into(),
-                value: "parent-files".into()
-            })
+            Some(&header_op(HeaderOpKind::Set, "x-order", "parent-files"))
         );
     }
 
@@ -2585,13 +2170,10 @@ mod directive_tests {
         )
         .unwrap();
         let env = vec![("Lower".to_string(), "1".to_string())];
-        let ops = h.response_headers("/x", 200, &env);
-        assert!(ops.iter().any(|o| o.name() == "X-Guard"));
-        assert!(!ops.iter().any(|o| o.name() == "X-Neg"));
-        assert!(ops.contains(&HeaderOp::Set {
-            name: "X-Val".into(),
-            value: "1".into()
-        }));
+        let ops = header_ops(&h, "/x", 200, &env);
+        assert!(ops.iter().any(|o| o.name == "x-guard"));
+        assert!(!ops.iter().any(|o| o.name == "x-neg"));
+        assert!(ops.contains(&header_op(HeaderOpKind::Set, "x-val", "1")));
         // Exact case wins over a case-folded sibling.
         let env = vec![
             ("lower".to_string(), "folded".to_string()),
@@ -2609,7 +2191,7 @@ mod directive_tests {
         );
         assert_eq!(interpolate_env("[%{hj_x}e]", &plumbing), "[]");
         let g = Htaccess::parse("Header set X-P 1 env=hj_x").unwrap();
-        assert!(g.response_headers("/x", 200, &plumbing).is_empty());
+        assert!(header_ops(&g, "/x", 200, &plumbing).is_empty());
     }
 
     #[test]
@@ -2640,12 +2222,11 @@ mod directive_tests {
     }
 
     #[test]
-    fn direct_header_streaming_matches_staged_order_and_h2_hints_off_flag() {
+    fn header_streaming_follows_the_merge_order_and_h2_hints_off_flag() {
         let all_on =
             Htaccess::parse("H2EarlyHints on\nHeader set X-A 1\nHeader add X-A 2\n").unwrap();
         assert!(!all_on.has_h2_early_hints_off());
         assert!(all_on.has_h2_early_hints());
-        assert!(all_on.resp_headers_monotonic);
         assert_eq!(all_on.max_resp_header_phase, 0);
 
         let scoped_off = Htaccess::parse(
@@ -2653,7 +2234,6 @@ mod directive_tests {
         )
         .unwrap();
         assert!(scoped_off.has_h2_early_hints_off());
-        assert!(scoped_off.resp_headers_monotonic);
         assert_eq!(scoped_off.max_resp_header_phase, 1);
         assert!(Htaccess::suppress_h2_early_hints(
             [&all_on, &scoped_off],
@@ -2668,48 +2248,22 @@ mod directive_tests {
             "a.html"
         ));
 
-        // Verify direct streaming (monotonic / phase-0) and fallback staging both match `chain_response_headers`.
         for chain in [
             vec![&all_on],
             vec![&all_on, &all_on],
             vec![&all_on, &scoped_off],
         ] {
-            let expected: Vec<(String, String)> = chain_response_headers(
-                chain.iter().copied(),
-                "a.php",
-                Some("a.php"),
-                "/a.php",
-                200,
-                &[],
-            )
-            .into_iter()
-            .map(|op| match op {
-                HeaderOp::Set { name, value } | HeaderOp::Add { name, value } => (name, value),
-                other => panic!("unexpected op: {other:?}"),
-            })
-            .collect();
-
-            let mut observed = Vec::new();
-            for_each_response_header_with_request(
-                chain.iter().copied(),
-                "a.php",
-                Some("a.php"),
-                "/a.php",
-                200,
-                &[],
-                None,
-                |op| match op {
-                    PreparedResponseOp::Mutation(m) => {
-                        observed.push((m.name.as_str().to_owned(), m.value.into_owned()));
-                    }
-                    _ => panic!("unexpected op"),
+            assert_merge_order(
+                &chain,
+                Case {
+                    rel_path: "a.php",
+                    target_basename: Some("a.php"),
+                    request_path: "/a.php",
+                    status: 200,
+                    env: &[],
+                    request_headers: None,
                 },
             );
-            let expected_lower: Vec<(String, String)> = expected
-                .into_iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v))
-                .collect();
-            assert_eq!(observed, expected_lower);
         }
     }
 }

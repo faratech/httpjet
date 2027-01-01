@@ -1,53 +1,33 @@
 //! Reuse intermediate and finished buffers for large buffered uploads.
 //! Power-of-two classes from 64 KiB through 2 MiB, process-wide.
-//! Even with three spares, the 2 MiB class stays single-slot, keeping
-//! the maximum retained capacity below 8 MiB.
+//! Three spares per class and one of 2 MiB keep the maximum retained
+//! capacity below 8 MiB.
 //! No declared length can allocate a slot. Only bytes already received
 //! drive growth, and no borrower waits for a competing worker.
 use crate::budget::{BodyBufferBudget, BodyBufferLease};
 use bytes::Bytes;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 const FIRST: usize = 64 * 1024;
 const CLASSES: usize = 6;
 const LAST: usize = FIRST << (CLASSES - 1);
 
 type Slot = Mutex<Option<Vec<u8>>>;
-struct Pool {
-    slots: [[Slot; 3]; CLASSES],
-    width: usize,
-}
+struct Pool([[Slot; 3]; CLASSES]);
 
-static POOL: LazyLock<Pool> = LazyLock::new(|| {
-    Pool::new(match std::env::var("HJ_UPLOAD_REUSE").as_deref() {
-        Ok("0") => 0,
-        Ok("1") => 1,
-        _ => 3,
-    })
-});
-
-pub fn enabled() -> bool {
-    POOL.width != 0
-}
+static POOL: Pool = Pool::new();
 
 impl Pool {
-    const fn new(width: usize) -> Self {
-        Self {
-            slots: [const { [const { Mutex::new(None) }; 3] }; CLASSES],
-            width,
-        }
+    const fn new() -> Self {
+        Self([const { [const { Mutex::new(None) }; 3] }; CLASSES])
     }
 
     fn available(&self, capacity: usize) -> &[Slot] {
         if !(FIRST..=LAST).contains(&capacity) || !capacity.is_power_of_two() {
             return &[];
         }
-        let width = if capacity == LAST {
-            self.width.min(1)
-        } else {
-            self.width
-        };
-        self.slots
+        let width = if capacity == LAST { 1 } else { 3 };
+        self.0
             .get((capacity.ilog2() - FIRST.ilog2()) as usize)
             .and_then(|class| class.get(..width))
             .unwrap_or_default()
@@ -100,7 +80,7 @@ impl Pool {
 pub fn append(data: &mut Vec<u8>, input: &[u8]) {
     if input.len() > data.capacity() - data.len() {
         let needed = data.len().saturating_add(input.len());
-        if needed > FIRST / 2 && needed <= LAST && enabled() {
+        if needed > FIRST / 2 && needed <= LAST {
             POOL.grow(data, needed);
         }
     }
@@ -163,7 +143,7 @@ impl BufferedUpload {
 /// Preserve the transport reservation and allocation until the last
 /// Bytes slice goes away, including after an asynchronous handoff.
 pub fn finish(lease: BodyBufferLease, data: Vec<u8>) -> Bytes {
-    if data.len() <= FIRST / 2 || data.capacity() > LAST || !enabled() {
+    if data.len() <= FIRST / 2 || data.capacity() > LAST {
         return lease.into_bytes(data);
     }
     debug_assert!(lease.held() >= data.len() as u64);
@@ -182,7 +162,7 @@ mod tests {
 
     #[test]
     fn pending_slices_hold_the_bytes_and_charge_across_threads() {
-        static OWN: Pool = Pool::new(1);
+        static OWN: Pool = Pool::new();
         let budget = Arc::new(BodyBufferBudget::new(FIRST as u64));
         let mut lease = BodyBufferLease::new(budget.clone());
         assert!(lease.reserve(FIRST as u64));
@@ -212,7 +192,7 @@ mod tests {
 
     #[test]
     fn growth_reuses_only_bounded_exact_classes_and_understands_partial_bodies() {
-        let local = Pool::new(1);
+        let local = Pool::new();
         assert!(local.slot(FIRST - 1).is_none());
         assert!(local.slot(FIRST + 1).is_none());
         assert!(local.slot(LAST * 2).is_none());
@@ -229,13 +209,17 @@ mod tests {
         local.give(buf);
         local.give(vec![8; LAST]);
         let retained: usize = local
-            .slots
+            .0
             .iter()
             .flatten()
             .filter_map(|v| v.lock().unwrap().as_ref().map(Vec::capacity))
             .sum();
         assert_eq!(retained, 2 * LAST - FIRST);
-        let _held = local.slot(FIRST).unwrap().lock().unwrap();
+        let _held: Vec<_> = local
+            .available(FIRST)
+            .iter()
+            .map(|slot| slot.lock().unwrap())
+            .collect();
         local.give(vec![9; FIRST]);
         let mut fallback = vec![0; FIRST / 2];
         local.grow(&mut fallback, FIRST);
@@ -245,7 +229,7 @@ mod tests {
 
     #[test]
     fn concurrent_spares_remain_bounded_and_ignore_busy_slots() {
-        let local = Pool::new(3);
+        let local = Pool::new();
         let busy = local.slot(FIRST).unwrap().lock().unwrap();
         let upload = vec![5; FIRST];
         let want = upload.as_ptr();
@@ -261,7 +245,7 @@ mod tests {
             }
         }
         let bytes: usize = local
-            .slots
+            .0
             .iter()
             .flatten()
             .filter_map(|s| s.lock().unwrap().as_ref().map(Vec::capacity))
@@ -269,6 +253,5 @@ mod tests {
         assert_eq!(bytes, 3 * (LAST - FIRST) + LAST);
         assert!(bytes < 8 * 1024 * 1024);
         assert_eq!(local.available(LAST).len(), 1);
-        assert!(Pool::new(0).available(FIRST).is_empty());
     }
 }

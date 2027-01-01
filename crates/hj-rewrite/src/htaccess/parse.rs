@@ -359,12 +359,21 @@ impl Htaccess {
             let (directive, rest) = split_first(line);
             let dlow = directive.to_ascii_lowercase();
 
-            // Rewrite directives always flow to the rewrite stream regardless of
-            // the enclosing block (LiteSpeed honors RewriteRule inside IfModule).
-            // `RewriteMap` rides along so the rule parser fails the file closed
-            // (Apache answers 500 for it in a per-directory file).
+            // The folder has one list of rewrite rules, whatever block a rule stands in.
+            // So a rule inside `<Files>`, `<FilesMatch>` or `<If>` runs for every URL of
+            // the folder, not only for what the section matches. That is kept on purpose:
+            // Apache calls rewrite rules in `<Files>` unsupported, sites were set up with
+            // what happens here, and a test per rule and request would cost every site.
+            // The loader and `httpjet check` name the line.
+            //
+            // `RewriteMap` rides along so the rule parser fails the file closed (Apache
+            // answers 500 for it in a per-directory file).
             match dlow.as_str() {
                 "rewriteengine" | "rewritebase" | "rewritecond" | "rewriterule" | "rewritemap" => {
+                    if dlow == "rewriterule" && section_stack.iter().any(PendingSection::is_scoping)
+                    {
+                        h.rewrite_in_section.get_or_insert(lineno);
+                    }
                     rewrite_stream.push_str(line);
                     rewrite_stream.push('\n');
                     continue;
@@ -858,13 +867,11 @@ impl Htaccess {
         // TTL and can never be stale vs the rules they index).
         h.has_resp_op = !h.headers.is_empty();
         // Stable-sort response headers by Apache merge phase (0 = dir, 1 = Files*, 2 = If)
-        // at parse time. Source order within each phase is preserved, and every single file
-        // is guaranteed monotonic so `for_each_response_header_with_request` can stream
-        // directly with zero staging Vec allocation.
+        // at parse time. Source order within each phase is preserved, so
+        // `for_each_response_header_with_request` can stream a file without staging it.
         h.headers.sort_by_key(|d| d.merge_phase);
         h.min_resp_header_phase = h.headers.first().map_or(0, |d| d.merge_phase);
         h.max_resp_header_phase = h.headers.last().map_or(0, |d| d.merge_phase);
-        h.resp_headers_monotonic = true;
         h.has_handler_override = h.handler_ops.iter().any(HandlerOp::can_force_php);
         h.has_type_override = h.handler_ops.iter().any(HandlerOp::can_set_mime);
         if let Some(policy) = &mut h.auth {
@@ -888,7 +895,6 @@ impl Htaccess {
         } else {
             Box::new([])
         };
-        h.header_memo_by_url = !h.expr_header_indices.is_empty();
         finish_set_env_if(&mut h);
 
         h.rules = if defer_prefilter {
@@ -2700,7 +2706,6 @@ fn finish_set_env_if(h: &mut Htaccess) {
         .iter()
         .any(|s| s.attribute.eq_ignore_ascii_case("query_string"));
     h.cookie_env_absent = Some(h.eval_cookie_env(None));
-    h.cookie_env_pure_suffix = compute_cookie_env_pure_suffix(&h.set_env_if);
 }
 
 /// Whether two variable or attribute names can address the same environment entry: an
@@ -2714,40 +2719,6 @@ fn same_env_name(a: &str, b: &str) -> bool {
         && a.bytes()
             .zip(b.bytes())
             .all(|(a, b)| folded(a) == folded(b))
-}
-
-/// [`Htaccess::cookie_env_is_pure_suffix`] for a whole chain: a nested file's rule may
-/// also overwrite or read a variable that a parent file's `Cookie` rule assigned.
-pub fn chain_cookie_env_is_pure_suffix<H: AsRef<Htaccess>>(chain: &[H]) -> bool {
-    match chain {
-        [only] => only.as_ref().cookie_env_pure_suffix,
-        _ => compute_cookie_env_pure_suffix(chain.iter().flat_map(|h| &h.as_ref().set_env_if)),
-    }
-}
-
-/// True iff every `SetEnvIf` reading `Cookie` has `scopes.is_empty()` and no
-/// subsequent non-`Cookie` `SetEnvIf` assigns or reads a variable assigned by an
-/// earlier `Cookie` `SetEnvIf`. `rules` is one file's, or a whole chain's in order.
-fn compute_cookie_env_pure_suffix<'a>(rules: impl IntoIterator<Item = &'a SetEnvIf>) -> bool {
-    let mut cookie_vars: Vec<&str> = Vec::new();
-    let assigned = |s: &'a SetEnvIf| {
-        s.assigns
-            .iter()
-            .map(|(var, _)| var.strip_prefix('!').unwrap_or(var.as_str()))
-    };
-    for s in rules {
-        if s.attribute.eq_ignore_ascii_case("cookie") {
-            if !s.scopes.is_empty() {
-                return false;
-            }
-            cookie_vars.extend(assigned(s));
-        } else if cookie_vars.iter().any(|v| {
-            same_env_name(v, &s.attribute) || assigned(s).any(|name| same_env_name(v, name))
-        }) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Whether `cur` necessarily matches exactly when `prev` does: the same

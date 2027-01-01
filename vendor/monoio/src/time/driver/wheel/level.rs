@@ -17,6 +17,11 @@ pub(crate) struct Level {
     /// The least-significant bit represents slot zero.
     occupied: u64,
 
+    /// The earliest deadline filed in each slot since it was last empty. Only meaningful
+    /// while the slot's `occupied` bit is set. Removing that entry, or moving it to a later
+    /// time, leaves the value too early, never too late.
+    earliest: [u64; LEVEL_MULT],
+
     /// Slots. We access these via the EntryInner `current_list` as well, so
     /// this needs to be an UnsafeCell.
     slot: [EntryList; LEVEL_MULT],
@@ -61,6 +66,7 @@ impl Level {
             slot_range: slot_range(level),
             level_range: level_range(level),
             occupied: 0,
+            earliest: [0; LEVEL_MULT],
             slot: [
                 ctor(),
                 ctor(),
@@ -192,21 +198,36 @@ impl Level {
             return None;
         }
 
-        // Get the slot for now using Maths
-        let now_slot = (now / self.slot_range) as usize;
-        let occupied = self.occupied.rotate_right(now_slot as u32);
+        // Start after the slot of `now` and look at that one last. Its start has passed, so what
+        // it holds is due a whole turn from here: on the top level that is a timer about
+        // `MAX_DURATION` or more ahead, which must not hide the slots that come round before it.
+        // On every other level it is empty.
+        let first = (now / self.slot_range) as usize + 1;
+        let occupied = self.occupied.rotate_right(first as u32);
         let zeros = occupied.trailing_zeros() as usize;
-        let slot = (zeros + now_slot) % 64;
+        let slot = (zeros + first) % 64;
 
         Some(slot)
     }
 
     pub(crate) unsafe fn add_entry(&mut self, item: TimerHandle) {
-        let slot = slot_for(item.cached_when(), self.level);
+        let when = item.cached_when();
+        let slot = slot_for(when, self.level);
 
         self.slot[slot].push_front(item);
 
+        self.earliest[slot] = if self.occupied & occupied_bit(slot) == 0 {
+            when
+        } else {
+            self.earliest[slot].min(when)
+        };
         self.occupied |= occupied_bit(slot);
+    }
+
+    /// The earliest deadline in an occupied slot, or a time before it.
+    pub(crate) fn earliest(&self, slot: usize) -> u64 {
+        debug_assert!(self.occupied & occupied_bit(slot) != 0);
+        self.earliest[slot]
     }
 
     pub(crate) unsafe fn remove_entry(&mut self, item: NonNull<TimerShared>) {

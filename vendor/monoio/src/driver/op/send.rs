@@ -25,7 +25,7 @@ pub(crate) struct Send<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed
     /// while the operation is in-flight.
     #[allow(unused)]
-    fd: SharedFd,
+    pub(crate) fd: SharedFd,
 
     pub(crate) buf: T,
 }

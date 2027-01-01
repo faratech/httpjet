@@ -106,44 +106,23 @@ pub(crate) async fn fast_serve(
     .await
 }
 
-/// Synchronous (zero-LSAPI-I/O) on-core fast path used by HTTP/3: serves
-/// static files, page-cache hits, and fast-memo hits on-core, while declining
-/// scripts immediately (`--fast-early-bridge`) so high-concurrency QUIC cores
-/// do not contend with on-core `monoio_lsapi` tasks.
-pub(crate) async fn fast_serve_uring(
-    state: &Arc<ServerState>,
-    listener: &str,
-    conn: &crate::uring::bridge::BridgeCtx,
-    req: &Request,
-    skip_memo_probe: bool,
-) -> Option<Response> {
-    fast_serve_inner(
-        state,
-        listener,
-        conn.peer.ip(),
-        conn.local,
-        conn.peer.port(),
-        conn.is_tls,
-        conn.client_auth_requested,
-        conn.peer_unix,
-        conn.proto,
-        conn.tls.as_ref(),
-        req,
-        !state.request_id_header,
-        skip_memo_probe,
-        None,
-        None,
-        PageFiles::OnCore(conn, 0),
-    )
-    .await
-}
-
-/// A bridged request runs on Tokio and must retain its own file
-/// forwarder. Only the monoio callers have a local ring for file reads.
+/// Who reads a file-backed page.
 pub(super) enum PageFiles<'a> {
+    /// The caller has no ring, as in a test on Tokio.
+    #[cfg(test)]
     Forward,
     /// Connection and observed HTTP/2 stream peak (zero when unknown).
     OnCore(&'a crate::uring::bridge::BridgeCtx, usize),
+}
+
+impl<'a> PageFiles<'a> {
+    fn on_core(&self) -> Option<(&'a crate::uring::bridge::BridgeCtx, usize)> {
+        match *self {
+            #[cfg(test)]
+            Self::Forward => None,
+            Self::OnCore(connection, peak) => Some((connection, peak)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,6 +189,11 @@ pub(super) async fn fast_serve_inner(
         }
         lsapi_out = None;
     }
+    // PHP must not see an empty query: `dispatch` drops it (`strip_empty_query`), the
+    // on-core client would send the target as it came.
+    if req.uri().query() == Some("") {
+        lsapi_out = None;
+    }
     if req
         .extensions()
         .get::<hj_core::body::StreamingRequest>()
@@ -257,7 +241,7 @@ pub(super) async fn fast_serve_inner(
     // A small POST may reach the on-core LSAPI path and nothing else here: it never
     // probes or stores a memo, never takes the page-cache branch and is never served a
     // file. `hj_lsapi` decides later whether its body is one that path may send.
-    // A coded body is decoded by the bridge (H2) before dispatch sees it, so it stays
+    // A coded body is decoded by the bridge before dispatch sees it, so it stays
     // on that path.
     let post_oncore = method == http::Method::POST
         && lsapi_out.is_some()
@@ -320,7 +304,7 @@ pub(super) async fn fast_serve_inner(
         // Only retry a large file here after the forwarder completed a
         // nonblocking read. The hint never substitutes for resolving the
         // target, running policy and checking the requested range below.
-        if let PageFiles::OnCore(connection, _) = file_io
+        if let Some((connection, _)) = file_io.on_core()
             && !connection.direct_file_egress
             && state.extensions.is_empty()
             && state
@@ -374,8 +358,8 @@ pub(super) async fn fast_serve_inner(
     {
         return bridge(state, FastBridge::MtlsRedirect);
     }
-    // (#349) Finished-response memo (default-on; `--no-fast-memo` / HJ_FAST_MEMO=0
-    // kill switch). The request gates here are HALF the correctness contract;
+    // (#349) Finished-response memo (default-on; kill switch
+    // `--no-fast-memo`). The request gates here are HALF the correctness contract;
     // the other half is the chain/inline eligibility enforced at the store site
     // below — see the `fast_memo` module doc. A hit replays a response the FULL
     // fast path built for this exact key + vary-set within the last second,
@@ -422,7 +406,7 @@ pub(super) async fn fast_serve_inner(
     let split_key;
     let memo_ae = if multi_ae {
         // Restrict split fields to the ordinary GET replay path. The
-        // borrowed, script and routed-prefix shortcuts have different keys.
+        // borrowed and script shortcuts have different keys.
         if !memo_eligible_req
             || !memo_inline_ok
             || !route_exact
@@ -449,10 +433,7 @@ pub(super) async fn fast_serve_inner(
     } else {
         ae_bytes
     };
-    let stream_peak = match file_io {
-        PageFiles::OnCore(_, peak) => peak,
-        PageFiles::Forward => 0,
-    };
+    let stream_peak = file_io.on_core().map_or(0, |(_, peak)| peak);
     let allow_file_replay = fast_memo::allow_file_replay(proto, stream_peak);
     let allow_page_responses = !multi_ae
         && state
@@ -460,33 +441,34 @@ pub(super) async fn fast_serve_inner(
             .as_ref()
             .is_some_and(|store| store.config().response_memo)
         && !has_cc_or_pragma;
+    // A response is stored under the key it was looked up with.
+    let memo_key = fast_memo::MemoKey {
+        generation: state.generation,
+        allow_page_responses,
+        allow_file_replay,
+        response_epoch: state.response_cache_epoch.as_deref(),
+        purge_epoch: memo_purge_epoch,
+        listener,
+        https: effective_https,
+        proto,
+        trusted_proxy,
+        vhost: vhost_name,
+        host_src,
+        host: route_key.unwrap_or("").as_bytes(),
+        path: req.uri().path(),
+        query: req.uri().query().unwrap_or(""),
+        ae: memo_ae,
+        has_cookie,
+        cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
+    };
     if (!skip_memo_probe || multi_ae)
         && (memo_eligible_req || memo_inm_probe_req.is_some())
         && memo_inline_ok
         && (state.page_cache.is_some()
             || !suffix_routing::last_segment_is_script_vhost(state, vhost_cfg, req.uri().path()))
     {
-        let mk = fast_memo::MemoKey {
-            generation: state.generation,
-            allow_page_responses,
-            allow_file_replay,
-            response_epoch: state.response_cache_epoch.as_deref(),
-            purge_epoch: memo_purge_epoch,
-            listener,
-            https: effective_https,
-            proto,
-            trusted_proxy,
-            vhost: vhost_name,
-            host_src,
-            host: route_key.unwrap_or("").as_bytes(),
-            path: req.uri().path(),
-            query: req.uri().query().unwrap_or(""),
-            ae: memo_ae,
-            has_cookie,
-            cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
-        };
         if let Some(probed) = fast_memo::probe_serve_with_inm(
-            &mk,
+            &memo_key,
             req,
             memo_inm_probe_req,
             &state.ua_classify,
@@ -558,183 +540,6 @@ pub(super) async fn fast_serve_inner(
     } else {
         ae_bytes
     };
-    // Wave 2: Per-thread routed-prefix memo for cookied page-cache hits.
-    // Skips `.htaccess` chain load, non-cookie SetEnvIf, 128-rule rewrite eval,
-    // target_policy, post-rewrite checks, and BTreeSet header_vary on repeated
-    // cookied/member hits while keeping ACL/Geo, throttling, Cookie SetEnvIf,
-    // and lscache::lookup (including private-tier isolation) live per request.
-    let prefix_memo_mode = super::prefix_memo::mode();
-    let prefix_memo_eligible = prefix_memo_mode != super::prefix_memo::Mode::Off
-        && has_cookie
-        && !post_oncore
-        && !range_request
-        && !has_cc_or_pragma
-        && state.page_cache.is_some()
-        && state.waf.is_none()
-        && state.extensions.is_empty()
-        && memo_inline_ok
-        && !(has_conditional_or_auth && lscache::origin_preconditions(req.headers()));
-    let prefix_memo_key = prefix_memo_eligible.then(|| super::prefix_memo::PrefixKey {
-        state_ptr: std::ptr::from_ref(&**state) as usize,
-        generation: state.generation,
-        https: effective_https,
-        trusted_proxy,
-        host_src,
-        listener,
-        vhost_name,
-        host: route_key.as_deref().unwrap_or("").as_bytes(),
-        method: &method,
-        raw_path: req.uri().path(),
-        raw_query: req.uri().query().unwrap_or(""),
-    });
-    let prefix_probed = prefix_memo_key
-        .as_ref()
-        .and_then(|k| super::prefix_memo::probe(state, k, req.headers(), req_start));
-    if prefix_memo_mode == super::prefix_memo::Mode::On
-        && let Some(ref pm) = prefix_probed
-    {
-        let mtls_is_ok = mtls_ok(client_auth_requested, is_tls, tls);
-        let client_ip = state.acl.resolve_client_ip_with_trust(
-            peer_ip,
-            trusted_proxy,
-            req.headers(),
-            state.server.use_ip_in_proxy_header,
-            mtls_is_ok,
-        );
-        if !state
-            .acl
-            .check_client_after_peer(peer_ip, true, client_ip)
-            .is_allowed()
-            || !state.geo.allows(client_ip)
-        {
-            return bridge(state, FastBridge::Acl);
-        }
-        if !state.client_throttle.would_allow(client_ip) {
-            return bridge(state, FastBridge::Throttle);
-        }
-        let mut env = Vec::with_capacity(
-            usize::from(seen_ae) + usize::from(effective_https) + pm.non_cookie_env.len() + 2,
-        );
-        if seen_ae && let Ok(ae) = std::str::from_utf8(ae_bytes) {
-            env.push(("HTTP_ACCEPT_ENCODING".to_string(), ae.to_string()));
-        }
-        let mut ctx = ReqCtx {
-            server: state.server.clone(),
-            vhost_name: vhost_name.to_owned(),
-            vhost: Arc::clone(vhost_cfg),
-            peer_ip,
-            client_ip,
-            is_tls: effective_https,
-            peer_unix,
-            protocol: proto,
-            forwarding_trusted: forwarding_trusted(trusted_proxy, client_auth_requested, tls),
-            trusted_proxy,
-            env,
-            local_addr,
-            peer_port,
-            tls: tls.cloned(),
-            request_time: std::time::SystemTime::now(),
-            request_id: hj_core::reqid::next(),
-            redirect_guard: None,
-        };
-        seed_server_env(&mut ctx);
-        for (k, v) in pm.non_cookie_env.iter() {
-            ctx.set_env(k.clone(), v.clone());
-        }
-        let header_vary = match super::prefix_memo::apply_cookie_env_and_vary(
-            &mut ctx,
-            &pm.chain,
-            joined_cookie.as_deref(),
-            pm.has_cookie_setenv,
-            pm.non_cookie_header_vary.as_deref(),
-        ) {
-            Ok(v) => v,
-            Err(_) => return bridge(state, FastBridge::SetEnv),
-        };
-        let req_host = lscache::request_host(req, &ctx);
-        let host_foreign = !route_exact && !req_host.eq_ignore_ascii_case(&ctx.vhost_name);
-        set_redirect_guard(&mut ctx, req.uri(), &req_host);
-        let origin_vary = req
-            .headers()
-            .get(http::header::ORIGIN)
-            .map(hj_core::header_value_lossy);
-        let req_query = req.uri().query().unwrap_or("");
-        let cc = lscache::CacheCtx {
-            enabled: true,
-            method: &method,
-            host: &req_host,
-            cookie: joined_cookie.as_deref(),
-            identity: &pm.identity,
-            req_path: &pm.orig_path,
-            req_query,
-            chain: &pm.chain,
-            render_epoch: 0,
-            has_range: false,
-            host_foreign,
-            vary_value: guest_cookie_vary.as_deref(),
-            origin: origin_vary.as_deref(),
-            ua_class: pm.ua_class.as_deref(),
-            header_vary: header_vary.as_deref(),
-            env_vary: pm.cache_vary_env,
-        };
-        let inm = (has_conditional_or_auth
-            && req.headers().contains_key(http::header::IF_NONE_MATCH))
-        .then_some(lscache::CachePrecondition {
-            headers: req.headers(),
-            response_chain: &pm.chain,
-            response_rel: &pm.route_rel,
-        });
-        if let lscache::CacheOutcome::Hit(mut resp) =
-            lscache::cache_lookup_fast_path_with_memo(state, &ctx, &cc, inm, None)
-        {
-            state
-                .metrics
-                .prefix_memo_hits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            attach_directory_response_policy(
-                &pm.chain,
-                &pm.route_rel,
-                None,
-                &pm.orig_path,
-                &mut resp,
-            );
-            stamp_bandwidth(
-                &ctx,
-                &pm.orig_path,
-                state.serve_config.bandwidth_limit,
-                &mut resp,
-            );
-            mark_auth_sensitive(
-                has_conditional_or_auth && req.headers().contains_key(http::header::AUTHORIZATION),
-                &ctx,
-                &mut resp,
-            );
-            apply_response_transforms(state, &ctx, &mut resp, false).await;
-            if !state
-                .client_throttle
-                .allow_deferring_rejection(ctx.client_ip)
-            {
-                return bridge(state, FastBridge::Throttle);
-            }
-            state
-                .telemetry
-                .record_cache_hit(peer_ip.is_loopback(), &ctx.vhost_name);
-            let is_public_hit = lscache::is_public_page_hit(&resp);
-            let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
-            if proto == Proto::Http2
-                && !state.request_id_header
-                && method == http::Method::GET
-                && is_public_hit
-                && !resp.headers().contains_key(http::header::SET_COOKIE)
-                && resp.status() == StatusCode::OK
-                && matches!(resp.body(), Body::Empty | Body::Full(_))
-                && resp.extensions().get::<hj_core::SharedHeaders>().is_none()
-            {
-                promote_page_hit_shared_headers(state.generation, &mut resp);
-            }
-            return Some(resp);
-        }
-    }
     // Pre-rewrite 1-second route/policy memo for bodyless GET/HEAD and small
     // preread POST PHP scripts: skips `.htaccess` chain cloning, `SetEnvIf`,
     // and 806-line rewrite regex evaluation on repeated hits to `memo.eligible`
@@ -895,6 +700,7 @@ pub(super) async fn fast_serve_inner(
                     script: Arc::clone(&entry.script),
                     route_memo_until: None,
                     checked_route: prefix_out.is_some().then_some(route_kind),
+                    batch: None,
                 }))
             })
         };
@@ -977,16 +783,8 @@ pub(super) async fn fast_serve_inner(
     } else {
         None
     };
-    let route_hint = |slot: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>,
-                      why,
-                      decoded| {
-        if let Some(route) = super::early_route::EarlyRoute::capture(
-            state, listener, proto, is_tls, req, why, route_key, vhost_name, vhost_cfg, route_kind,
-        ) {
-            *slot = Some(Recycled::new(crate::uring::bridge::PreparedPrefix::Route(
-                route,
-            )));
-        } else if proto == Proto::Http2
+    let path_hint = |slot: &mut Option<Recycled<crate::uring::bridge::PreparedPrefix>>, decoded| {
+        if proto == Proto::Http2
             && let Some(path) = super::DecodedPath::capture(req.uri(), decoded)
         {
             *slot = Some(Recycled::new(
@@ -999,7 +797,7 @@ pub(super) async fn fast_serve_inner(
         && let Some(why) = script_decline
     {
         if let Some(p) = prefix_out.as_deref_mut() {
-            route_hint(p, why, orig_path_decoded);
+            path_hint(p, orig_path_decoded);
         }
         return bridge(state, why);
     }
@@ -1032,11 +830,7 @@ pub(super) async fn fast_serve_inner(
     let host_foreign = req_host
         .as_ref()
         .is_some_and(|h| !h.eq_ignore_ascii_case(vhost_name));
-    let mut early_predicted = false;
-    if matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
-        && early_eligible
-        && !oncore_script
-    {
+    if mode == early_bridge::Mode::On && early_eligible && !oncore_script {
         // A literal script already probed the presence filter above.
         // A static miss is only a routing hint. The full dispatcher opens
         // a newly created file and still runs custom error documents.
@@ -1066,14 +860,10 @@ pub(super) async fn fast_serve_inner(
             None
         };
         if let Some(why) = decline {
-            if mode == early_bridge::Mode::On {
-                if let Some(p) = prefix_out.as_deref_mut() {
-                    route_hint(p, why, orig_path_decoded);
-                }
-                return bridge(state, why);
+            if let Some(p) = prefix_out.as_deref_mut() {
+                path_hint(p, orig_path_decoded);
             }
-            state.early_bridge.predict(why);
-            early_predicted = true;
+            return bridge(state, why);
         }
     }
     let mut ctx = ReqCtx {
@@ -1255,7 +1045,10 @@ pub(super) async fn fast_serve_inner(
         seed_server_env(&mut ctx);
         let orig_rel = rewrite_glue::rel_from_normalized(&orig_path);
         if !chain.is_empty() {
-            let set_env_basename = set_env_scope_basename(state, &ctx, &orig_path, &chain);
+            let Ok(set_env_basename) = set_env_scope_basename(state, &ctx, &orig_path, &chain)
+            else {
+                return bridge(state, FastBridge::SetEnv);
+            };
             if apply_set_env_scoped(
                 &mut ctx,
                 &chain,
@@ -1370,7 +1163,6 @@ pub(super) async fn fast_serve_inner(
                 location,
                 env,
             } if !post_oncore
-                && !early_predicted
                 && !host_foreign
                 && state.waf.is_none()
                 && env.is_empty()
@@ -1438,31 +1230,7 @@ pub(super) async fn fast_serve_inner(
                     && !resp.headers().contains_key(http::header::SET_COOKIE)
                     && let Some(vary) =
                         memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
-                    && fast_memo::store_until(
-                        &fast_memo::MemoKey {
-                            generation: state.generation,
-                            allow_page_responses,
-                            allow_file_replay,
-                            response_epoch: state.response_cache_epoch.as_deref(),
-                            purge_epoch: memo_purge_epoch,
-                            listener,
-                            https: effective_https,
-                            proto,
-                            trusted_proxy,
-                            vhost: &ctx.vhost_name,
-                            host_src,
-                            host: route_key.as_deref().unwrap_or("").as_bytes(),
-                            path: req.uri().path(),
-                            query: req.uri().query().unwrap_or(""),
-                            ae: memo_ae,
-                            has_cookie: false,
-                            cookie_vary: "",
-                        },
-                        vary,
-                        &resp,
-                        req_start,
-                        policy_deadline,
-                    )
+                    && fast_memo::store_until(&memo_key, vary, &resp, req_start, policy_deadline)
                 {
                     state
                         .metrics
@@ -1478,6 +1246,7 @@ pub(super) async fn fast_serve_inner(
                 return Some(record_fast_serve(state, &ctx, proto, req, req_start, resp));
             }
             RwResult::Failed { .. }
+            | RwResult::Unreadable(_)
             | RwResult::Redirect { .. }
             | RwResult::Status { .. }
             | RwResult::Forbidden { .. }
@@ -1486,6 +1255,9 @@ pub(super) async fn fast_serve_inner(
                 return bridge(state, FastBridge::RewriteTerminal);
             }
         };
+        // The rewrite's `[E=]` variables can change an access decision only where a rule
+        // reads the environment.
+        let env_settled = rewrite_env_empty || !chain.iter().any(|h| h.access_reads_env());
         let local_rewrite = rewritten_query.is_some();
         let route_chain = if local_rewrite {
             rewrite_glue::governing_chain(
@@ -1498,7 +1270,6 @@ pub(super) async fn fast_serve_inner(
             Cow::Borrowed(&*chain)
         };
         let route_query = rewritten_query.as_deref().unwrap_or(orig_query);
-        let rewritten_query_changed = local_rewrite && route_query != orig_query;
         // dispatch() renders the context's 403/503 (before any cache lookup).
         if context_refusal(&ctx.vhost.contexts, &route_path).is_some()
             || context_slash_redirect(&ctx.vhost.contexts, &route_path)
@@ -1519,141 +1290,56 @@ pub(super) async fn fast_serve_inner(
             && lscache::raw_path_is_cache_canonical(req.uri().path(), &orig_path)
             && lscache::raw_host_is_cache_canonical(req, ctx.is_tls)
             && !rewrite_glue::page_cache_unkeyed(state, &ctx, chain.iter().map(|h| &**h));
+        let route = RouteView {
+            state,
+            req,
+            proto,
+            req_start,
+            listener,
+            host_src,
+            host: route_key.unwrap_or("").as_bytes(),
+            memo_chain_ok,
+            memo_inline,
+            chain: &chain,
+            chain_with_dirs: &chain_with_dirs,
+            orig_path: &orig_path,
+            orig_query,
+            route_path: &route_path,
+            route_query,
+            route_rel: &route_rel,
+            route_chain: &route_chain,
+            host_foreign,
+            proxy_rewrite,
+            local_rewrite,
+            rewrite_env_empty,
+            env_settled,
+        };
+        let missing_ae = |seeded: bool| {
+            (seen_ae && !seeded)
+                .then(|| std::str::from_utf8(ae_bytes).ok())
+                .flatten()
+        };
         // Without that branch only the static branch can serve, and its own bridges do not
         // depend on the target policy: decide them before paying for it.
-        if !page_cache_branch
-            && let Some(slot) = lsapi_out.as_deref_mut()
-            && !host_foreign
-            && !proxy_rewrite
-            && !local_rewrite
-            && rewrite_env_empty
-            && !has_conditional_or_auth
-            && let Some(cached_script) = probe_script_target_cache(
-                state,
-                &ctx.vhost_name,
-                &method,
-                &orig_path,
-                &chain,
-                req_start,
-            )
-        {
-            if seen_ae
-                && !ae_env_seeded
-                && let Ok(ae) = std::str::from_utf8(ae_bytes)
-            {
-                ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
-            }
-            if let Some(prep) = prepare_fast_lsapi(
-                state,
-                ctx.clone(),
-                req,
-                proto,
-                req_start,
-                Arc::clone(&chain),
-                &orig_path,
-                orig_query,
-                &route_path,
-                route_query,
-                &route_rel,
-                &route_chain,
-                host_foreign,
-                proxy_rewrite,
-                local_rewrite,
-                rewrite_env_empty,
+        if !page_cache_branch {
+            match script_route(
+                route,
+                &mut ctx,
+                policy_deadline,
                 orig_virtual_prefix.then_some((true, None)),
-                None,
-                Some(cached_script),
+                lsapi_out.is_some(),
+                has_conditional_or_auth,
+                missing_ae(ae_env_seeded),
             ) {
-                if !rewritten_query_changed {
-                    maybe_store_fast_script_route(
-                        state,
-                        listener,
-                        effective_https,
-                        trusted_proxy,
-                        host_src,
-                        route_key.unwrap_or("").as_bytes(),
-                        req,
-                        &orig_path,
-                        memo_chain_ok,
-                        memo_inline,
-                        &chain_with_dirs,
-                        policy_deadline,
-                        &prep,
-                    );
-                }
-                *slot = Some(Recycled::new(prep));
-                return None;
-            }
-            return bridge(state, FastBridge::Script);
-        }
-        let mut pre_split: Option<(PathBuf, String, String)> = None;
-        if !page_cache_branch
-            && let Some(why) = static_branch_bridge(
-                state,
-                &ctx,
-                &route_chain,
-                &route_path,
-                &route_rel,
-                method.as_str(),
-                host_foreign,
-                proxy_rewrite,
-                local_rewrite,
-                rewrite_env_empty,
-                Some(&mut pre_split),
-            )
-        {
-            if matches!(why, FastBridge::Script)
-                && let Some(slot) = lsapi_out
-            {
-                if seen_ae
-                    && !ae_env_seeded
-                    && let Ok(ae) = std::str::from_utf8(ae_bytes)
-                {
-                    ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
-                }
-                if let Some(prep) = prepare_fast_lsapi(
-                    state,
-                    ctx.clone(),
-                    req,
-                    proto,
-                    req_start,
-                    Arc::clone(&chain),
-                    &orig_path,
-                    orig_query,
-                    &route_path,
-                    route_query,
-                    &route_rel,
-                    &route_chain,
-                    host_foreign,
-                    proxy_rewrite,
-                    local_rewrite,
-                    rewrite_env_empty,
-                    orig_virtual_prefix.then_some((true, None)),
-                    pre_split,
-                    None,
-                ) {
-                    if !rewritten_query_changed {
-                        maybe_store_fast_script_route(
-                            state,
-                            listener,
-                            effective_https,
-                            trusted_proxy,
-                            host_src,
-                            route_key.unwrap_or("").as_bytes(),
-                            req,
-                            &orig_path,
-                            memo_chain_ok,
-                            memo_inline,
-                            &chain_with_dirs,
-                            policy_deadline,
-                            &prep,
-                        );
+                ScriptRoute::Static => {}
+                ScriptRoute::Bridge(why) => return bridge(state, why),
+                ScriptRoute::Prepared(prep) => {
+                    if let Some(slot) = lsapi_out {
+                        *slot = Some(prep);
                     }
-                    *slot = Some(Recycled::new(prep));
                     return None;
                 }
             }
-            return bridge(state, why);
         }
         // A POST had exactly one way to be answered here, the on-core LSAPI path above.
         if post_oncore {
@@ -1674,7 +1360,7 @@ pub(super) async fn fast_serve_inner(
                 ResourceRequest::new(req, &orig_query),
                 &orig_path,
                 &chain,
-                rewrite_env_empty,
+                env_settled,
             )
         };
         if let Some(deadline) = target_policy.deadline {
@@ -1697,7 +1383,7 @@ pub(super) async fn fast_serve_inner(
             // A rewritten target reached through a symlink has its own access chain,
             // which only the bridge decision judged: never memoize such a response.
             let mut rewritten_target_plain = !rewritten;
-            let post_rewrite_ok = if rewrite_env_empty && memo_chain_ok {
+            let post_rewrite_ok = if env_settled && memo_chain_ok {
                 let state_ptr = std::ptr::from_ref(&**state) as usize;
                 let chain_sig = chain_ptr_signature(&chain);
                 let key_hash = rewrite_target_ok_hash(
@@ -1737,7 +1423,7 @@ pub(super) async fn fast_serve_inner(
                         &route_rel,
                         ResourceRequest::new(req, route_query),
                         rewritten,
-                        rewrite_env_empty,
+                        env_settled,
                         target_policy.script.as_ref(),
                     );
                     if !bridges {
@@ -1780,14 +1466,14 @@ pub(super) async fn fast_serve_inner(
                     &route_rel,
                     ResourceRequest::new(req, route_query),
                     rewritten,
-                    rewrite_env_empty,
+                    env_settled,
                     target_policy.script.as_ref(),
                 )
             };
             if !post_rewrite_ok {
                 return bridge(state, FastBridge::PostRewrite);
             }
-            if (memo_store_ok || prefix_memo_key.is_some())
+            if memo_store_ok
                 && !rewritten_target_plain
                 && static_location_override(&ctx, &route_path).is_none()
             {
@@ -1818,7 +1504,7 @@ pub(super) async fn fast_serve_inner(
                 && !local_rewrite
                 && !proxy_rewrite
                 && !looks_like_route(&orig_path)
-                && matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Scripts)
+                && mode != early_bridge::Mode::Off
                 && state.page_cache.as_ref().is_some_and(|store| {
                     !store.may_hold_path(lscache::vhost_id_hash(vhost_name), &orig_path)
                 })
@@ -1847,24 +1533,6 @@ pub(super) async fn fast_serve_inner(
                 rewrite_glue::page_cache_ua_class(state, &ctx, &chain_with_dirs, req.headers());
             let header_vary =
                 rewrite_glue::page_cache_header_vary(state, &ctx, &chain_with_dirs, req.headers());
-            if prefix_memo_mode == super::prefix_memo::Mode::Shadow
-                && let Some(ref pm) = prefix_probed
-                && !super::prefix_memo::shadow_matches(
-                    pm,
-                    &route_path,
-                    &route_rel,
-                    &identity,
-                    ua_class.as_deref(),
-                    header_vary.as_deref(),
-                    joined_cookie.as_deref(),
-                    cache_vary_env,
-                )
-            {
-                state
-                    .metrics
-                    .prefix_memo_shadow_diff
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             let cc = lscache::CacheCtx {
                 enabled: true,
                 method: &method,
@@ -1930,9 +1598,6 @@ pub(super) async fn fast_serve_inner(
                 state
                     .telemetry
                     .record_cache_hit(peer_ip.is_loopback(), &ctx.vhost_name);
-                if early_predicted {
-                    state.early_bridge.forfeit(early_bridge::Branch::PageCache);
-                }
                 // A public cookieless or guest-cookied page-cache hit may be memoized while its memo lease holds.
                 // Keep revalidation on the normal page-cache path for file hits.
                 // Promoting their bytes speeds up full GETs, but synthesizing 304s
@@ -1961,7 +1626,7 @@ pub(super) async fn fast_serve_inner(
                     && !lscache::has_purge_header(resp.headers())
                     && lscache::public_response_memo(&resp).is_some();
                 let file_page = matches!(resp.body(), Body::File(_));
-                if memo_candidate && matches!(file_io, PageFiles::OnCore(..)) && file_page {
+                if memo_candidate && file_io.on_core().is_some() && file_page {
                     let allow_file_replay =
                         allow_file_replay || fast_memo::replay_small_plain_page(&resp);
                     Box::pin(fast_memo::serve_plain_page(
@@ -1992,25 +1657,7 @@ pub(super) async fn fast_serve_inner(
                         memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
                     && let Some(vary) = page_memo_vary(req, resp.headers(), vary)
                     && fast_memo::store_until_opts(
-                        &fast_memo::MemoKey {
-                            generation: state.generation,
-                            allow_page_responses,
-                            allow_file_replay,
-                            response_epoch: state.response_cache_epoch.as_deref(),
-                            purge_epoch: memo_purge_epoch,
-                            listener,
-                            https: effective_https,
-                            proto,
-                            trusted_proxy,
-                            vhost: &ctx.vhost_name,
-                            host_src,
-                            host: route_key.as_deref().unwrap_or("").as_bytes(),
-                            path: req.uri().path(),
-                            query: req.uri().query().unwrap_or(""),
-                            ae: memo_ae,
-                            has_cookie,
-                            cookie_vary: guest_cookie_vary.as_deref().unwrap_or(""),
-                        },
+                        &memo_key,
                         vary,
                         &resp,
                         req_start,
@@ -2027,85 +1674,7 @@ pub(super) async fn fast_serve_inner(
                         .fast_memo_stores
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if let Some(ref pm_key) = prefix_memo_key
-                    && prefix_probed.is_none()
-                    && memo_chain_ok
-                    && rewrite_env_empty
-                    && !rewritten_query_changed
-                    // A hit skips the target's own access chain: only a target that has
-                    // no address or environment rule of its own may be remembered.
-                    && target_policy.memo_ok
-                    && rewritten_target_plain
-                    && hj_rewrite::chain_cookie_env_is_pure_suffix(&chain)
-                    && let Some(full_vary) =
-                        memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
-                {
-                    let non_cookie_vary: Vec<_> = full_vary
-                        .into_iter()
-                        .filter(|v| {
-                            !matches!(
-                                v,
-                                fast_memo::VaryItem::Header { name, .. }
-                                    if *name == http::header::COOKIE
-                            )
-                        })
-                        .collect();
-                    let set_env_basename = set_env_scope_basename(state, &ctx, &orig_path, &chain);
-                    if let Ok(non_cookie_env) = htaccess_apply::eval_non_cookie_set_env_scoped(
-                        &ctx,
-                        &chain,
-                        req,
-                        &orig_path,
-                        orig_query,
-                        set_env_basename.as_deref(),
-                    ) {
-                        let has_cookie_setenv = chain
-                            .iter()
-                            .any(|h| h.memo.vary_headers.iter().any(|n| n == "cookie"));
-                        let hit = super::prefix_memo::PrefixMemoHit {
-                            chain: Arc::clone(&chain),
-                            orig_path: orig_path.as_ref().into(),
-                            route_path: route_path.as_ref().into(),
-                            route_rel: route_rel.as_ref().into(),
-                            identity: identity.into(),
-                            ua_class: ua_class.as_deref().map(Into::into),
-                            non_cookie_env: non_cookie_env.into(),
-                            non_cookie_header_vary: super::prefix_memo::strip_cookie_env_vary(
-                                header_vary.as_deref(),
-                            ),
-                            has_cookie_setenv,
-                            cache_vary_env,
-                        };
-                        if super::prefix_memo::store(
-                            state,
-                            pm_key,
-                            non_cookie_vary,
-                            hit,
-                            req_start,
-                            policy_deadline,
-                        ) {
-                            state
-                                .metrics
-                                .prefix_memo_stores
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-                let is_public_hit = lscache::is_public_page_hit(&resp);
-                let mut resp = record_fast_serve(state, &ctx, proto, req, req_start, resp);
-                if proto == Proto::Http2
-                    && !state.request_id_header
-                    && method == http::Method::GET
-                    && rewrite_env_empty
-                    && is_public_hit
-                    && !resp.headers().contains_key(http::header::SET_COOKIE)
-                    && resp.status() == StatusCode::OK
-                    && matches!(resp.body(), Body::Empty | Body::Full(_))
-                    && resp.extensions().get::<hj_core::SharedHeaders>().is_none()
-                {
-                    promote_page_hit_shared_headers(state.generation, &mut resp);
-                }
-                return Some(resp);
+                return Some(record_fast_serve(state, &ctx, proto, req, req_start, resp));
             }
         }
 
@@ -2117,139 +1686,25 @@ pub(super) async fn fast_serve_inner(
         // proxy <context>, a PHP/script suffix, an access deny, or a non-success
         // status (so a `.htaccess` ErrorDocument, possibly a .php subrequest, renders on
         // the tokio path). dispatch() itself is untouched (this is an additive uring path).
-        if page_cache_branch
-            && let Some(slot) = lsapi_out.as_deref_mut()
-            && !host_foreign
-            && !proxy_rewrite
-            && !local_rewrite
-            && rewrite_env_empty
-            && !has_conditional_or_auth
-            && let Some(cached_script) = probe_script_target_cache(
-                state,
-                &ctx.vhost_name,
-                &method,
-                &orig_path,
-                &chain,
-                req_start,
-            )
-        {
-            if seen_ae
-                && !ae_env_seeded
-                && let Ok(ae) = std::str::from_utf8(ae_bytes)
-            {
-                ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
-            }
-            if let Some(prep) = prepare_fast_lsapi(
-                state,
-                ctx.clone(),
-                req,
-                proto,
-                req_start,
-                Arc::clone(&chain),
-                &orig_path,
-                orig_query,
-                &route_path,
-                route_query,
-                &route_rel,
-                &route_chain,
-                host_foreign,
-                proxy_rewrite,
-                local_rewrite,
-                rewrite_env_empty,
+        if page_cache_branch {
+            match script_route(
+                route,
+                &mut ctx,
+                policy_deadline,
                 Some((target_policy.memo_ok, target_policy.deadline)),
-                None,
-                Some(cached_script),
+                lsapi_out.is_some(),
+                has_conditional_or_auth,
+                missing_ae(ae_env_seeded),
             ) {
-                if !rewritten_query_changed {
-                    maybe_store_fast_script_route(
-                        state,
-                        listener,
-                        effective_https,
-                        trusted_proxy,
-                        host_src,
-                        route_key.unwrap_or("").as_bytes(),
-                        req,
-                        &orig_path,
-                        memo_chain_ok,
-                        memo_inline,
-                        &chain_with_dirs,
-                        policy_deadline,
-                        &prep,
-                    );
-                }
-                *slot = Some(Recycled::new(prep));
-                return None;
-            }
-            return bridge(state, FastBridge::Script);
-        }
-        let mut pre_split: Option<(PathBuf, String, String)> = None;
-        if page_cache_branch
-            && let Some(why) = static_branch_bridge(
-                state,
-                &ctx,
-                &route_chain,
-                &route_path,
-                &route_rel,
-                method.as_str(),
-                host_foreign,
-                proxy_rewrite,
-                local_rewrite,
-                rewrite_env_empty,
-                Some(&mut pre_split),
-            )
-        {
-            if matches!(why, FastBridge::Script)
-                && let Some(slot) = lsapi_out
-            {
-                if seen_ae
-                    && !ae_env_seeded
-                    && let Ok(ae) = std::str::from_utf8(ae_bytes)
-                {
-                    ctx.set_env("HTTP_ACCEPT_ENCODING", ae.to_string());
-                }
-                if let Some(prep) = prepare_fast_lsapi(
-                    state,
-                    ctx.clone(),
-                    req,
-                    proto,
-                    req_start,
-                    Arc::clone(&chain),
-                    &orig_path,
-                    orig_query,
-                    &route_path,
-                    route_query,
-                    &route_rel,
-                    &route_chain,
-                    host_foreign,
-                    proxy_rewrite,
-                    local_rewrite,
-                    rewrite_env_empty,
-                    Some((target_policy.memo_ok, target_policy.deadline)),
-                    pre_split,
-                    None,
-                ) {
-                    if !rewritten_query_changed {
-                        maybe_store_fast_script_route(
-                            state,
-                            listener,
-                            effective_https,
-                            trusted_proxy,
-                            host_src,
-                            route_key.unwrap_or("").as_bytes(),
-                            req,
-                            &orig_path,
-                            memo_chain_ok,
-                            memo_inline,
-                            &chain_with_dirs,
-                            policy_deadline,
-                            &prep,
-                        );
+                ScriptRoute::Static => {}
+                ScriptRoute::Bridge(why) => return bridge(state, why),
+                ScriptRoute::Prepared(prep) => {
+                    if let Some(slot) = lsapi_out {
+                        *slot = Some(prep);
                     }
-                    *slot = Some(Recycled::new(prep));
                     return None;
                 }
             }
-            return bridge(state, why);
         }
         let standards_rewrite = local_rewrite
             && state
@@ -2413,7 +1868,7 @@ pub(super) async fn fast_serve_inner(
         }
         if !matches!(resp.status().as_u16(), 200 | 206 | 304) {
             if resp.status() == StatusCode::NOT_FOUND
-                && matches!(mode, early_bridge::Mode::On | early_bridge::Mode::Shadow)
+                && mode == early_bridge::Mode::On
                 && method == http::Method::GET
                 && !has_cookie
                 && !is_script
@@ -2552,25 +2007,7 @@ pub(super) async fn fast_serve_inner(
                         .any(|h| h.response_headers_have_status_guards());
                 if let Some(vary) = memo_vary_set(state, &ctx, req, memo_inline, &chain_with_dirs)
                     && let Some(installed) = fast_memo::install(
-                        &fast_memo::MemoKey {
-                            generation: state.generation,
-                            allow_page_responses,
-                            allow_file_replay,
-                            response_epoch: state.response_cache_epoch.as_deref(),
-                            purge_epoch: memo_purge_epoch,
-                            listener,
-                            https: effective_https,
-                            proto,
-                            trusted_proxy,
-                            vhost: &ctx.vhost_name,
-                            host_src,
-                            host: route_key.as_deref().unwrap_or("").as_bytes(),
-                            path: req.uri().path(),
-                            query: req.uri().query().unwrap_or(""),
-                            ae: memo_ae,
-                            has_cookie: false,
-                            cookie_vary: "",
-                        },
+                        &memo_key,
                         vary,
                         &resp,
                         req_start,
@@ -2600,9 +2037,6 @@ pub(super) async fn fast_serve_inner(
             .allow_deferring_rejection(ctx.client_ip)
         {
             return bridge(state, FastBridge::Throttle); // over the per-IP rate: dispatch() renders the 429
-        }
-        if early_predicted {
-            state.early_bridge.forfeit(early_bridge::Branch::Static);
         }
         // The ordinary path has resolved this request, read its body and
         // applied its own response rules. Keep that body and all extensions.
@@ -2647,7 +2081,7 @@ pub(super) async fn fast_serve_inner(
     res
 }
 
-pub(super) fn early_cache_decline(
+fn early_cache_decline(
     state: &ServerState,
     vhost_name: &str,
     orig_path: &str,
@@ -2768,7 +2202,8 @@ pub(super) fn rewritten_target_unaliased(
                     plain = meta.is_file() && !idx_name.contains('/');
                     break;
                 }
-                Err(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => break,
             }
         }
     }

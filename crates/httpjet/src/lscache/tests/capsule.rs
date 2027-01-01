@@ -959,8 +959,8 @@ async fn egress_at_rest_stores_the_served_zstd_encode_once() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// An image never clears the 12.5% savings gate, so it must not cost an L15 encode (or a
-/// pool slot): the entry is marked attempted at store time and left as its identity body.
+/// An image never clears the 12.5% savings gate, so neither the store nor a later hit may
+/// queue an encode of it: the entry stays as its identity body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_skips_the_dict_encode_for_incompressible_types() {
     let (state, ctx, store) = cache_test_ctx_with_dict();
@@ -1001,10 +1001,8 @@ async fn store_skips_the_dict_encode_for_incompressible_types() {
         panic!("the image must still be cached");
     };
     assert_eq!(entry.dict_gen, 0);
-    assert!(
-        entry.dict_compression_attempted(),
-        "marked so the hit-path retry never queues it"
-    );
+    assert!(!entry.dict_compression_attempted());
+    maybe_spawn_finalize(&state, &ctx, &key, hash_key(&key), &entry);
     let metrics = state
         .page_cache_dict_metrics
         .get("forum.example")
@@ -1064,7 +1062,8 @@ async fn store_skips_the_dict_encode_for_tiny_bodies() {
     else {
         panic!("the redirect must still be cached");
     };
-    assert!(entry.dict_compression_attempted());
+    assert!(!entry.dict_compression_attempted());
+    maybe_spawn_finalize(&state, &ctx, &key, hash_key(&key), &entry);
     let metrics = state
         .page_cache_dict_metrics
         .get("forum.example")

@@ -197,18 +197,11 @@ pub(super) struct IoUringDatagram {
     merging: RefCell<Option<Steering>>,
     state: UdpSocketState,
     segment_limit: GsoSegments,
-    send_queue: Option<RefCell<SendQueue>>,
+    send_queue: RefCell<SendQueue>,
     send_blocked: Cell<bool>,
     fixed_fd: Option<monoio::buf_ring::FixedFd>,
     #[cfg(test)]
     force_batch_would_block: Cell<bool>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SendOutcome {
-    Sent,
-    Dropped,
-    Unavailable,
 }
 
 impl IoUringDatagram {
@@ -216,22 +209,14 @@ impl IoUringDatagram {
         // SAFETY: the owned socket outlives the temporary borrowed descriptor.
         let fd = unsafe { BorrowedFd::borrow_raw(socket.as_raw_fd()) };
         let state = UdpSocketState::new(UdpSockRef::from(&fd))?;
-        let fixed_fd =
-            if std::env::var_os("HJ_H3_FIXED_FD").as_deref() == Some(std::ffi::OsStr::new("0")) {
-                None
-            } else {
-                let _ = monoio::buf_ring::register_fixed_files(16);
-                monoio::buf_ring::FixedFd::register(0, socket.as_raw_fd()).ok()
-            };
+        let _ = monoio::buf_ring::register_fixed_files(16);
+        let fixed_fd = monoio::buf_ring::FixedFd::register(0, socket.as_raw_fd()).ok();
         Ok(Self {
             socket,
             merging: RefCell::new(steering),
             state,
             segment_limit: configured_segments(),
-            send_queue: match configured_send_batch() {
-                SendBatch::One => None,
-                batch => Some(RefCell::new(SendQueue::new(batch as usize))),
-            },
+            send_queue: RefCell::new(SendQueue::new(configured_send_batch() as usize)),
             send_blocked: Cell::new(false),
             fixed_fd,
             #[cfg(test)]
@@ -251,10 +236,7 @@ impl IoUringDatagram {
             merging: RefCell::new(None),
             state,
             segment_limit,
-            send_queue: match send_batch {
-                SendBatch::One => None,
-                batch => Some(RefCell::new(SendQueue::new(batch as usize))),
-            },
+            send_queue: RefCell::new(SendQueue::new(send_batch as usize)),
             send_blocked: Cell::new(false),
             fixed_fd: None,
             #[cfg(test)]
@@ -293,43 +275,30 @@ impl IoUringDatagram {
         }
     }
 
-    #[inline]
-    pub(super) fn batch_enabled(&self) -> bool {
-        self.send_queue.is_some()
-    }
     pub(super) fn send_blocked(&self) -> bool {
         self.send_blocked.get()
     }
     pub(super) fn has_pending_sends(&self) -> bool {
-        self.send_queue
-            .as_ref()
-            .is_some_and(|queue| !queue.borrow().pending.is_empty())
+        !self.send_queue.borrow().pending.is_empty()
     }
     pub(super) fn batch_has_room(&self) -> bool {
-        self.send_queue.as_ref().is_some_and(|queue| {
-            let queue = queue.borrow();
-            queue.pending.len() < queue.limit
-        })
+        let queue = self.send_queue.borrow();
+        queue.pending.len() < queue.limit
     }
-    /// Only called after `batch_has_room`, which is false without a configured queue.
+    /// Only called while `batch_has_room`.
     pub(super) fn queue_transmit(&self, transmit: quinn_proto::Transmit, buffer: &mut Vec<u8>) {
-        if let Some(queue) = &self.send_queue {
-            queue.borrow_mut().enqueue(transmit, buffer);
-        }
+        self.send_queue.borrow_mut().enqueue(transmit, buffer);
     }
     /// Attempt the queued prefix once per progress step. On EAGAIN the endpoint
     /// selects writability alongside RX and deadlines, retaining every payload.
     pub(super) fn flush_pending(&self) -> bool {
-        let Some(queue) = &self.send_queue else {
-            return true;
-        };
         if self.send_blocked.get() {
             return false;
         }
         // SAFETY: `self.socket` owns the descriptor and outlives this borrow, which
         // ends with the synchronous flush below.
         let fd = unsafe { BorrowedFd::borrow_raw(self.socket.as_raw_fd()) };
-        let empty = queue.borrow_mut().flush_with(|pending| {
+        let empty = self.send_queue.borrow_mut().flush_with(|pending| {
             #[cfg(test)]
             if self.force_batch_would_block.replace(false) {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -364,9 +333,7 @@ impl IoUringDatagram {
     }
     #[cfg(test)]
     pub(super) fn pending_send_count(&self) -> usize {
-        self.send_queue
-            .as_ref()
-            .map_or(0, |queue| queue.borrow().pending.len())
+        self.send_queue.borrow().pending.len()
     }
 
     pub(super) async fn writable(&self) -> io::Result<()> {
@@ -393,18 +360,19 @@ impl IoUringDatagram {
         self.state.recv(UdpSockRef::from(&fd), buffers, metadata)
     }
 
-    pub(super) async fn send(&self, transmit: &Transmit<'_>) -> SendOutcome {
+    /// Send one datagram outside a connection's queue, waiting until the socket takes it.
+    /// An unusable socket or destination drops it.
+    pub(super) async fn send(&self, transmit: &Transmit<'_>) {
         loop {
             // SAFETY: the owned socket outlives the temporary borrowed descriptor.
             let fd = unsafe { BorrowedFd::borrow_raw(self.socket.as_raw_fd()) };
             match self.state.try_send(UdpSockRef::from(&fd), transmit) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if self.socket.writable(false).await.is_err() {
-                        return SendOutcome::Unavailable;
+                        return;
                     }
                 }
-                Ok(()) => return SendOutcome::Sent,
-                Err(_) => return SendOutcome::Dropped,
+                Ok(()) | Err(_) => return,
             }
         }
     }
@@ -414,18 +382,14 @@ impl IoUringDatagram {
     }
 
     /// Attempt to register a per-core `IORING_REGISTER_PBUF_RING` and arm
-    /// `IORING_OP_RECVMSG_MULTI` on this UDP socket. Returns `None` if disabled
-    /// via `HJ_H3_PBUF_RING=0` or unsupported by the running kernel, allowing
-    /// seamless fallback to `PollAdd` + `recvmmsg`.
+    /// `IORING_OP_RECVMSG_MULTI` on this UDP socket. Returns `None` if the running
+    /// kernel does not support it, allowing seamless fallback to `PollAdd` + `recvmmsg`.
     pub(super) fn try_open_recvmsg_multi(
         &self,
     ) -> Option<(
         Rc<monoio::buf_ring::ProvidedBufRing>,
         monoio::buf_ring::RecvMsgMultiStream,
     )> {
-        if std::env::var_os("HJ_H3_PBUF_RING").as_deref() == Some(std::ffi::OsStr::new("0")) {
-            return None;
-        }
         // A 64 KiB UDP_GRO super-packet, and one page for what the kernel writes in
         // front of it (its header, the peer address and the control data, 272 bytes).
         // 256 slots (17 MiB per H3 worker) keep 96-conn bursts from exhausting the
@@ -433,13 +397,8 @@ impl IoUringDatagram {
         const SLOT: usize = 65_536 + 4096;
         // Pre-touch the common single-datagram path in each slot. Large
         // GRO receives can fault in their remaining pages on first use.
-        let hot_bytes = if crate::memtrim::full_transport_reserve() {
-            SLOT
-        } else {
-            4096
-        };
-        let ring =
-            monoio::buf_ring::ProvidedBufRing::register_prefault(256, SLOT, 1, hot_bytes).ok()?;
+        const HOT: usize = 4096;
+        let ring = monoio::buf_ring::ProvidedBufRing::register_prefault(256, SLOT, 1, HOT).ok()?;
         let stream = self.open_recvmsg_multi_on(&ring)?;
         Some((ring, stream))
     }

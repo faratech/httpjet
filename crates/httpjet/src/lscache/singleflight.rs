@@ -101,8 +101,6 @@ pub struct InflightLeader {
     /// `false` for a request whose hash collided with another identity's flight: it
     /// renders on its own and owns no registry slot.
     registered: bool,
-    public_request: bool,
-    buffered_only: bool,
     observe_length: bool,
 }
 
@@ -128,8 +126,7 @@ impl InflightLeader {
         }
         let seen = state.page_cache_admission.estimate(self.key_hash);
         let base = state.page_cache_admit_base.max(2);
-        self.observe_length =
-            super::fill_chunks::in_range(seen, base) && hj_lsapi::slabs::predictive();
+        self.observe_length = super::fill_chunks::in_range(seen, base);
         super::fill_chunks::defer(seen, base, self.observed_tag(self.key_hash))
     }
 
@@ -138,24 +135,6 @@ impl InflightLeader {
             .then_some(self.state.tag)
     }
 
-    /// An anonymous normal GET which actually owns its cache flight. Other
-    /// producers, including background refreshes, keep synchronous publication.
-    pub(crate) fn allow_publication(&mut self) {
-        self.public_request = self.registered;
-    }
-    /// Static misses historically kept their flight outside cache_store.
-    /// Allow the approved publication to inherit it, without introducing
-    /// follower frequency bumps or changing inspection/stream ownership.
-    pub(crate) fn offer_buffered_only(&mut self) -> bool {
-        self.buffered_only = self.public_request;
-        self.buffered_only
-    }
-    pub(super) fn buffered_only(&self) -> bool {
-        self.buffered_only
-    }
-    pub(super) fn owns_publication(&self, hash: u64) -> bool {
-        self.public_request && self.key_hash == hash
-    }
     /// Number of followers that joined this flight.
     #[inline]
     pub fn waiter_count(&self) -> u32 {
@@ -186,8 +165,6 @@ impl InflightRegistry {
                 key_hash,
                 state: Arc::new(InflightState::new(tag)),
                 registered: false,
-                public_request: false,
-                buffered_only: false,
                 observe_length: false,
             }),
             Entry::Vacant(e) => {
@@ -198,8 +175,6 @@ impl InflightRegistry {
                     key_hash,
                     state,
                     registered: true,
-                    public_request: false,
-                    buffered_only: false,
                     observe_length: false,
                 })
             }

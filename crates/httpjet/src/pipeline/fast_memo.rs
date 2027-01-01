@@ -1,6 +1,6 @@
 //! (#349) Finished-response memo for the on-core static fast path.
 //!
-//! DEFAULT-ON; disable with `--no-fast-memo` (or env `HJ_FAST_MEMO=0`). Under
+//! DEFAULT-ON; disable with `--no-fast-memo`. Under
 //! saturating multiplexed small-file load the fast path is instruction-bound
 //! re-deriving an identical response per request (chain probe + SetEnvIf +
 //! rewrite + ACL + static handler + transforms ≈ 25-30% of serving CPU); this
@@ -58,8 +58,6 @@ const MAX_KEY_BYTES: usize = 8192;
 const MAX_HEADER_BYTES: usize = 8192;
 const MISS_SLOTS: usize = 8192;
 
-pub(crate) static PRESSURE_ADMISSION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
 pub(crate) static BYPASSED: std::sync::LazyLock<crate::state::PaddedAtomic> =
     std::sync::LazyLock::new(crate::state::PaddedAtomic::default);
 
@@ -142,8 +140,8 @@ const RECLAIM_BATCH: usize = 8;
 /// entries in place; past this it clears like the other caps.
 const MAX_QUEUED: usize = 2 * MAX_ENTRIES;
 
-/// Kill switch, default ON. `main` clears it for `--no-fast-memo` or env
-/// `HJ_FAST_MEMO=0` BEFORE any listener accepts, so a relaxed load is fine.
+/// Kill switch, default ON. `main` clears it for `--no-fast-memo` BEFORE any
+/// listener accepts, so a relaxed load is fine.
 pub(crate) static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub(super) fn enabled() -> bool {
@@ -544,10 +542,7 @@ impl Memo {
         body: &Bytes,
         headers: &http::HeaderMap,
     ) -> Option<RepeatedHeaders> {
-        static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let by_path = !k.query.is_empty()
-            && *INDEX
-                .get_or_init(|| std::env::var_os("HJ_H2_ASSET_HEADERS").is_none_or(|v| v != "0"));
+        let by_path = !k.query.is_empty();
         let previous = self.static_sources.observe(hash, k.path, by_path)?;
         let [old] = self.map.get(&previous)?.as_slice() else {
             return None;
@@ -680,7 +675,6 @@ impl Memo {
         self.reclaim_expired(now);
         if (self.count < MAX_ENTRIES && self.bytes + len <= MAX_BYTES)
             || self.map.contains_key(&hash)
-            || !PRESSURE_ADMISSION.load(std::sync::atomic::Ordering::Relaxed)
             || self
                 .misses
                 .get_or_insert_with(MissHistory::default)
@@ -828,25 +822,10 @@ pub(super) fn allow_file_replay(proto: Proto, stream_peak: usize) -> bool {
 
 // Only inline-sized replies may use this exception. H2 accounts both
 // the initial stream and every repeated frame against the same DATA
-// budget and the peer's windows. Keep the smaller ceiling when the
-// per-turn limiter is explicitly disabled.
-fn small_file_limit(setting: Option<&str>, bounded: bool) -> usize {
-    match setting {
-        Some("0") => 0,
-        None | Some("4") if bounded => hj_h2::server::SMALL_BODY_INLINE_MAX.min(4096),
-        _ => 1024,
-    }
-}
-
+// budget and the peer's windows.
 #[inline]
 fn small_file_replay(len: usize) -> bool {
-    static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        small_file_limit(
-            std::env::var("HJ_H2_SMALL_FILE_REPLAY").ok().as_deref(),
-            std::env::var_os("HJ_H2_DATA_BATCH_64K").is_none_or(|v| v != "0"),
-        )
-    });
-    cfg!(target_arch = "aarch64") && len != 0 && len <= *LIMIT
+    cfg!(target_arch = "aarch64") && len != 0 && len <= hj_h2::server::SMALL_BODY_INLINE_MAX
 }
 
 pub(super) fn replay_small_plain_page(resp: &Response) -> bool {
@@ -901,9 +880,7 @@ pub(super) async fn serve_plain_page(
     let Some(page) = crate::lscache::public_response_memo(resp) else {
         return;
     };
-    let Some(entry) =
-        crate::lscache::page_hit_shared_key(resp).and_then(|key| key.entry.as_ref()?.upgrade())
-    else {
+    let Some(entry) = crate::lscache::page_hit_entry(resp) else {
         return;
     };
     if !page_body_eligible(&entry, resp, store.config().hot_mem_bytes)
@@ -1729,16 +1706,6 @@ fn prepare_headers(resp: &Response, is_page: bool) -> Option<(Arc<http::HeaderMa
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tiny_file_replay_requires_the_http2_turn_budget_for_larger_replies() {
-        assert_eq!(small_file_limit(None, true), 4096);
-        assert_eq!(small_file_limit(Some("4"), true), 4096);
-        assert_eq!(small_file_limit(None, false), 1024);
-        assert_eq!(small_file_limit(Some("4"), false), 1024);
-        assert_eq!(small_file_limit(Some("1"), true), 1024);
-        assert_eq!(small_file_limit(Some("0"), true), 0);
-    }
 
     fn file_page_response() -> Response {
         use std::os::unix::fs::FileExt;

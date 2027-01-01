@@ -6,7 +6,7 @@
 //! A heavy forum `.htaccess` (14 access rules + ~51 header
 //! directives) is otherwise scanned **in full on every request** — including
 //! every static asset — by [`Htaccess::access_decision`] /
-//! [`Htaccess::response_headers`]. Most rules cannot possibly match a given
+//! `for_each_response_header_with_request`. Most rules cannot possibly match a given
 //! request (a `<FilesMatch "\.log$">` deny is irrelevant to `/css/app.css`), so
 //! this module classifies each rule's scope **once at parse time** into a bucket
 //! keyed by exact basename or file extension, and at request time hands the

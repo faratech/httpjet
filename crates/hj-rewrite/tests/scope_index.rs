@@ -9,6 +9,9 @@
 
 use hj_rewrite::{AccessDecision, Htaccess};
 
+mod common;
+use common::header_ops;
+
 // ---------------------------------------------------------------------------
 // Classification: each scope lands in exactly the right bucket.
 // ---------------------------------------------------------------------------
@@ -182,13 +185,13 @@ fn css_gets_suffix_cache_control_and_global_header() {
     .unwrap();
     assert_eq!(h.header_index.dir_wide, vec![0]);
     assert_eq!(h.header_index.suffix.get("css"), Some(&vec![1]));
-    let ops = h.response_headers("/assets/app.css", 200, &[]);
-    assert!(ops.iter().any(|o| o.name() == "Cache-Control"));
-    assert!(ops.iter().any(|o| o.name() == "X-Content-Type-Options"));
+    let ops = header_ops(&h, "/assets/app.css", 200, &[]);
+    assert!(ops.iter().any(|o| o.name == "cache-control"));
+    assert!(ops.iter().any(|o| o.name == "x-content-type-options"));
     // A .php asset: only the global header (suffix scope does not match).
-    let php = h.response_headers("/index.php", 200, &[]);
-    assert!(!php.iter().any(|o| o.name() == "Cache-Control"));
-    assert!(php.iter().any(|o| o.name() == "X-Content-Type-Options"));
+    let php = header_ops(&h, "/index.php", 200, &[]);
+    assert!(!php.iter().any(|o| o.name == "cache-control"));
+    assert!(php.iter().any(|o| o.name == "x-content-type-options"));
 }
 
 #[test]
@@ -201,11 +204,11 @@ fn uppercase_extension_is_a_candidate_but_case_sensitive_regex_still_decides() {
     )
     .unwrap();
     assert!(
-        h.response_headers("/a.css", 200, &[])
+        header_ops(&h, "/a.css", 200, &[])
             .iter()
-            .any(|o| o.name() == "Cache-Control")
+            .any(|o| o.name == "cache-control")
     );
-    assert!(h.response_headers("/a.CSS", 200, &[]).is_empty());
+    assert!(header_ops(&h, "/a.CSS", 200, &[]).is_empty());
 }
 
 #[test]
@@ -219,12 +222,12 @@ fn nested_if_files_conjunction_is_residual_and_honors_both() {
     .unwrap();
     assert_eq!(h.header_index.residual, vec![0]);
     assert!(
-        h.response_headers("/api/x.php", 200, &[])
+        header_ops(&h, "/api/x.php", 200, &[])
             .iter()
-            .any(|o| o.name() == "X-Api")
+            .any(|o| o.name == "x-api")
     );
-    assert!(h.response_headers("/other/x.php", 200, &[]).is_empty());
-    assert!(h.response_headers("/api/style.css", 200, &[]).is_empty());
+    assert!(header_ops(&h, "/other/x.php", 200, &[]).is_empty());
+    assert!(header_ops(&h, "/api/style.css", 200, &[]).is_empty());
 }
 
 // ---------------------------------------------------------------------------

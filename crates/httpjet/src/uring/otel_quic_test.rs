@@ -139,5 +139,5 @@ fn traced_quic_roundtrip() {
     provider.shutdown().unwrap();
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(server_root).unwrap();
+    crate::pipeline::e2e::remove_root(server_root);
 }
